@@ -30,6 +30,41 @@ pub enum FetchResolution {
     },
 }
 
+#[derive(Clone)]
+struct FetchSubscription {
+    page_id: String,
+    session_id: Option<String>,
+    patterns: Vec<obscura_js::ops::CdpRequestPattern>,
+    response_patterns: Vec<obscura_js::ops::CdpRequestPattern>,
+    handle_auth: bool,
+}
+
+pub(crate) struct FetchSubscriptionSnapshot {
+    subscriptions: Vec<FetchSubscription>,
+    configured: bool,
+}
+
+fn matching_subscribers(subscriptions: &[FetchSubscription], configured: bool,
+    request: &obscura_js::ops::InterceptedRequest) -> Option<Vec<Option<String>>> {
+    if !configured { return None; }
+    Some(subscriptions.iter().rev().filter(|subscription| {
+        if subscription.page_id != request.page_id { return false; }
+        if request.auth_challenge.is_some() { return subscription.handle_auth; }
+        let patterns = if request.response.is_some() { &subscription.response_patterns } else { &subscription.patterns };
+        obscura_js::ops::matches_cdp_request_patterns(Some(patterns), &request.url, crate::domains::page::cdp_resource_type(&request.resource_type))
+    }).map(|subscription| subscription.session_id.clone()).collect())
+}
+
+impl FetchSubscriptionSnapshot {
+    pub(crate) fn subscribers(&self, request: &obscura_js::ops::InterceptedRequest) -> Option<Vec<Option<String>>> {
+        matching_subscribers(&self.subscriptions, self.configured, request)
+    }
+
+    pub(crate) fn remove_session(&mut self, session_id: &Option<String>) {
+        self.subscriptions.retain(|subscription| &subscription.session_id != session_id);
+    }
+}
+
 pub struct FetchInterceptState {
     pub enabled: bool,
     pub patterns: Vec<String>,
@@ -37,6 +72,8 @@ pub struct FetchInterceptState {
     pub sessions_by_page: HashMap<String, String>,
     pub paused: HashMap<String, PausedRequest>,
     request_counter: u64,
+    subscriptions: Vec<FetchSubscription>,
+    configured: bool,
 }
 
 impl FetchInterceptState {
@@ -48,7 +85,42 @@ impl FetchInterceptState {
             sessions_by_page: HashMap::new(),
             paused: HashMap::new(),
             request_counter: 0,
+            subscriptions: Vec::new(),
+            configured: false,
         }
+    }
+
+    pub(crate) fn subscribers(&self, request: &obscura_js::ops::InterceptedRequest) -> Option<Vec<Option<String>>> {
+        matching_subscribers(&self.subscriptions, self.configured, request)
+    }
+
+    pub(crate) fn subscription_snapshot(&self) -> FetchSubscriptionSnapshot {
+        FetchSubscriptionSnapshot { subscriptions: self.subscriptions.clone(), configured: self.configured }
+    }
+
+    pub(crate) fn remove_session(&mut self, session_id: &Option<String>) {
+        self.subscriptions.retain(|subscription| &subscription.session_id != session_id);
+        self.enabled = !self.subscriptions.is_empty();
+        self.patterns = self.subscriptions.iter().flat_map(|subscription|
+            subscription.patterns.iter().map(|pattern| pattern.url_pattern.clone())).collect();
+    }
+
+    pub(crate) fn sync_page(&self, page: &mut obscura_browser::Page) {
+        if !self.configured { return; }
+        let mut requests = Vec::new();
+        let mut responses = Vec::new();
+        let mut auth = false;
+        for subscription in self.subscriptions.iter().filter(|subscription| subscription.page_id == page.id) {
+            requests.extend_from_slice(&subscription.patterns);
+            responses.extend_from_slice(&subscription.response_patterns);
+            auth |= subscription.handle_auth;
+        }
+        let enabled = !requests.is_empty() || !responses.is_empty() || auth;
+        page.intercept_block_patterns = requests.iter().map(|pattern| pattern.url_pattern.clone()).collect();
+        page.cdp_request_patterns = enabled.then(|| std::sync::Arc::new(requests));
+        page.cdp_response_patterns = (!responses.is_empty()).then(|| std::sync::Arc::new(responses));
+        page.set_handle_auth_requests(auth);
+        page.enable_intercept(enabled);
     }
 
     pub fn next_request_id(&mut self) -> String {
@@ -97,59 +169,34 @@ pub async fn handle(
             } else {
                 request_patterns.push(obscura_js::ops::CdpRequestPattern { url_pattern: "*".into(), resource_type: None });
             }
-            let patterns = request_patterns.iter().map(|pattern| pattern.url_pattern.clone()).collect::<Vec<_>>();
-            let cdp_patterns = std::sync::Arc::new(request_patterns);
-            let response_patterns = (!response_patterns.is_empty()).then(|| std::sync::Arc::new(response_patterns));
-
+            let Some(page_id) = session_id.as_ref().and_then(|session| ctx.sessions.get(session)).cloned() else {
+                if session_id.is_some() { return Err("No page".into()); }
+                ctx.fetch_intercept.cdp_request_patterns = Some(std::sync::Arc::new(request_patterns));
+                return Ok(json!({}));
+            };
+            ctx.fetch_intercept.configured = true;
+            ctx.fetch_intercept.remove_session(session_id);
+            ctx.fetch_intercept.subscriptions.push(FetchSubscription { page_id: page_id.clone(), session_id: session_id.clone(), patterns: request_patterns, response_patterns, handle_auth: params.get("handleAuthRequests").and_then(Value::as_bool).unwrap_or(false) });
             ctx.fetch_intercept.enabled = true;
-            ctx.fetch_intercept.patterns = patterns.clone();
-            ctx.fetch_intercept.cdp_request_patterns = Some(cdp_patterns.clone());
-            if let Some((session, page)) = session_id.as_ref()
-                .and_then(|session| ctx.sessions.get(session).map(|page| (session, page)))
-            {
-                ctx.fetch_intercept.sessions_by_page.insert(page.clone(), session.clone());
+            ctx.fetch_intercept.patterns = ctx.fetch_intercept.subscriptions.iter().flat_map(|subscription|
+                subscription.patterns.iter().map(|pattern| pattern.url_pattern.clone())).collect();
+            if let Some(page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
+                if let Some(tx) = &ctx.intercept_tx { page.set_intercept_tx(tx.clone()); }
+                ctx.fetch_intercept.sync_page(page);
             }
-            let tx_clone = ctx.intercept_tx.clone();
-            if let Some(page) = ctx.get_session_page_mut(session_id) {
-                page.intercept_block_patterns = patterns.clone();
-                page.cdp_request_patterns = Some(cdp_patterns);
-                page.cdp_response_patterns = response_patterns;
-                page.set_handle_auth_requests(params.get("handleAuthRequests").and_then(Value::as_bool).unwrap_or(false));
-                if let Some(tx) = tx_clone {
-                    page.set_intercept_tx(tx);
-                }
-                page.enable_intercept(true);
-            }
-
-            tracing::info!("Fetch interception enabled");
             Ok(json!({}))
         }
         "disable" => {
-            if let Some(page) = session_id.as_ref().and_then(|session| ctx.sessions.get(session)) {
-                if ctx.fetch_intercept.sessions_by_page.get(page)
-                    .is_some_and(|owner| Some(owner) != session_id.as_ref())
-                {
-                    return Ok(json!({}));
+            ctx.fetch_intercept.remove_session(session_id);
+            if let Some(page_id) = session_id.as_ref().and_then(|session| ctx.sessions.get(session)) {
+                if let Some(page) = ctx.pages.iter_mut().find(|page| &page.id == page_id) {
+                    ctx.fetch_intercept.sync_page(page);
                 }
-                ctx.fetch_intercept.sessions_by_page.remove(page);
-            }
-            ctx.fetch_intercept.enabled = false;
-            ctx.fetch_intercept.patterns.clear();
-            ctx.fetch_intercept.cdp_request_patterns = None;
-            if let Some(page) = ctx.get_session_page_mut(session_id) {
-                page.intercept_block_patterns.clear();
-                page.cdp_request_patterns = None;
-                page.cdp_response_patterns = None;
-                page.set_handle_auth_requests(false);
-                page.enable_intercept(false);
             }
             let paused: Vec<_> = ctx.fetch_intercept.paused.drain().collect();
             for (_, req) in paused {
                 let _ = req.resolver.send(FetchResolution::Continue {
-                    url: None,
-                    method: None,
-                    headers: None,
-                    post_data: None,
+                    url: None, method: None, headers: None, post_data: None,
                 });
             }
             Ok(json!({}))
