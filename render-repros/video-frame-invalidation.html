@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Repeated frames and paint after a geometry read</title>
+<style>
+html, body { margin: 0; width: 100%; height: 100%; background: white }
+#tile { height: 50%; background: navy }
+canvas { width: 40%; height: 40% }
+</style>
+<div id="tile"></div>
+<canvas width="80" height="40"></canvas>
+<script>
+window.DUR = 3;
+window.FPS = 24;
+const tile = document.getElementById("tile");
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+let lastColor;
+window.seek = t => {
+    tile.style.setProperty("width", t < 1 ? "25%" : "75%");
+    const width = tile.getBoundingClientRect().width;
+    tile.style.setProperty("background-color", width > innerWidth / 2 ? "teal" : "navy");
+    const color = t < 2 ? "orange" : "purple";
+    if (lastColor !== color) {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        lastColor = color;
+    }
+};
+window.READY = document.fonts.ready;
+</script>

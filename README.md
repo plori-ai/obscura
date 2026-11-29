@@ -5,6 +5,7 @@ It is developed independently of upstream. Plori uses it as the browser for its 
 
 Changes in this fork, compared with upstream v0.2.6 (see the git history for every change):
 
+- `obscura render` records local HTML timelines to H.264 MP4, mixes audio, checks seek order, and extracts contact sheets. `--frame-rate variable` omits a frame identical to the one before, so the earlier frame is shown longer; the default encodes every frame. [Video rendering](docs/Video-rendering.md)
 - Scripts that pages insert into iframes run, and parsed frame scripts run once.
 - `document.readyState` changes fire `readystatechange`; CSS animations fire `animationstart`/`animationend`/`animationiteration`.
 - Canvas 2D `rect()` adds to the path; child-frame canvases work; CSS `filter` (blur and color filters) and `text-shadow` are painted, as are the brightness, contrast, grayscale and opacity filters; glyphs missing from bundled fonts fall back to installed system fonts.
@@ -81,7 +82,9 @@ No Chrome, no Node.js, no dependencies. Release archives include both
 `obscura` and `obscura-worker`: manual zip installs should keep both in
 the same directory for the parallel `scrape` command; scoop handles
 placement automatically (both binaries land in the app dir with shims
-on PATH).
+on PATH). Each archive also contains `LICENSE`, `NOTICE` and
+`THIRD-PARTY-LICENSES`, the licence texts of the fonts, data and libraries
+compiled into the binaries.
 
 | Archive suffix | Rendering | Stealth transport |
 |----------------|-----------|-------------------|
@@ -510,6 +513,8 @@ streaming `Page.startScreencast` protocol.
 
 ## License
 
-Apache 2.0
+Apache 2.0. Bundled fonts and third-party code keep their own licences:
+see `NOTICE`, `crates/obscura-render/assets/FONT-PROVENANCE.md` and the
+`THIRD-PARTY-LICENSES` file in each release archive.
 
 ---

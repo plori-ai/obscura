@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<base href="local-assets/">
+<style>
+  @font-face { font-family: Rectangle; src: url("rectangle.ttf"); }
+  body { margin: 0; }
+  #sample { font: 32px Rectangle, monospace; }
+</style>
+<span id="sample">AAAA</span>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.seek = () => {};
+  window.READY = document.fonts.ready.then(() => {
+    if (document.getElementById("sample").getBoundingClientRect().width !== 128) {
+      throw new Error("The first layout after font readiness must use the supplied face");
+    }
+  });
+</script>

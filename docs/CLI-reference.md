@@ -24,6 +24,18 @@ subcommand.
 -V, --version                Version
 ```
 
+## `obscura render`
+
+A render-enabled binary can capture a local page to H.264 MP4, check its timeline, or extract a contact sheet. Install `ffmpeg` with libx264 on PATH. Stills also use `ffprobe`.
+
+```sh
+obscura render render-repros/video-frame-invalidation.html out.mp4 --width 640 --height 360
+obscura render --check render-repros/video-frame-invalidation.html --width 640 --height 360
+obscura render --stills out.mp4 --at 0,1,2 --out sheet.jpg
+```
+
+The viewport defaults to 1920 × 1080. Use `--quality draft` for half-size output, `--from` and `--to` for a half-open interval in page seconds, `--frame-rate variable` to omit a frame identical to the one before instead of encoding every frame, and `--stats` for stage times on stderr. The last stdout line is a JSON result. [Video page contract and output format](Video-rendering.md)
+
 ## `obscura fetch <URL>`
 
 Load a URL and print its content or an evaluated expression.

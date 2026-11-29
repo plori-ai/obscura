@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  main { font: 20px/24px monospace }
+  section, .abs, .float, br { display: contents }
+  .abs { position: absolute; right: 0; background: red }
+  .float { float: right; background: red }
+  .leading::before { display: contents; border: 20px solid #ff0000; content: "A" }
+  section::after { content: "C"; color: blue }
+</style>
+<main><section><span class="leading"></span>B</section>D</main>
+<main><p>First line</p><div class="float">P<span>A</span>S<span>S</span></div></main>
+<main><p>First line</p><div class="abs">P<span>A</span>S<span>S</span></div></main>
+<main>A<br>B</main>

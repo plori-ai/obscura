@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Blending in the transparent document group</title>
+<style>
+  body { margin: 12px }
+  i, b { display: block; width: 80px; height: 54px }
+  i { background: rgb(40 80 160 / 55%) }
+  b { margin: -27px 0 0 37px; background: rgb(200 45 110 / 70%); mix-blend-mode: difference }
+  section { margin-bottom: 12px }
+  .isolated { isolation: isolate }
+</style>
+<section><i></i><b></b></section>
+<section class="isolated"><i></i><b></b></section>

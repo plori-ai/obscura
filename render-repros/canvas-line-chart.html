@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Line chart with axis labels</title>
+<style>html, body { margin: 0; background: #17273a } canvas { display: block }</style>
+<canvas width="320" height="180"></canvas>
+<script>
+const ctx = document.querySelector("canvas").getContext("2d");
+window.DUR = 5;
+window.FPS = 30;
+window.seek = t => {
+  ctx.save();
+  ctx.fillStyle = "#17273a";
+  ctx.fillRect(0, 0, 320, 180);
+  ctx.strokeStyle = "#7193ab";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(42.5, 20);
+  ctx.lineTo(42.5, 146.5);
+  ctx.lineTo(300, 146.5);
+  ctx.stroke();
+  ctx.font = "12px sans-serif";
+  ctx.fillStyle = "#f2f6ff";
+  ctx.fillText("100", 10, 26);
+  ctx.fillText("50", 16, 88);
+  ctx.fillText("0", 22, 149);
+  ctx.fillText("Time (s)", 138, 168);
+  ctx.strokeStyle = "#7be1d4";
+  ctx.lineWidth = 3;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  for (let i = 0; i <= 8; i++) {
+    const x = 43 + 31 * i;
+    const y = 85 + 38 * Math.cos(i * 0.72 + t);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+};
+window.READY = document.fonts.ready.then(() => window.seek(0));
+</script>

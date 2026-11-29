@@ -217,3 +217,36 @@ heaptrack ./target/release/obscura serve
 Tokio task inspection requires adding both `console-subscriber` initialization
 and Tokio's `tracing` feature to a local profiling build. `tokio-console` cannot
 attach to the default binary.
+
+### Video frame capture
+
+The render build includes the experimental `video-frames` command. It writes a
+local page's premultiplied RGBA8 frames to standard output. See its options with
+`obscura video-frames --help`.
+
+```bash
+obscura video-frames render-repros/video-seek.html --width 160 --height 90 --stats > frames.rgba
+obscura video-frames render-repros/video-seek.html --width 160 --height 90 --oracle > /dev/null
+OBSCURA_BIN=target/release/obscura python3 render-repros/video-seek.py
+```
+
+The Python driver requires Pillow and websocket-client. It opens the same file with
+the same viewport and binary over CDP, decodes its PNG screenshots and checks each
+selected frame byte for byte. Use `--frames 0,15,0` on the command to request indices
+out of order. By default it emits every index below the page duration.
+
+Set `RenderOptions { verify_repaint: true, ..Default::default() }` to compare the
+retained frame against a full cascade, layout and paint from the post-seek DOM. Both paints share one animation sample and borrow the live canvas
+pixels. The reference rebuilds its stylesheet, prepared layout, text engine and
+decoded image surfaces from the page's resource inputs. Both paths consult the
+process-wide font databases, fallback face lookups and outline-font cache. A
+mismatch reports the first pixel and both colors.
+
+With `RenderOptions { measure: true, ..Default::default() }`, each frame carries
+`FrameStats`. Read an individual duration with `elapsed(FrameStage::Seek)`, iterate
+`rows()`, or print the table with `Display`. Record caller-side conversion and output
+with `record(FrameStage::Convert, elapsed)` and `record(FrameStage::Write, elapsed)`.
+The layout row includes cascade. Text, effects, layer compositing and paint order have
+separate rows. Other paint work is charged to the primitive row. The command reports
+mean milliseconds per frame on standard error. The reference
+repaint is excluded from the stage counters and included in loop wall time.

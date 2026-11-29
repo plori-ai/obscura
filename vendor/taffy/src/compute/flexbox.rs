@@ -2,7 +2,7 @@
 use crate::compute::common::alignment::{compute_alignment_offset, resolve_self_alignment_safety};
 use crate::geometry::{Line, Point, Rect, Size};
 use crate::style::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, FlexWrap,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, FlexWrap, InlineLineBox,
     JustifyContent, LengthPercentageAuto, Overflow, Position,
 };
 use crate::style::{CoreStyle, FlexDirection, FlexboxContainerStyle, FlexboxItemStyle};
@@ -24,31 +24,6 @@ fn resolve_flex_normal(alignment: AlignSelf) -> AlignSelf {
     if alignment.keyword == AlignItemsKeyword::Normal { AlignSelf::STRETCH } else { alignment }
 }
 
-/// Transfer a definite border-box size through a preferred aspect ratio while
-/// applying the ratio to the box selected by CSS `box-sizing` and intrinsic
-/// ratio provenance.
-#[inline]
-fn maybe_apply_preferred_aspect_ratio(
-    size: Size<Option<f32>>,
-    aspect_ratio: Option<f32>,
-    adjustment: Size<f32>,
-) -> Size<Option<f32>> {
-    match aspect_ratio {
-        Some(ratio) if ratio.is_finite() && ratio > 0.0 => match (size.width, size.height) {
-            (Some(width), None) => Size {
-                width: Some(width),
-                height: Some((width - adjustment.width).max(0.0) / ratio + adjustment.height),
-            },
-            (None, Some(height)) => Size {
-                width: Some((height - adjustment.height).max(0.0) * ratio + adjustment.width),
-                height: Some(height),
-            },
-            _ => size,
-        },
-        _ => size,
-    }
-}
-
 /// The intermediate results of a flexbox calculation for a single item
 struct FlexItem {
     /// The identifier for the associated node
@@ -56,6 +31,7 @@ struct FlexItem {
 
     /// The order of the node relative to it's siblings
     order: u32,
+    inline_box: InlineLineBox,
 
     /// The base size of this item
     size: Size<Option<f32>>,
@@ -121,6 +97,9 @@ struct FlexItem {
 
     /// The position of the bottom edge of this item
     baseline: f32,
+    last_baseline: f32,
+    /// The distance from the alignment baseline to the bottom outer edge, for baseline groups aligned to the bottom
+    end_baseline: f32,
 
     /// A temporary value for the main offset
     ///
@@ -145,6 +124,7 @@ impl FlexItem {
 struct FlexLine<'a> {
     /// The slice of items to iterate over during computation of this line
     items: &'a mut [FlexItem],
+    inline_baseline: Option<f32>,
     /// The dimensions of the cross-axis
     cross_size: f32,
     /// The relative offset of the cross-axis
@@ -187,6 +167,11 @@ struct AlgoConstants {
     align_content: AlignContent,
     /// The justify_content property of this node
     justify_content: Option<JustifyContent>,
+    root_line: InlineLineBox,
+    /// The physical vertical axis runs from bottom to top, so final positions mirror within the content box.
+    vertical_axis_reversed: bool,
+    /// A vertical writing mode, whose dominant baseline is central.
+    vertical_writing_mode: bool,
 
     /// The border-box size of the node being laid out (if known)
     node_outer_size: Size<Option<f32>>,
@@ -215,23 +200,25 @@ pub fn compute_flexbox_layout(
     let padding_border_sum = padding.sum_axes() + border.sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_sum } else { box_sizing_adjustment };
 
     let min_size = style
         .min_size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+        .maybe_add(box_sizing_adjustment)
+        .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
     let max_size = style
         .max_size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+        .maybe_add(box_sizing_adjustment)
+        .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
     let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
         style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment)
             .maybe_clamp(min_size, max_size)
     } else {
         Size::NONE
@@ -459,11 +446,23 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
             })
     };
 
-    LayoutOutput::from_sizes_and_baselines(
+    let mut result = LayoutOutput::from_sizes_and_baselines(
         constants.container_size,
         inflow_content_size.f32_max(absolute_content_size),
         Point { x: None, y: first_vertical_baseline },
-    )
+    );
+    result.last_baseline = flex_lines.last().and_then(|line| line.items.last()).map(|item| item.last_baseline);
+    if matches!(constants.root_line, InlineLineBox::Root { .. }) {
+        result.first_baselines.y = flex_lines.iter().find_map(|line| line.inline_baseline);
+        result.last_baseline = flex_lines.iter().rev().find_map(|line| line.inline_baseline);
+    }
+    if let Some(index) = tree.get_flexbox_container_style(node).baseline_source() {
+        if let Some(base) = flex_lines.iter().flat_map(|line| line.items.iter()).find(|item| item.order == u32::from(index)) {
+            result.first_baselines.y = Some(base.baseline);
+            result.last_baseline = Some(base.last_baseline);
+        }
+    }
+    result
 }
 
 /// Compute constants that can be reused during the flexbox algorithm.
@@ -487,6 +486,8 @@ fn compute_constants(
     let padding_border_sum = padding.sum_axes() + border.sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_sum } else { box_sizing_adjustment };
 
     let align_items = resolve_flex_normal(style.align_items().unwrap_or(AlignItems::STRETCH));
     let align_content = style.align_content().unwrap_or(AlignContent::STRETCH);
@@ -525,13 +526,13 @@ fn compute_constants(
         min_size: style
             .min_size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment),
         max_size: style
             .max_size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment),
         margin,
         border,
         gap,
@@ -540,6 +541,9 @@ fn compute_constants(
         align_items,
         align_content,
         justify_content,
+        root_line: style.inline_line_box(),
+        vertical_axis_reversed: style.vertical_axis_reversed(),
+        vertical_writing_mode: style.vertical_writing_mode(),
         node_outer_size,
         node_inner_size,
         container_size,
@@ -577,14 +581,14 @@ fn generate_anonymous_flex_items(
                 if child_style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
             let aspect_ratio_adjustment =
                 if child_style.aspect_ratio_uses_content_box() { pb_sum } else { box_sizing_adjustment };
-            let size = maybe_apply_preferred_aspect_ratio(
+            let size = Size::transfer_ratio(
                 raw_size
                     .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
                     .maybe_add(box_sizing_adjustment),
                 aspect_ratio,
                 aspect_ratio_adjustment,
             );
-            let min_size = maybe_apply_preferred_aspect_ratio(
+            let min_size = Size::transfer_ratio(
                 child_style
                     .min_size()
                     .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
@@ -592,7 +596,7 @@ fn generate_anonymous_flex_items(
                 aspect_ratio,
                 aspect_ratio_adjustment,
             );
-            let max_size = maybe_apply_preferred_aspect_ratio(
+            let max_size = Size::transfer_ratio(
                 child_style
                     .max_size()
                     .maybe_resolve(constants.node_inner_size, |val, basis| tree.calc(val, basis))
@@ -603,6 +607,7 @@ fn generate_anonymous_flex_items(
             FlexItem {
                 node: child,
                 order: index as u32,
+                inline_box: child_style.inline_line_box(),
                 size,
                 min_size,
                 max_size,
@@ -641,6 +646,8 @@ fn generate_anonymous_flex_items(
                 content_flex_fraction: 0.0,
 
                 baseline: 0.0,
+                last_baseline: 0.,
+                end_baseline: 0.,
 
                 offset_main: 0.0,
                 offset_cross: 0.0,
@@ -803,7 +810,7 @@ fn determine_flex_base_size(
                 if flex_basis_is_auto {
                     child.size.main(dir)
                 } else {
-                    maybe_apply_preferred_aspect_ratio(
+                    Size::transfer_ratio(
                         child_known_dimensions,
                         child.aspect_ratio,
                         child.aspect_ratio_adjustment,
@@ -947,7 +954,7 @@ fn collect_flex_lines<'a>(
 ) -> Vec<FlexLine<'a>> {
     if !constants.is_wrap {
         let mut lines = new_vec_with_capacity(1);
-        lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
+        lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0, inline_baseline: None });
         lines
     } else {
         let main_axis_available_space = match constants.max_size.main(constants.dir) {
@@ -966,7 +973,7 @@ fn collect_flex_lines<'a>(
             // (at least for now - future extensions to the CSS spec may add provisions for forced wrap points)
             AvailableSpace::MaxContent => {
                 let mut lines = new_vec_with_capacity(1);
-                lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
+                lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0, inline_baseline: None });
                 lines
             }
             // If flex-wrap is Wrap and we're sizing under a min-content constraint, then we take every possible wrapping opportunity
@@ -976,7 +983,7 @@ fn collect_flex_lines<'a>(
                 let mut items = &mut flex_items[..];
                 while !items.is_empty() {
                     let (line_items, rest) = items.split_at_mut(1);
-                    lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
+                    lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0, inline_baseline: None });
                     items = rest;
                 }
                 lines
@@ -1004,7 +1011,7 @@ fn collect_flex_lines<'a>(
                         .unwrap_or(flex_items.len());
 
                     let (items, rest) = flex_items.split_at_mut(index);
-                    lines.push(FlexLine { items, cross_size: 0.0, offset_cross: 0.0 });
+                    lines.push(FlexLine { items, cross_size: 0.0, offset_cross: 0.0, inline_baseline: None });
                     flex_items = rest;
                 }
                 lines
@@ -1559,19 +1566,26 @@ fn calculate_children_base_lines(
     }
 
     for line in flex_lines {
-        // If a flex line has one or zero items participating in baseline alignment then baseline alignment is a no-op so we skip
-        let line_baseline_child_count =
-            line.items.iter().filter(|child| child.align_self == AlignSelf::BASELINE).count();
-        if line_baseline_child_count <= 1 {
+        // A sharing group of one item aligns as its fallback, but the root inline box joins the first-baseline group.
+        let root_line = matches!(constants.root_line, InlineLineBox::Root { .. });
+        let first_group =
+            root_line || line.items.iter().filter(|child| child.align_self == AlignSelf::BASELINE).count() > 1;
+        let last_group =
+            line.items.iter().filter(|child| child.align_self.keyword == AlignItemsKeyword::LastBaseline).count() > 1;
+        if !first_group && !last_group {
             continue;
         }
 
         for child in line.items.iter_mut() {
-            // Only calculate baselines for children participating in baseline alignment
-            if child.align_self != AlignSelf::BASELINE {
+            let last = child.align_self.keyword == AlignItemsKeyword::LastBaseline;
+            if !(if last { last_group } else { first_group && child.align_self == AlignSelf::BASELINE }) {
                 continue;
             }
 
+            if let InlineLineBox::Break { ascent } = child.inline_box {
+                child.baseline = ascent + child.margin.top;
+                continue;
+            }
             let measured_size_and_baselines = tree.perform_child_layout(
                 child.node,
                 Size {
@@ -1605,10 +1619,34 @@ fn calculate_children_base_lines(
 
             let baseline = measured_size_and_baselines.first_baselines.y;
             let height = measured_size_and_baselines.size.height;
-
-            child.baseline = baseline.unwrap_or(height) + child.margin.top;
+            // A vertical item has no baseline across its lines; it synthesizes the central one halfway.
+            let vertical_item = tree.get_flexbox_child_style(child.node).vertical_writing_mode();
+            let synthesized = if constants.vertical_writing_mode && vertical_item { height / 2.0 } else { height };
+            let baseline = if last {
+                measured_size_and_baselines.last_baseline.or(baseline).unwrap_or(synthesized)
+            } else if matches!(constants.root_line, InlineLineBox::Root { .. }) {
+                let line = (!child.overflow.y.is_scroll_container())
+                    .then_some(measured_size_and_baselines.last_baseline.or(baseline)).flatten();
+                line.unwrap_or(height + child.margin.bottom)
+            } else {
+                baseline.unwrap_or(synthesized)
+            };
+            child.baseline = baseline + child.margin.top;
+            child.end_baseline = height - baseline + child.margin.bottom;
         }
     }
+}
+
+/// The largest top and bottom baseline distances of the first-baseline and last-baseline groups of one line.
+fn baseline_extents(items: &[FlexItem]) -> [f32; 4] {
+    let mut extents = [0.0f32; 4];
+    for child in items {
+        let group = if child.align_self == AlignSelf::BASELINE { 0 }
+            else if child.align_self.keyword == AlignItemsKeyword::LastBaseline { 2 } else { continue };
+        extents[group] = extents[group].max(child.baseline);
+        extents[group + 1] = extents[group + 1].max(child.end_baseline);
+    }
+    extents
 }
 
 /// Calculate the cross size of each flex line.
@@ -1618,6 +1656,12 @@ fn calculate_children_base_lines(
 /// - [**Calculate the cross size of each flex line**](https://www.w3.org/TR/css-flexbox-1/#algo-cross-line).
 #[inline]
 fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>>, constants: &AlgoConstants) {
+    if let InlineLineBox::Root { ascent, .. } = constants.root_line {
+        for line in flex_lines.iter_mut() {
+            line.inline_baseline = line.items.iter().filter(|item| item.inline_box != InlineLineBox::Placeholder)
+                .map(|item| item.baseline).reduce(f32::max).map(|baseline| baseline.max(ascent));
+        }
+    }
     // If the flex container is single-line and has a definite cross size,
     // the cross size of the flex line is the flex container’s inner cross size.
     if !constants.is_wrap && node_size.cross(constants.dir).is_some() {
@@ -1645,21 +1689,27 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
         //    3. The used cross-size of the flex line is the largest of the numbers found in the
         //       previous two steps and zero.
         for line in flex_lines.iter_mut() {
-            let max_baseline: f32 = line.items.iter().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
+            let [first_baseline, _, max_last_baseline, _] = baseline_extents(&line.items);
+            let max_baseline = line.inline_baseline.unwrap_or(first_baseline);
+            let strut_height = match (line.inline_baseline, constants.root_line) {
+                (Some(baseline), InlineLineBox::Root { descent, .. }) => baseline + descent,
+                _ => 0.,
+            };
             line.cross_size = line
                 .items
                 .iter()
                 .map(|child| {
-                    if child.align_self == AlignSelf::BASELINE
-                        && !child.margin_is_auto.cross_start(constants.dir)
-                        && !child.margin_is_auto.cross_end(constants.dir)
-                    {
+                    let fixed_margins = !child.margin_is_auto.cross_start(constants.dir)
+                        && !child.margin_is_auto.cross_end(constants.dir);
+                    if child.align_self == AlignSelf::BASELINE && fixed_margins {
                         max_baseline - child.baseline + child.hypothetical_outer_size.cross(constants.dir)
+                    } else if child.align_self.keyword == AlignItemsKeyword::LastBaseline && fixed_margins {
+                        max_last_baseline - child.baseline + child.hypothetical_outer_size.cross(constants.dir)
                     } else {
                         child.hypothetical_outer_size.cross(constants.dir)
                     }
                 })
-                .fold(0.0, |acc, x| acc.max(x));
+                .fold(strut_height.max(0.), f32::max);
         }
 
         // If the flex container is single-line, then clamp the line’s cross-size to be within the container’s computed min and max cross sizes.
@@ -1788,7 +1838,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
         let total_main_axis_gap = sum_axis_gaps(constants.gap.main(constants.dir), line.items.len());
         let used_space: f32 = total_main_axis_gap
             + line.items.iter().map(|child| child.outer_target_size.main(constants.dir)).sum::<f32>();
-        let free_space = constants.inner_container_size.main(constants.dir) - used_space;
+        let mut free_space = constants.inner_container_size.main(constants.dir) - used_space;
         let mut num_auto_margins = 0;
 
         for child in line.items.iter_mut() {
@@ -1819,6 +1869,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
                     }
                 }
             }
+            free_space = 0.0;
         }
 
         let num_items = line.items.len();
@@ -1856,7 +1907,10 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
     for line in flex_lines {
         let line_cross_size = line.cross_size;
-        let max_baseline: f32 = line.items.iter_mut().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
+        let mut extents = baseline_extents(&line.items);
+        if let Some(baseline) = line.inline_baseline {
+            extents[0] = baseline;
+        }
 
         for child in line.items.iter_mut() {
             let free_space = line_cross_size - child.outer_target_size.cross(constants.dir);
@@ -1883,7 +1937,8 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
                 }
             } else {
                 // 14. Align all flex items along the cross-axis.
-                child.offset_cross = align_flex_items_along_cross_axis(child, free_space, max_baseline, constants);
+                child.offset_cross =
+                    align_flex_items_along_cross_axis(child, free_space, extents, constants);
             }
         }
     }
@@ -1899,7 +1954,7 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
 fn align_flex_items_along_cross_axis(
     child: &FlexItem,
     free_space: f32,
-    max_baseline: f32,
+    [first_top, first_bottom, last_top, last_bottom]: [f32; 4],
     constants: &AlgoConstants,
 ) -> f32 {
     let cross_axis_should_reverse = constants.is_column && matches!(constants.layout_direction, Direction::Rtl);
@@ -1936,6 +1991,17 @@ fn align_flex_items_along_cross_axis(
                 free_space
             }
         }
+        AlignItemsKeyword::LastBaseline => {
+            if constants.is_row && constants.is_wrap_reverse {
+                last_top - child.baseline
+            } else if constants.is_row {
+                free_space - (last_bottom - child.end_baseline)
+            } else if cross_axis_should_reverse {
+                0.0
+            } else {
+                free_space
+            }
+        }
         AlignItemsKeyword::FlexEnd => {
             if constants.is_wrap_reverse ^ cross_axis_should_reverse {
                 0.0
@@ -1945,8 +2011,10 @@ fn align_flex_items_along_cross_axis(
         }
         AlignItemsKeyword::Center => free_space / 2.0,
         AlignItemsKeyword::Baseline => {
-            if constants.is_row {
-                max_baseline - child.baseline
+            if constants.is_row && constants.is_wrap_reverse {
+                free_space - (first_bottom - child.end_baseline)
+            } else if constants.is_row {
+                first_top - child.baseline
             } else {
                 // Until we support vertical writing modes, baseline alignment only makes sense if
                 // the constants.direction is row, so we treat it as flex-start alignment in columns.
@@ -2043,6 +2111,7 @@ fn calculate_flex_item(
     node_inner_size: Size<Option<f32>>,
     direction: FlexDirection,
     layout_direction: Direction,
+    mirror_y: Option<f32>,
 ) {
     let layout_output = tree.perform_child_layout(
         item.node,
@@ -2096,11 +2165,19 @@ fn calculate_flex_item(
         item.baseline = baseline_offset_main + inner_baseline;
     }
 
-    let location = if direction.is_row() {
+    let mut location = if direction.is_row() {
         Point { x: offset_main, y: offset_cross }
     } else {
         Point { x: offset_cross, y: offset_main }
     };
+    // Baselines are physical lines, so baseline-aligned items keep their position on a mirrored cross axis.
+    let baseline_on_cross =
+        direction.is_row() && matches!(item.align_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline);
+    if let Some(mirror) = mirror_y.filter(|_| !baseline_on_cross) {
+        let relative = if direction.is_row() { cross_relative_inset } else { main_relative_inset };
+        location.y = mirror - (location.y - relative) - size.height + relative;
+    }
+    item.last_baseline = location.y + layout_output.last_baseline.unwrap_or(size.height);
     let scrollbar_size = Size {
         width: if item.overflow.y == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
         height: if item.overflow.x == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
@@ -2155,6 +2232,7 @@ fn calculate_layout_line(
     padding_border: Rect<f32>,
     direction: FlexDirection,
     layout_direction: Direction,
+    mirror_y: Option<f32>,
 ) {
     let mut total_offset_main = if layout_direction.is_rtl() && direction.is_row() {
         container_size.width - padding_border.main_end(direction)
@@ -2162,6 +2240,9 @@ fn calculate_layout_line(
         padding_border.main_start(direction)
     };
     let line_offset_cross = line.offset_cross;
+    if let Some(baseline) = &mut line.inline_baseline {
+        *baseline += *total_offset_cross + line_offset_cross;
+    }
 
     let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
     if is_rtl_column {
@@ -2182,6 +2263,7 @@ fn calculate_layout_line(
                 node_inner_size,
                 direction,
                 layout_direction,
+                mirror_y,
             );
         }
     } else {
@@ -2198,6 +2280,7 @@ fn calculate_layout_line(
                 node_inner_size,
                 direction,
                 layout_direction,
+                mirror_y,
             );
         }
     }
@@ -2209,6 +2292,14 @@ fn calculate_layout_line(
 
 /// Do a final layout pass and collect the resulting layouts.
 #[inline]
+/// The sum of the content box's top and bottom edges when the vertical axis runs from bottom to top:
+/// a box at `y` with height `h` moves to `mirror - y - h`.
+fn mirror_y(constants: &AlgoConstants) -> Option<f32> {
+    constants.vertical_axis_reversed.then(|| {
+        constants.content_box_inset.top + constants.container_size.height - constants.content_box_inset.bottom
+    })
+}
+
 fn final_layout_pass(
     tree: &mut impl LayoutFlexboxContainer,
     flex_lines: &mut [FlexLine],
@@ -2222,6 +2313,7 @@ fn final_layout_pass(
 
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let mut content_size = Size::ZERO;
+    let mirror_y = mirror_y(constants);
 
     if constants.is_wrap_reverse {
         for line in flex_lines.iter_mut().rev() {
@@ -2236,6 +2328,7 @@ fn final_layout_pass(
                 constants.content_box_inset,
                 constants.dir,
                 constants.layout_direction,
+                mirror_y,
             );
         }
     } else {
@@ -2251,6 +2344,7 @@ fn final_layout_pass(
                 constants.content_box_inset,
                 constants.dir,
                 constants.layout_direction,
+                mirror_y,
             );
         }
     }
@@ -2304,56 +2398,64 @@ fn perform_absolute_layout_on_absolute_children(
         let padding_border_sum = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if child_style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+        let aspect_ratio_adjustment =
+            if child_style.aspect_ratio_uses_content_box() { padding_border_sum } else { box_sizing_adjustment };
 
         // Resolve inset
         // Insets are resolved against the container size minus border
+        let origin = Point {
+            x: constants.border.left + if constants.layout_direction.is_rtl() { constants.scrollbar_gutter.x } else { 0.0 },
+            y: constants.border.top,
+        };
+        let inset = super::absolute_insets(tree, child, child_style.inset(), origin, inset_relative_size);
         let left =
-            child_style.inset().left.maybe_resolve(inset_relative_size.width, |val, basis| tree.calc(val, basis));
+            inset.left.maybe_resolve(inset_relative_size.width, |val, basis| tree.calc(val, basis));
         let right =
-            child_style.inset().right.maybe_resolve(inset_relative_size.width, |val, basis| tree.calc(val, basis));
-        let top = child_style.inset().top.maybe_resolve(inset_relative_size.height, |val, basis| tree.calc(val, basis));
+            inset.right.maybe_resolve(inset_relative_size.width, |val, basis| tree.calc(val, basis));
+        let top = inset.top.maybe_resolve(inset_relative_size.height, |val, basis| tree.calc(val, basis));
         let bottom =
-            child_style.inset().bottom.maybe_resolve(inset_relative_size.height, |val, basis| tree.calc(val, basis));
+            inset.bottom.maybe_resolve(inset_relative_size.height, |val, basis| tree.calc(val, basis));
 
         // Compute known dimensions from min/max/inherent size styles
         let style_size = child_style
             .size()
             .maybe_resolve(inset_relative_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
         let min_size = child_style
             .min_size()
             .maybe_resolve(inset_relative_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment)
             .or(padding_border_sum.map(Some))
             .maybe_max(padding_border_sum);
         let max_size = child_style
             .max_size()
             .maybe_resolve(inset_relative_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
 
+        let alignment = child_style.absolute_alignment();
         drop(child_style);
 
         // Fill in width from left/right and reapply aspect ratio if:
         //   - Width is not already known
         //   - Item has both left and right inset properties set
-        if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
+        if let (None, None, Some(left), Some(right)) = (alignment.width, known_dimensions.width, left, right) {
             let new_width_raw = inset_relative_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
             known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            known_dimensions = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
         }
 
         // Fill in height from top/bottom and reapply aspect ratio if:
         //   - Height is not already known
         //   - Item has both top and bottom inset properties set
-        if let (None, Some(top), Some(bottom)) = (known_dimensions.height, top, bottom) {
+        if let (None, None, Some(top), Some(bottom)) = (alignment.height, known_dimensions.height, top, bottom) {
             let new_height_raw =
                 inset_relative_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
             known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            known_dimensions = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
         }
         let measured_size = tree.measure_child_size_both(
             child,
@@ -2383,8 +2485,8 @@ fn perform_absolute_layout_on_absolute_children(
         let non_auto_margin = margin.map(|m| m.unwrap_or(0.0));
 
         let free_space = Size {
-            width: constants.container_size.width - final_size.width - non_auto_margin.horizontal_axis_sum(),
-            height: constants.container_size.height - final_size.height - non_auto_margin.vertical_axis_sum(),
+            width: inset_relative_size.width - left.unwrap_or(0.) - right.unwrap_or(0.) - final_size.width - non_auto_margin.horizontal_axis_sum(),
+            height: inset_relative_size.height - top.unwrap_or(0.) - bottom.unwrap_or(0.) - final_size.height - non_auto_margin.vertical_axis_sum(),
         }
         .f32_max(Size::ZERO);
 
@@ -2393,7 +2495,7 @@ fn perform_absolute_layout_on_absolute_children(
             let auto_margin_size = Size {
                 width: {
                     let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
-                    if auto_margin_count > 0 {
+                    if auto_margin_count > 0 && left.is_some() && right.is_some() {
                         free_space.width / auto_margin_count as f32
                     } else {
                         0.0
@@ -2401,7 +2503,7 @@ fn perform_absolute_layout_on_absolute_children(
                 },
                 height: {
                     let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
-                    if auto_margin_count > 0 {
+                    if auto_margin_count > 0 && top.is_some() && bottom.is_some() {
                         free_space.height / auto_margin_count as f32
                     } else {
                         0.0
@@ -2466,9 +2568,15 @@ fn perform_absolute_layout_on_absolute_children(
             // fallback to `justify-content` on absolutely-positioned flex items (only the
             // cross-axis `align-self` does so). Matching the layout authority over a strict
             // spec read keeps gentest fixtures green; reconsider if Chromium changes behavior.
-            match (constants.justify_content.unwrap_or(JustifyContent::START).keyword(), main_axis_flex_start_reversed)
+            let start_keyword_reversed = |keyword| match keyword {
+                AlignContentKeyword::Start | AlignContentKeyword::End => main_is_rtl,
+                _ => main_axis_flex_start_reversed,
+            };
+            // `normal` behaves as flex-start in a flex container (CSS Box Alignment 3 section 5.1).
+            let justify = constants.justify_content.unwrap_or(JustifyContent::FLEX_START).keyword();
+            match (justify, start_keyword_reversed(justify))
             {
-                (AlignContentKeyword::SpaceBetween, _)
+                (AlignContentKeyword::SpaceBetween, false)
                 | (AlignContentKeyword::Stretch, false)
                 | (AlignContentKeyword::FlexStart, false)
                 | (AlignContentKeyword::FlexEnd, true) => {
@@ -2494,6 +2602,7 @@ fn perform_absolute_layout_on_absolute_children(
                 }
                 (AlignContentKeyword::FlexEnd, false)
                 | (AlignContentKeyword::FlexStart, true)
+                | (AlignContentKeyword::SpaceBetween, true)
                 | (AlignContentKeyword::Stretch, true) => {
                     constants.container_size.main(constants.dir)
                         - constants.content_box_inset.main_end(constants.dir)
@@ -2542,7 +2651,12 @@ fn perform_absolute_layout_on_absolute_children(
                 > constants.container_size.cross(constants.dir)
                     - constants.content_box_inset.cross_axis_sum(constants.dir);
             let cross_keyword = resolve_self_alignment_safety(align_self, cross_overflows);
-            match (cross_keyword, cross_axis_flex_start_reversed) {
+            let reversed = match cross_keyword {
+                AlignItemsKeyword::Start | AlignItemsKeyword::End | AlignItemsKeyword::Baseline
+                | AlignItemsKeyword::LastBaseline => cross_is_rtl,
+                _ => cross_axis_flex_start_reversed,
+            };
+            match (cross_keyword, reversed) {
                 // Stretch alignment does not apply to absolutely positioned items
                 // See "Example 3" at https://www.w3.org/TR/css-flexbox-1/#abspos-items
                 // Note: Stretch should be FlexStart not Start when we support both
@@ -2555,13 +2669,13 @@ fn perform_absolute_layout_on_absolute_children(
                         - final_size.cross(constants.dir)
                         - resolved_margin.cross_end(constants.dir)
                 }
-                (AlignItemsKeyword::End, false) => {
+                (AlignItemsKeyword::End | AlignItemsKeyword::LastBaseline, false) => {
                     constants.container_size.cross(constants.dir)
                         - constants.content_box_inset.cross_end(constants.dir)
                         - final_size.cross(constants.dir)
                         - resolved_margin.cross_end(constants.dir)
                 }
-                (AlignItemsKeyword::End, true) => {
+                (AlignItemsKeyword::End | AlignItemsKeyword::LastBaseline, true) => {
                     constants.content_box_inset.cross_start(constants.dir) + resolved_margin.cross_start(constants.dir)
                 }
                 (
@@ -2599,10 +2713,20 @@ fn perform_absolute_layout_on_absolute_children(
             }
         };
 
-        let location = match constants.is_row {
+        let mut location = match constants.is_row {
             true => Point { x: offset_main, y: offset_cross },
             false => Point { x: offset_cross, y: offset_main },
         };
+        if let (Some(align), Some(start), Some(end)) = (alignment.width, left, right) {
+            let outer = final_size.width + resolved_margin.left + resolved_margin.right;
+            location.x = constants.border.left + if constants.layout_direction.is_rtl() { constants.scrollbar_gutter.x } else { 0.0 } + resolved_margin.left + align.inset_offset(inset_relative_size.width, start, end, outer);
+        }
+        if let (Some(align), Some(start), Some(end)) = (alignment.height, top, bottom) {
+            let outer = final_size.height + resolved_margin.top + resolved_margin.bottom;
+            location.y = constants.border.top + resolved_margin.top + align.inset_offset(inset_relative_size.height, start, end, outer);
+        } else if let (Some(mirror), None, None) = (mirror_y(constants), top, bottom) {
+            location.y = mirror - location.y - final_size.height;
+        }
         let scrollbar_size = Size {
             width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
             height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },

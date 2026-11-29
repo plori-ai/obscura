@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text clips, snapped border widths and atomic inline painting</title>
+<style>
+  body { margin: 12px; font: 34px/48px sans-serif }
+  .dark { background: #101820; padding: 0 8px }
+  .clip { background: white; -webkit-background-clip: text; background-clip: text; color: transparent }
+  .gold { background: #d4a017; -webkit-background-clip: text; background-clip: text; color: transparent }
+  .frac { display: inline-block; box-sizing: border-box; width: 90px; height: 60px; vertical-align: top; margin: 10px 8px 0 0;
+          background: seagreen; background-clip: padding-box; border: solid seagreen }
+  .a { border-width: 29.75px 0 }
+  .b { border-width: 0 44.5px 0 44.9px }
+  .c { border-width: 0.4px; outline: 2.6px solid navy; outline-offset: 3px }
+  .atom { display: inline-block; vertical-align: top; margin: 10px 8px 0 0; padding: 6px; background: gold }
+  .atom.flex { display: inline-flex; flex-direction: column; gap: 4px }
+  .card { width: 70px; height: 24px; background: steelblue; border: 3px solid navy }
+  .heading { width: 560px; margin: 0; text-align: center; font-weight: bold;
+             background: linear-gradient(90deg, crimson, royalblue); -webkit-background-clip: text; background-clip: text; color: transparent }
+  .heading span { display: inline-block }
+  .heading em { background: radial-gradient(circle, gold, teal); -webkit-background-clip: text; background-clip: text }
+</style>
+<p class="dark"><span class="clip">Coverage Ag</span></p>
+<p><span class="gold">Coverage Ag</span></p>
+<div><span class="frac a"></span><span class="frac b"></span><span class="frac c"></span></div>
+<div><span class="atom"><div class="card"></div></span><span class="atom flex"><div class="card"></div><div class="card"></div></span></div>
+<h1 class="heading">Centred <span>words</span> <em>accent</em></h1>

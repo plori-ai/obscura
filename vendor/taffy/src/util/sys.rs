@@ -57,7 +57,7 @@ mod std {
     #[must_use]
     #[inline(always)]
     pub(crate) fn round(value: f32) -> f32 {
-        (value + 0.5).floor()
+        ((f64::from(value) + 0.5).floor()) as f32
     }
 
     /// Rounds up to the nearest whole number

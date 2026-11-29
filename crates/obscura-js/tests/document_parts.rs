@@ -84,7 +84,9 @@ fn xml_error_documents_use_native_nodes_and_ignore_author_hooks() {
         const root = doc.documentElement;
         const checks = {
             document: doc instanceof NativeXMLDocument && root.parentNode === doc && root.ownerDocument === doc,
-            namespace: root.namespaceURI === 'http://www.mozilla.org/newlayout/xml/parsererror.xml',
+            namespace: root.localName === 'broken' && root.namespaceURI === null
+                && root.firstElementChild.localName === 'parsererror'
+                && root.firstElementChild.namespaceURI === 'http://www.w3.org/1999/xhtml',
             metadata: doc.contentType === 'application/xml' && doc.URL === document.URL,
         };
         const originalConstructor = globalThis.XMLDocument;

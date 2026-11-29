@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Entering and leaving scroll-triggered animation ranges</title>
+<style>#port { width:50px; height:100px; overflow:auto } #content { height:300px }</style>
+<div id="port"><div id="content"></div></div><div id="ink"></div>
+<script>
+const frame = () => new Promise(requestAnimationFrame);
+const update = async () => { await frame(); await frame(); };
+const equal = (label, value, expected) => {
+  if (value !== expected) throw Error(label + ': ' + value + ' expected ' + expected);
+};
+window.READY = (async () => {
+  const port = document.getElementById('port'), ink = document.getElementById('ink');
+  const timeline = new ScrollTimeline({source:port});
+  const range = {timeline, activationRangeStart:'40%', activationRangeEnd:'60%',
+                 activeRangeStart:'25%', activeRangeEnd:'75%'};
+  const trigger = new TimelineTrigger([range]);
+  const [entry] = trigger.ranges;
+  equal('range identity', entry, trigger.ranges.item(0));
+  equal('range timeline', entry.timeline, timeline);
+  const effect = () => new KeyframeEffect(ink, {opacity:[0,1]}, 100000);
+  const a = new Animation(effect(), document.timeline), b = new Animation(effect(), document.timeline);
+  trigger.addAnimation(a, 'play', 'pause');
+  await update();
+  equal('idle attachment', a.playState, 'paused');
+  port.scrollTop = 90;
+  await update();
+  equal('enter', a.playState, 'running');
+  trigger.addAnimation(b, 'play-forwards', 'reset');
+  await update();
+  equal('post-trip attachment', b.playState, 'running');
+  equal('associated order', trigger.getAnimations()[0], a);
+  port.scrollTop = 140;
+  await update();
+  equal('remain active', a.playState, 'running');
+  port.scrollTop = 170;
+  await update();
+  equal('exit', a.playState, 'paused');
+  equal('reset', b.currentTime, 0);
+  trigger.removeAnimation(b);
+  port.scrollTop = 100;
+  await update();
+  equal('reenter', a.playState, 'running');
+  equal('removed', b.playState, 'paused');
+  trigger.removeAnimation(a);
+  equal('empty trigger', trigger.getAnimations().length, 0);
+})();
+window.FPS = 30;
+window.DUR = 1;
+window.seek = () => {};
+</script>

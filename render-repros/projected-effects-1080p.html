@@ -1,0 +1,24 @@
+<!doctype html>
+<style>
+html, body, main, aside { position: absolute; margin: 0; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden }
+main { background: repeating-linear-gradient(90deg, navy 0 32px, gold 32px 64px) }
+body { perspective: 1600px }
+</style>
+<main></main><aside></aside>
+<script>
+window.DUR = 7;
+window.FPS = 30;
+window.seek = t => {
+  const scene = document.querySelector("main");
+  const panel = document.querySelector("aside");
+  scene.style.transform = t < 1 ? `rotateY(${12 + t}deg)` : "none";
+  const phase = Math.floor(t);
+  const sigma = [0, 10, 30, 5, 5, 10, 30][phase];
+  panel.style.backdropFilter = phase === 0 ? "none" : "blur(" + sigma + "px)";
+  scene.style.left = phase === 0 ? "0px" : -(Math.round(t * 30) % 4) + "px";
+  scene.style.backgroundImage = phase < 4
+    ? "repeating-linear-gradient(90deg, navy 0 32px, gold 32px 64px)"
+    : "repeating-linear-gradient(107deg, navy 0 32px, gold 32px 64px)";
+};
+window.READY = Promise.resolve().then(() => window.seek(0));
+</script>

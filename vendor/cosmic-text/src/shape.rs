@@ -13,6 +13,9 @@ use unicode_linebreak::{break_property, linebreaks, BreakClass};
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) mod justification;
+use justification::{opportunity, Edge};
+
 use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, AttrsList, CacheKeyFlags, Color, CssLineBreak, CssOverflowWrap, CssWordBreak,
@@ -177,6 +180,11 @@ fn cluster_allows_letter_spacing(line: &str, cluster_start: usize) -> bool {
         .map_or(true, |base| !is_cursive_script(base.script()))
 }
 
+/// Fits a nominal advance in CSS pixels through FreeType's 26.6 grid.
+pub fn grid_fit_advance(pixels: f32) -> f32 {
+    math::roundf(math::roundf(pixels * 64.0) / 64.0)
+}
+
 fn shape_fallback(
     scratch: &mut ShapeBuffer,
     glyphs: &mut Vec<ShapeGlyph>,
@@ -263,6 +271,9 @@ fn shape_fallback(
     } else {
         buffer.push_str(run);
     }
+    if let Some(language) = &attrs.font_features.language {
+        buffer.set_language(language.clone());
+    }
     buffer.guess_segment_properties();
 
     let rtl = matches!(buffer.direction(), rustybuzz::Direction::RightToLeft);
@@ -339,12 +350,53 @@ fn shape_fallback(
                 0.0
             }
         });
-        let x_advance = pos.x_advance as f32 / font_scale + letter_spacing + word_spacing;
+        let mut advance = pos.x_advance as f32 / font_scale;
+        let mut x_offset = pos.x_offset as f32 / font_scale;
+        let mut y_offset = pos.y_offset as f32 / font_scale;
+        let mut line_extents = None;
+        let mut fitted_advance = None;
+        if let (Some(strut), Some(metrics)) = (attrs.css_font_metrics, attrs.metrics_opt) {
+            let metrics = Metrics::from(metrics);
+            let size = metrics.font_size;
+            if size > 0.0 {
+                if pos.x_advance != 0 {
+                    let nominal = face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                        .unwrap_or_default() as f32 / font_scale;
+                    let pixels = grid_fit_advance(nominal * size) + math::roundf((advance - nominal) * size);
+                    fitted_advance = Some(pixels + size * (letter_spacing + word_spacing));
+                    advance = pixels / size;
+                }
+                x_offset = math::roundf(x_offset * size) / size;
+                y_offset = math::roundf(y_offset * size) / size;
+                let mut above = strut.baseline as f32;
+                let mut below = metrics.line_height - above;
+                if strut.normal_line_height && Some(font.id()) != attrs.font_id_opt {
+                    let gap = math::roundf(face.line_gap() as f32 * size / font_scale);
+                    let before = math::floorf(gap * 0.5);
+                    above = above.max(math::roundf(ascent * size) + before);
+                    below = below.max(math::roundf(descent * size) + gap - before);
+                }
+                line_extents = Some((above, below));
+            }
+        }
+        let x_advance = advance + letter_spacing + word_spacing;
+        if let Some(metrics) = attrs.metrics_opt.filter(|_| attrs.baseline_shift.0 != 0.0) {
+            let size = Metrics::from(metrics).font_size;
+            if size > 0.0 {
+                y_offset += attrs.baseline_shift.0 / size;
+                if let Some((above, below)) = line_extents.as_mut() {
+                    *above += attrs.baseline_shift.0;
+                    *below -= attrs.baseline_shift.0;
+                }
+            }
+        }
         let y_advance = pos.y_advance as f32 / font_scale;
-        let x_offset = pos.x_offset as f32 / font_scale;
-        let y_offset = pos.y_offset as f32 / font_scale;
+
 
         glyphs.push(ShapeGlyph {
+            character: line[start_glyph..].chars().next().unwrap_or_default(),
+            fitted_advance,
+            line_extents,
             start: start_glyph,
             end: end_run, // Set later
             x_advance,
@@ -681,6 +733,9 @@ fn shape_skip(
                 let attrs = attrs_list.get_span(start_run + chr_idx);
 
                 ShapeGlyph {
+                    character: codepoint,
+                    fitted_advance: None,
+                    line_extents: None,
                     start: chr_idx + start_run,
                     end: chr_idx + start_run + codepoint.len_utf8(),
                     x_advance,
@@ -708,6 +763,9 @@ fn shape_skip(
 /// A shaped glyph
 #[derive(Clone, Debug)]
 pub struct ShapeGlyph {
+    character: char,
+    fitted_advance: Option<f32>,
+    line_extents: Option<(f32, f32)>,
     pub start: usize,
     pub end: usize,
     pub x_advance: f32,
@@ -765,7 +823,7 @@ impl ShapeGlyph {
     /// Get the width of the [`ShapeGlyph`] in pixels, either using the provided font size
     /// or the [`ShapeGlyph::metrics_opt`] override.
     pub fn width(&self, font_size: f32) -> f32 {
-        self.metrics_opt.map_or(font_size, |x| x.font_size) * self.x_advance
+        self.fitted_advance.unwrap_or_else(|| self.metrics_opt.map_or(font_size, |m| m.font_size) * self.x_advance)
     }
 }
 
@@ -773,6 +831,7 @@ impl ShapeGlyph {
 #[derive(Clone, Debug)]
 pub struct ShapeWord {
     pub blank: bool,
+    hanging_space: bool,
     pub glyphs: Vec<ShapeGlyph>,
     /// Additional ordinary soft-wrap positions inside this UAX#14 word.
     /// Values are glyph indices and therefore never split a shaped cluster.
@@ -793,6 +852,7 @@ impl ShapeWord {
     pub(crate) fn empty() -> Self {
         Self {
             blank: true,
+            hanging_space: false,
             glyphs: Vec::default(),
             soft_breaks: Vec::new(),
             emergency_breaks: Vec::new(),
@@ -964,6 +1024,7 @@ impl ShapeWord {
         }
 
         self.blank = blank;
+        self.hanging_space = false;
         self.glyphs = glyphs;
         self.soft_breaks.clear();
         self.emergency_breaks.clear();
@@ -990,7 +1051,21 @@ struct GraphemeBreakData {
     /// consulting its pair table. Keep that tailoring out of `keep-all`.
     break_all_class: BreakClass,
     vertical_line: bool,
+    space: bool,
+    iteration_mark: bool,
+    east_asian_hyphen: bool,
+    centered_punctuation: bool,
+    fullwidth: bool,
     policy: Option<CssLineBreak>,
+}
+
+/// East Asian Width property F (Unicode EastAsianWidth.txt).
+fn east_asian_fullwidth(ch: char) -> bool {
+    matches!(ch, '\u{3000}' | '\u{ff01}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}')
+}
+
+fn breakable_space(ch: char) -> bool {
+    ch.is_whitespace() && !matches!(break_property(ch as u32), BreakClass::NonBreakingGlue | BreakClass::WordJoiner)
 }
 
 fn grapheme_break_class(grapheme: &str) -> BreakClass {
@@ -1140,6 +1215,11 @@ fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssB
                 class,
                 break_all_class: break_all_class(grapheme),
                 vertical_line: grapheme == "|",
+                space: grapheme.chars().all(breakable_space),
+                east_asian_hyphen: matches!(grapheme, "〜" | "゠" | "‐" | "–"),
+                iteration_mark: matches!(grapheme, "々" | "〻" | "ゝ" | "ゞ" | "ヽ" | "ヾ"),
+                centered_punctuation: matches!(grapheme, "・" | "：" | "；" | "･" | "‼" | "⁇" | "⁈" | "⁉" | "！" | "？"),
+                fullwidth: grapheme.chars().all(east_asian_fullwidth),
                 policy: attrs_list.get_span(span_start + start).css_line_break,
             }
         })
@@ -1163,14 +1243,30 @@ fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssB
             }
             continue;
         };
-        if !policy.wrap {
+        if !policy.wrap { continue; }
+        if before.space && !policy.anywhere {
+            if policy.spaces == crate::CssSpaceWrap::BreakSpaces { data.word_breaks.push(offset); continue; }
+            if after.space && after.policy.is_some_and(|next| next.spaces == policy.spaces) { continue; }
+        }
+        if span[..offset].ends_with('\u{ad}') {
+            if !matches!(attrs_list.get_span(absolute - 2).css_hyphenation, crate::CssHyphenation::None) {
+                data.soft_breaks.push(absolute);
+            }
             continue;
         }
 
         let keep_all = policy.word_break == CssWordBreak::KeepAll
             && keep_all_word_class(before.class)
             && keep_all_word_class(after.class);
-        if blink_normal_break(normal_break, before, after) && !keep_all {
+        // CSS Text 3 section 5.3 loose opportunities; the punctuation, suffix and prefix ones need Chinese or Japanese.
+        let loose_break = policy.loose && keep_all_word_class(before.class)
+            && (after.iteration_mark || after.class == BreakClass::ConditionalJapaneseStarter)
+            || policy.loose && before.class == BreakClass::Inseparable && after.class == BreakClass::Inseparable
+            || policy.loose && policy.chinese_or_japanese && (after.centered_punctuation
+                || after.class == BreakClass::Postfix && after.fullwidth
+                || before.class == BreakClass::Prefix && before.fullwidth);
+        let hyphen_break = policy.east_asian_hyphens && after.east_asian_hyphen;
+        if policy.anywhere || (loose_break || hyphen_break || blink_normal_break(normal_break, before, after)) && !keep_all {
             data.word_breaks.push(offset);
         } else if policy.word_break == CssWordBreak::BreakAll && break_all_pair(before, after) {
             data.soft_breaks.push(absolute);
@@ -1199,6 +1295,7 @@ fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssB
 pub struct ShapeSpan {
     pub level: unicode_bidi::Level,
     pub words: Vec<ShapeWord>,
+    break_before: bool,
 }
 
 impl ShapeSpan {
@@ -1208,6 +1305,7 @@ impl ShapeSpan {
     pub(crate) fn empty() -> Self {
         Self {
             level: unicode_bidi::Level::ltr(),
+            break_before: false,
             words: Vec::default(),
         }
     }
@@ -1248,6 +1346,7 @@ impl ShapeSpan {
         level: unicode_bidi::Level,
         shaping: Shaping,
     ) {
+        self.break_before = false;
         let span = &line[span_range.start..span_range.end];
 
         log::trace!(
@@ -1268,7 +1367,31 @@ impl ShapeSpan {
             cached_words.extend(words.drain(..).rev());
         }
 
-        let breaks = css_break_data(span, span_range.start, attrs_list);
+        let mut breaks = css_break_data(span, span_range.start, attrs_list);
+        let mut prior_face = None;
+        let mut may_join = |id: Option<fontdb::ID>, css: bool| {
+            if !css || id == prior_face { return false; }
+            prior_face = id;
+            id.and_then(|id| font_system.get_font(id)).is_some_and(|font| font.ligatures_include_space())
+        };
+        let joins_spaces = span.contains(' ') && {
+            let default = attrs_list.defaults();
+            may_join(default.font_id_opt, default.css_line_break.is_some()) || attrs_list.spans_iter().any(|(range, attrs)|
+                range.start < span_range.end && span_range.start < range.end && may_join(attrs.font_id_opt, attrs.css_line_break.is_some()))
+        };
+        if joins_spaces {
+            let shaped = ShapeWord::new(font_system, line, attrs_list, span_range.clone(), level, false, shaping);
+            let mut joined = shaped.glyphs.iter().filter(|glyph| {
+                glyph.end > glyph.start + 1 && line[glyph.start..glyph.end].contains(' ')
+            }).map(|glyph| glyph.start..glyph.end).collect::<Vec<_>>();
+            joined.sort_unstable_by_key(|range| range.start);
+            let mut ranges = joined.iter().peekable();
+            breaks.word_breaks.retain(|offset| {
+                let absolute = span_range.start + *offset;
+                while ranges.peek().is_some_and(|range| range.end <= absolute) { ranges.next(); }
+                !ranges.peek().is_some_and(|range| range.start < absolute)
+            });
+        }
         let mut start_word = 0;
         for end_lb in breaks.word_breaks.iter().copied() {
             let mut start_lb = end_lb;
@@ -1277,7 +1400,7 @@ impl ShapeSpan {
                 // space)
                 // https://www.unicode.org/reports/tr14/#GL
                 // https://www.unicode.org/Public/UCD/latest/ucd/PropList.txt
-                if c.is_whitespace() {
+                if c.is_whitespace() && (attrs_list.get_span(span_range.start + start_word + i).css_line_break.is_none() || breakable_space(c)) {
                     start_lb = start_word + i;
                 } else {
                     break;
@@ -1333,34 +1456,25 @@ impl ShapeSpan {
                 );
                 words.push(word);
             }
-            if start_lb < end_lb {
-                for (i, c) in span[start_lb..end_lb].char_indices() {
-                    // assert!(c.is_whitespace());
-                    let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                    word.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        (span_range.start + start_lb + i)
-                            ..(span_range.start + start_lb + i + c.len_utf8()),
-                        level,
-                        true,
-                        shaping,
-                    );
-                    let absolute = (span_range.start + start_lb + i)
-                        ..(span_range.start + start_lb + i + c.len_utf8());
-                    let custom = attrs_list
-                        .get_span(absolute.start)
-                        .css_line_break
-                        .is_some();
-                    word.set_line_breaks(
-                        custom,
-                        core::iter::empty(),
-                        core::iter::empty(),
-                        core::iter::empty(),
-                    );
-                    words.push(word);
-                }
+            let mut position = span_range.start + start_lb;
+            let limit = span_range.start + end_lb;
+            while position < limit {
+                let mut chars = line[position..limit].char_indices();
+                let Some((_, first)) = chars.next() else { break; };
+                let policy = attrs_list.get_span(position).css_line_break;
+                let spaces = policy.map(|p| p.spaces);
+                let end = if policy.is_some_and(|p| !p.anywhere && p.spaces != crate::CssSpaceWrap::BreakSpaces) {
+                    chars.find(|&(i, _)| attrs_list.get_span(position + i).css_line_break != policy)
+                        .map_or(limit, |(i, _)| position + i)
+                } else { position + first.len_utf8() };
+                let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+                word.build(font_system, line, attrs_list, position..end, level,
+                    spaces != Some(crate::CssSpaceWrap::BreakSpaces), shaping);
+                word.hanging_space = spaces == Some(crate::CssSpaceWrap::Hang) ||
+                    spaces == Some(crate::CssSpaceWrap::Collapse) && line[position..end].chars().any(|c| !c.is_ascii());
+                word.set_line_breaks(policy.is_some(), core::iter::empty(), core::iter::empty(), core::iter::empty());
+                words.push(word);
+                position = end;
             }
             start_word = end_lb;
         }
@@ -1388,6 +1502,7 @@ impl ShapeSpan {
 /// A shaped line (or paragraph)
 #[derive(Clone, Debug)]
 pub struct ShapeLine {
+    hyphens: Vec<(usize, Vec<ShapeGlyph>)>,
     pub rtl: bool,
     pub spans: Vec<ShapeSpan>,
     pub metrics_opt: Option<Metrics>,
@@ -1399,14 +1514,12 @@ type VlRange = (usize, (usize, usize), (usize, usize));
 #[derive(Default)]
 struct VisualLine {
     ranges: Vec<VlRange>,
-    spaces: u32,
     w: f32,
 }
 
 impl VisualLine {
     fn clear(&mut self) {
         self.ranges.clear();
-        self.spaces = 0;
         self.w = 0.;
     }
 }
@@ -1417,6 +1530,7 @@ impl ShapeLine {
     /// The returned line is in an invalid state until [`Self::build_in_buffer`] is called.
     pub(crate) fn empty() -> Self {
         Self {
+            hyphens: Vec::new(),
             rtl: false,
             spans: Vec::default(),
             metrics_opt: None,
@@ -1456,6 +1570,14 @@ impl ShapeLine {
         shaping: Shaping,
         tab_width: u16,
     ) {
+        self.build_formatted(font_system, line, attrs_list, shaping, tab_width, None, None);
+    }
+
+    pub(crate) fn build_formatted(
+        &mut self, font_system: &mut FontSystem, line: &str, attrs_list: &AttrsList,
+        shaping: Shaping, tab_width: u16, direction: Option<unicode_bidi::Level>,
+        resolved: Option<&[unicode_bidi::Level]>,
+    ) {
         let mut spans = mem::take(&mut self.spans);
 
         // Cache the shape spans in reverse order so they can be popped for reuse in the same order.
@@ -1463,26 +1585,13 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
-
-        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
-
-        for para_info in bidi.paragraphs.iter() {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
-
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
-
+        let mut shape_paragraph = |line_range: Range<usize>, line_rtl: bool, levels: &[unicode_bidi::Level]| {
+            if line_range.is_empty() { return; }
             // Find consecutive level runs. We use this to create Spans.
             // Each span is a set of characters with equal levels.
             let mut start = line_range.start;
             let mut run_level = levels[start];
+            let mut boundaries = None;
             spans.reserve(line_range.end - start + 1);
 
             for (i, &new_level) in levels
@@ -1503,6 +1612,8 @@ impl ShapeLine {
                         run_level,
                         shaping,
                     );
+                    let breaks = boundaries.get_or_insert_with(|| css_break_data(&line[line_range.clone()], line_range.start, attrs_list));
+                    span.break_before = breaks.word_breaks.binary_search(&(start - line_range.start)).is_ok();
                     spans.push(span);
                     start = i;
                     run_level = new_level;
@@ -1518,8 +1629,24 @@ impl ShapeLine {
                 run_level,
                 shaping,
             );
+            if let Some(breaks) = boundaries {
+                span.break_before = breaks.word_breaks.binary_search(&(start - line_range.start)).is_ok();
+            }
             spans.push(span);
-        }
+        };
+        let rtl = if let Some(levels) = resolved.filter(|levels| levels.len() == line.len()) {
+            let rtl = direction.is_some_and(|level| level.is_rtl());
+            shape_paragraph(0..line.len(), rtl, levels);
+            rtl
+        } else {
+            let bidi = unicode_bidi::BidiInfo::new(line, direction);
+            for para in &bidi.paragraphs {
+                let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para));
+                shape_paragraph(para.range.clone(), para.level.is_rtl(), &levels);
+            }
+            bidi.paragraphs.first().is_some_and(|para| para.level.is_rtl())
+        };
+        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
         // Adjust for tabs
         let mut x = 0.0;
@@ -1531,12 +1658,28 @@ impl ShapeLine {
                         let tab_x_advance = (tab_width as f32) * glyph.x_advance;
                         let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
                         glyph.x_advance = tab_stop - x;
+                        glyph.fitted_advance = None;
                     }
                     x += glyph.x_advance;
                 }
             }
         }
 
+        self.hyphens.clear();
+        for (offset, _) in line.match_indices('\u{ad}') {
+            let attrs = attrs_list.get_span(offset);
+            if attrs.css_line_break.is_none() { continue; }
+            let marker = match &attrs.css_hyphenation {
+                crate::CssHyphenation::None => continue,
+                crate::CssHyphenation::Auto => "‐",
+                crate::CssHyphenation::Character(s) => s.as_ref(),
+            };
+            if marker.is_empty() { continue; }
+            let mut glyphs = Vec::new();
+            shaping.run(&mut glyphs, font_system, marker, &AttrsList::new(&attrs), 0, marker.len(), rtl);
+            for glyph in &mut glyphs { glyph.start = offset; glyph.end = offset + 2; }
+            self.hyphens.push((offset + 2, glyphs));
+        }
         self.rtl = rtl;
         self.spans = spans;
         self.metrics_opt = attrs_list.defaults().metrics_opt.map(|x| x.into());
@@ -1546,7 +1689,7 @@ impl ShapeLine {
     }
 
     // A modified version of first part of unicode_bidi::bidi_info::visual_run
-    fn adjust_levels(para: &unicode_bidi::Paragraph) -> Vec<unicode_bidi::Level> {
+    pub(crate) fn adjust_levels(para: &unicode_bidi::Paragraph) -> Vec<unicode_bidi::Level> {
         use unicode_bidi::BidiClass::*;
         let text = para.info.text;
         let levels = &para.info.levels;
@@ -1709,6 +1852,12 @@ impl ShapeLine {
         match_mono_width: Option<f32>,
         line_width_for: impl Fn(usize) -> Option<f32>,
     ) {
+        self.layout_with_last_alignment(scratch, font_size, width_opt, wrap, align, None, crate::Justification::Auto, layout_lines, match_mono_width, line_width_for);
+    }
+
+    pub(crate) fn layout_with_last_alignment(&self, scratch: &mut ShapeBuffer, font_size: f32, width_opt: Option<f32>,
+        wrap: Wrap, align: Option<Align>, last_align: Option<Align>, justification: crate::Justification, layout_lines: &mut Vec<LayoutLine>,
+        match_mono_width: Option<f32>, line_width_for: impl Fn(usize) -> Option<f32>) {
         // For each visual line a list of  (span index,  and range of words in that span)
         // Note that a BiDi visual line could have multiple spans or parts of them
         // let mut vl_range_of_spans = Vec::with_capacity(1);
@@ -1734,7 +1883,6 @@ impl ShapeLine {
             start: (usize, usize),
             end: (usize, usize),
             width: f32,
-            number_of_blanks: u32,
         ) {
             if end == start {
                 return;
@@ -1742,7 +1890,6 @@ impl ShapeLine {
 
             vl.ranges.push((span_index, start, end));
             vl.w += width;
-            vl.spaces += number_of_blanks;
         }
 
         // This would keep the maximum number of spans that would fit on a visual line
@@ -1751,16 +1898,20 @@ impl ShapeLine {
         // let mut current_visual_line: Vec<VlRange> = Vec::with_capacity(1);
         let mut current_visual_line = cached_visual_lines.pop().unwrap_or_default();
 
+        let hyphen_advance = |glyphs: &[ShapeGlyph]| -> f32 {
+            if self.hyphens.is_empty() { return 0.0; }
+            let Some(end) = glyphs.iter().map(|glyph| glyph.end).max() else { return 0.0; };
+            self.hyphens.binary_search_by_key(&end, |entry| entry.0).map_or(0.0, |i|
+                self.hyphens[i].1.iter().map(|glyph| glyph.width(font_size)).sum())
+        };
+
+
         if wrap == Wrap::None {
             for (span_index, span) in self.spans.iter().enumerate() {
                 let mut word_range_width = 0.;
-                let mut number_of_blanks: u32 = 0;
                 for word in span.words.iter() {
                     let word_width = word.width(font_size);
                     word_range_width += word_width;
-                    if word.blank {
-                        number_of_blanks += 1;
-                    }
                 }
                 add_to_visual_line(
                     &mut current_visual_line,
@@ -1768,14 +1919,21 @@ impl ShapeLine {
                     (0, 0),
                     (span.words.len(), 0),
                     word_range_width,
-                    number_of_blanks,
                 );
             }
         } else {
             for (span_index, span) in self.spans.iter().enumerate() {
                 let mut word_range_width = 0.;
                 let mut width_before_last_blank = 0.;
-                let mut number_of_blanks: u32 = 0;
+
+                if span.break_before && !current_visual_line.ranges.is_empty() {
+                    let first = if self.rtl == span.level.is_rtl() { span.words.first() } else { span.words.last() };
+                    if first.is_some_and(|word| !word.blank && current_visual_line.w + word.width(font_size)
+                        > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)) {
+                        visual_lines.push(current_visual_line);
+                        current_visual_line = cached_visual_lines.pop().unwrap_or_default();
+                    }
+                }
 
                 // Create the word ranges that fits in a visual line
                 if self.rtl != span.level.is_rtl() {
@@ -1796,7 +1954,6 @@ impl ShapeLine {
                         {
                             // fits
                             if word.blank {
-                                number_of_blanks += 1;
                                 width_before_last_blank = word_range_width;
                             }
                             word_range_width += word_width;
@@ -1824,13 +1981,11 @@ impl ShapeLine {
                                     (i + 1, 0),
                                     fitting_start,
                                     word_range_width,
-                                    number_of_blanks,
                                 );
 
                                 visual_lines.push(current_visual_line);
                                 current_visual_line = cached_visual_lines.pop().unwrap_or_default();
 
-                                number_of_blanks = 0;
                                 word_range_width = 0.;
 
                                 fitting_start = (i, 0);
@@ -1847,7 +2002,8 @@ impl ShapeLine {
                                     .iter()
                                     .map(|glyph| glyph.width(font_size))
                                     .sum::<f32>();
-                                if current_visual_line.w + (word_range_width + chunk_width)
+                                let marker = hyphen_advance(&word.glyphs[start..end]);
+                                if current_visual_line.w + (word_range_width + chunk_width) + marker
                                     <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
                                     || (current_visual_line.ranges.is_empty()
                                         && word_range_width == 0.)
@@ -1861,13 +2017,11 @@ impl ShapeLine {
                                         (i, end),
                                         fitting_start,
                                         word_range_width,
-                                        number_of_blanks,
                                     );
                                     visual_lines.push(current_visual_line);
                                     current_visual_line =
                                         cached_visual_lines.pop().unwrap_or_default();
 
-                                    number_of_blanks = 0;
                                     word_range_width = chunk_width;
                                     fitting_start = (i, end);
                                 }
@@ -1885,14 +2039,13 @@ impl ShapeLine {
                                     .is_some_and(|previous_word| previous_word.blank);
 
                                 if trailing_blank {
-                                    number_of_blanks = number_of_blanks.saturating_sub(1);
+                                    let blank = &span.words[i + 1];
                                     add_to_visual_line(
                                         &mut current_visual_line,
                                         span_index,
-                                        (i + 2, 0),
+                                        (i + 1 + usize::from(!blank.hanging_space), 0),
                                         fitting_start,
                                         width_before_last_blank,
-                                        number_of_blanks,
                                     );
                                 } else {
                                     add_to_visual_line(
@@ -1901,13 +2054,11 @@ impl ShapeLine {
                                         (i + 1, 0),
                                         fitting_start,
                                         word_range_width,
-                                        number_of_blanks,
                                     );
                                 }
 
                                 visual_lines.push(current_visual_line);
                                 current_visual_line = cached_visual_lines.pop().unwrap_or_default();
-                                number_of_blanks = 0;
                             }
 
                             if word.blank {
@@ -1926,7 +2077,6 @@ impl ShapeLine {
                         (0, 0),
                         fitting_start,
                         word_range_width,
-                        number_of_blanks,
                     );
                 } else {
                     // congruent direction
@@ -1942,7 +2092,6 @@ impl ShapeLine {
                         {
                             // fits
                             if word.blank {
-                                number_of_blanks += 1;
                                 width_before_last_blank = word_range_width;
                             }
                             word_range_width += word_width;
@@ -1970,13 +2119,11 @@ impl ShapeLine {
                                     fitting_start,
                                     (i, 0),
                                     word_range_width,
-                                    number_of_blanks,
                                 );
 
                                 visual_lines.push(current_visual_line);
                                 current_visual_line = cached_visual_lines.pop().unwrap_or_default();
 
-                                number_of_blanks = 0;
                                 word_range_width = 0.;
 
                                 fitting_start = (i, 0);
@@ -1993,7 +2140,8 @@ impl ShapeLine {
                                     .iter()
                                     .map(|glyph| glyph.width(font_size))
                                     .sum::<f32>();
-                                if current_visual_line.w + (word_range_width + chunk_width)
+                                let marker = hyphen_advance(&word.glyphs[start..end]);
+                                if current_visual_line.w + (word_range_width + chunk_width) + marker
                                     <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
                                     || (current_visual_line.ranges.is_empty()
                                         && word_range_width == 0.)
@@ -2007,13 +2155,11 @@ impl ShapeLine {
                                         fitting_start,
                                         (i, start),
                                         word_range_width,
-                                        number_of_blanks,
                                     );
                                     visual_lines.push(current_visual_line);
                                     current_visual_line =
                                         cached_visual_lines.pop().unwrap_or_default();
 
-                                    number_of_blanks = 0;
                                     word_range_width = chunk_width;
                                     fitting_start = (i, start);
                                 }
@@ -2028,14 +2174,13 @@ impl ShapeLine {
                                 let trailing_blank = i > 0 && span.words[i - 1].blank;
 
                                 if trailing_blank {
-                                    number_of_blanks = number_of_blanks.saturating_sub(1);
+                                    let blank = &span.words[i - 1];
                                     add_to_visual_line(
                                         &mut current_visual_line,
                                         span_index,
                                         fitting_start,
-                                        (i - 1, 0),
+                                        (i - usize::from(!blank.hanging_space), 0),
                                         width_before_last_blank,
-                                        number_of_blanks,
                                     );
                                 } else {
                                     add_to_visual_line(
@@ -2044,13 +2189,11 @@ impl ShapeLine {
                                         fitting_start,
                                         (i, 0),
                                         word_range_width,
-                                        number_of_blanks,
                                     );
                                 }
 
                                 visual_lines.push(current_visual_line);
                                 current_visual_line = cached_visual_lines.pop().unwrap_or_default();
-                                number_of_blanks = 0;
                             }
 
                             if word.blank {
@@ -2069,7 +2212,6 @@ impl ShapeLine {
                         fitting_start,
                         (span.words.len(), 0),
                         word_range_width,
-                        number_of_blanks,
                     );
                 }
             }
@@ -2104,6 +2246,8 @@ impl ShapeLine {
 
         let number_of_visual_lines = visual_lines.len();
         for (index, visual_line) in visual_lines.iter().enumerate() {
+            let last = index + 1 == number_of_visual_lines;
+            let align = if last { last_align.unwrap_or(align) } else { align };
             let line_width = line_width_for(index).unwrap_or(line_width);
             let start_x = if self.rtl { line_width } else { 0.0 };
             if visual_line.ranges.is_empty() {
@@ -2115,6 +2259,7 @@ impl ShapeLine {
                 .unwrap_or_else(|| Vec::with_capacity(1));
             let mut x = start_x;
             let mut y = 0.;
+            let mut line_extents: Option<(f32, f32)> = None;
             let mut max_ascent: f32 = 0.;
             let mut max_descent: f32 = 0.;
             let alignment_correction = match (align, self.rtl) {
@@ -2133,31 +2278,10 @@ impl ShapeLine {
                 x += alignment_correction;
             }
 
-            // TODO: Only certain `is_whitespace` chars are typically expanded but this is what is
-            // currently used to compute `visual_line.spaces`.
-            //
-            // https://www.unicode.org/reports/tr14/#Introduction
-            // > When expanding or compressing interword space according to common
-            // > typographical practice, only the spaces marked by U+0020 SPACE and U+00A0
-            // > NO-BREAK SPACE are subject to compression, and only spaces marked by U+0020
-            // > SPACE, U+00A0 NO-BREAK SPACE, and occasionally spaces marked by U+2009 THIN
-            // > SPACE are subject to expansion. All other space characters normally have
-            // > fixed width.
-            //
-            // (also some spaces aren't followed by potential linebreaks but they could
-            //  still be expanded)
-
-            // Amount of extra width added to each blank space within a line.
-            let justification_expansion = if matches!(align, Align::Justified)
-                && visual_line.spaces > 0
-                // Don't justify the last line in a paragraph.
-                && index != number_of_visual_lines - 1
-            {
-                (line_width - visual_line.w) / visual_line.spaces as f32
-            } else {
-                0.
-            };
-
+            let justify = align == Align::Justified && (!last || last_align == Some(Align::Justified))
+                && justification != crate::Justification::None && line_width > visual_line.w;
+            let mut gaps = Vec::new();
+            let mut previous = None;
             let mut process_range = |range: Range<usize>| {
                 for &(span_index, (starting_word, starting_glyph), (ending_word, ending_glyph)) in
                     visual_line.ranges[range.clone()].iter()
@@ -2197,12 +2321,19 @@ impl ShapeLine {
                                 _ => font_size,
                             };
 
-                            let x_advance = glyph_font_size * glyph.x_advance
-                                + if word.blank {
-                                    justification_expansion
-                                } else {
-                                    0.0
-                                };
+                            let x_advance = if glyph_font_size == font_size { glyph.width(font_size) }
+                                else { glyph_font_size * glyph.x_advance };
+                            if justify {
+                                if let Some((start, ch)) = previous {
+                                    if start != glyph.start {
+                                        if let Some(edge) = opportunity(ch, glyph.character, justification) {
+                                            let index = glyphs.len() - usize::from(edge == Edge::After);
+                                            gaps.push((index, edge));
+                                        }
+                                    }
+                                }
+                                previous = Some((glyph.start, glyph.character));
+                            }
                             if self.rtl {
                                 x -= x_advance;
                             }
@@ -2219,6 +2350,11 @@ impl ShapeLine {
                                 x += x_advance;
                             }
                             y += y_advance;
+                            if let Some((above, below)) = glyph.line_extents {
+                                let extents = line_extents.get_or_insert((above, below));
+                                extents.0 = extents.0.max(above);
+                                extents.1 = extents.1.max(below);
+                            }
                             max_ascent = max_ascent.max(glyph_font_size * glyph.ascent);
                             max_descent = max_descent.max(glyph_font_size * glyph.descent);
                         }
@@ -2237,6 +2373,11 @@ impl ShapeLine {
                 }
             }
 
+            if !gaps.is_empty() {
+                let free = line_width - visual_line.w;
+                justification::distribute(&mut glyphs, &gaps, free, false, self.rtl);
+                if self.rtl { x -= free; } else { x += free; }
+            }
             let mut line_height_opt: Option<f32> = None;
             for glyph in glyphs.iter() {
                 if let Some(glyph_line_height) = glyph.line_height_opt {
@@ -2247,10 +2388,32 @@ impl ShapeLine {
                 }
             }
 
+            if let Some((above, below)) = line_extents {
+                max_ascent = above;
+                max_descent = below;
+                line_height_opt = Some(above + below);
+            }
+            let mut hyphen_width = 0.0;
+            if !self.hyphens.is_empty() && index + 1 < visual_lines.len() {
+                if let Some(last) = glyphs.iter().max_by_key(|glyph| glyph.end) {
+                    let level = last.level;
+                    if let Ok(found) = self.hyphens.binary_search_by_key(&last.end, |(end, _)| *end) {
+                        let mut advance = if level.is_rtl() { last.x } else { last.x + last.w };
+                        for glyph in &self.hyphens[found].1 {
+                            let size = glyph.metrics_opt.map_or(font_size, |m| m.font_size);
+                            let w = glyph.width(size);
+                            if level.is_rtl() { advance -= w; }
+                            glyphs.push(glyph.layout(size, line_height_opt, advance, 0.0, w, level));
+                            if !level.is_rtl() { advance += w; }
+                            hyphen_width += w;
+                        }
+                    }
+                }
+            }
             layout_lines.push(LayoutLine {
                 top_offset: 0.0,
                 w: if align != Align::Justified {
-                    visual_line.w
+                    visual_line.w + hyphen_width
                 } else if self.rtl {
                     start_x - x
                 } else {

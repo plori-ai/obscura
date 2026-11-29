@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTML geometry and SVG paint order in a scaled viewport</title>
+<style>
+  body { margin: 0 }
+  svg { display: block }
+  #tile { position: absolute; inset: 5px; background: lime }
+</style>
+<svg width="160" height="80" viewBox="0 0 80 40">
+  <g transform="translate(10 5)">
+    <foreignObject x="2" y="1" width="40" height="30">
+      <div id="tile"></div>
+    </foreignObject>
+    <rect id="cover" x="25" y="10" width="5" height="5" fill="blue"/>
+  </g>
+</svg>

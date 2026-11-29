@@ -5,11 +5,11 @@ use crate::compute::common::alignment::{
 };
 use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
 use crate::style::{
-    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, GridItemStyle, Overflow,
+    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, ContextualSize, CoreStyle, GridItemStyle, Overflow,
     Position,
 };
 use crate::tree::{Layout, LayoutPartialTreeExt, NodeId, SizingMode};
-use crate::util::sys::{f32_max, f32_min};
+use crate::util::sys::f32_max;
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 
 #[cfg(feature = "content_size")]
@@ -32,7 +32,7 @@ pub(super) fn align_tracks(
     let origin = padding.start + border.start;
 
     // Count the number of non-collapsed tracks (not counting gutters)
-    let num_tracks = tracks.iter().skip(1).step_by(2).filter(|track| !track.is_collapsed).count();
+    let num_tracks = tracks.iter().skip(1).step_by(2).filter(|track| !track.is_collapsed).map(|track| track.repetitions as usize).sum();
 
     // Grid layout treats gaps as full tracks rather than applying them at alignment so we
     // simply pass zero here. Grid layout is never reversed.
@@ -61,6 +61,10 @@ pub(super) fn align_tracks(
         track.offset = total_offset + offset;
         total_offset = total_offset + offset + track.base_size;
         if is_non_collapsed_track {
+            if track.repetitions > 1 {
+                let between = compute_alignment_offset(free_space, num_tracks, gap, track_alignment, layout_is_reversed, false);
+                total_offset += (track.repetitions - 1) as f32 * between;
+            }
             seen_non_collapsed_track = true;
         }
     });
@@ -75,6 +79,7 @@ pub(super) fn align_and_position_item(
     container_alignment_styles: InBothAbsAxis<Option<AlignItems>>,
     baseline_shim: f32,
     direction: Direction,
+    reflect: Option<f32>,
 ) -> (Size<f32>, f32, f32) {
     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
 
@@ -87,12 +92,13 @@ pub(super) fn align_and_position_item(
     let align_self = style.align_self();
 
     let position = style.position();
-    let inset_horizontal = style
-        .inset()
+    let inset = if position == Position::Absolute {
+        crate::compute::absolute_insets(tree, node, style.inset(), Point { x: grid_area.left, y: grid_area.top }, grid_area_size)
+    } else { style.inset() };
+    let inset_horizontal = inset
         .horizontal_components()
         .map(|size| size.resolve_to_option(grid_area_size.width, |val, basis| tree.calc(val, basis)));
-    let inset_vertical = style
-        .inset()
+    let inset_vertical = inset
         .vertical_components()
         .map(|size| size.resolve_to_option(grid_area_size.height, |val, basis| tree.calc(val, basis)));
     let padding =
@@ -113,15 +119,15 @@ pub(super) fn align_and_position_item(
     let min_size = style
         .min_size()
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-        .maybe_add(box_sizing_adjustment)
-        .or(padding_border_size.map(Some))
-        .maybe_max(padding_border_size)
-        .maybe_apply_aspect_ratio(aspect_ratio);
+        .maybe_add(box_sizing_adjustment);
     let max_size = style
         .max_size()
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
+    let [min_size, max_size] = crate::compute::transfer_constraints(
+        inherent_size, min_size, max_size, aspect_ratio, aspect_ratio_adjustment,
+    );
+    let min_size = min_size.or(padding_border_size.map(Some)).maybe_max(padding_border_size);
 
     // Preserve `normal` provenance until both axes and the preferred aspect
     // ratio are known. Explicit stretch in one axis can make the other normal
@@ -145,6 +151,7 @@ pub(super) fn align_and_position_item(
 
     // If node is absolutely positioned and width is not set explicitly, then deduce it
     // from left, right and container_content_box if both are set.
+    let contextual = style.contextual_size();
     let width = inherent_size.width.or_else(|| {
         // Apply width derived from both the left and right properties of an absolutely
         // positioned element being set
@@ -152,6 +159,14 @@ pub(super) fn align_and_position_item(
             if let (Some(left), Some(right)) = (inset_horizontal.start, inset_horizontal.end) {
                 return Some(f32_max(grid_area_minus_item_margins_size.width - left - right, 0.0));
             }
+        }
+        match contextual.width {
+            Some(ContextualSize::Stretch) => {
+                let insets = inset_horizontal.start.unwrap_or(0.0) + inset_horizontal.end.unwrap_or(0.0);
+                return Some(f32_max(grid_area_minus_item_margins_size.width - insets, 0.0));
+            }
+            Some(ContextualSize::FitContent) => return None,
+            None => {}
         }
 
         // Apply width based on stretch alignment if:
@@ -175,6 +190,14 @@ pub(super) fn align_and_position_item(
                 return Some(f32_max(grid_area_minus_item_margins_size.height - top - bottom, 0.0));
             }
         }
+        match contextual.height {
+            Some(ContextualSize::Stretch) => {
+                let insets = inset_vertical.start.unwrap_or(0.0) + inset_vertical.end.unwrap_or(0.0);
+                return Some(f32_max(grid_area_minus_item_margins_size.height - insets, 0.0));
+            }
+            Some(ContextualSize::FitContent) => return None,
+            None => {}
+        }
 
         // Apply height based on stretch alignment if:
         //  - Alignment style is "stretch"
@@ -195,89 +218,80 @@ pub(super) fn align_and_position_item(
     // one. If only one axis is definite, it supplies the other through the
     // ratio. This matches replaced grid sizing in Blink and Gecko.
     let Size { width, height } =
-        super::apply_preferred_aspect_ratio(Size { width, height }, aspect_ratio, aspect_ratio_adjustment);
+        Size::transfer_ratio(Size { width, height }, aspect_ratio, aspect_ratio_adjustment);
+
+    let inline_axis = if style.vertical_writing_mode() {
+        crate::geometry::AbstractAxis::Block
+    } else {
+        crate::geometry::AbstractAxis::Inline
+    };
+    let replaced = style.is_compressible_replaced();
+    let [contextual_min, contextual_max] = style.contextual_limits();
+    drop(style);
+
+    let parent_size = grid_area_size.map(Some);
+    let available = grid_area_minus_item_margins_size.map(AvailableSpace::Definite);
+
+    // `stretch` and `fit-content` limits resolve against the grid area like the preferred sizes above.
+    let (mut min_size, mut max_size) = (min_size, max_size);
+    for axis in [crate::geometry::AbstractAxis::Inline, crate::geometry::AbstractAxis::Block] {
+        let keywords = [contextual_min.get(axis), contextual_max.get(axis)];
+        if keywords.iter().all(Option::is_none) {
+            continue;
+        }
+        let inset = if axis == crate::geometry::AbstractAxis::Inline { inset_horizontal } else { inset_vertical };
+        let mut limit = grid_area_minus_item_margins_size.get(axis);
+        if position == Position::Absolute {
+            limit -= inset.start.unwrap_or(0.0) + inset.end.unwrap_or(0.0);
+        }
+        let limit = f32_max(limit, 0.0);
+        let mut fit_content = None;
+        for (index, keyword) in keywords.into_iter().enumerate() {
+            let value = match keyword {
+                Some(ContextualSize::Stretch) => limit,
+                Some(ContextualSize::FitContent) => *fit_content.get_or_insert_with(|| {
+                    let known = Size { width, height }.with(axis, None);
+                    let mut intrinsic = |space| tree.measure_child_size(
+                        node, known, parent_size, available.with(axis, space),
+                        SizingMode::ContentSize, axis.as_abs_naive(), Line::FALSE,
+                    );
+                    let maximum = intrinsic(AvailableSpace::MaxContent);
+                    if maximum <= limit { maximum } else { f32_max(intrinsic(AvailableSpace::MinContent), limit) }
+                }),
+                None => continue,
+            };
+            if index == 0 {
+                min_size.set(axis, Some(f32_max(value, padding_border_size.get(axis))));
+            } else {
+                max_size.set(axis, Some(value));
+            }
+        }
+    }
 
     // Clamp size by min and max width/height
     let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);
-
-    // Auto margins disable self-alignment in their axis. In particular, an
-    // auto inline margin disables the default `stretch`, so an auto-width
-    // in-flow item must use fit-content sizing even though its resolved
-    // justify-self value is still `stretch`.
-    //
-    // At this point a genuinely stretched (or otherwise definite) width is
-    // `Some`, while an auto width whose effective alignment is non-stretch is
-    // `None`. Absolutely-positioned items use their separate shrink-to-fit
-    // path below.
-    let uses_inline_fit_content = position != Position::Absolute && width.is_none();
-
-    // Layout node
-    drop(style);
-
-    let size = if position == Position::Absolute && (width.is_none() || height.is_none()) {
-        tree.measure_child_size_both(
-            node,
-            Size { width, height },
-            grid_area_size.map(Option::Some),
-            grid_area_minus_item_margins_size.map(AvailableSpace::Definite),
-            SizingMode::InherentSize,
-            Line::FALSE,
-        )
-        .map(Some)
-    } else {
-        Size { width, height }
-    };
-
-    let mut layout_output = tree.perform_child_layout(
-        node,
-        size,
-        grid_area_size.map(Option::Some),
-        grid_area_minus_item_margins_size.map(AvailableSpace::Definite),
-        SizingMode::InherentSize,
-        Line::FALSE,
-    );
-
-    // Resolve final size
-    let mut resolved_size = size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
-
-    // An auto-sized grid item that is not effectively stretched uses
-    // fit-content sizing in the inline axis:
-    //
-    //   max(min-content, min(available, max-content))
-    //
-    // The inherent-size layout above obtains the max-content size. Only pay
-    // for a min-content measurement when the available width would actually
-    // clamp it. This preserves intrinsic overflow for unbreakable content,
-    // while breakable content is laid out again at the available width.
-    if uses_inline_fit_content && resolved_size.width > grid_area_minus_item_margins_size.width {
-        let min_content_width = tree.measure_child_size(
-            node,
-            Size { width: None, height: size.height },
-            grid_area_size.map(Option::Some),
-            Size {
-                width: AvailableSpace::MinContent,
-                height: AvailableSpace::Definite(grid_area_minus_item_margins_size.height),
-            },
-            SizingMode::InherentSize,
-            crate::AbsoluteAxis::Horizontal,
-            Line::FALSE,
+    let mut size = Size { width, height };
+    if !replaced && size.get(inline_axis).is_none() {
+        let inset = if inline_axis == crate::geometry::AbstractAxis::Inline { inset_horizontal } else { inset_vertical };
+        let mut limit = grid_area_minus_item_margins_size.get(inline_axis);
+        if position == Position::Absolute {
+            limit -= inset.start.unwrap_or(0.0) + inset.end.unwrap_or(0.0);
+        }
+        let mut intrinsic = |space| tree.measure_child_size(
+            node, size, parent_size, available.with(inline_axis, space),
+            SizingMode::InherentSize, inline_axis.as_abs_naive(), Line::FALSE,
         );
-        let fit_content_width =
-            f32_max(min_content_width, f32_min(grid_area_minus_item_margins_size.width, resolved_size.width))
-                .maybe_clamp(min_size.width, max_size.width);
-        let constrained_size = Size { width: Some(fit_content_width), height: size.height };
-        layout_output = tree.perform_child_layout(
-            node,
-            constrained_size,
-            grid_area_size.map(Option::Some),
-            grid_area_minus_item_margins_size.map(AvailableSpace::Definite),
-            SizingMode::InherentSize,
-            Line::FALSE,
-        );
-        resolved_size = constrained_size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
+        let maximum = intrinsic(AvailableSpace::MaxContent);
+        let fit = if maximum <= limit {
+            maximum
+        } else {
+            f32_max(intrinsic(AvailableSpace::MinContent), limit)
+        };
+        size.set(inline_axis, Some(fit.maybe_clamp(min_size.get(inline_axis), max_size.get(inline_axis))));
     }
 
-    let Size { width, height } = resolved_size;
+    let layout_output = tree.perform_child_layout(node, size, parent_size, available, SizingMode::InherentSize, Line::FALSE);
+    let Size { width, height } = size.unwrap_or(layout_output.size).maybe_clamp(min_size, max_size);
 
     let (x, x_margin) = align_item_within_area(
         Line { start: grid_area.left, end: grid_area.right },
@@ -306,6 +320,11 @@ pub(super) fn align_and_position_item(
     };
 
     let resolved_margin = Rect { left: x_margin.start, right: x_margin.end, top: y_margin.start, bottom: y_margin.end };
+    // `reflect` is the sum of the edges the box mirrors between; a relative offset stays physical.
+    let y = reflect.map_or(y, |reflect| {
+        let relative = if position == Position::Relative { inset_vertical.start.or(inset_vertical.end.map(|end| -end)).unwrap_or(0.0) } else { 0.0 };
+        reflect - (y - relative) - height + relative
+    });
 
     tree.set_unrounded_layout(
         node,
@@ -348,7 +367,8 @@ pub(super) fn align_item_within_area(
     direction: Direction,
 ) -> (f32, Line<f32>) {
     // Calculate grid area dimension in the axis
-    let non_auto_margin = Line { start: margin.start.unwrap_or(0.0) + baseline_shim, end: margin.end.unwrap_or(0.0) };
+    let (before, after) = if alignment_style == AlignSelf::LAST_BASELINE { (0., baseline_shim) } else { (baseline_shim, 0.) };
+    let non_auto_margin = Line { start: margin.start.unwrap_or(0.0) + before, end: margin.end.unwrap_or(0.0) + after };
     let grid_area_size = f32_max(grid_area.end - grid_area.start, 0.0);
     let free_space = f32_max(grid_area_size - resolved_size - non_auto_margin.sum(), 0.0);
 
@@ -356,8 +376,8 @@ pub(super) fn align_item_within_area(
     let auto_margin_count = margin.start.is_none() as u8 + margin.end.is_none() as u8;
     let auto_margin_size = if auto_margin_count > 0 { free_space / auto_margin_count as f32 } else { 0.0 };
     let resolved_margin = Line {
-        start: margin.start.unwrap_or(auto_margin_size) + baseline_shim,
-        end: margin.end.unwrap_or(auto_margin_size),
+        start: margin.start.unwrap_or(auto_margin_size) + before,
+        end: margin.end.unwrap_or(auto_margin_size) + after,
     };
 
     let overflows = resolved_size + non_auto_margin.sum() > grid_area_size;
@@ -390,7 +410,7 @@ pub(super) fn align_item_within_area(
                 resolved_margin.start
             }
         }
-        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => {
+        AlignItemsKeyword::End | AlignItemsKeyword::LastBaseline | AlignItemsKeyword::FlexEnd => {
             if direction.is_rtl() {
                 resolved_margin.start
             } else {
@@ -434,7 +454,7 @@ pub(super) fn align_item_within_area(
 
 #[cfg(test)]
 mod tests {
-    use super::{f32_max, f32_min};
+    use crate::util::sys::{f32_max, f32_min};
     use crate::prelude::*;
     use crate::Point;
 

@@ -22,3 +22,8 @@ pub use pdf::{RasterPdfError, RasterPdfOptions, RasterPdfPageRange};
 // Re-exported so the embeddable `obscura` crate (which depends on obscura-browser,
 // not obscura-js) can surface the interception channel types.
 pub use obscura_js::ops::{InterceptResolution, InterceptedRequest};
+
+#[cfg(feature = "render")]
+pub mod video;
+#[cfg(feature = "render")]
+pub use video::{FrameChange, FrameStage, FrameStats, RenderOptions, RenderSession, VideoFrame, VideoResources};

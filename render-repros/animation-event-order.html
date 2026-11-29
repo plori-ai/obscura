@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Document timeline promises, ordered playback events and animation frames</title>
+<body>
+<script>
+const frame = () => new Promise(requestAnimationFrame);
+async function trial() {
+  const target = document.body.appendChild(document.createElement('div'));
+  const trace = [];
+  const create = (property, duration = 1) => new Animation(new KeyframeEffect(target, {[property]: [0, 1]},
+    {duration, fill: 'forwards'}), document.timeline);
+  const earlier = create('flexGrow', 0.5);
+  const first = create('opacity');
+  const last = create('opacity');
+  const canceled = create('order');
+  const viaHandler = create('zIndex');
+  const now = await frame();
+  for (const [animation, name] of [[first, 'first'], [earlier, 'earlier'], [last, 'last']])
+    animation.onfinish = () => {
+      trace.push('finish ' + name);
+      if (animation === earlier) {
+        viaHandler.cancel();
+        requestAnimationFrame(() => trace.push('frame from handler'));
+      }
+    };
+  canceled.oncancel = () => trace.push('cancel');
+  viaHandler.oncancel = () => trace.push('cancel from handler');
+  first.onremove = () => trace.push('remove first');
+  const observed = Promise.all([first.finished, earlier.finished, last.finished,
+    canceled.finished.catch(() => {})]);
+  observed.then(() => queueMicrotask(() => trace.push('promises')));
+  last.startTime = first.startTime = earlier.startTime = now;
+  canceled.startTime = viaHandler.startTime = now + 1000;
+  canceled.cancel();
+  requestAnimationFrame(() => trace.push('frame'));
+  await frame();
+  await frame();
+  trace.push(earlier.startTime === now && first.startTime === now && last.startTime === now ? 'anchors preserved' : 'anchors changed');
+  for (const animation of [first, earlier, last]) animation.cancel();
+  target.remove();
+  return trace;
+}
+window.traces = [];
+window.READY = (async () => {
+  for (let i = 0; i < 12; ++i) traces.push(await trial());
+})();
+window.FPS = 24;
+window.DUR = 1;
+window.seek = () => {
+  const expected = ['promises', 'cancel', 'finish earlier', 'finish first', 'finish last',
+    'remove first', 'frame', 'frame from handler', 'cancel from handler', 'anchors preserved'];
+  for (const [index, trace] of traces.entries()) {
+    if (JSON.stringify(trace) !== JSON.stringify(expected))
+      throw new Error('trial ' + index + ': ' + JSON.stringify(trace));
+  }
+};
+</script>

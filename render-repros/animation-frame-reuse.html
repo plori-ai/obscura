@@ -1,0 +1,28 @@
+<!doctype html>
+<html data-effect="css">
+<meta charset="utf-8">
+<style>
+  * { margin: 0 }
+  #tile { width: 16px; height: 64px; background: red }
+  [data-effect="css"] #tile { animation: fade .2s linear both, slide 1s linear both }
+  [data-effect="transition"] #tile { transition: transform 1s linear }
+  @keyframes fade { from { opacity: .5 } to { opacity: 1 } }
+  @keyframes slide { from { transform: translateX(0px) } to { transform: translateX(72px) } }
+</style>
+<div id="tile"></div>
+<script>
+  const tile = document.getElementById('tile');
+  const effect = document.documentElement.getAttribute('data-effect');
+  if (effect === 'transition') {
+    getComputedStyle(tile).transform;
+    tile.style.transform = 'translateX(72px)';
+    getComputedStyle(tile).transform;
+  } else if (effect === 'waapi') {
+    tile.animate({ transform: ['translateX(0px)', 'translateX(72px)'] }, { duration: 1000, fill: 'both' });
+  }
+  window.FPS = 24;
+  window.DUR = 2;
+  window.READY = Promise.resolve();
+  window.seek = () => {};
+</script>
+</html>

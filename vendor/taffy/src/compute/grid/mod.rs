@@ -24,13 +24,17 @@ use types::{CellOccupancyMatrix, GridTrack, NamedLineResolver, TrackCounts};
 #[cfg(feature = "detailed_layout_info")]
 use types::{GridItem, GridTrackKind};
 
-pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine};
+pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS};
 
 mod alignment;
 mod explicit_grid;
 mod implicit_grid;
 mod placement;
 mod track_sizing;
+mod track_projection;
+use track_projection::TrackProjection;
+#[cfg(feature = "detailed_layout_info")]
+pub use track_projection::DetailedTrackSizes;
 mod types;
 mod util;
 
@@ -82,32 +86,6 @@ fn resolve_item_alignment(
     }
 }
 
-#[inline]
-fn apply_preferred_aspect_ratio(
-    size: Size<Option<f32>>,
-    aspect_ratio: Option<f32>,
-    box_sizing_adjustment: Size<f32>,
-) -> Size<Option<f32>> {
-    let Some(aspect_ratio) = aspect_ratio else { return size };
-    match size {
-        Size { width: Some(width), height: None } => Size {
-            width: Some(width),
-            height: Some(
-                f32_max(width - box_sizing_adjustment.width, 0.0) / aspect_ratio
-                    + box_sizing_adjustment.height,
-            ),
-        },
-        Size { width: None, height: Some(height) } => Size {
-            width: Some(
-                f32_max(height - box_sizing_adjustment.height, 0.0) * aspect_ratio
-                    + box_sizing_adjustment.width,
-            ),
-            height: Some(height),
-        },
-        _ => size,
-    }
-}
-
 /// Grid layout algorithm
 /// This consists of a few phases:
 ///   - Resolving the explicit grid
@@ -123,6 +101,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     let style = tree.get_grid_container_style(node);
     let direction = style.direction();
+    let vertical_axis_reversed = style.vertical_axis_reversed();
 
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
@@ -133,23 +112,25 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let padding_border_size = padding_border.sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
 
     let min_size = style
         .min_size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+        .maybe_add(box_sizing_adjustment)
+        .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
     let max_size = style
         .max_size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+        .maybe_add(box_sizing_adjustment)
+        .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
     let preferred_size = if inputs.sizing_mode == SizingMode::InherentSize {
         style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(style.aspect_ratio())
             .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(style.aspect_ratio(), aspect_ratio_adjustment)
     } else {
         Size::NONE
     };
@@ -223,9 +204,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
     }
 
-    let get_child_styles_iter =
-        |node| tree.child_ids(node).map(|child_node: NodeId| tree.get_grid_child_style(child_node));
-    let child_styles_iter = get_child_styles_iter(node);
+    let child_styles_iter = tree.child_ids(node)
+        .map(|child| tree.get_grid_child_style(child))
+        .filter(|style| style.box_generation_mode() != BoxGenerationMode::None && style.position() != Position::Absolute);
 
     // 2. Resolve the explicit grid
 
@@ -279,7 +260,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Estimate the number of rows and columns in the implicit grid (= the entire grid)
     // This is necessary as part of placement. Doing it early here is a perf optimisation to reduce allocations.
     let (est_col_counts, est_row_counts) =
-        compute_grid_size_estimate(explicit_col_count, explicit_row_count, direction, child_styles_iter);
+        compute_grid_size_estimate(explicit_col_count, explicit_row_count, direction, child_styles_iter, &name_resolver);
 
     // 4. Grid Item Placement
     // Match items (children) to a definite grid position (row start/end and column start/end position)
@@ -308,19 +289,48 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let final_col_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Horizontal);
     let final_row_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Vertical);
 
+    let project_axis = |axis, counts: TrackCounts, pattern_length| {
+        let mut cuts = Vec::new();
+        let rtl = axis == AbsoluteAxis::Horizontal && direction.is_rtl();
+        if TrackProjection::needed(counts) {
+            for item in &items {
+                let area = if axis == AbsoluteAxis::Horizontal { item.column } else { item.row };
+                cuts.extend([area.start.0, area.end.0]);
+            }
+            for child in tree.child_ids(node) {
+                let child_style = tree.get_grid_child_style(child);
+                if child_style.position() != Position::Absolute || child_style.box_generation_mode() == BoxGenerationMode::None {
+                    continue;
+                }
+                let placement = match axis {
+                    AbsoluteAxis::Horizontal => name_resolver.resolve_column_names(&child_style.grid_column()),
+                    AbsoluteAxis::Vertical => name_resolver.resolve_row_names(&child_style.grid_row()),
+                };
+                let lines = placement.into_origin_zero(counts.explicit).resolve_absolutely_positioned_grid_tracks();
+                for line in [lines.start, lines.end].into_iter().flatten() {
+                    cuts.push(if rtl { (counts.explicit as i32).saturating_sub(line.0) } else { line.0 });
+                }
+            }
+        }
+        TrackProjection::new(counts, pattern_length, rtl && counts.explicit <= 1, cuts)
+    };
+    let column_projection = project_axis(AbsoluteAxis::Horizontal, final_col_counts, grid_auto_columns.len());
+    let row_projection = project_axis(AbsoluteAxis::Vertical, final_row_counts, grid_auto_rows.len());
+
     // 5. Initialize Tracks
     // Initialize (explicit and implicit) grid tracks (and gutters)
     // This resolves the min and max track sizing functions for all tracks and gutters
     let mut columns = GridTrackVec::new();
     let mut rows = GridTrackVec::new();
     let mut column_track_counts_for_init = final_col_counts;
-    if direction.is_rtl() && final_col_counts.explicit <= 1 {
+    if direction.is_rtl() && final_col_counts.explicit <= 1 && !column_projection.compressed() {
         column_track_counts_for_init.negative_implicit = final_col_counts.positive_implicit;
         column_track_counts_for_init.positive_implicit = final_col_counts.negative_implicit;
     }
     initialize_grid_tracks(
         &mut columns,
         column_track_counts_for_init,
+        Some(&column_projection),
         &style,
         AbsoluteAxis::Horizontal,
         |column_index| {
@@ -332,11 +342,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             cell_occupancy_matrix.column_is_occupied(occupancy_index)
         },
     );
-    initialize_grid_tracks(&mut rows, final_row_counts, &style, AbsoluteAxis::Vertical, |row_index| {
+    initialize_grid_tracks(&mut rows, final_row_counts, Some(&row_projection), &style, AbsoluteAxis::Vertical, |row_index| {
         cell_occupancy_matrix.row_is_occupied(row_index)
     });
-    if direction.is_rtl() {
-        reverse_non_gutter_tracks(&mut columns, final_col_counts);
+    if direction.is_rtl() && !(final_col_counts.explicit <= 1 && column_projection.compressed()) {
+        reverse_non_gutter_tracks(&mut columns, column_projection.physical);
     }
 
     drop(grid_template_rows);
@@ -350,13 +360,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Convert grid placements in origin-zero coordinates to indexes into the GridTrack (rows and columns) vectors
     // This computation is relatively trivial, but it requires the final number of negative (implicit) tracks in
     // each axis, and doing it up-front here means we don't have to keep repeating that calculation
-    resolve_item_track_indexes(&mut items, final_col_counts, final_row_counts);
+    resolve_item_track_indexes(&mut items, &column_projection, &row_projection);
     // For each item, and in each axis, determine whether the item crosses any flexible (fr) tracks
     // Record this as a boolean (per-axis) on each item for later use in the track-sizing algorithm
     determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &columns, &rows);
 
     // Determine if the grid has any baseline aligned items
-    let has_baseline_aligned_item = items.iter().any(|item| item.align_self == AlignSelf::BASELINE);
+    let has_baseline_aligned_item = items.iter().any(|item| matches!(item.align_self, AlignSelf::BASELINE | AlignSelf::LAST_BASELINE));
 
     // Run track sizing algorithm for Inline axis
     track_sizing_algorithm(
@@ -372,7 +382,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         &mut rows,
         &mut items,
         |track: &GridTrack, parent_size: Option<f32>, tree: &Tree| {
-            track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
+            track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis)).map(|size| size * track.repetitions as f32)
         },
         has_baseline_aligned_item,
     );
@@ -440,7 +450,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             let max: Option<f32> = column
                 .max_track_sizing_function
                 .resolved_percentage_size(container_content_box.width, |val, basis| tree.calc(val, basis));
-            column.base_size = column.base_size.maybe_clamp(min, max);
+            column.base_size = column.base_size.maybe_clamp(min.map(|v| v * column.repetitions as f32), max.map(|v| v * column.repetitions as f32));
         }
     }
     if !available_grid_space.height.is_definite() {
@@ -451,7 +461,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             let max: Option<f32> = row
                 .max_track_sizing_function
                 .resolved_percentage_size(container_content_box.height, |val, basis| tree.calc(val, basis));
-            row.base_size = row.base_size.maybe_clamp(min, max);
+            row.base_size = row.base_size.maybe_clamp(min.map(|v| v * row.repetitions as f32), max.map(|v| v * row.repetitions as f32));
         }
     }
 
@@ -653,6 +663,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     items.sort_by_key(|item| item.source_order);
 
     let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
+    // On a bottom-to-top vertical axis, row line offsets mirror within the content box and padding edges swap.
+    let padding_edges = (border.top, container_border_box.height - border.bottom - scrollbar_gutter.y);
+    let mirror_rows = vertical_axis_reversed.then(|| {
+        padding_edges.0 + padding.top + padding_edges.1 - padding.bottom
+    });
 
     // Position in-flow children (stored in items vector)
     for (index, item) in items.iter_mut().enumerate() {
@@ -671,6 +686,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             container_alignment_styles,
             item.baseline_shim,
             direction,
+            mirror_rows,
         );
         item.y_position = y_position;
         item.height = height;
@@ -715,12 +731,12 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     maybe_grid_line
                         .map(|line: OriginZeroLine| {
                             if direction.is_rtl() {
-                                OriginZeroLine(final_col_counts.explicit as i16 - line.0)
+                                OriginZeroLine((final_col_counts.explicit as i32).saturating_sub(line.0))
                             } else {
                                 line
                             }
                         })
-                        .and_then(|line| line.try_into_track_vec_index(final_col_counts))
+                        .and_then(|line| column_projection.index(line))
                 });
             let maybe_col_indexes = if direction.is_rtl() {
                 Line { start: maybe_col_indexes.end, end: maybe_col_indexes.start }
@@ -734,16 +750,27 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 .into_origin_zero(final_row_counts.explicit)
                 .resolve_absolutely_positioned_grid_tracks()
                 .map(|maybe_grid_line| {
-                    maybe_grid_line.and_then(|line: OriginZeroLine| line.try_into_track_vec_index(final_row_counts))
+                    maybe_grid_line.and_then(|line: OriginZeroLine| row_projection.index(line))
                 });
 
+            let row_start = maybe_row_indexes.start.map(|index| rows.get(index + 1).unwrap_or(&rows[index]).offset);
+            let row_end = maybe_row_indexes.end.map(|index| rows[index].offset);
+            let vertical_insets = !child_style.inset().top.is_auto() || !child_style.inset().bottom.is_auto();
+            let (top, bottom, reflect) = match mirror_rows {
+                None => (row_start.unwrap_or(padding_edges.0), row_end.unwrap_or(padding_edges.1), None),
+                Some(mirror) => {
+                    let top = row_end.map_or(padding_edges.0, |offset| mirror - offset);
+                    let bottom = row_start.map_or(padding_edges.1, |offset| mirror - offset);
+                    let original_bottom = row_end.unwrap_or(padding_edges.1);
+                    if vertical_insets { (top, bottom, None) } else {
+                        (row_start.unwrap_or(padding_edges.0), original_bottom, Some(top + original_bottom))
+                    }
+                }
+            };
             let grid_area = Rect {
-                top: maybe_row_indexes.start.map(|index| rows[index].offset).unwrap_or(border.top),
-                bottom: maybe_row_indexes
-                    .end
-                    .map(|index| rows[index].offset)
-                    .unwrap_or(container_border_box.height - border.bottom - scrollbar_gutter.y),
-                left: maybe_col_indexes.start.map(|index| columns[index].offset).unwrap_or_else(|| {
+                top,
+                bottom,
+                left: maybe_col_indexes.start.map(|index| columns.get(index + 1).unwrap_or(&columns[index]).offset).unwrap_or_else(|| {
                     if direction.is_rtl() {
                         border.left + scrollbar_gutter.x
                     } else {
@@ -763,7 +790,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             // TODO: Baseline alignment support for absolutely positioned items (should check if is actually specified)
             #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
             let (content_size_contribution, _, _) =
-                align_and_position_item(tree, child, order, grid_area, container_alignment_styles, 0.0, direction);
+                align_and_position_item(tree, child, order, grid_area, container_alignment_styles, 0.0, direction, reflect);
             #[cfg(feature = "content_size")]
             {
                 item_content_size_contribution = item_content_size_contribution.f32_max(content_size_contribution);
@@ -778,9 +805,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     tree.set_detailed_grid_info(
         node,
         DetailedGridInfo {
-            rows: DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_row_counts, rows),
-            columns: DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_col_counts, columns),
-            items: items.iter().map(DetailedGridItemsInfo::from_grid_item).collect(),
+            rows: DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_row_counts, rows, &row_projection),
+            columns: DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_col_counts, columns, &column_projection),
+            items: items.iter().map(|item| DetailedGridItemsInfo::from_grid_item(item, final_col_counts, final_row_counts)).collect(),
         },
     );
 
@@ -886,44 +913,21 @@ pub struct DetailedGridTracksInfo {
     /// Farthest track edge from the container's border-box start, after alignment.
     pub end_offset: f32,
     /// Number of leading implicit grid tracks
-    pub negative_implicit_tracks: u16,
+    pub negative_implicit_tracks: u32,
     /// Number of explicit grid tracks
-    pub explicit_tracks: u16,
+    pub explicit_tracks: u32,
     /// Number of trailing implicit grid tracks
-    pub positive_implicit_tracks: u16,
+    pub positive_implicit_tracks: u32,
 
     /// Gutters between tracks
-    pub gutters: Vec<f32>,
+    pub gutters: DetailedTrackSizes,
     /// The used size of the tracks
-    pub sizes: Vec<f32>,
+    pub sizes: DetailedTrackSizes,
 }
 
 #[cfg(feature = "detailed_layout_info")]
 impl DetailedGridTracksInfo {
-    /// Get the base_size of [`GridTrack`] with a kind [`types::GridTrackKind`]
-    #[inline(always)]
-    fn grid_track_base_size_of_kind(grid_tracks: &[GridTrack], kind: GridTrackKind) -> Vec<f32> {
-        grid_tracks
-            .iter()
-            .filter_map(|track| match track.kind == kind {
-                true => Some(track.base_size),
-                false => None,
-            })
-            .collect()
-    }
-
-    /// Get the sizes of the gutters
-    fn gutters_from_grid_track_layout(grid_tracks: &[GridTrack]) -> Vec<f32> {
-        DetailedGridTracksInfo::grid_track_base_size_of_kind(grid_tracks, GridTrackKind::Gutter)
-    }
-
-    /// Get the sizes of the tracks
-    fn sizes_from_grid_track_layout(grid_tracks: &[GridTrack]) -> Vec<f32> {
-        DetailedGridTracksInfo::grid_track_base_size_of_kind(grid_tracks, GridTrackKind::Track)
-    }
-
-    /// Construct DetailedGridTracksInfo from TrackCounts and GridTracks
-    fn from_grid_tracks_and_track_count(track_count: TrackCounts, grid_tracks: Vec<GridTrack>) -> Self {
+    fn from_grid_tracks_and_track_count(track_count: TrackCounts, grid_tracks: Vec<GridTrack>, projection: &TrackProjection) -> Self {
         DetailedGridTracksInfo {
             end_offset: grid_tracks.iter()
                 .filter(|track| track.kind == GridTrackKind::Track && !track.is_collapsed)
@@ -931,8 +935,8 @@ impl DetailedGridTracksInfo {
             negative_implicit_tracks: track_count.negative_implicit,
             explicit_tracks: track_count.explicit,
             positive_implicit_tracks: track_count.positive_implicit,
-            gutters: DetailedGridTracksInfo::gutters_from_grid_track_layout(&grid_tracks),
-            sizes: DetailedGridTracksInfo::sizes_from_grid_track_layout(&grid_tracks),
+            gutters: DetailedTrackSizes::new(&grid_tracks, projection, GridTrackKind::Gutter),
+            sizes: DetailedTrackSizes::new(&grid_tracks, projection, GridTrackKind::Track),
         }
     }
 }
@@ -945,13 +949,13 @@ impl DetailedGridTracksInfo {
 #[cfg(feature = "detailed_layout_info")]
 pub struct DetailedGridItemsInfo {
     /// row-start with 1-indexed grid line numbers
-    pub row_start: u16,
+    pub row_start: u32,
     /// row-end with 1-indexed grid line numbers
-    pub row_end: u16,
+    pub row_end: u32,
     /// column-start with 1-indexed grid line numbers
-    pub column_start: u16,
+    pub column_start: u32,
     /// column-end with 1-indexed grid line numbers
-    pub column_end: u16,
+    pub column_end: u32,
 }
 
 /// Grid area information from the placement algorithm
@@ -959,18 +963,13 @@ pub struct DetailedGridItemsInfo {
 impl DetailedGridItemsInfo {
     /// Construct from GridItems
     #[inline(always)]
-    fn from_grid_item(grid_item: &GridItem) -> Self {
-        /// Conversion from the indexes of Vec<GridTrack> into 1-indexed grid line numbers. See [`GridItem::row_indexes`] or [`GridItem::column_indexes`]
-        #[inline(always)]
-        fn to_one_indexed_grid_line(grid_track_index: u16) -> u16 {
-            grid_track_index / 2 + 1
-        }
-
+    fn from_grid_item(item: &GridItem, columns: TrackCounts, rows: TrackCounts) -> Self {
+        let one_indexed = |line: OriginZeroLine, counts: TrackCounts| (line.0 + counts.negative_implicit as i32 + 1) as u32;
         DetailedGridItemsInfo {
-            row_start: to_one_indexed_grid_line(grid_item.row_indexes.start),
-            row_end: to_one_indexed_grid_line(grid_item.row_indexes.end),
-            column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
-            column_end: to_one_indexed_grid_line(grid_item.column_indexes.end),
+            row_start: one_indexed(item.row.start, rows),
+            row_end: one_indexed(item.row.end, rows),
+            column_start: one_indexed(item.column.start, columns),
+            column_end: one_indexed(item.column.end, columns),
         }
     }
 }

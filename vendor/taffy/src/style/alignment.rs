@@ -40,6 +40,8 @@ pub enum AlignItemsKeyword {
     Center,
     /// Items are aligned such as their baselines align.
     Baseline,
+    /// Align the last baseline of each subject.
+    LastBaseline,
     /// Stretch to fill the container.
     Stretch,
 }
@@ -132,6 +134,66 @@ pub struct AlignItems {
     pub safety: AlignmentSafety,
 }
 
+/// A preferred size keyword resolved against the space the layout parent offers (CSS Sizing 4, sections 4.2 and 4.4)
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ContextualSize {
+    /// `stretch`: the available space minus the margins
+    Stretch,
+    /// `fit-content`: the max-content size clamped between the min-content size and the available space
+    FitContent,
+}
+
+/// Limits on alignment of absolute boxes that overflow their inset rectangle.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AbsoluteOverflow {
+    /// Explicit safe or unsafe alignment uses the inset rectangle.
+    Explicit,
+    /// Default alignment can use the union of the containing block and its inset rectangle.
+    ContainingBlock,
+    /// The scrollable side of the containing block has no overflow limit.
+    Scrollable,
+}
+
+/// Alignment starts at the containing block’s logical start edge in each physical axis.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AbsoluteAlignment {
+    /// A resolved start, center or end position, including overflow safety.
+    pub position: AlignItems,
+    /// True when logical start is the right or bottom physical edge.
+    pub reverse: bool,
+    /// Default overflow limits depend on the containing block on this axis.
+    pub overflow: AbsoluteOverflow,
+}
+
+impl AbsoluteAlignment {
+    /// Free space and the offset from the physical start edge use the same layout units.
+    pub fn offset(self, free: f32) -> f32 {
+        let from_start = if self.position.is_safe() && free < 0.0 {
+            0.0
+        } else {
+            match self.position.keyword {
+                AlignItemsKeyword::End => free,
+                AlignItemsKeyword::Center => free / 2.0,
+                _ => 0.0,
+            }
+        };
+        if self.reverse { free - from_start } else { from_start }
+    }
+
+    pub(crate) fn inset_offset(self, extent: f32, start: f32, end: f32, outer: f32) -> f32 {
+        let free = extent - start - end - outer;
+        let aligned = start + self.offset(free);
+        if self.overflow == AbsoluteOverflow::Explicit || free >= 0. { return aligned; }
+        let low = start.min(0.);
+        let high = extent - end.min(0.) - outer;
+        if self.overflow == AbsoluteOverflow::Scrollable {
+            return if self.reverse { aligned.min(high) } else { aligned.max(low) };
+        }
+        if high >= low { aligned.clamp(low, high) } else if self.reverse { high } else { low }
+    }
+}
+
 impl AlignItems {
     /// Use the layout mode's normal alignment behavior.
     pub const NORMAL: Self = Self { keyword: AlignItemsKeyword::Normal, safety: AlignmentSafety::Unsafe };
@@ -147,6 +209,8 @@ impl AlignItems {
     pub const CENTER: Self = Self { keyword: AlignItemsKeyword::Center, safety: AlignmentSafety::Unsafe };
     /// Items are aligned such as their baselines align.
     pub const BASELINE: Self = Self { keyword: AlignItemsKeyword::Baseline, safety: AlignmentSafety::Unsafe };
+    /// Alignment uses the final line in the baseline-sharing group.
+    pub const LAST_BASELINE: Self = Self { keyword: AlignItemsKeyword::LastBaseline, safety: AlignmentSafety::Unsafe };
     /// Stretch to fill the container.
     pub const STRETCH: Self = Self { keyword: AlignItemsKeyword::Stretch, safety: AlignmentSafety::Unsafe };
     /// Like [`AlignItems::START`], but falls back to [`AlignItems::START`] when the
@@ -218,6 +282,8 @@ impl FromCss for AlignItems {
             "flex-end" => Ok(Self::FLEX_END),
             "center" => Ok(Self::CENTER),
             "baseline" => Ok(Self::BASELINE),
+            "first" => { input.expect_ident_matching("baseline")?; Ok(Self::BASELINE) }
+            "last" => { input.expect_ident_matching("baseline")?; Ok(Self::LAST_BASELINE) }
             "stretch" => Ok(Self::STRETCH),
             _ => Err(input.new_unexpected_token_error(Token::Ident(first))),
         }
@@ -380,6 +446,7 @@ const ALIGN_ITEMS_NAMES: &[&str] = &[
     "FlexEnd",
     "Center",
     "Baseline",
+    "LastBaseline",
     "Stretch",
     "SafeStart",
     "SafeEnd",
@@ -399,6 +466,7 @@ impl serde::Serialize for AlignItems {
             (AlignItemsKeyword::FlexEnd, AlignmentSafety::Unsafe) => "FlexEnd",
             (AlignItemsKeyword::Center, AlignmentSafety::Unsafe) => "Center",
             (AlignItemsKeyword::Baseline, _) => "Baseline",
+            (AlignItemsKeyword::LastBaseline, _) => "LastBaseline",
             (AlignItemsKeyword::Stretch, _) => "Stretch",
             (AlignItemsKeyword::Start, AlignmentSafety::Safe) => "SafeStart",
             (AlignItemsKeyword::End, AlignmentSafety::Safe) => "SafeEnd",
@@ -428,6 +496,7 @@ impl<'de> serde::Deserialize<'de> for AlignItems {
                     "FlexEnd" => AlignItems::FLEX_END,
                     "Center" => AlignItems::CENTER,
                     "Baseline" => AlignItems::BASELINE,
+                    "LastBaseline" => AlignItems::LAST_BASELINE,
                     "Stretch" => AlignItems::STRETCH,
                     "SafeStart" => AlignItems::SAFE_START,
                     "SafeEnd" => AlignItems::SAFE_END,

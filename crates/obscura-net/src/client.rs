@@ -757,7 +757,7 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
 /// itself so a new caller cannot read `file://` by forgetting the gate.
 pub(crate) async fn fetch_file_url(
     url: &Url,
-    max_response_bytes: usize,
+    request: &ResourceRequest,
     allow_file_access: bool,
 ) -> Result<Response, ObscuraNetError> {
     if !allow_file_access {
@@ -765,17 +765,32 @@ pub(crate) async fn fetch_file_url(
             "file:// access is disabled (requires --allow-file-access): {url}"
         )));
     }
-    let path = url
-        .to_file_path()
-        .map_err(|_| ObscuraNetError::Network("Invalid file URL".to_string()))?;
-    if let Ok(metadata) = tokio::fs::metadata(&path).await {
-        if metadata.len() > max_response_bytes as u64 {
-            return Err(response_too_large(url, max_response_bytes));
+    use tokio::io::AsyncReadExt;
+    let file_error = |error| ObscuraNetError::Network(format!("Failed to read file: {error}"));
+    let path = url.to_file_path().map_err(|_| ObscuraNetError::Network("Invalid file URL".into()))?;
+    let path = tokio::fs::canonicalize(path).await.map_err(file_error)?;
+    if let Some(document) = &request.initiator {
+        let document = document.to_file_path()
+            .map_err(|_| ObscuraNetError::Network("Local resources require a file document".into()))?;
+        let directory = document.parent()
+            .ok_or_else(|| ObscuraNetError::Network("Missing document directory".into()))?;
+        let root = tokio::fs::canonicalize(directory).await.map_err(file_error)?;
+        if !path.starts_with(root) {
+            return Err(ObscuraNetError::Network("Local resource is outside the document directory".into()));
         }
     }
-    let body = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ObscuraNetError::Network(format!("Failed to read file: {}", e)))?;
+    let max_response_bytes = request.max_response_bytes;
+    let metadata = tokio::fs::metadata(&path).await.map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(ObscuraNetError::Network("Expected a regular file".into()));
+    }
+    if metadata.len() > max_response_bytes as u64 {
+        return Err(response_too_large(url, max_response_bytes));
+    }
+    let file = tokio::fs::File::open(&path).await.map_err(file_error)?;
+    let mut body = Vec::new();
+    file.take((max_response_bytes as u64).saturating_add(1))
+        .read_to_end(&mut body).await.map_err(file_error)?;
     if body.len() > max_response_bytes {
         return Err(response_too_large(url, max_response_bytes));
     }
@@ -784,6 +799,8 @@ pub(crate) async fn fetch_file_url(
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ct = match ext.to_lowercase().as_str() {
             "html" | "htm" => "text/html",
+            "xht" | "xhtml" => "application/xhtml+xml",
+            "xml" => "application/xml",
             "css" => "text/css",
             "js" | "mjs" => "application/javascript",
             "json" => "application/json",
@@ -1612,7 +1629,7 @@ impl ObscuraHttpClient {
         let document_request = crate::DocumentRequest::claim(request.resource_type);
 
         if url.scheme() == "file" {
-            return fetch_file_url(url, request.max_response_bytes, self.allow_file_access()).await;
+            return fetch_file_url(url, &request, self.allow_file_access()).await;
         }
 
         let mut method = initial_method;
@@ -3739,7 +3756,7 @@ mod file_access_tests {
     #[tokio::test]
     async fn loader_refuses_file_urls_without_the_opt_in() {
         let (_dir, url) = fixture();
-        let error = fetch_file_url(&url, 1024, false)
+        let error = fetch_file_url(&url, &super::ResourceRequest::navigation().with_max_response_bytes(1024), false)
             .await
             .expect_err("file:// must be refused without allow_file_access")
             .to_string();
@@ -3749,9 +3766,32 @@ mod file_access_tests {
     #[tokio::test]
     async fn loader_reads_file_urls_with_the_opt_in() {
         let (_dir, url) = fixture();
-        let response = fetch_file_url(&url, 1024, true).await.expect("opted in");
+        let response = fetch_file_url(&url, &super::ResourceRequest::navigation().with_max_response_bytes(1024), true).await.expect("opted in");
         assert_eq!(response.body, b"local-secret");
         assert_eq!(response.headers.get("content-type").unwrap(), "text/html");
+    }
+
+    #[tokio::test]
+    async fn local_subresources_stay_under_the_initiating_document_directory() {
+        use super::{ResourceRequest, ResourceType};
+        let (dir, asset) = fixture();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        let document = Url::from_file_path(pages.join("index.html")).unwrap();
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, false);
+        client.set_allow_file_access(true);
+        let request = ResourceRequest::subresource(ResourceType::Image, &document);
+        assert!(client.fetch_resource_with_callbacks(&asset, request.clone(), None).await.is_err());
+        let local = pages.join("asset name.png");
+        std::fs::write(&local, b"local bytes").unwrap();
+        let url = document.join("asset%20name.png").unwrap();
+        assert_eq!(client.fetch_resource_with_callbacks(&url, request.clone(), None).await.unwrap().body, b"local bytes");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(asset.to_file_path().unwrap(), pages.join("link")).unwrap();
+            let link = document.join("link").unwrap();
+            assert!(client.fetch_resource_with_callbacks(&link, request, None).await.is_err());
+        }
     }
 
     #[tokio::test]

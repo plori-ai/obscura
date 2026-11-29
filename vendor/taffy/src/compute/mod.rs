@@ -50,7 +50,7 @@ pub use self::grid::compute_grid_layout;
 #[cfg(feature = "float_layout")]
 pub use self::float::{ContentSlot, FloatContext, FloatIntrinsicWidthCalculator};
 
-use crate::geometry::{Line, Point, Size};
+use crate::geometry::{Line, Point, Rect, Size, StaticEdge};
 use crate::style::{AvailableSpace, CoreStyle, Overflow};
 use crate::tree::{
     Layout, LayoutInput, LayoutOutput, LayoutPartialTree, LayoutPartialTreeExt, NodeId, RoundTree, SizingMode,
@@ -59,6 +59,103 @@ use crate::util::debug::{debug_log, debug_log_node, debug_pop_node, debug_push_n
 use crate::util::sys::round;
 use crate::util::ResolveOrZero;
 use crate::{CacheTree, MaybeMath, MaybeResolve};
+
+fn absolute_insets(
+    tree: &impl LayoutPartialTree,
+    node: NodeId,
+    mut inset: Rect<crate::style::LengthPercentageAuto>,
+    origin: Point<f32>,
+    size: Size<f32>,
+) -> Rect<crate::style::LengthPercentageAuto> {
+    use crate::style::LengthPercentageAuto as Inset;
+    if let Some(point) = tree.static_margin_position(node) {
+        if inset.left.is_auto() && inset.right.is_auto() {
+            match point.x {
+                Some(StaticEdge { offset, end: true }) => inset.right = Inset::length(origin.x + size.width - offset),
+                Some(StaticEdge { offset, end: false }) => inset.left = Inset::length(offset - origin.x),
+                None => {}
+            }
+        }
+        if inset.top.is_auto() && inset.bottom.is_auto() {
+            match point.y {
+                Some(StaticEdge { offset, end: true }) => inset.bottom = Inset::length(origin.y + size.height - offset),
+                Some(StaticEdge { offset, end: false }) => inset.top = Inset::length(offset - origin.y),
+                None => {}
+            }
+        }
+    }
+    inset
+}
+
+fn resolve_preferred_sizes(
+    style: &impl CoreStyle,
+    parent_size: Size<Option<f32>>,
+    box_adjustment: Size<f32>,
+    ratio_adjustment: Size<f32>,
+    calc: impl Fn(*const (), f32) -> f32,
+) -> [Size<Option<f32>>; 3] {
+    let resolve = |value: Size<crate::Dimension>| value.maybe_resolve(parent_size, &calc).maybe_add(box_adjustment);
+    let size = resolve(style.size());
+    let min = resolve(style.min_size());
+    let max = resolve(style.max_size());
+    let ratio = style.aspect_ratio();
+    let [min_size, max_size] = transfer_constraints(size, min, max, ratio, ratio_adjustment);
+    [size.transfer_ratio(ratio, ratio_adjustment), min_size, max_size]
+}
+
+pub(crate) fn contained_dimensions(
+    style: &impl CoreStyle,
+    known: Size<Option<f32>>,
+    parent: Size<Option<f32>>,
+    content: Size<f32>,
+    calc: impl Fn(*const (), f32) -> f32,
+) -> Size<f32> {
+    let border = style.border().resolve_or_zero(parent.width, &calc);
+    let padding = style.padding().resolve_or_zero(parent.width, &calc);
+    let edges = (padding + border).sum_axes();
+    let box_adjustment = if style.box_sizing() == crate::BoxSizing::ContentBox { edges } else { Size::ZERO };
+    let ratio_adjustment = if style.aspect_ratio_uses_content_box() { edges } else { box_adjustment };
+    let [preferred, min, max] = resolve_preferred_sizes(style, parent, box_adjustment, ratio_adjustment, &calc);
+    let gutter = style.overflow().transpose().map(|overflow| {
+        if overflow == crate::Overflow::Scroll { style.scrollbar_width() } else { 0.0 }
+    });
+    let intrinsic = content + edges + Size { width: gutter.x, height: gutter.y };
+    let constraints = known.or(preferred);
+    let mut used = constraints.unwrap_or(intrinsic).maybe_clamp(min, max).f32_max(edges);
+    if let Some(ratio) = style.aspect_ratio() {
+        let from_height = match (constraints.width, constraints.height) {
+            (Some(_), Some(_)) => return used,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            _ => style.vertical_writing_mode(),
+        };
+        let source = if from_height { Size { width: None, height: Some(used.height) } }
+            else { Size { width: Some(used.width), height: None } };
+        let derived = source.transfer_ratio(Some(ratio), ratio_adjustment);
+        if from_height {
+            let floor = if style.min_size().width.is_auto() && !style.overflow().x.is_scroll_container() {
+                intrinsic.width
+            } else { edges.width };
+            used.width = derived.width.unwrap_or(used.width).max(floor).maybe_clamp(min.width, max.width);
+        } else {
+            let floor = if style.min_size().height.is_auto() && !style.overflow().y.is_scroll_container() {
+                intrinsic.height
+            } else { edges.height };
+            used.height = derived.height.unwrap_or(used.height).max(floor).maybe_clamp(min.height, max.height);
+        }
+    }
+    used.f32_max(edges)
+}
+
+fn transfer_constraints(
+    size: Size<Option<f32>>, min: Size<Option<f32>>, max: Size<Option<f32>>,
+    ratio: Option<f32>, ratio_adjustment: Size<f32>,
+) -> [Size<Option<f32>>; 2] {
+    if ratio.is_none() || size.width.is_some() && size.height.is_some() { return [min, max]; }
+    let min_size = min.or(min.transfer_ratio(ratio, ratio_adjustment).maybe_min(size).maybe_min(max));
+    let max_size = max.or(max.transfer_ratio(ratio, ratio_adjustment).maybe_max(size).maybe_max(min_size));
+    [min_size, max_size]
+}
 
 /// Compute layout for the root node in the tree
 pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, available_space: Size<AvailableSpace>) {
@@ -73,7 +170,6 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
 
         if style.is_block() {
             // Pull these out earlier to avoid borrowing issues
-            let aspect_ratio = style.aspect_ratio();
             let margin = style.margin().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
             let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
             let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
@@ -81,22 +177,12 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             let box_sizing_adjustment =
                 if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
-            let min_size = style
-                .min_size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let max_size = style
-                .max_size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let clamped_style_size = style
-                .size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment)
-                .maybe_clamp(min_size, max_size);
+            let aspect_ratio_adjustment =
+                if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
+            let [size, min_size, max_size] = resolve_preferred_sizes(
+                &style, parent_size, box_sizing_adjustment, aspect_ratio_adjustment, |val, basis| tree.calc(val, basis),
+            );
+            let clamped_style_size = size.maybe_clamp(min_size, max_size);
 
             // If both min and max in a given axis are set and max <= min then this determines the size in that axis
             let min_max_definite_size = min_size.zip_map(max_size, |min, max| match (min, max) {
@@ -293,7 +379,7 @@ pub fn compute_hidden_layout(tree: &mut (impl LayoutPartialTree + CacheTree), no
 #[cfg(feature = "detailed_layout_info")]
 pub mod detailed_info {
     #[cfg(feature = "grid")]
-    pub use super::grid::{DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo};
+    pub use super::grid::{DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, DetailedTrackSizes};
 }
 
 #[cfg(test)]

@@ -6,6 +6,25 @@ use crate::{
     Align, Attrs, AttrsList, Cached, FontSystem, LayoutLine, LineEnding, ShapeLine, Shaping, Wrap,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RubySpacing { Between, Around }
+
+impl RubySpacing {
+    fn distribute(self, line: &mut LayoutLine, text: &str, width: f32, rtl: bool, method: crate::Justification) {
+        let free = width - line.w;
+        if free <= 0.0 || line.glyphs.is_empty() { return; }
+        let character = |g: &crate::LayoutGlyph| text.get(g.start..g.end)?.chars().next();
+        let gaps: Vec<_> = line.glyphs.windows(2).enumerate().filter_map(|(index, pair)| {
+            if pair[0].start == pair[1].start { return None; }
+            let edge = crate::shape::justification::opportunity(
+                character(&pair[0])?, character(&pair[1])?, method)?;
+            Some((index + usize::from(edge == crate::shape::justification::Edge::Before), edge))
+        }).collect();
+        let around = self == Self::Around || gaps.is_empty();
+        crate::shape::justification::distribute(&mut line.glyphs, &gaps, free, around, rtl);
+    }
+}
+
 /// A line (or paragraph) of text that is shaped and laid out
 #[derive(Clone, Debug)]
 pub struct BufferLine {
@@ -13,6 +32,11 @@ pub struct BufferLine {
     ending: LineEnding,
     attrs_list: AttrsList,
     align: Option<Align>,
+    last_align: Option<Align>,
+    justification: crate::Justification,
+    ruby_spacing: Option<RubySpacing>,
+    direction: Option<unicode_bidi::Level>,
+    resolved_levels: Option<alloc::boxed::Box<[unicode_bidi::Level]>>,
     shape_opt: Cached<ShapeLine>,
     layout_opt: Cached<Vec<LayoutLine>>,
     shaping: Shaping,
@@ -34,6 +58,11 @@ impl BufferLine {
             ending,
             attrs_list,
             align: None,
+            last_align: None,
+            justification: crate::Justification::Auto,
+            ruby_spacing: None,
+            direction: None,
+            resolved_levels: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
             shaping,
@@ -55,6 +84,11 @@ impl BufferLine {
         self.ending = ending;
         self.attrs_list = attrs_list;
         self.align = None;
+        self.last_align = None;
+        self.justification = crate::Justification::Auto;
+        self.ruby_spacing = None;
+        self.direction = None;
+        self.resolved_levels = None;
         self.shape_opt.set_unused();
         self.layout_opt.set_unused();
         self.shaping = shaping;
@@ -78,6 +112,7 @@ impl BufferLine {
     ) -> bool {
         let text = text.as_ref();
         if text != self.text || ending != self.ending || attrs_list != self.attrs_list {
+            self.resolved_levels = None;
             self.text.clear();
             self.text.push_str(text);
             self.ending = ending;
@@ -152,11 +187,58 @@ impl BufferLine {
         }
     }
 
+    pub fn set_ruby_spacing(&mut self, spacing: Option<RubySpacing>) {
+        if self.ruby_spacing != spacing { self.ruby_spacing = spacing; self.reset_layout(); }
+    }
+
+    pub fn set_justification(&mut self, method: crate::Justification) {
+        if self.justification != method { self.justification = method; self.reset_layout(); }
+    }
+
+    pub fn set_last_align(&mut self, align: Option<Align>) {
+        if self.last_align != align { self.last_align = align; self.reset_layout(); }
+    }
+
+    pub fn set_bidi_formatting(&mut self, rtl: Option<bool>, controls: &[(usize, char)]) {
+        let mut direction = rtl.map(|rtl| if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() });
+        let mut resolved = None;
+        if !controls.is_empty() {
+            let mut text = String::with_capacity(self.text.len() + controls.len() * 3);
+            let mut positions = Vec::with_capacity(self.text.len());
+            let mut controls = controls.iter().copied().peekable();
+            for (i, ch) in self.text.char_indices().chain(core::iter::once((self.text.len(), '\0'))) {
+                while let Some((_, control)) = controls.next_if(|(offset, _)| *offset <= i) { text.push(control); }
+                if i < self.text.len() {
+                    positions.extend(text.len()..text.len() + ch.len_utf8());
+                    text.push(ch);
+                }
+            }
+            let bidi = unicode_bidi::BidiInfo::new(&text, direction);
+            if let Some(para) = bidi.paragraphs.first() {
+                direction = Some(para.level);
+                let levels = ShapeLine::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para));
+                resolved = Some(positions.into_iter().map(|offset| levels[offset]).collect());
+            }
+        }
+        if self.direction != direction || self.resolved_levels != resolved {
+            self.direction = direction;
+            self.resolved_levels = resolved;
+            self.reset_shaping();
+        }
+    }
+
     /// Append line at end of this line
     ///
     /// The wrap setting of the appended line will be lost
     pub fn append(&mut self, other: Self) {
         let len = self.text.len();
+        if self.resolved_levels.is_some() || other.resolved_levels.is_some() {
+            let levels = |line: &Self| line.resolved_levels.as_deref().map(|v| v.to_vec())
+                .unwrap_or_else(|| unicode_bidi::BidiInfo::new(&line.text, line.direction).levels);
+            let mut joined = levels(self);
+            joined.extend(levels(&other));
+            self.resolved_levels = Some(joined.into_boxed_slice());
+        }
         self.text.push_str(other.text());
 
         if other.attrs_list.defaults() != self.attrs_list.defaults() {
@@ -181,7 +263,16 @@ impl BufferLine {
         self.reset();
 
         let mut new = Self::new(text, self.ending, attrs_list, self.shaping);
+        new.direction = self.direction;
+        if let Some(levels) = self.resolved_levels.take() {
+            let mut levels = levels.into_vec();
+            new.resolved_levels = Some(levels.split_off(index).into_boxed_slice());
+            self.resolved_levels = Some(levels.into_boxed_slice());
+        }
         new.align = self.align;
+        new.last_align = self.last_align;
+        new.justification = self.justification;
+        new.ruby_spacing = self.ruby_spacing;
         new
     }
 
@@ -210,12 +301,12 @@ impl BufferLine {
                 .shape_opt
                 .take_unused()
                 .unwrap_or_else(ShapeLine::empty);
-            line.build(
+            line.build_formatted(
                 font_system,
                 &self.text,
                 &self.attrs_list,
                 self.shaping,
-                tab_width,
+                tab_width, self.direction, self.resolved_levels.as_deref(),
             );
             self.shape_opt.set_used(line);
             self.layout_opt.set_unused();
@@ -240,21 +331,25 @@ impl BufferLine {
         tab_width: u16,
     ) -> &[LayoutLine] {
         if self.layout_opt.is_unused() {
-            let align = self.align;
+            let (align, last_align, method) = (self.align, self.last_align, self.justification);
             let mut layout = self
                 .layout_opt
                 .take_unused()
                 .unwrap_or_else(|| Vec::with_capacity(1));
             let shape = self.shape(font_system, tab_width);
-            shape.layout_to_buffer(
+            let rtl = shape.rtl;
+            shape.layout_with_last_alignment(
                 &mut font_system.shape_buffer,
                 font_size,
                 width_opt,
                 wrap,
-                align,
+                align, last_align, method,
                 &mut layout,
-                match_mono_width,
+                match_mono_width, |_| width_opt,
             );
+            if let (Some(spacing), Some(width)) = (self.ruby_spacing, width_opt) {
+                for line in &mut layout { spacing.distribute(line, &self.text, width, rtl, method); }
+            }
             self.layout_opt.set_used(layout);
         }
         self.layout_opt.get().expect("layout not found")
@@ -271,13 +366,19 @@ impl BufferLine {
         match_mono_width: Option<f32>,
         tab_width: u16,
     ) -> &mut [LayoutLine] {
-        let align = self.align;
+        let (align, last_align, method) = (self.align, self.last_align, self.justification);
         self.layout_opt.set_unused();
         let mut layout = self.layout_opt.take_unused().unwrap_or_default();
         let shape = self.shape(font_system, tab_width);
-        shape.layout_to_buffer_with_line_widths(&mut font_system.shape_buffer, font_size,
-            Some(width), wrap, align, &mut layout, match_mono_width,
+        let rtl = shape.rtl;
+        shape.layout_with_last_alignment(&mut font_system.shape_buffer, font_size,
+            Some(width), wrap, align, last_align, method, &mut layout, match_mono_width,
             |index| Some(widths.get(index).copied().unwrap_or(width)));
+        if let Some(spacing) = self.ruby_spacing {
+            for (index, line) in layout.iter_mut().enumerate() {
+                spacing.distribute(line, &self.text, widths.get(index).copied().unwrap_or(width), rtl, method);
+            }
+        }
         self.layout_opt.set_used(layout);
         self.layout_opt.get_mut().expect("layout not found")
     }
@@ -307,6 +408,11 @@ impl BufferLine {
             ending: LineEnding::default(),
             attrs_list: AttrsList::new(&Attrs::new()),
             align: None,
+            last_align: None,
+            justification: crate::Justification::Auto,
+            ruby_spacing: None,
+            direction: None,
+            resolved_levels: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
             shaping: Shaping::Advanced,

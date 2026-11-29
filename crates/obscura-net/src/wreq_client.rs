@@ -418,7 +418,7 @@ impl StealthHttpClient {
         validate_request_mode(&request, url)?;
         let document_request = crate::DocumentRequest::claim(request.resource_type);
         if url.scheme() == "file" {
-            return fetch_file_url(url, request.max_response_bytes, self.allow_file_access).await;
+            return fetch_file_url(url, &request, self.allow_file_access).await;
         }
 
         let mut current_url = url.clone();

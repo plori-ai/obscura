@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A view transition started during load samples the same picture in every seek order</title>
+<style>
+html, body { margin: 0; background: white }
+#box { width: 16px; height: 12px; background: black; view-transition-name: box }
+html.moved #box { margin-left: 60px; background: blue }
+::view-transition-group(box) { animation-duration: 2s; animation-timing-function: cubic-bezier(.3, 0, .2, 1) }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 1.2s }
+</style>
+<div id="box"></div>
+<script>
+window.DUR = 3;
+window.FPS = 32;
+document.startViewTransition(() => document.documentElement.classList.add('moved'));
+window.READY = Promise.resolve();
+window.seek = () => {};
+</script>

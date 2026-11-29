@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vertical lines with combined upright digits</title>
+<style>
+  body { margin: 12px; background: white; color: #18324a; font: 18px/26px sans-serif; }
+  article { writing-mode: vertical-rl; inline-size: 144px; border-inline-start: 3px solid #236d72; }
+  b { text-combine-upright: all; }
+</style>
+<article id="label" lang="ja">春の日 <b>24</b><br>Chapter A</article>
+<script>
+  window.DUR = 5;
+  window.FPS = 30;
+  window.READY = document.fonts.ready;
+  window.seek = t => { document.getElementById("label").style.paddingInlineStart = (2 * t) + "px"; };
+</script>

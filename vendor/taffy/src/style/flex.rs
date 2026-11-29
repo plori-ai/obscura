@@ -2,8 +2,34 @@
 use super::{AlignContent, AlignItems, AlignSelf, CoreStyle, Dimension, JustifyContent, LengthPercentage, Style};
 use crate::geometry::Size;
 
+/// Metrics supplied by the inline formatter when flex rows represent lines of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum InlineLineBox {
+    /// Outside a synthetic inline line, the ordinary flex baseline rules apply.
+    #[default]
+    Ordinary,
+    /// The root inline's ascent and descent include half-leading (CSS Inline 3 §5.3).
+    Root {
+        /// CSS pixels above the baseline.
+        ascent: f32,
+        /// CSS pixels below the baseline.
+        descent: f32,
+    },
+    /// A forced break participates with its selected font metrics.
+    Break {
+        /// CSS pixels from the break's top to its baseline.
+        ascent: f32,
+    },
+    /// A positioning or wrapping placeholder cannot establish a line of its own.
+    Placeholder,
+}
+
 /// The set of styles required for a Flexbox container
 pub trait FlexboxContainerStyle: CoreStyle {
+    /// Source-order child whose baselines represent a generated annotation stack.
+    fn baseline_source(&self) -> Option<u16> { None }
+
     /// Which direction does the main axis flow in?
     #[inline(always)]
     fn flex_direction(&self) -> FlexDirection {

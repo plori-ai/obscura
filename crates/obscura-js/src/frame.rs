@@ -67,6 +67,17 @@ impl FrameRealm {
         url: &str,
         html: &str,
     ) -> Option<Self> {
+        Self::from_response(parent, frame_id, parent_frame_id, url, html, false)
+    }
+
+    pub fn from_response(
+        parent: &mut ObscuraJsRuntime,
+        frame_id: u32,
+        parent_frame_id: u32,
+        url: &str,
+        html: &str,
+        svg: bool,
+    ) -> Option<Self> {
         let realms = parent.realm_states();
         let existing = realms.borrow().context(frame_id);
         if let Some(context) = existing {
@@ -111,7 +122,10 @@ impl FrameRealm {
 
         let mut state = ObscuraState::new();
         state.navigation_timing.record("domLoading");
-        state.dom = Some(parse_html(html));
+        state.dom = Some(if svg {
+            state.content_type = "image/svg+xml".to_owned();
+            obscura_dom::xml::parse_xml(html).ok()?
+        } else { parse_html(html) });
         state.url = url.to_string();
         state.frame_id = frame_id;
         state.parent_frame_id = parent_frame_id;
@@ -121,11 +135,10 @@ impl FrameRealm {
         parent.share_resources_with(&mut state);
 
         let realms = parent.realm_states();
-        realms.borrow_mut().register(
-            context.clone(),
-            frame_id,
-            Rc::new(std::cell::RefCell::new(state)),
-        );
+        let state = Rc::new(std::cell::RefCell::new(state));
+        realms.borrow_mut().register(context.clone(), frame_id, state.clone());
+        #[cfg(feature = "render")]
+        if svg { realms.borrow().attach_embedded_svg(frame_id, &state); }
 
         let realm = FrameRealm {
             context,

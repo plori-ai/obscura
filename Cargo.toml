@@ -66,9 +66,12 @@ base64 = "0.22"
 [profile.release]
 panic = "unwind"
 
+# Release archives are built for speed. With opt-level "s" a 30-second 1080p render used about 57% more
+# CPU time than with opt-level 3 (measured on one animated page; a clip-heavy page 9% more); the archive
+# is about 11 MB larger uncompressed.
 [profile.release-dist]
 inherits = "release"
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

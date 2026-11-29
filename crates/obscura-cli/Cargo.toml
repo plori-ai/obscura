@@ -16,9 +16,15 @@ path = "src/worker.rs"
 [features]
 default = []
 stealth = ["obscura-browser/stealth", "obscura-cdp/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
-render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render"]
+render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render", "dep:tempfile", "dep:regex", "dep:html5ever", "dep:cssparser", "dep:yuv", "dep:sha2", "dep:signal-hook-registry"]
 
 [dependencies]
+html5ever = { workspace = true, optional = true }
+cssparser = { workspace = true, optional = true }
+regex = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+sha2 = { version = "0.10", optional = true }
+yuv = { version = "=0.8.20", optional = true }
 obscura-browser = { workspace = true }
 obscura-mcp = { workspace = true }
 obscura-cdp = { workspace = true }
@@ -36,6 +42,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook-registry = { version = "1.4", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

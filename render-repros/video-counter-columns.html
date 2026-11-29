@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Numbered entries balanced across two columns</title>
+<style>
+  body { margin: 12px; background: white; color: #18324a; font: 16px/24px sans-serif; }
+  ol { margin: 0; padding: 0; columns: 2; column-gap: 16px; counter-reset: entry; list-style: none; }
+  li { counter-increment: entry; break-inside: avoid; }
+  li::before { content: counter(entry) ". "; color: #236d72; }
+</style>
+<ol id="entries"><li>Oak</li><li>Birch</li><li>Elm</li><li>Maple</li><li>Fir</li><li>Ash</li></ol>
+<script>
+  window.DUR = 5;
+  window.FPS = 30;
+  window.READY = document.fonts.ready;
+  window.seek = t => { document.getElementById("entries").style.columnGap = (12 + 4 * t) + "px"; };
+</script>

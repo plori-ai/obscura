@@ -827,7 +827,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
     }
     if let Ok(mut url) = base.join(value) {
         url.set_fragment(None);
-        if matches!(url.scheme(), "http" | "https") {
+        if matches!(url.scheme(), "http" | "https" | "file") {
             urls.push(url.to_string());
         }
     }
@@ -1374,7 +1374,7 @@ impl Page {
                 return true;
             }
             let realm = match self.js.as_mut().and_then(|js| {
-                FrameRealm::new(js, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html)
+                FrameRealm::from_response(js, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html, frame.svg)
             }) {
                 Some(realm) => realm,
                 None => {
@@ -1929,7 +1929,7 @@ impl Page {
     }
 
     #[cfg(feature = "render")]
-    fn capture_surface_color(&self) -> [u8; 4] {
+    pub(crate) fn capture_surface_color(&self) -> [u8; 4] {
         self.default_background_color_override
             .unwrap_or([255, 255, 255, 255])
     }
@@ -2622,12 +2622,7 @@ impl Page {
         let script_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
 
-        // Hard backstop over the WHOLE script-execution phase. Inline scripts
-        // run back-to-back with no await between them, so neither the soft
-        // deadline above (only checked between scripts) nor the per-script guard
-        // can interrupt a page that burns the budget across many synchronous
-        // scripts (the real-world SPA / anti-bot busy-loop hang). This watchdog
-        // terminates the isolate if cumulative synchronous script work overruns.
+        // One wall-clock watchdog bounds all parser scripts, including synchronous host calls.
         let exec_wd = self
             .js
             .as_mut()
@@ -3092,7 +3087,7 @@ impl Page {
                                 "<current-script>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
-                            if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
+                            if let Err(error) = js.execute_script(&execution_url, &code) {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(
@@ -3108,7 +3103,7 @@ impl Page {
                             &format!("globalThis.__currentScriptNid={};", script.nid),
                         );
                         if let Err(error) =
-                            js.execute_script_guarded(&script.base_url, &script.inline)
+                            js.execute_script(&script.base_url, &script.inline)
                         {
                             tracing::warn!("Inline script error: {}", error);
                         }
@@ -3381,6 +3376,13 @@ impl Page {
             }
         }
 
+        if !all_scripts.is_empty() && tokio::time::Instant::now() >= script_deadline {
+            tracing::warn!(
+                "execute_scripts: document scripts used the whole {} ms navigation script budget; the document is delivered as far as it was built",
+                script_deadline_ms,
+            );
+        }
+
         if let Some(js) = &mut self.js {
             // DOMContentLoaded follows parser/defer/module work, but async
             // dynamic script elements do not gate it. They do remain in the
@@ -3404,26 +3406,13 @@ impl Page {
                 );
             }
 
+        }
+        self.load_child_documents(script_deadline).await;
+        if let Some(js) = &mut self.js {
             // readyState becomes complete before the load event. A script
             // inserted by an onload handler is therefore post-load work and
             // remains pending until an explicit caller settle/wait.
-            js.record_navigation_timing("domComplete");
-            let _ = js.execute_script(
-                "<ready-state-complete>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try { globalThis.__obscura_dispatchDomEvent(document, globalThis.__obscura_markTrusted(new Event('readystatechange'))); } catch(e) {}",
-            );
-            js.record_navigation_timing("loadEventStart");
-            let completed = js.execute_script(
-                "<load-event>",
-                "try {\n\
-                   const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-                   try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-                 } catch(e) {}",
-            );
-            if completed.is_ok() {
-                js.record_navigation_timing("loadEventEnd");
-            }
+            let _ = js.execute_script("<load-event>", "globalThis.__obscura_finishDocumentLoad()");
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3513,13 +3502,12 @@ impl Page {
     fn retain_interrupted_document(&mut self, interrupted: InterruptedDocument) {
         let InterruptedDocument { response, method, referrer, body_complete, intercepted,
             intercepted_document_url, .. } = interrupted;
-        let (text, encoding) = obscura_net::decode_response_with_name(&response.body, response.content_type());
-        let dom = parse_html(&text);
+        let (dom, mime, encoding) = parse_response_document(&response.body, response.content_type());
         dom.mark_document_incomplete(true);
         self.title = dom.query_selector("title").ok().flatten()
             .map(|title| dom.text_content(title)).unwrap_or_default();
         self.encoding = encoding.into();
-        self.content_type = base_content_type(response.content_type()).unwrap_or_default();
+        self.content_type = mime;
         self.url = Some(if response.redirected_from.is_empty() {
             intercepted_document_url.unwrap_or_else(|| response.url.clone())
         } else { response.url.clone() });
@@ -3622,14 +3610,23 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+        while let Some(js) = &mut self.js {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let budget_ms = (remaining.as_millis() as u64).max(1);
+            if js.document_is_incomplete() {
+                let _ = js.run_event_loop_for_duration(budget_ms).await;
+            } else {
+                let _ = js.run_event_loop_until_frame_work(budget_ms).await;
+            }
+            if !self.advance_frames().await {
+                break;
+            }
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
-        self.advance_frames().await;
+        tokio::time::sleep_until(deadline).await;
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -4088,24 +4085,9 @@ impl Page {
             )));
         }
 
-        // Honor the response charset: HTTP Content-Type → <meta charset> sniff
-        // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8
-        // page (GBK, Big5, Shift-JIS, Windows-125x, EUC-KR, ISO-8859-x)
-        // came through as replacement characters.
-        let (body_text, encoding_name) =
-            obscura_net::decode_response_with_name(&response.body, response.content_type());
-        self.encoding = encoding_name.to_string();
         self.navigation_timing.record("domLoading");
-        // A non-HTML text response is a plain-text document, not an HTML one
-        // that happens to hold text: every `<word>` in a .txt or .md body
-        // would otherwise be parsed as an element and its contents dropped
-        // from textContent (#1231). Chrome wraps the decoded text in a
-        // single <pre> instead.
-        let (dom, document_content_type) = match plain_text_document_type(response.content_type())
-        {
-            Some(mime) => (parse_plain_text_document(&body_text), mime),
-            None => (parse_html(&body_text), base_content_type(response.content_type()).unwrap_or_default()),
-        };
+        let (dom, document_content_type, encoding_name) = parse_response_document(&response.body, response.content_type());
+        self.encoding = encoding_name.to_string();
         self.content_type = document_content_type;
 
         self.title = dom
@@ -4222,12 +4204,9 @@ impl Page {
 
         self.lifecycle = LifecycleState::DomContentLoaded;
 
-        // Before any `wait_until` can return, because the frames belong to the
-        // document rather than to one readiness level. Puppeteer and Playwright
-        // send `Page.navigate` with no `waitUntil`, which lands here and returns
-        // on the next line, so building frames further down left every real CDP
-        // client seeing a page with no frames at all.
-        self.build_document_frames().await;
+        if self.js.as_ref().is_some_and(|js| js.has_pending_frame_tasks() || js.has_loading_frame_document()) {
+            self.build_document_frames().await;
+        }
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
             return Ok(());
@@ -4340,26 +4319,23 @@ impl Page {
     /// without an iframe skip the pumping entirely and pay one native selector
     /// query.
     async fn build_document_frames(&mut self) {
-        // How many rounds of "attach a frame, let it start its own" to follow.
-        // A frame can add a frame, so this needs a bound rather than a loop
-        // until quiet: a page that adds one on every turn would never finish.
-        const ROUNDS: usize = 8;
-        const ROUND_MS: u64 = 50;
+        self.load_child_documents(tokio::time::Instant::now() + std::time::Duration::from_millis(400)).await;
+    }
 
-        let has_iframe = self
-            .with_dom(|dom| dom.query_selector("iframe").ok().flatten().is_some())
+    async fn load_child_documents(&mut self, deadline: tokio::time::Instant) {
+        let has_frame_owner = self
+            .with_dom(|dom| dom.query_selector("iframe,object[data],embed[src]").ok().flatten().is_some())
             .unwrap_or(false);
-        if !has_iframe {
+        if !has_frame_owner {
             return;
         }
 
-        for _ in 0..ROUNDS {
-            if let Some(js) = &mut self.js {
-                // A Tokio timeout cannot interrupt synchronous microtasks.
-                // Use the same cooperative, watchdog-bounded pump as settling.
-                let _ = js.run_event_loop_bounded(ROUND_MS).await;
-            }
-            if !self.advance_frames().await {
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            let Some(js) = self.js.as_mut() else { break; };
+            let chunk = remaining.as_millis().min(50) as u64;
+            if chunk == 0 { break; }
+            let _ = js.run_event_loop_bounded(chunk).await;
+            if !self.advance_frames().await && !self.js.as_ref().is_some_and(|js| js.has_loading_frame_document()) {
                 break;
             }
         }
@@ -4445,7 +4421,7 @@ impl Page {
                     }
                     if node
                         .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "use")
+                        .is_some_and(|element| matches!(element.local.as_ref(), "use" | "image"))
                     {
                         if let Some(href) = node
                             .get_attribute("href")
@@ -4636,7 +4612,7 @@ impl Page {
             notified.as_mut().enable();
             loaded += self.drain_render_resource_results();
             if !self.has_pending_render_resources() {
-                if !had_pending || tokio::time::Instant::now() >= deadline { break; }
+                if !had_pending { break; }
                 self.spawn_pending_render_resources();
                 if !self.has_pending_render_resources() { break; }
             }
@@ -4806,6 +4782,21 @@ impl Page {
             )?;
         image::RgbaImage::from_raw(width, height, pixels)
             .ok_or(obscura_js::CaptureError::PaintFailed)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn video_surface(
+        &self,
+        region: obscura_js::CaptureRegion,
+        fresh: bool,
+        layers: Option<(&mut obscura_js::VideoLayers, Option<&obscura_js::Pixmap>, &mut obscura_js::damage::FrameBuffers)>,
+    ) -> Result<obscura_js::Pixmap, obscura_js::CaptureError> {
+        let js = self.js.as_ref().ok_or(obscura_js::CaptureError::PaintFailed)?;
+        if fresh {
+            js.repaint_video_region(region, self.capture_surface_color())
+        } else {
+            js.paint_video_region(region, self.capture_surface_color(), layers)
+        }
     }
 
     /// Scrollable document dimensions from the retained render layout. Unlike
@@ -6642,6 +6633,34 @@ mod tests {
     #[test]
     fn navigation_chain_limit_raises_a_zero_that_would_load_nothing() {
         assert_eq!(navigation_chain_limit_from_env_value(Some("0")), 1);
+    }
+
+    #[test]
+    fn local_stylesheet_assets_keep_their_resolved_file_urls() {
+        let base = url::Url::parse("file:///book/assets/main.css").unwrap();
+        let css = r#".cover{background:url(../front%20cover.png)}"#;
+        assert_eq!(css_resource_urls(css, &base), ["file:///book/front%20cover.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn font_readiness_precedes_the_first_measurement_with_the_loaded_face() {
+        let (address, requests) = spawn_delayed_bytes_server(150, 4, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-ready", &format!("http://{address}/"),
+            r#"<span id="sample" style="font:32px Probe,monospace">iiiiiiii</span>"#);
+        let value = page.js.as_mut().unwrap().evaluate_for_cdp_with_timeout(r#"(async () => {
+            const width = () => sample.getBoundingClientRect().width;
+            const fallback = width();
+            const face = new FontFace('Probe', 'url(face.ttf)');
+            document.fonts.add(face);
+            const load = document.fonts.load('32px Probe');
+            await document.fonts.ready;
+            const first = width();
+            const [loaded] = await load;
+            return first !== fallback && width() === first && loaded === face && await face.load() === face;
+        })()"#, true, true, 4_000).await.unwrap();
+        assert_eq!(value.value, Some(serde_json::json!(true)));
+        assert_eq!(requests.try_iter().filter(|line| line.starts_with("GET /face.ttf ")).count(), 1);
     }
 
     #[test]
@@ -11386,6 +11405,44 @@ mod tests {
         (address, seen_rx)
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_image_has_intrinsic_size_at_image_and_document_load() {
+        let (address, _seen) = spawn_delayed_svg_server(100, 3);
+        let mut page = import_map_test_page("parser-image-load", &format!("http://{address}"), r#"
+            <!doctype html><html><head><script>
+                window.observations = [];
+                function recordSize(im) { observations.push([im.naturalWidth, getComputedStyle(im).width]); }
+                window.addEventListener('load', () => recordSize(document.getElementById('picture')));
+            </script></head><body><img id="picture" src="/delayed.svg" onload="recordSize(this)">
+            <script>getComputedStyle(document.getElementById('picture')).width;</script></body></html>"#);
+        page.execute_scripts().await;
+        assert_eq!(page.evaluate("observations"), serde_json::json!([[20, "20px"], [20, "20px"]]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn seek_waits_for_a_new_image_before_capturing_pixels() {
+        let (address, _seen) = spawn_delayed_svg_server(650, 5);
+        let mut page = import_map_test_page("seek-image-load", &format!("http://{address}"), r#"
+            <!doctype html><html><head><style>* { margin: 0 } img { display: block }</style></head><body>
+            <img id="picture">
+            <script>
+                window.DUR = 1;
+                window.FPS = 30;
+                window.READY = Promise.resolve();
+                const image = document.getElementById('picture');
+                image.onload = () => { window.loadedWidth = getComputedStyle(image).width; };
+                window.seek = () => { image.src = '/slow.svg'; };
+            </script></body></html>"#);
+        page.set_viewport((32.0, 24.0));
+        page.execute_scripts().await;
+        let mut session = crate::RenderSession::new(page, crate::RenderOptions::default()).await.unwrap();
+        let frame = session.frame(0).await.unwrap();
+        assert_eq!(&frame.premultiplied_rgba()[..4], &[255, 0, 0, 255]);
+        assert_eq!(session.page_mut().evaluate("window.loadedWidth"), serde_json::json!("20px"));
+    }
+
     /// A page with a transport and one `<img>`, wired the way `init_js` does
     /// it (transport installed on the runtime before page script runs).
     #[cfg(feature = "render")]
@@ -11804,6 +11861,47 @@ mod tests {
     }
 
     #[cfg(feature = "render")]
+    #[test]
+    fn inner_text_separates_cells_and_rows_of_table_boxes_but_not_the_last_ones() {
+        // HTML innerText: a tab follows a cell that is not the last cell of its row box and a line
+        // feed follows a row that is not the last row of its table box, including anonymous ones.
+        // Whitespace that table box fix-up removes contributes nothing. Expected values are Chrome's.
+        let mut page = page_with_transport_and_body(
+            "inner-text-tables",
+            "http://example.test/",
+            r#"<style>.t{display:table}.r{display:table-row}.c{display:table-cell}.cap{display:table-caption}.g{display:table-row-group}</style>
+<div>abc<div class="t"><div class="c">def</div></div>ghi</div>
+<div>abc<div class="t"><div class="c">d</div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="c">def</div>ghi</div>
+<div>abc<div class="c">d</div><div class="c">e</div>ghi</div>
+<div>abc<div class="r"><div class="c">d</div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="t"><div class="r"><div class="c">d</div><div class="c">e</div></div><div class="r"><div class="c">f</div></div></div>ghi</div>
+<div>abc<div class="t"><div class="c">x<div class="t"><div class="c">y</div><div class="c">z</div></div></div><div class="c">w</div></div>ghi</div>
+<div>abc<div class="t"><div class="cap">cap</div><div class="c">d</div></div>ghi</div>
+<div>abc<table><tr><td>d</td><td>e</td></tr><tr><td>f</td></tr></table>ghi</div>
+<div>abc<div class="t"><div class="g"><div class="r"><div class="c">d</div><div class="c">e</div></div></div></div>ghi</div>
+<div><span class="c">a</span><span class="c">b</span></div>
+<div>abc<table>
+  <tr>
+    <td>d</td>
+    <td>e</td>
+  </tr>
+  <tr><td>f</td> </tr>
+</table>ghi</div>
+<div>abc<div class="t"> <div class="c">d</div>
+ <div class="c">e</div> </div>ghi</div>
+<div>abc<div class="t"><div style="display:contents"><div class="c">d</div></div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="t"><div class="c">d</div>xy<div class="r"><div class="c">e</div></div></div>ghi</div>"#,
+        );
+        let actual = page.evaluate("[...document.body.children].filter(e => e.localName === 'div').map(e => e.innerText)");
+        assert_eq!(actual, serde_json::json!([
+            "abc\ndef\nghi", "abc\nd\te\nghi", "abcdefghi", "abcd\teghi", "abcd\teghi", "abc\nd\te\nf\nghi",
+            "abc\nx\ny\tz\n\tw\nghi", "abc\ncap\nd\nghi", "abc\nd\te\nf\nghi", "abc\nd\te\nghi", "a\tb",
+            "abc\nd\te\nf\nghi", "abc\nd\te\nghi", "abc\nd\te\nghi", "abc\nd\txye\nghi",
+        ]));
+    }
+
+    #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn renderer_misses_cover_script_fonts_and_shadow_root_styles() {
         let (address, _peak, _open, seen_rx) = spawn_counting_svg_server(0, 6);
@@ -11946,8 +12044,6 @@ mod tests {
         (address, seen_rx)
     }
 
-    /// DejaVu Sans is much wider than the renderer's default Liberation
-    /// Sans, so a paragraph changes width once the served font applies.
     #[cfg(feature = "render")]
     static LATE_FONT: &[u8] = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
 
@@ -11964,7 +12060,7 @@ mod tests {
         let mut page = page_with_transport_and_body(
             "await-miss",
             &page_url,
-            r#"<p><span id="t" style="font-size:20px">MMMMMMMMMMMMMMMMMMMM</span></p>"#,
+            r#"<p><span id="t" style="font-size:20px">iiiiiiiiiiiiiiiiiiii</span></p>"#,
         );
         let expression = format!(
             r#"(async () => {{
@@ -11972,7 +12068,7 @@ mod tests {
                 style.textContent = '@font-face {{ font-family: Late; src: url({font_url}); }}';
                 document.head.appendChild(style);
                 const t = document.getElementById('t');
-                t.style.fontFamily = 'Late';
+                t.style.fontFamily = 'Late, monospace';
                 const before = t.getBoundingClientRect().width;
                 const started = Date.now();
                 while (Date.now() - started < 4000) {{
@@ -12031,7 +12127,7 @@ mod tests {
             &page_url,
             &format!(
                 r#"<style>@font-face {{ font-family: Late; src: url({font_url}); }}</style>
-                <p><span id="t" style="font-family:Late;font-size:20px">MMMMMMMMMMMMMMMMMMMM</span></p>"#
+                <p><span id="t" style="font-family:Late,monospace;font-size:20px">iiiiiiiiiiiiiiiiiiii</span></p>"#
             ),
         );
         {
@@ -13295,23 +13391,22 @@ fn base_content_type(content_type: Option<&str>) -> Option<String> {
     if ct.is_empty() { None } else { Some(ct) }
 }
 
-/// A response whose body is text but not markup gets a plain-text document
-/// rather than an HTML parse of its content (`text/plain`, `text/markdown`).
-/// Returns the MIME type to report as `document.contentType`.
-fn plain_text_document_type(content_type: Option<&str>) -> Option<String> {
-    let ct = base_content_type(content_type)?;
-    // XML and HTML families keep their existing parse path, including the
-    // `.xhtml`/`.xml` URL sniffing that `contentType` still applies.
-    if ct == "text/html"
-        || ct == "application/xhtml+xml"
-        || ct == "text/xml"
-        || ct == "application/xml"
-        || ct.ends_with("+xml")
-    {
-        return None;
+fn parse_response_document(bytes: &[u8], content_type: Option<&str>) -> (DomTree, String, &'static str) {
+    let mime = base_content_type(content_type).unwrap_or_default();
+    if matches!(mime.as_str(), "application/xml" | "text/xml") || mime.ends_with("+xml") {
+        let (source, encoding) = obscura_net::encoding::decode_xml_response(bytes, content_type);
+        let dom = match source {
+            Some(text) => obscura_dom::xml::parse_xml_for_display(&text),
+            None => obscura_dom::xml::parser_error(format!("Invalid {encoding} character in XML document")),
+        };
+        return (dom, mime, encoding);
     }
-    matches!(ct.as_str(), "text/plain" | "text/markdown" | "text/x-markdown")
-        .then_some(ct)
+    let (text, encoding) = obscura_net::decode_response_with_name(bytes, content_type);
+    let dom = match mime.as_str() {
+        "text/plain" | "text/markdown" | "text/x-markdown" => parse_plain_text_document(&text),
+        _ => parse_html(&text),
+    };
+    (dom, mime, encoding)
 }
 
 /// Escape text for insertion as HTML character data, then build the document

@@ -140,6 +140,15 @@ impl Display for Wrap {
     }
 }
 
+#[derive(Debug, Default, Eq, PartialEq, Clone, Copy)]
+pub enum Justification {
+    #[default]
+    Auto,
+    None,
+    InterWord,
+    InterCharacter,
+}
+
 /// Align or justify
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum Align {

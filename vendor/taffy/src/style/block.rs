@@ -15,6 +15,13 @@ pub trait BlockContainerStyle: CoreStyle {
     fn align_content(&self) -> Option<AlignContent> {
         Style::<Self::CustomIdent>::DEFAULT.align_content
     }
+
+    /// The container is in a vertical writing mode and its in-flow children are all block-level, so they stack
+    /// along the horizontal block axis; `direction` then gives the block direction.
+    #[inline(always)]
+    fn vertical_block_flow(&self) -> bool {
+        false
+    }
 }
 
 /// The set of styles required for a Block layout item (child of a Block container)
@@ -23,6 +30,18 @@ pub trait BlockItemStyle: CoreStyle {
     #[inline(always)]
     fn is_table(&self) -> bool {
         false
+    }
+
+    /// Whether the item supplies no last baseline to its block container.
+    #[inline(always)]
+    fn has_no_last_baseline(&self) -> bool {
+        false
+    }
+
+    /// The item's `justify-self`, which aligns a block-level box in its block container's inline axis.
+    #[inline(always)]
+    fn justify_self(&self) -> Option<super::AlignSelf> {
+        None
     }
 
     /// Whether the item is a floated

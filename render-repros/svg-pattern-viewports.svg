@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="90" height="30">
+  <pattern id="source" viewBox="0 0 0 10" width=".5" height=".5">
+    <rect width="10" height="10" fill="teal"/>
+  </pattern>
+  <pattern id="empty" href="#source"/>
+  <pattern id="restored" href="#empty" viewBox="0 0 10 10"/>
+  <rect width="30" height="30" fill="url(#source) gold"/>
+  <rect x="30" width="30" height="30" fill="url(#empty) purple"/>
+  <rect x="60" width="30" height="30" fill="url(#restored) navy"/>
+</svg>

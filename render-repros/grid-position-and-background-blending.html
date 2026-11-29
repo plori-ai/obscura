@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid area insets and isolated background image blending</title>
+<style>
+body { margin: 0; background: #008080; }
+main { position: relative; display: grid; width: 250px; height: 120px; padding: 10px; grid-template: 30px 20px / 40px 60px; gap: 15px 12px; }
+i { position: absolute; grid-area: 2 / 2 / 8 / 3; inset: 0; background: #7148e1; }
+aside { position: absolute; top: 170px; width: 80px; height: 40px; background-color: #4080c0; background-image: linear-gradient(#802040,#802040); background-blend-mode: screen; }
+section { position: absolute; left: 100px; top: 170px; width: 80px; height: 40px; background: linear-gradient(red,red); background-blend-mode: multiply; }
+article { position: absolute; top: 240px; width: 80px; height: 40px; background: black; }
+footer { height: 100%; background: red; filter: url(#halfAlpha); }
+</style>
+<main><i></i></main><aside></aside><section></section><article><footer></footer></article>
+<svg width="0" height="0"><defs><filter id="halfAlpha"><feComponentTransfer><feFuncA type="linear" slope="0.4"/></feComponentTransfer></filter></defs></svg>

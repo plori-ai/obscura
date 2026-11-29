@@ -4,10 +4,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 use swash::scale::{image::Content, ScaleContext};
-use swash::scale::{Render, Source, StrikeWith};
-use swash::zeno::{Format, Vector};
 
-use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
+use crate::{CacheKey, Color, FontSystem, GlyphRasterizer, HashMap};
 
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
@@ -15,6 +13,7 @@ pub use swash::zeno::{Angle, Command, Placement, Transform};
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
+    rasterizer: &mut GlyphRasterizer,
     cache_key: CacheKey,
 ) -> Option<SwashImage> {
     let font = match font_system.get_font(cache_key.font_id) {
@@ -32,33 +31,7 @@ fn swash_image(
         .hint(true)
         .build();
 
-    // Compute the fractional offset-- you'll likely want to quantize this
-    // in a real renderer
-    let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
-
-    // Select our source order
-    Render::new(&[
-        // Color outline with the first palette
-        Source::ColorOutline(0),
-        // Color bitmap with best fit selection mode
-        Source::ColorBitmap(StrikeWith::BestFit),
-        // Standard scalable outline
-        Source::Outline,
-    ])
-    // Select a subpixel format
-    .format(Format::Alpha)
-    // Apply the fractional offset
-    .offset(offset)
-    .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
-        Some(Transform::skew(
-            Angle::from_degrees(14.0),
-            Angle::from_degrees(0.0),
-        ))
-    } else {
-        None
-    })
-    // Render the image
-    .render(&mut scaler, cache_key.glyph_id)
+    rasterizer.render(&mut scaler, cache_key)
 }
 
 fn swash_outline_commands(
@@ -98,6 +71,7 @@ fn swash_outline_commands(
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
+    rasterizer: GlyphRasterizer,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
 }
@@ -113,6 +87,7 @@ impl SwashCache {
     pub fn new() -> Self {
         Self {
             context: ScaleContext::new(),
+            rasterizer: GlyphRasterizer::default(),
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
         }
@@ -124,7 +99,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, cache_key)
+        swash_image(font_system, &mut self.context, &mut self.rasterizer, cache_key)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -135,7 +110,7 @@ impl SwashCache {
     ) -> &Option<SwashImage> {
         self.image_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| swash_image(font_system, &mut self.context, &mut self.rasterizer, cache_key))
     }
 
     /// Creates outline commands

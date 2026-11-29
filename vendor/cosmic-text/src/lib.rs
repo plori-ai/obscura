@@ -130,10 +130,17 @@ pub use self::line_ending::*;
 mod line_ending;
 
 pub use self::shape::*;
+mod vertical;
+pub use self::vertical::VerticalGlyph;
 mod shape;
 
 pub use self::shape_run_cache::*;
 mod shape_run_cache;
+
+#[cfg(feature = "swash")]
+mod glyph_raster;
+#[cfg(feature = "swash")]
+pub use self::glyph_raster::GlyphRasterizer;
 
 #[cfg(feature = "swash")]
 pub use self::swash::*;

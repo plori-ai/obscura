@@ -1,3 +1,4 @@
+mod animation_properties;
 pub mod cdp_watchdog;
 pub mod frame;
 mod import_map;
@@ -6,9 +7,10 @@ pub mod markdown;
 pub mod module_loader;
 pub mod ops;
 pub mod runtime;
-mod svg_path;
 pub mod v8_flags;
 mod write_stream;
+#[cfg(feature = "render")]
+mod view_transition;
 
 #[cfg(test)]
 mod indexed_db_tests;
@@ -22,7 +24,7 @@ pub use v8_flags::set_v8_flags;
 // render feature (which enables obscura-render/paint) is compiled in.
 #[cfg(feature = "render")]
 pub use obscura_render::{
-    configure_font_directories, screenshot_png, screenshot_png_scrolled,
+    damage, frame_stats, Pixmap, VideoLayers, configure_font_directories, screenshot_png, screenshot_png_scrolled,
     screenshot_png_scrolled_at_animation_time,
     screenshot_png_scrolled_at_animation_time_with_surface_color,
     screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources,

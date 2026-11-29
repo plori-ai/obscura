@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Animations on inactive, active and reversed scroll timelines</title>
+<style>
+  #port { width:80px; height:80px; overflow:auto }
+  #subject { width:30px; height:10px }
+  #ink { opacity:.9 }
+</style>
+<div id="port"><div id="subject"></div><div id="tail"></div></div><div id="ink"></div>
+<script>
+const frame = () => new Promise(requestAnimationFrame);
+const update = async () => { await frame(); await frame(); };
+const verify = (label, actual, expected) => {
+  if (typeof actual === 'number' && typeof expected === 'number' && Math.abs(actual - expected) < 1e-6) return;
+  if (actual !== expected) throw Error(label + ': ' + actual + ' expected ' + expected);
+};
+const percent = time => time === null ? null : time.to('percent').value;
+window.READY = (async () => {
+  const port = document.getElementById('port'), subject = document.getElementById('subject');
+  const ink = document.getElementById('ink');
+  const scroll = new ScrollTimeline({source:port});
+  const view = new ViewTimeline({subject});
+  const a = ink.animate({opacity:[.2,.7]}, {timeline:scroll});
+  const b = subject.animate({opacity:[.1,.3]}, {timeline:new ScrollTimeline({source:null}), fill:'both'});
+  const sample = (label, clock, local, start, progress, opacity) => {
+    verify(label + ' timeline', percent(scroll.currentTime), clock);
+    verify(label + ' current time', percent(a.currentTime), local);
+    verify(label + ' start time', percent(a.startTime), start);
+    verify(label + ' progress', a.effect.getComputedTiming().progress, progress);
+    verify(label + ' rendered opacity', Number(getComputedStyle(ink).opacity), opacity);
+    verify(label + ' inactive time', b.currentTime, null);
+    verify(label + ' inactive progress', b.effect.getComputedTiming().progress, null);
+    verify(label + ' inactive style', Number(getComputedStyle(subject).opacity), 1);
+  };
+  await update();
+  sample('inactive', null, null, 0, null, .9);
+  verify('inactive pending', a.pending, true);
+  verify('view on zero scroll range', percent(view.currentTime), 800 / 9);
+  document.getElementById('tail').style.height = '200px';
+  await a.ready;
+  sample('activated', 0, 0, 0, 0, .2);
+  const events = [];
+  a.onfinish = e => events.push([percent(e.currentTime), percent(e.timelineTime)]);
+  const first = a.finished;
+  port.scrollTop = 130;
+  await first;
+  await update();
+  sample('end', 100, 100, 0, 1, .7);
+  verify('finish count', events.length, 1);
+  verify('finish event local time', events[0][0], 100);
+  verify('finish event timeline time', events[0][1], 100);
+  port.scrollTop = 65;
+  await update();
+  sample('rewound', 50, 50, 0, .5, .45);
+  verify('new finished promise', a.finished === first, false);
+  a.pause();
+  await a.ready;
+  port.scrollTop = 0;
+  await update();
+  sample('held', 0, 50, null, .5, .45);
+  a.currentTime = CSS.percent(25);
+  sample('explicit seek', 0, 25, null, .25, .325);
+  a.play();
+  await a.ready;
+  sample('aligned again', 0, 0, 0, 0, .2);
+  port.scrollTop = 65;
+  await update();
+  sample('moved', 50, 50, 0, .5, .45);
+  port.style.display = 'none';
+  await update();
+  sample('source hidden', null, null, 0, null, .9);
+  port.style.display = 'block';
+  await update();
+  sample('source restored', 50, 50, 0, .5, .45);
+})();
+window.FPS = 30;
+window.DUR = 1;
+window.seek = () => {};
+</script>

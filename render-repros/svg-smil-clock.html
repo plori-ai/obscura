@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG animation on a seekable timeline</title>
+<style>
+  html, body { margin: 0; background: #132332 }
+  svg { display: block }
+</style>
+<svg width="320" height="180" viewBox="0 0 320 180">
+  <rect x="16" y="36" width="46" height="46" fill="#e8c547">
+    <animate attributeName="x" values="16;256;16" dur="4s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="0" y="0" width="30" height="30" fill="#54b69e">
+    <animateTransform attributeName="transform" type="translate" from="20 110" to="260 110" dur="4s" fill="freeze"/>
+  </rect>
+</svg>
+<script>
+  window.DUR = 5;
+  window.FPS = 30;
+  const drawing = document.querySelector('svg');
+  window.READY = Promise.resolve().then(() => drawing.pauseAnimations());
+  window.seek = time => drawing.setCurrentTime(time);
+</script>

@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Seekable SVG geometry under a projected transform</title>
+<style>
+html, body { margin: 0; background: white }
+svg { display: block; transform-origin: 0 0; transform: rotateY(30deg) }
+circle { r: 8px; fill: #008080 }
+</style>
+<svg width="100" height="80" viewBox="0 0 100 80">
+  <circle cx="35" cy="30" r="2"/>
+</svg>
+<script>
+const motion = document.querySelector('circle').animate([
+  { r: '2px', composite: 'add' },
+  { r: '20px', composite: 'replace' }
+], {duration: 1000, easing: 'steps(4, end)', fill: 'both'});
+motion.pause();
+window.FPS = 24;
+window.DUR = 1;
+window.seek = time => { motion.currentTime = time * 1000; };
+window.READY = Promise.resolve();
+</script>

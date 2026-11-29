@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  * { margin: 0 }
+  body { background: white }
+  div { width: 40px; height: 20px; background: blue }
+  #css { animation: grow 1s linear both }
+  @keyframes grow { from { width: 20px } to { width: 100px } }
+  #transition { transition: margin-left 1s linear }
+</style>
+<div id="css"></div><div id="effect"></div><div id="transition"></div>
+<script>
+window.FPS = 30;
+window.DUR = 2;
+const transition = document.getElementById('transition');
+getComputedStyle(transition).marginLeft;
+transition.style.marginLeft = '40px';
+getComputedStyle(transition).marginLeft;
+document.getElementById('effect').animate({ transform: ['translateX(0px)', 'translateX(80px)'] },
+  { duration: 1000, fill: 'both' });
+window.READY = Promise.resolve();
+window.seek = () => {};
+</script>

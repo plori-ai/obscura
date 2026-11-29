@@ -4,6 +4,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod pool;
+#[cfg(feature = "render")]
+mod video_frames;
+#[cfg(feature = "render")]
+mod render;
+#[cfg(feature = "render")]
+mod render_guard;
+#[cfg(feature = "render")]
+mod video_output;
+#[cfg(feature = "render")]
+mod video_nut;
+#[cfg(feature = "render")]
+mod video_media;
+#[cfg(feature = "render")]
+mod video_check;
+#[cfg(feature = "render")]
+mod video_stills;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};
@@ -67,6 +83,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "render")]
+    #[command(hide = true)]
+    VideoFrames(video_frames::VideoArgs),
+    #[cfg(feature = "render")]
+    Render(render::RenderArgs),
+    #[cfg(not(feature = "render"))]
+    #[command(about = "Render a local HTML timeline (requires a render-enabled build)")]
+    Render {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
     Serve {
         #[arg(short, long, default_value_t = 9222)]
         port: u16,
@@ -397,9 +424,30 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
     }
 }
 
+fn render_invocation() -> bool {
+    use clap::CommandFactory;
+    let command = Args::command();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if !arg.starts_with('-') { return arg == "render"; }
+        if command.get_arguments().any(|option| {
+            option.get_action().takes_values() && (option.get_long().is_some_and(|s| arg.strip_prefix("--") == Some(s))
+                || option.get_short().is_some_and(|s| arg.len() == 2 && arg.ends_with(s)))
+        }) { args.next(); }
+    }
+    false
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|e| {
+        if e.use_stderr() && render_invocation() {
+            println!("{}", serde_json::json!({"ok":false,"error":{"code":"usage","message":e.to_string()}}));
+            std::process::exit(2);
+        }
+        e.exit()
+    });
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
@@ -456,6 +504,15 @@ async fn run_cli() -> anyhow::Result<()> {
     let obey_robots = args.obey_robots;
 
     match args.command {
+        #[cfg(feature = "render")]
+        Some(Command::VideoFrames(args)) => video_frames::run(args).await?,
+        #[cfg(feature = "render")]
+        Some(Command::Render(args)) => render::run(args).await,
+        #[cfg(not(feature = "render"))]
+        Some(Command::Render { .. }) => {
+            println!("{}", serde_json::json!({"ok":false,"error":{"code":"engine_failed","message":"Video output requires a render-enabled build."}}));
+            std::process::exit(1);
+        }
         Some(Command::Serve {
             port,
             host,

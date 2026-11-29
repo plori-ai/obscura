@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preserved trailing space and soft-hyphen justification</title>
+<style>
+body { font: 20px/30px monospace }
+p { margin: 1em 0; width: 5ch; white-space: pre-wrap; overflow: auto; border: 1px solid }
+span { background: #deebfa }
+section { width: 10ch; text-align: justify }
+</style>
+<p>12345 678</p>
+<p><span>12345 678</span></p>
+<section>ab&shy;c def ghijkl</section>
+<section>ab<span>&shy;</span>c def ghijkl</section>

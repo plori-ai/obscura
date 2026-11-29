@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS color spaces, inherited ink and premultiplied mixing</title>
+<style>
+html { background: white }
+body { margin: 0; display: flex; color: color(display-p3 0.7 0.2 0.1) }
+i { width: 64px; height: 64px; background-color: currentColor }
+i:nth-child(2) { color: color-mix(in srgb, transparent 50%, red) }
+i:nth-child(3) { color: rgb(from blue calc(r + 64) g b) }
+i:nth-child(4) { color: lab(65% -20 30) }
+</style>
+<i></i><i></i><i></i><i></i>
