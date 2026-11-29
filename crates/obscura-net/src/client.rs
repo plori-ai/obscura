@@ -757,7 +757,7 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
 /// itself so a new caller cannot read `file://` by forgetting the gate.
 pub(crate) async fn fetch_file_url(
     url: &Url,
-    max_response_bytes: usize,
+    request: &ResourceRequest,
     allow_file_access: bool,
 ) -> Result<Response, ObscuraNetError> {
     if !allow_file_access {
@@ -765,17 +765,32 @@ pub(crate) async fn fetch_file_url(
             "file:// access is disabled (requires --allow-file-access): {url}"
         )));
     }
-    let path = url
-        .to_file_path()
-        .map_err(|_| ObscuraNetError::Network("Invalid file URL".to_string()))?;
-    if let Ok(metadata) = tokio::fs::metadata(&path).await {
-        if metadata.len() > max_response_bytes as u64 {
-            return Err(response_too_large(url, max_response_bytes));
+    use tokio::io::AsyncReadExt;
+    let file_error = |error| ObscuraNetError::Network(format!("Failed to read file: {error}"));
+    let path = url.to_file_path().map_err(|_| ObscuraNetError::Network("Invalid file URL".into()))?;
+    let path = tokio::fs::canonicalize(path).await.map_err(file_error)?;
+    if let Some(document) = &request.initiator {
+        let document = document.to_file_path()
+            .map_err(|_| ObscuraNetError::Network("Local resources require a file document".into()))?;
+        let directory = document.parent()
+            .ok_or_else(|| ObscuraNetError::Network("Missing document directory".into()))?;
+        let root = tokio::fs::canonicalize(directory).await.map_err(file_error)?;
+        if !path.starts_with(root) {
+            return Err(ObscuraNetError::Network("Local resource is outside the document directory".into()));
         }
     }
-    let body = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ObscuraNetError::Network(format!("Failed to read file: {}", e)))?;
+    let max_response_bytes = request.max_response_bytes;
+    let metadata = tokio::fs::metadata(&path).await.map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(ObscuraNetError::Network("Expected a regular file".into()));
+    }
+    if metadata.len() > max_response_bytes as u64 {
+        return Err(response_too_large(url, max_response_bytes));
+    }
+    let file = tokio::fs::File::open(&path).await.map_err(file_error)?;
+    let mut body = Vec::new();
+    file.take((max_response_bytes as u64).saturating_add(1))
+        .read_to_end(&mut body).await.map_err(file_error)?;
     if body.len() > max_response_bytes {
         return Err(response_too_large(url, max_response_bytes));
     }
@@ -784,6 +799,8 @@ pub(crate) async fn fetch_file_url(
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ct = match ext.to_lowercase().as_str() {
             "html" | "htm" => "text/html",
+            "xht" | "xhtml" => "application/xhtml+xml",
+            "xml" => "application/xml",
             "css" => "text/css",
             "js" | "mjs" => "application/javascript",
             "json" => "application/json",
@@ -929,6 +946,10 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    /// `None` after a protocol user-agent override without metadata, which
+    /// stops the client hints as in Chrome.
+    pub client_hints: RwLock<Option<crate::identity::ClientHints>>,
+    navigation_protocol: std::sync::Mutex<Option<crate::identity::DocumentProtocol>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1145,46 +1166,6 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
     (!lifetime.is_zero()).then_some(lifetime)
 }
 
-/// Derive the sec-ch-ua and sec-ch-ua-platform client-hint header values from a
-/// User-Agent string, using Chromium's per-major-version GREASE algorithm so
-/// the non-stealth HTTP path agrees with navigator.userAgentData instead of
-/// shipping a fixed Linux/Chrome-145 hint that contradicts a Windows profile.
-fn chrome_client_hints(ua: &str) -> (String, String) {
-    let major: usize = ua
-        .split("Chrome/")
-        .nth(1)
-        .and_then(|s| s.split('.').next())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(145);
-    const GREASE_CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
-    const GREASE_VER: [&str; 3] = ["8", "99", "24"];
-    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-    let grease_brand = format!(
-        "Not{}A{}Brand",
-        GREASE_CHARS[major % 11],
-        GREASE_CHARS[(major + 1) % 11]
-    );
-    let brands = [
-        (grease_brand, GREASE_VER[major % 3].to_string()),
-        ("Chromium".to_string(), major.to_string()),
-        ("Google Chrome".to_string(), major.to_string()),
-    ];
-    let p = PERMS[major % 6];
-    let sec_ch_ua = p
-        .iter()
-        .map(|&i| format!("\"{}\";v=\"{}\"", brands[i].0, brands[i].1))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let platform = if ua.contains("Windows NT") {
-        "\"Windows\""
-    } else if ua.contains("Macintosh") {
-        "\"macOS\""
-    } else {
-        "\"Linux\""
-    };
-    (sec_ch_ua, platform.to_string())
-}
-
 impl ObscuraHttpClient {
     pub fn new() -> Self {
         Self::with_cookie_jar(Arc::new(CookieJar::new()))
@@ -1207,10 +1188,10 @@ impl ObscuraHttpClient {
             client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
-            user_agent: RwLock::new(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
-            ),
-            accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            user_agent: RwLock::new(crate::identity::identity().user_agent.clone()),
+            accept_language: RwLock::new(crate::identity::identity().accept_language()),
+            client_hints: RwLock::new(Some(crate::identity::ClientHints::engine())),
+            navigation_protocol: std::sync::Mutex::new(None),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1612,7 +1593,7 @@ impl ObscuraHttpClient {
         let document_request = crate::DocumentRequest::claim(request.resource_type);
 
         if url.scheme() == "file" {
-            return fetch_file_url(url, request.max_response_bytes, self.allow_file_access()).await;
+            return fetch_file_url(url, &request, self.allow_file_access()).await;
         }
 
         let mut method = initial_method;
@@ -1674,28 +1655,24 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(&ua);
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
             // accept-language rather than before it; the rest matches Chrome.)
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
-            );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&sec_ch_ua_platform)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
-            );
+            if let Some(hints) = self.client_hints.read().await.as_ref()
+                .filter(|_| crate::identity::is_potentially_trustworthy(&current_url)) {
+                for (name, value) in hints.headers() {
+                    if let Ok(value) = HeaderValue::from_str(&value) {
+                        headers.insert(HeaderName::from_static(name), value);
+                    }
+                }
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
-            headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
-                HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
-            }));
+            if let Ok(value) = HeaderValue::from_str(&ua) {
+                headers.insert(USER_AGENT, value);
+            }
             headers.insert(
                 reqwest::header::ACCEPT,
                 HeaderValue::from_static(request.accept()),
@@ -1814,6 +1791,10 @@ impl ObscuraHttpClient {
             let resp = req_builder.send().await.map_err(|e| {
                 request_error(&current_url, &e)
             })?;
+            if request.mode == RequestMode::Navigate {
+                *self.navigation_protocol.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                    crate::identity::DocumentProtocol::from_version(&format!("{:?}", resp.version()), current_url.scheme() == "https"));
+            }
 
             let mut status = resp.status();
             validate_reqwest_cors_response(
@@ -1956,6 +1937,11 @@ impl ObscuraHttpClient {
 
     pub async fn set_user_agent(&self, ua: &str) {
         *self.user_agent.write().await = ua.to_string();
+    }
+
+    /// The protocol of the last navigation response, cleared by the read.
+    pub fn take_navigation_protocol(&self) -> Option<crate::identity::DocumentProtocol> {
+        self.navigation_protocol.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     pub async fn set_accept_language(&self, accept_language: &str) {
@@ -2703,7 +2689,7 @@ mod ssrf_tests {
         assert!(headers.contains("sec-fetch-site: same-origin\r\n"));
         assert!(headers.contains("sec-fetch-mode: navigate\r\n"));
         assert!(headers.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
-        assert!(headers.contains(&format!("referer: {}/source?keep=1\r\n", source.origin().ascii_serialization())));
+        assert!(headers.contains(&format!("referer: {}/source?keep=1\r\n", source.origin().ascii_serialization())), "{headers}");
         assert!(headers.contains("cookie: confirm=fixture\r\n"));
         assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
         assert_eq!(body, "confirm=a%2Bb&same=first&same=second");
@@ -3739,7 +3725,7 @@ mod file_access_tests {
     #[tokio::test]
     async fn loader_refuses_file_urls_without_the_opt_in() {
         let (_dir, url) = fixture();
-        let error = fetch_file_url(&url, 1024, false)
+        let error = fetch_file_url(&url, &super::ResourceRequest::navigation().with_max_response_bytes(1024), false)
             .await
             .expect_err("file:// must be refused without allow_file_access")
             .to_string();
@@ -3749,9 +3735,32 @@ mod file_access_tests {
     #[tokio::test]
     async fn loader_reads_file_urls_with_the_opt_in() {
         let (_dir, url) = fixture();
-        let response = fetch_file_url(&url, 1024, true).await.expect("opted in");
+        let response = fetch_file_url(&url, &super::ResourceRequest::navigation().with_max_response_bytes(1024), true).await.expect("opted in");
         assert_eq!(response.body, b"local-secret");
         assert_eq!(response.headers.get("content-type").unwrap(), "text/html");
+    }
+
+    #[tokio::test]
+    async fn local_subresources_stay_under_the_initiating_document_directory() {
+        use super::{ResourceRequest, ResourceType};
+        let (dir, asset) = fixture();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        let document = Url::from_file_path(pages.join("index.html")).unwrap();
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, false);
+        client.set_allow_file_access(true);
+        let request = ResourceRequest::subresource(ResourceType::Image, &document);
+        assert!(client.fetch_resource_with_callbacks(&asset, request.clone(), None).await.is_err());
+        let local = pages.join("asset name.png");
+        std::fs::write(&local, b"local bytes").unwrap();
+        let url = document.join("asset%20name.png").unwrap();
+        assert_eq!(client.fetch_resource_with_callbacks(&url, request.clone(), None).await.unwrap().body, b"local bytes");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(asset.to_file_path().unwrap(), pages.join("link")).unwrap();
+            let link = document.join("link").unwrap();
+            assert!(client.fetch_resource_with_callbacks(&link, request, None).await.is_err());
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text ranges beside an atomic inline box</title>
+<style>
+body { margin: 24px; font: 20px/32px monospace }
+p { width: 12ch }
+i { display: inline-block; width: 2ch; height: 1em; background: teal }
+mark { position: absolute; background: rgb(255 190 0 / 40%); pointer-events: none }
+</style>
+<p><span>First</span><i></i><span>second third fourth fifth</span></p>
+<script>
+const text = document.querySelector('p').lastElementChild.firstChild;
+const selection = document.createRange();
+selection.setStart(text, 2);
+selection.setEnd(text, text.length - 2);
+for (const rect of selection.getClientRects()) {
+  const highlight = document.createElement('mark');
+  Object.assign(highlight.style, {left: rect.x + 'px', top: rect.y + 'px',
+    width: rect.width + 'px', height: rect.height + 'px'});
+  document.body.appendChild(highlight);
+}
+</script>

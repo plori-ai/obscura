@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS image sampling and natural size</title>
+<style>
+  body { margin: 16px; background: white }
+  div { width: 200px; height: 16px; margin-bottom: 4px }
+  .length { background: linear-gradient(to right in srgb, black, 1px, white) }
+  .percent { background: linear-gradient(to right in srgb, black, .5%, white) }
+  .fixed-stops { background: linear-gradient(to right in srgb, black, 75%, white 25%, red) }
+  .direct { background: repeating-linear-gradient(to right, navy, white 12%) }
+  .selected { background: image-set(repeating-linear-gradient(to right, navy, white 12%) 2x) }
+  .bitmap { width: 48px; height: 32px; background: gold image-set(url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAAPklEQVR4nO3OMQHAIADAMEDM7GAJ6fv39GRHoiDz2Wf8ybod+BIqQkWoCBWhIlSEilARKkJFqAgVoSJUhMoLrZkBNVEF5sgAAAAASUVORK5CYII=") 2x) no-repeat }
+  .radial, .radii { height: 58px; font-size: 16px }
+  .radial { background: radial-gradient(min(3em, 42px) calc(100% / 3), navy 55%, lightblue 56%) }
+  .radii { background: radial-gradient(42px 33.333333%, navy 55%, lightblue 56%) }
+  .slice { width: 88px; height: 38px; margin: 12px; border: 5px solid; border-image: linear-gradient(45deg, navy, gold) calc(7% + 9%) / 1 / calc(6 / 3) }
+</style>
+<div class="length"></div>
+<div class="percent"></div>
+<div class="fixed-stops"></div>
+<div class="direct"></div>
+<div class="selected"></div>
+<div class="bitmap"></div>
+<div class="radial"></div>
+<div class="radii"></div>
+<div class="slice"></div>

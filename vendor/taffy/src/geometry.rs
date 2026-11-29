@@ -583,6 +583,24 @@ impl Size<Option<f32>> {
         new
     }
 
+    #[inline]
+    pub(crate) fn transfer_ratio(self, aspect_ratio: Option<f32>, adjustment: Size<f32>) -> Self {
+        match aspect_ratio {
+            Some(ratio) if ratio.is_finite() && ratio > 0.0 => match (self.width, self.height) {
+                (Some(width), None) => Size {
+                    width: Some(width),
+                    height: Some((width - adjustment.width).max(0.0) / ratio + adjustment.height),
+                },
+                (None, Some(height)) => Size {
+                    width: Some((height - adjustment.height).max(0.0) * ratio + adjustment.width),
+                    height: Some(height),
+                },
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+
     /// Applies aspect_ratio (if one is supplied) to the Size:
     ///   - If width is `Some` but height is `None`, then height is computed from width and aspect_ratio
     ///   - If height is `Some` but width is `None`, then width is computed from height and aspect_ratio
@@ -630,6 +648,15 @@ impl Size<Dimension> {
     pub const fn from_percent(width: f32, height: f32) -> Self {
         Size { width: Dimension(CompactLength::percent(width)), height: Dimension(CompactLength::percent(height)) }
     }
+}
+
+/// One axis of an out-of-flow box's static position (CSS Positioned Layout 3, section 4.1)
+#[derive(Debug, Copy, Clone, PartialEq, Default)]
+pub struct StaticEdge {
+    /// Distance from the layout parent's border-box origin to the aligned margin edge
+    pub offset: f32,
+    /// Whether the aligned margin edge is the right or bottom edge, the start side of the static-position containing block
+    pub end: bool,
 }
 
 /// A 2-dimensional coordinate.

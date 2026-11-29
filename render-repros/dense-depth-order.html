@@ -1,0 +1,18 @@
+<!doctype html>
+<style>
+body { margin: 0 }
+main { position: relative; width: 240px; height: 120px; transform-style: preserve-3d }
+i { position: absolute; left: 110px; top: 40px; width: 20px; height: 40px; background: coral }
+.near { background: navy; transform: translateZ(16px) rotateY(-30deg) }
+.far { transform: translateZ(0) }
+.extra { background: transparent; width: 1px; height: 1px; left: 0; top: 0; transform: translateZ(-2px) }
+</style>
+<main><i class="near"></i><i class="far"></i></main>
+<script>
+const scene = document.querySelector("main");
+for (let i = 0; i < 511; i++) {
+  const plane = document.createElement("i");
+  plane.className = "extra";
+  scene.appendChild(plane);
+}
+</script>

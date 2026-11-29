@@ -86,6 +86,13 @@ jobs:
         run: |
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      # Reads the dependency graph for THIRD-PARTY-LICENSES. Not linked into
+      # the binaries. Built from source because no prebuilt 0.9 binary exists
+      # for every runner (x86_64 macOS has none); the binary needs the `cli`
+      # feature.
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+
       - name: Build no-render release binary
         run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --no-default-features
 
@@ -142,6 +149,18 @@ jobs:
             cp "$BIN_DIR/obscura" "$BIN_DIR/obscura-worker" dist/stealth/
           fi
 
+      - name: Stage licence notices
+        # Every archive carries LICENSE, NOTICE and THIRD-PARTY-LICENSES next
+        # to the executables. The notice file covers all features of the
+        # target, so the four variants share it.
+        shell: bash
+        run: |
+          cargo about generate --fail --format json -c scripts/ci/about.toml --all-features --locked \
+            --target ${{ matrix.target }} -m crates/obscura-cli/Cargo.toml -o about.json
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" scripts/ci/third_party_licenses.py --about-json about.json \
+            --stage dist/default dist/stealth dist/no-render dist/no-render-stealth
+
       - name: Smoke test release binaries (V8 snapshot)
         # Run the V8 path once so a release never ships a binary that crashes at
         # isolate init from a mismatched snapshot (issue #290). The data: URL
@@ -174,10 +193,11 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tar czf ${{ matrix.name }}.tar.gz -C dist/default obscura obscura-worker
-          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth obscura obscura-worker
-          tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render obscura obscura-worker
-          tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth obscura obscura-worker
+          FILES="obscura obscura-worker LICENSE NOTICE THIRD-PARTY-LICENSES"
+          tar czf ${{ matrix.name }}.tar.gz -C dist/default $FILES
+          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth $FILES
+          tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render $FILES
+          tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth $FILES
 
       - name: Package and verify Windows runtime dependencies
         if: runner.os == 'Windows'

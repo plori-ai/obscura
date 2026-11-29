@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; overflow: hidden; background: #20304a }
+main { position: relative; width: 160px; height: 96px; overflow: hidden }
+article { position: absolute; top: 14px; left: 18px; width: 72px; height: 48px;
+  color: white; font: bold 14px sans-serif; border-radius: 8px;
+  background: linear-gradient(65deg, var(--ink, coral), #4477ee) }
+article.alt { border-radius: 17px; background: var(--ink) }
+aside { position: absolute; width: 22px; height: 18px; left: 68px; top: 26px;
+  border-radius: 50%; background: #e7c42f; filter: blur(2px) }
+canvas, img { position: absolute; top: 74px; height: 14px; width: 24px }
+img { left: 35px }
+</style>
+<main><article></article><aside></aside><canvas width="24" height="14"></canvas><img></main>
+<script>
+const box = document.querySelector('article');
+const glow = document.querySelector('aside');
+const image = document.querySelector('img');
+const canvas = document.querySelector('canvas').getContext('2d');
+const colors = ['#d47652', '#7692c8', '#ad508b', '#458484'];
+const images = colors.map(color => 'data:image/svg+xml,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="14"><rect width="24" height="14" fill="' + color + '"/></svg>'));
+window.FPS = 30;
+window.DUR = 70;
+let previous = -1;
+window.seek = async t => {
+  const frame = Math.round(t * window.FPS);
+  const block = Math.floor(frame / 12);
+  let seed = block + 1779033703;
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 16;
+  const color = colors[next() % 4];
+  const alternate = next() % 2;
+  const count = next() % 3;
+  const caption = String(next() % 900);
+  const url = images[next() % 4];
+  const x = next() % 13;
+  if (previous !== block) {
+    box.className = alternate ? 'alt' : '';
+    box.style.setProperty('--ink', color);
+    box.textContent = caption;
+    for (let i = 0; i < count; i++) box.appendChild(document.createElement('b')).textContent = 'x';
+    canvas.clearRect(0, 0, 24, 14);
+    canvas.fillStyle = color;
+    canvas.fillRect(x, 1, 8, 12);
+    image.src = url;
+    await image.decode();
+    previous = block;
+  }
+  box.style.transform = 'translateX(' + (frame % 12 - 4) + 'px) rotate(' + (frame % 4 + 2) + 'deg)';
+  box.style.opacity = (frame % 6 + 3) / 10;
+  glow.style.transform = 'translateX(' + (frame % 9) + 'px)';
+  glow.style.filter = 'blur(' + (block % 4 + 1) + 'px)';
+};
+window.READY = window.seek(0);
+</script>

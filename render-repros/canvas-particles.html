@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overlapping translucent particles with screen blend</title>
+<style>html, body { margin: 0; background: #17273a } canvas { display: block }</style>
+<canvas width="320" height="180"></canvas>
+<script>
+const ctx = document.querySelector("canvas").getContext("2d");
+window.DUR = 5;
+window.FPS = 30;
+window.seek = t => {
+  ctx.save();
+  ctx.fillStyle = "#17273a";
+  ctx.fillRect(0, 0, 320, 180);
+  ctx.globalCompositeOperation = "screen";
+  for (let i = 0; i < 72; i++) {
+    const angle = i * 2.4 + t * 0.41;
+    const distance = 10 + i % 17 * 5;
+    ctx.globalAlpha = 0.3 + i % 7 / 12;
+    ctx.fillStyle = ["#47caff", "#de4b71", "#5adf92"][i % 3];
+    ctx.beginPath();
+    ctx.arc(160 + Math.cos(angle) * distance, 90 + Math.sin(angle) * distance * 0.7, 4 + i % 10, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  ctx.restore();
+};
+window.READY = document.fonts.ready.then(() => window.seek(0));
+</script>

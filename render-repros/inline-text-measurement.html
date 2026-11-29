@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Wrapped inline measurements and zero-size lines</title>
+<style>
+  html { background: white }
+  body { margin: 0 }
+  main { position: absolute; visibility: hidden; font: 20px/24px monospace; width: 15ch }
+  p { margin: 16px 0 }
+  p:first-child { width: 8ch }
+  output { display: inline-block; width: 40px; height: 40px; background: red }
+  output.pass { background: green }
+</style>
+<main>
+  <p><span>first second</span></p>
+  <p style="font-size:0;line-height:0">zero</p>
+  <p>aaaaaaaaaa𐩓bbbbbbbbbb</p>
+</main>
+<output></output><output></output><output></output>
+<script>
+  const [wrapped, zero, mixed] = document.querySelectorAll('p');
+  const span = wrapped.firstElementChild;
+  const bounds = span.getBoundingClientRect();
+  const results = [
+    span.getClientRects().length === 2 && span.offsetWidth > 0 &&
+      span.offsetWidth === Math.round(bounds.width) && span.offsetHeight === Math.round(bounds.height),
+    zero.offsetHeight === 0 && mixed.offsetTop - wrapped.offsetTop - wrapped.offsetHeight === 32,
+    mixed.offsetHeight === 48
+  ];
+  document.querySelectorAll('output').forEach((box, index) => {
+    if (results[index]) box.className = 'pass';
+  });
+</script>

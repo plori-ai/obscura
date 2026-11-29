@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Direction and placeholder state between seeks</title>
+<style>
+html, body { margin: 0; background: white }
+section { direction: ltr }
+input { position: absolute; opacity: 0 }
+.swatch { height: 48px; width: 136px; background: navy }
+input:placeholder-shown + .swatch { width: 64px }
+section:dir(rtl) .swatch { background: green }
+</style>
+<section dir="ltr"><input placeholder="hint"><div class="swatch"></div></section>
+<script>
+window.DUR = 2;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = t => {
+  document.querySelector('input').value = t < 1 ? '' : 'value';
+  document.querySelector('section').setAttribute('dir', t < 1 ? 'ltr' : 'rtl');
+};
+</script>

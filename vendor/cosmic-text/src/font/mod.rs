@@ -41,12 +41,26 @@ pub struct Font {
     #[cfg(feature = "swash")]
     swash: (u32, swash::CacheKey),
     rustybuzz: OwnedFace,
+    #[cfg(feature = "std")]
+    ligatures_include_space: std::sync::OnceLock<bool>,
     #[cfg(not(feature = "peniko"))]
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
     #[cfg(feature = "peniko")]
     data: peniko::Font,
     id: fontdb::ID,
     monospace_fallback: Option<FontMonospaceFallback>,
+}
+
+fn has_space_ligature(face: &RustybuzzFace<'_>) -> bool {
+    let Some(space) = face.glyph_index(' ') else { return false; };
+    let Some(table) = face.tables().gsub else { return false; };
+    table.lookups.into_iter().any(|lookup| {
+        lookup.subtables.into_iter::<ttf_parser::gsub::SubstitutionSubtable>().any(|subtable| {
+            let ttf_parser::gsub::SubstitutionSubtable::Ligature(ligatures) = subtable else { return false; };
+            ligatures.coverage.contains(space) || ligatures.ligature_sets.into_iter().any(|set|
+                set.into_iter().any(|ligature| ligature.components.into_iter().any(|component| component == space)))
+        })
+    })
 }
 
 impl fmt::Debug for Font {
@@ -87,6 +101,13 @@ impl Font {
         {
             self.data.data.data()
         }
+    }
+
+    pub(crate) fn ligatures_include_space(&self) -> bool {
+        #[cfg(feature = "std")]
+        { *self.ligatures_include_space.get_or_init(|| has_space_ligature(self.rustybuzz())) }
+        #[cfg(not(feature = "std"))]
+        { has_space_ligature(self.rustybuzz()) }
     }
 
     pub fn rustybuzz(&self) -> &RustybuzzFace<'_> {
@@ -177,6 +198,10 @@ impl Font {
             fontdb::Source::SharedFile(_path, data) => Arc::clone(data),
         };
 
+        let rustybuzz = OwnedFace::try_new(Arc::clone(&data), |data| {
+            RustybuzzFace::from_slice((**data).as_ref(), info.index).ok_or(())
+        })
+            .ok()?;
         Some(Self {
             id: info.id,
             monospace_fallback,
@@ -185,10 +210,9 @@ impl Font {
                 let swash = swash::FontRef::from_index((*data).as_ref(), info.index as usize)?;
                 (swash.offset, swash.key)
             },
-            rustybuzz: OwnedFace::try_new(Arc::clone(&data), |data| {
-                RustybuzzFace::from_slice((**data).as_ref(), info.index).ok_or(())
-            })
-            .ok()?,
+            rustybuzz,
+            #[cfg(feature = "std")]
+            ligatures_include_space: Default::default(),
             #[cfg(not(feature = "peniko"))]
             data,
             #[cfg(feature = "peniko")]

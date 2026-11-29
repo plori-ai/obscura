@@ -38,10 +38,10 @@ Use `./target/release/obscura` in the commands below when working from source.
 ## Use stealth
 
 The stealth build keeps the complete rendering, screenshot, screencast, PDF,
-CDP, and MCP surface. It adds a consistent browser fingerprint across TLS,
-HTTP headers, user agent, navigator, and WebGL surfaces; masks
-`navigator.webdriver`; masks patched native functions; and blocks the built-in
-tracker-domain list.
+CDP, and MCP surface. It adds a Chrome TLS and HTTP/2 transport and blocks the
+built-in tracker-domain list. Every build reports the real environment (user
+agent, platform, CPU count, memory, time zone, locale) the same way in
+`navigator`, CDP answers and request headers.
 
 Enable stealth at runtime with the global `--stealth` flag. It applies to
 `fetch`, `serve`, `scrape`, and `mcp`, before or after the subcommand:

@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Implicit scope follows the stylesheet owner</title>
+<style>
+  section { display: inline-block }
+  i { display: block; width: 4em; height: 4em; background: navy }
+</style>
+<section>
+  <style>@scope { i { background: lime } }</style>
+  <i></i>
+</section>
+<section><i></i></section>

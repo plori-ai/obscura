@@ -1,0 +1,22 @@
+<!doctype html>
+<style>
+html, body { position: relative; width: 192px; height: 120px; margin: 0; overflow: hidden; background: #17274b }
+main { position: absolute; width: 420px; height: 260px;
+  background: repeating-linear-gradient(109deg, #117acb 0 9px, #eb8521 9px 26px, white 26px 27px) }
+b { position: absolute; width: 55px; height: 80px; left: 54px; top: 29px; background: #321749 }
+aside { position: absolute; left: 10px; top: 6px; width: 139px; height: 97px; border-radius: 8px }
+</style>
+<main><b></b></main><aside></aside>
+<script>
+window.DUR = 3;
+window.FPS = 24;
+window.seek = t => {
+  const phase = Math.floor(t);
+  const index = Math.round(t * 8) % 8;
+  const panel = document.querySelector("aside");
+  panel.style.backdropFilter = "blur(" + [5,10,30][phase] + "px)";
+  panel.style.left = (10 + (index < 4 ? index * 5.5 : 0)) + "px";
+  document.querySelector("main").style.left = (index < 4 ? 0 : -(index - 3) * 4.5) + "px";
+};
+window.READY = Promise.resolve().then(() => window.seek(0));
+</script>

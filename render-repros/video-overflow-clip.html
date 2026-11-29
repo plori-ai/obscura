@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nested overflow clips across frames</title>
+<style>
+html, body { margin: 0; background: #eee }
+#outer, #inner { position: absolute; overflow: hidden }
+#outer { left: 60.5px; top: 40px; width: 260px; height: 180px; border-radius: 50px; background: teal }
+#inner { left: -20px; top: 25.5px; width: 240px; height: 150px; border-radius: 32px; background: navy }
+#stripe { width: 300px; height: 120px; background: coral; border-left: 30px solid gold }
+</style>
+<div id="outer"><div id="inner"><div id="stripe"></div></div></div>
+<script>
+window.DUR = 10;
+window.FPS = 30;
+window.READY = Promise.resolve();
+window.seek = t => {
+  document.documentElement.style.backgroundColor = Math.floor(t) % 2 ? '#ddd' : '#eee';
+  const inner = document.getElementById('inner');
+  inner.style.borderRadius = (Math.floor(t) % 2 ? 8 : 32) + 'px';
+  inner.style.left = (Math.floor(t) % 3 * 12 - 20) + 'px';
+  document.getElementById('stripe').style.transform = 'translateX(' + (-t * 3) + 'px)';
+};
+</script>

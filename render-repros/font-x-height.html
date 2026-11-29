@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font-relative lengths follow the selected face</title>
+<style>
+@font-face { font-family: Sample; src: url(../crates/obscura-render/assets/liberation-serif.ttf) }
+body { margin: 16px; font: 48px/1.4 Sample, serif }
+p { margin: 0 }
+i { display: inline-block; height: 1ex; width: 2ex; background: teal }
+p + p { font: 32px/1.4 monospace }
+</style>
+<p>x<i></i></p>
+<p>x<i></i></p>

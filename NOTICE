@@ -1,0 +1,12 @@
+Obscura
+Copyright 2026 the Obscura authors and contributors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It is based on Obscura by its original authors,
+https://github.com/h4ckf0r0day/obscura, which is also licensed under the
+Apache License, Version 2.0. The original project distributes no NOTICE file.
+
+This product includes third-party software, fonts and data, among them V8,
+the Liberation, DejaVu and Noto Color Emoji fonts, Unicode CLDR data and
+material derived from W3C specifications. Their copyright notices and licence
+texts are reproduced in THIRD-PARTY-LICENSES.

@@ -27,6 +27,7 @@ pub(in super::super) struct GridTrack {
     /// Whether the track is a collapsed track/gutter. Collapsed tracks are effectively treated as if
     /// they don't exist for the purposes of grid sizing. Gutters between collapsed tracks are also collapsed.
     pub is_collapsed: bool,
+    pub repetitions: u32,
 
     /// The minimum track sizing function of the track
     pub min_track_sizing_function: MinTrackSizingFunction,
@@ -69,6 +70,7 @@ impl GridTrack {
         GridTrack {
             kind,
             is_collapsed: false,
+            repetitions: 1,
             min_track_sizing_function,
             max_track_sizing_function,
             offset: 0.0,
@@ -129,9 +131,9 @@ impl GridTrack {
     /// Returns true if the track is flexible (has a Flex MaxTrackSizingFunction), else false.
     pub fn fit_content_limit(&self, axis_available_grid_space: Option<f32>) -> f32 {
         match self.max_track_sizing_function.0.tag() {
-            CompactLength::FIT_CONTENT_PX_TAG => self.max_track_sizing_function.0.value(),
+            CompactLength::FIT_CONTENT_PX_TAG => self.max_track_sizing_function.0.value() * self.repetitions as f32,
             CompactLength::FIT_CONTENT_PERCENT_TAG => match axis_available_grid_space {
-                Some(space) => space * self.max_track_sizing_function.0.value(),
+                Some(space) => space * self.max_track_sizing_function.0.value() * self.repetitions as f32,
                 None => f32::INFINITY,
             },
             _ => f32::INFINITY,
@@ -148,7 +150,7 @@ impl GridTrack {
     /// Returns the track's flex factor if it is a flex track, else 0.
     pub fn flex_factor(&self) -> f32 {
         if self.max_track_sizing_function.is_fr() {
-            self.max_track_sizing_function.0.value()
+            self.max_track_sizing_function.0.value() * self.repetitions as f32
         } else {
             0.0
         }

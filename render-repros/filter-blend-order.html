@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: blue }
+  div { position: absolute; height: 20px }
+  .filtered { left: 10px; top: 10px; width: 24px; background: red;
+    filter: brightness(.5) drop-shadow(20px 0 lime); opacity: .5; mix-blend-mode: screen }
+  .cover { left: 28px; top: 10px; width: 12px; background: gold }
+  .group { left: 10px; top: 50px; width: 10px; filter: drop-shadow(20px 0 lime); mix-blend-mode: screen }
+  .child { left: 30px; width: 10px; z-index: 1; background: red }
+  .clipped { left: 10px; top: 90px; width: 60px; filter: drop-shadow(20px 0 lime);
+    clip-path: polygon(50% 0,100% 0,100% 100%,50% 100%); opacity: .5; mix-blend-mode: screen }
+  .masked { top: 120px; clip-path: none;
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='20'%3E%3Crect x='30' width='30' height='20' fill='white'/%3E%3C/svg%3E") }
+  .source { left: 10px; width: 20px; background: red }
+  .scaled { top: 150px; transform-origin: top left; transform: scaleX(2) }
+</style>
+<div class="filtered"></div><div class="cover"></div>
+<div class="group"><div class="child"></div></div>
+<div class="clipped"><div class="source"></div></div>
+<div class="clipped masked"><div class="source"></div></div>
+<div class="filtered scaled"></div>

@@ -14,7 +14,7 @@ mod float;
 mod grid;
 
 pub use self::alignment::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, JustifyContent,
+    AbsoluteAlignment, AbsoluteOverflow, ContextualSize, AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, JustifyContent,
     JustifyItems, JustifySelf,
 };
 pub use self::available_space::AvailableSpace;
@@ -25,7 +25,7 @@ use crate::sys::DefaultCheapStr;
 #[cfg(feature = "block_layout")]
 pub use self::block::{BlockContainerStyle, BlockItemStyle, TextAlign};
 #[cfg(feature = "flexbox")]
-pub use self::flex::{FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle};
+pub use self::flex::{FlexDirection, FlexWrap, InlineLineBox, FlexboxContainerStyle, FlexboxItemStyle};
 #[cfg(feature = "float_layout")]
 pub use self::float::{Clear, Float, FloatDirection};
 #[cfg(feature = "grid")]
@@ -83,6 +83,22 @@ pub trait CoreStyle {
     /// The type of custom identifiers used to identify named grid lines and areas
     type CustomIdent: CheapCloneStr;
 
+    #[cfg(feature = "flexbox")]
+    /// Only the inline formatter supplies line boxes and placeholders.
+    fn inline_line_box(&self) -> InlineLineBox { InlineLineBox::Ordinary }
+
+    /// Self-alignment between opposing definite insets, in physical axes.
+    fn absolute_alignment(&self) -> Size<Option<AbsoluteAlignment>> {
+        Size { width: None, height: None }
+    }
+    /// Preferred sizes given by `stretch` or `fit-content`, in physical axes.
+    fn contextual_size(&self) -> Size<Option<ContextualSize>> {
+        Size { width: None, height: None }
+    }
+    /// Minimum and maximum sizes given by `stretch` or `fit-content`, in physical axes.
+    fn contextual_limits(&self) -> [Size<Option<ContextualSize>>; 2] {
+        [Size { width: None, height: None }; 2]
+    }
     /// Which box generation mode should be used
     #[inline(always)]
     fn box_generation_mode(&self) -> BoxGenerationMode {
@@ -93,14 +109,17 @@ pub trait CoreStyle {
     fn is_block(&self) -> bool {
         false
     }
+    /// A vertical writing mode has its inline axis along physical height.
+    fn vertical_writing_mode(&self) -> bool { false }
+    /// The physical vertical axis of a flex or grid container runs from bottom to top.
+    fn vertical_axis_reversed(&self) -> bool { false }
     /// Is it a compressible replaced element?
     /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
     #[inline(always)]
     fn is_compressible_replaced(&self) -> bool {
         false
     }
-    /// Whether the preferred aspect ratio is intrinsic and therefore always
-    /// applies to the content box, independently of `box-sizing`.
+    /// Whether the preferred ratio transfers content-box sizes independently of `box-sizing`.
     #[inline(always)]
     fn aspect_ratio_uses_content_box(&self) -> bool {
         false
@@ -445,10 +464,24 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Whether a child is display:table or not. This affects children of block layouts.
     /// This should really be part of `Display`, but it is currently seperate because table layout isn't implemented
     pub item_is_table: bool,
+    /// Whether this block-level item supplies no last baseline to its block container, as browsers do for tables.
+    pub item_has_no_last_baseline: bool,
+    /// A vertical writing mode has its inline axis along physical height.
+    pub vertical_writing_mode: bool,
+    /// The physical vertical axis of a flex or grid container runs from bottom to top.
+    pub vertical_axis_reversed: bool,
+    /// Block-level children stack along the horizontal block axis of a vertical writing mode.
+    pub vertical_block_flow: bool,
     /// Is it a replaced element like an image or form field?
     /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
     pub item_is_replaced: bool,
-    /// Whether `aspect_ratio` came from intrinsic media metadata.
+    /// Each axis with two definite insets can align an intrinsically sized margin box.
+    pub absolute_alignment: Size<Option<AbsoluteAlignment>>,
+    /// Preferred sizes given by `stretch` or `fit-content`, which `size` leaves auto.
+    pub contextual_size: Size<Option<ContextualSize>>,
+    /// Minimum and maximum sizes given by `stretch` or `fit-content`, which `min_size` and `max_size` leave unset.
+    pub contextual_limits: [Size<Option<ContextualSize>>; 2],
+    /// Natural and auto-prefixed aspect ratios apply to the content box.
     pub item_aspect_ratio_is_intrinsic: bool,
     /// Whether descendants are ignored for intrinsic size contributions in each axis.
     ///
@@ -527,6 +560,12 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// How should content contained within this item be aligned in the main/inline axis
     #[cfg(any(feature = "flexbox", feature = "grid"))]
     pub justify_content: Option<JustifyContent>,
+    /// Anonymous inline lines align atomic inline boxes on their CSS inline baseline.
+    #[cfg(feature = "flexbox")]
+    pub inline_line_box: InlineLineBox,
+    /// Generated annotation stacks take their first and last baselines from the base child.
+    #[cfg(feature = "flexbox")]
+    pub baseline_source: Option<u16>,
     /// How large should the gaps between items in a grid or flex container be?
     #[cfg(any(feature = "flexbox", feature = "grid"))]
     #[cfg_attr(feature = "serde", serde(default = "style_helpers::zero"))]
@@ -603,7 +642,14 @@ impl<S: CheapCloneStr> Style<S> {
         dummy: core::marker::PhantomData,
         display: Display::DEFAULT,
         item_is_table: false,
+        item_has_no_last_baseline: false,
+        vertical_writing_mode: false,
+        vertical_axis_reversed: false,
+        vertical_block_flow: false,
         item_is_replaced: false,
+        absolute_alignment: Size { width: None, height: None },
+        contextual_size: Size { width: None, height: None },
+        contextual_limits: [Size { width: None, height: None }; 2],
         item_aspect_ratio_is_intrinsic: false,
         intrinsic_size_containment: Size { width: false, height: false },
         box_sizing: BoxSizing::BorderBox,
@@ -638,6 +684,10 @@ impl<S: CheapCloneStr> Style<S> {
         align_content: None,
         #[cfg(any(feature = "flexbox", feature = "grid"))]
         justify_content: None,
+        #[cfg(feature = "flexbox")]
+        inline_line_box: InlineLineBox::Ordinary,
+        #[cfg(feature = "flexbox")]
+        baseline_source: None,
         // Block
         #[cfg(feature = "block_layout")]
         text_align: TextAlign::Auto,
@@ -683,7 +733,20 @@ impl<S: CheapCloneStr> Default for Style<S> {
 }
 
 impl<S: CheapCloneStr> CoreStyle for Style<S> {
+    #[cfg(feature = "flexbox")]
+    fn inline_line_box(&self) -> InlineLineBox { self.inline_line_box }
     type CustomIdent = S;
+
+    fn absolute_alignment(&self) -> Size<Option<AbsoluteAlignment>> {
+        self.absolute_alignment
+    }
+    fn contextual_size(&self) -> Size<Option<ContextualSize>> {
+        self.contextual_size
+    }
+    #[inline(always)]
+    fn contextual_limits(&self) -> [Size<Option<ContextualSize>>; 2] {
+        self.contextual_limits
+    }
 
     #[inline(always)]
     fn box_generation_mode(&self) -> BoxGenerationMode {
@@ -697,6 +760,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     fn is_block(&self) -> bool {
         matches!(self.display, Display::Block)
     }
+    #[inline(always)]
+    fn vertical_writing_mode(&self) -> bool { self.vertical_writing_mode }
+    #[inline(always)]
+    fn vertical_axis_reversed(&self) -> bool { self.vertical_axis_reversed }
     #[inline(always)]
     fn is_compressible_replaced(&self) -> bool {
         self.item_is_replaced
@@ -760,7 +827,20 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
 }
 
 impl<T: CoreStyle> CoreStyle for &'_ T {
+    #[cfg(feature = "flexbox")]
+    fn inline_line_box(&self) -> InlineLineBox { (*self).inline_line_box() }
     type CustomIdent = T::CustomIdent;
+
+    fn absolute_alignment(&self) -> Size<Option<AbsoluteAlignment>> {
+        (*self).absolute_alignment()
+    }
+    fn contextual_size(&self) -> Size<Option<ContextualSize>> {
+        (*self).contextual_size()
+    }
+    #[inline(always)]
+    fn contextual_limits(&self) -> [Size<Option<ContextualSize>>; 2] {
+        (*self).contextual_limits()
+    }
 
     #[inline(always)]
     fn box_generation_mode(&self) -> BoxGenerationMode {
@@ -770,6 +850,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     fn is_block(&self) -> bool {
         (*self).is_block()
     }
+    #[inline(always)]
+    fn vertical_writing_mode(&self) -> bool { (*self).vertical_writing_mode() }
+    #[inline(always)]
+    fn vertical_axis_reversed(&self) -> bool { (*self).vertical_axis_reversed() }
     #[inline(always)]
     fn is_compressible_replaced(&self) -> bool {
         (*self).is_compressible_replaced()
@@ -835,6 +919,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
 #[cfg(feature = "block_layout")]
 impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
     #[inline(always)]
+    fn vertical_block_flow(&self) -> bool {
+        self.vertical_block_flow
+    }
+    #[inline(always)]
     fn text_align(&self) -> TextAlign {
         self.text_align
     }
@@ -847,6 +935,10 @@ impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
 
 #[cfg(feature = "block_layout")]
 impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
+    #[inline(always)]
+    fn vertical_block_flow(&self) -> bool {
+        (*self).vertical_block_flow()
+    }
     #[inline(always)]
     fn text_align(&self) -> TextAlign {
         (*self).text_align()
@@ -863,6 +955,16 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
     #[inline(always)]
     fn is_table(&self) -> bool {
         self.item_is_table
+    }
+
+    #[inline(always)]
+    fn has_no_last_baseline(&self) -> bool {
+        self.item_has_no_last_baseline
+    }
+
+    #[inline(always)]
+    fn justify_self(&self) -> Option<AlignSelf> {
+        self.justify_self
     }
 
     #[cfg(feature = "float_layout")]
@@ -885,6 +987,16 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
         (*self).is_table()
     }
 
+    #[inline(always)]
+    fn has_no_last_baseline(&self) -> bool {
+        (*self).has_no_last_baseline()
+    }
+
+    #[inline(always)]
+    fn justify_self(&self) -> Option<AlignSelf> {
+        (*self).justify_self()
+    }
+
     #[cfg(feature = "float_layout")]
     #[inline(always)]
     fn float(&self) -> Float {
@@ -900,6 +1012,7 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
 
 #[cfg(feature = "flexbox")]
 impl<S: CheapCloneStr> FlexboxContainerStyle for Style<S> {
+    fn baseline_source(&self) -> Option<u16> { self.baseline_source }
     #[inline(always)]
     fn flex_direction(&self) -> FlexDirection {
         self.flex_direction
@@ -928,6 +1041,7 @@ impl<S: CheapCloneStr> FlexboxContainerStyle for Style<S> {
 
 #[cfg(feature = "flexbox")]
 impl<T: FlexboxContainerStyle> FlexboxContainerStyle for &'_ T {
+    fn baseline_source(&self) -> Option<u16> { (*self).baseline_source() }
     #[inline(always)]
     fn flex_direction(&self) -> FlexDirection {
         (*self).flex_direction()
@@ -1225,7 +1339,7 @@ impl<T: GridItemStyle> GridItemStyle for &'_ T {
 mod tests {
     use std::sync::Arc;
 
-    use super::Style;
+    use super::{InlineLineBox, Style};
     use crate::sys::DefaultCheapStr;
     use crate::{geometry::*, style_helpers::TaffyAuto as _};
 
@@ -1238,7 +1352,14 @@ mod tests {
             dummy: core::marker::PhantomData,
             display: Default::default(),
             item_is_table: false,
+            item_has_no_last_baseline: false,
+            vertical_writing_mode: false,
+            vertical_axis_reversed: false,
+            vertical_block_flow: false,
             item_is_replaced: false,
+            absolute_alignment: Size { width: None, height: None },
+            contextual_size: Size { width: None, height: None },
+            contextual_limits: [Size { width: None, height: None }; 2],
             item_aspect_ratio_is_intrinsic: false,
             intrinsic_size_containment: Size { width: false, height: false },
             box_sizing: Default::default(),
@@ -1266,6 +1387,10 @@ mod tests {
             align_content: Default::default(),
             #[cfg(any(feature = "flexbox", feature = "grid"))]
             justify_content: Default::default(),
+            #[cfg(feature = "flexbox")]
+            inline_line_box: InlineLineBox::Ordinary,
+            #[cfg(feature = "flexbox")]
+            baseline_source: None,
             inset: Rect::auto(),
             margin: Rect::zero(),
             padding: Rect::zero(),
@@ -1379,12 +1504,12 @@ mod tests {
         assert_type_size::<GridTemplateComponent<String>>(56);
         assert_type_size::<GridPlacement<String>>(32);
         assert_type_size::<Line<GridPlacement<String>>>(64);
-        assert_type_size::<Style<String>>(552);
+        assert_type_size::<Style<String>>(560);
 
         // String-type dependent (Arc<str>)
         assert_type_size::<GridTemplateComponent<Arc<str>>>(56);
         assert_type_size::<GridPlacement<Arc<str>>>(24);
         assert_type_size::<Line<GridPlacement<Arc<str>>>>(48);
-        assert_type_size::<Style<Arc<str>>>(520);
+        assert_type_size::<Style<Arc<str>>>(528);
     }
 }

@@ -5,6 +5,42 @@
 //! are later enhancements. Pure Rust (tiny-skia, CPU), deterministic, no system
 //! dependencies, so a screenshot is reproducible across hosts.
 
+#[path = "layers.rs"]
+mod layers;
+pub use layers::VideoLayers;
+mod border_image;
+pub(crate) mod image_layers;
+mod list_marker;
+pub(crate) mod shape;
+pub(crate) mod border_shape;
+mod rounded_box;
+mod hit_order;
+mod generated_layer;
+mod transform_values;
+mod gradient_ramp;
+mod object_view_box;
+use object_view_box::ViewBox;
+mod foreign_object;
+mod embedded_svg;
+mod svg_effect;
+mod svg_filter;
+mod svg_path_length;
+mod svg_transform;
+mod svg_view;
+mod svg_text;
+
+#[path = "clip_mask.rs"]
+mod clip_mask;
+use crate::style::svg_css_presentation_attribute;
+use crate::svg_style::absolute_length as svg_absolute_length;
+use clip_mask::{box_clip_mask, cached_box_overflow_clip_mask, cached_overflow_clip_mask, OverflowClipMaskCache};
+#[cfg(test)]
+use clip_mask::overflow_clip_mask;
+
+#[path = "frame_stats.rs"]
+pub mod frame_stats;
+use frame_stats::{stage, FrameStage};
+
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use obscura_dom::tree::{DomTree, NodeId};
 use std::cell::RefCell;
@@ -15,18 +51,14 @@ use tiny_skia::{
     Pixmap, Point, RadialGradient, Rect, SpreadMode, Transform,
 };
 
+#[cfg(test)]
 static FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-sans.ttf");
-static SYSTEM_FONT_BYTES: &[u8] = include_bytes!("../assets/dejavu-sans.ttf");
+#[cfg(test)]
 static SERIF_FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-serif.ttf");
+#[cfg(test)]
 static MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-mono.ttf");
-static FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-bold.ttf");
-static FONT_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-oblique.ttf");
-static FONT_BOLD_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-boldoblique.ttf");
 
-use crate::dom::{
-    RetainedStyleMaps, layout_dom_with_query_seed,
-    layout_dom_with_web_fonts_and_stylesheet_cache_for_media_with_animation_state,
-};
+use crate::dom::{RetainedStyleMaps, layout_dom_with_query_seed};
 
 const DEFAULT_RESOURCE_CACHE_ENTRIES: usize = 512;
 const DEFAULT_RESOURCE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -83,6 +115,7 @@ enum CachedResource {
         bytes: Arc<[u8]>,
         intrinsic: std::sync::OnceLock<Option<crate::ReplacedIntrinsic>>,
         static_raster: std::sync::OnceLock<bool>,
+        decoded: Option<Arc<Pixmap>>,
     },
     Missing(std::time::Instant),
 }
@@ -146,6 +179,7 @@ fn network_resource_url(url: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 struct RememberedContentImageIntrinsic {
     resolved_url: String,
+    density: f32,
     intrinsic: crate::ReplacedIntrinsic,
 }
 
@@ -153,7 +187,33 @@ const RASTER_PAINT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const RASTER_PAINT_CACHE_ENTRIES: usize = 64;
 const RASTER_PAINT_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RasterOptions {
+    nearest: bool,
+    ignore_orientation: bool,
+}
+
+impl RasterOptions {
+    fn from_style(style: &crate::LayoutStyle) -> Self {
+        let property = |key| {
+            style
+                .image_longhands
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .map(String::as_str)
+        };
+        Self {
+            nearest: matches!(
+                property("image-rendering"),
+                Some("pixelated" | "crisp-edges" | "-webkit-optimize-contrast")
+            ),
+            ignore_orientation: property("image-orientation") == Some("none"),
+        }
+    }
+}
+
 struct CachedRasterPaint {
+    options: RasterOptions,
     resource_key: String,
     bytes: Arc<[u8]>,
     raster: Arc<Pixmap>,
@@ -313,15 +373,53 @@ impl HtmlImageRequests {
     }
 }
 
+mod text_fill;
+pub(crate) use text_fill::TextFill;
+use text_fill::TextFills;
+
+/// The paint target a text fill layer shares its pixel grid with.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TextFillSurface { size: (u32, u32), offset: [u32; 2], scale: u32 }
+
+impl TextFillSurface {
+    fn of(pixmap: &Pixmap, surface_offset: (f32, f32), raster_scale: f32) -> Self {
+        Self { size: (pixmap.width(), pixmap.height()), offset: [surface_offset.0.to_bits(), surface_offset.1.to_bits()], scale: raster_scale.to_bits() }
+    }
+}
+
+/// Where glyphs of a text clip take their color from.
+#[derive(Clone, Copy)]
+pub(crate) enum TextFillView<'a> {
+    None,
+    Surface(&'a TextFills, TextFillSurface),
+    Generated(Option<&'a TextFill>),
+}
+
+impl<'a> TextFillView<'a> {
+    pub(crate) fn layer(self, owner: crate::inline::TextFillOwner) -> Option<&'a TextFill> {
+        match (self, owner) {
+            (Self::Generated(layer), _) => layer,
+            (Self::Surface(fills, surface), owner) => fills.live.get(&owner).filter(|(at, _)| *at == surface).map(|(_, layer)| layer),
+            (Self::None, _) => None,
+        }
+    }
+}
+
 /// Page-scoped raw resource bytes shared by layout preparation and repeated
 /// paints. Entries are FIFO-bounded by both count and retained byte size.
 /// Successful bytes use `Arc` so consumers never clone an image/font body.
 pub struct RenderResourceCache {
+    pub(crate) image_device_scale: crate::style::image_values::Resolution,
+    embedded_documents: HashMap<NodeId, embedded_svg::Document>,
     entries: HashMap<String, CachedResource>,
     // Cancellation belongs to the document, not the retryable byte cache.
     stopped: HashSet<String>,
     order: VecDeque<String>,
     retained_bytes: usize,
+    overflow_masks: OverflowClipMaskCache,
+    layers: layers::RasterLayers,
+    text_fills: TextFills,
+    canvas_origins: HashMap<String, String>,
     raster_paints: VecDeque<CachedRasterPaint>,
     raster_paint_bytes: usize,
     max_entries: usize,
@@ -368,10 +466,16 @@ impl RenderResourceCache {
         max_bytes: usize,
     ) -> Self {
         Self {
+            image_device_scale: Default::default(),
             entries: HashMap::new(),
             stopped: HashSet::new(),
             order: VecDeque::new(),
             retained_bytes: 0,
+            overflow_masks: OverflowClipMaskCache::default(),
+            layers: Default::default(),
+            text_fills: TextFills::default(),
+            canvas_origins: HashMap::new(),
+            embedded_documents: HashMap::new(),
             raster_paints: VecDeque::new(),
             raster_paint_bytes: 0,
             max_entries,
@@ -387,6 +491,13 @@ impl RenderResourceCache {
             document_scoped: false,
             html_image_requests: RefCell::new(HtmlImageRequests::default()),
             loader: Box::new(loader),
+        }
+    }
+
+    /// Set the output device resolution used when preparing CSS image sets.
+    pub fn set_image_device_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.image_device_scale = crate::style::image_values::Resolution(scale);
         }
     }
 
@@ -467,12 +578,19 @@ impl RenderResourceCache {
         }
     }
 
+    fn resolved_url(&self, src: &str, base_url: Option<&str>) -> Option<String> {
+        if base_url.is_none() && self.document_scoped && !self.sync_loading_enabled && src.starts_with("file:") {
+            return url::Url::parse(src).ok().map(|url| url.to_string());
+        }
+        resolve_resource_url(src, base_url)
+    }
+
     fn html_image_intrinsic(&mut self, tree: &DomTree, node: NodeId, url: &str, profile: ImageRequestProfile) -> Option<crate::ReplacedIntrinsic> {
         if let Some(intrinsic) = self.known_html_image(tree, node, url, profile) { return intrinsic; }
         if self.document_scoped && !url.starts_with("data:") {
             // Keep the ordinary image loader's scheme/resolution gate before
             // consulting retained bytes or registering a transport attempt.
-            resolve_resource_url(url, None)?;
+            self.resolved_url(url, None)?;
             // A new logical image may retry a different element's failure,
             // including before the generic negative-cache window expires.
             let key = image_resource_key(url, profile);
@@ -588,16 +706,65 @@ impl RenderResourceCache {
         self.seed_image_shared_for_request(url, profile, bytes, generation);
     }
 
+    pub fn mark_canvas_image_origin(&mut self, url: &str, profile: ImageRequestProfile, bytes: &Arc<[u8]>, origin: String) {
+        let key = image_resource_key(url, profile);
+        if let Some(CachedResource::Bytes { bytes: cached, .. }) = self.entries.get(&key) {
+            if Arc::ptr_eq(cached, bytes) { self.canvas_origins.insert(key, origin); }
+        }
+    }
+
+    pub fn canvas_image(&mut self, url: &str, profile: ImageRequestProfile, origin: &str) -> Option<Arc<Pixmap>> {
+        let key = image_resource_key(url, profile);
+        let bytes = if url.starts_with("data:") {
+            fetch_bytes(url, None, self)?
+        } else {
+            match self.entries.get(&key)? {
+                CachedResource::Bytes { bytes, .. } if self.canvas_origins.get(&key).is_some_and(|clean| clean == origin) => Arc::clone(bytes),
+                _ => return None,
+            }
+        };
+        let (width,height) = image_metadata_from_bytes(&bytes)?;
+        if width > 32767. || height > 32767. || width * height > 67_108_864. { return None; }
+        if is_svg(&bytes) { return render_svg(&bytes,width as u32,height as u32).map(Arc::new); }
+        self.raster_paint(&key,bytes,width as u32,height as u32)
+    }
+
     pub fn seed_image_shared_for_request(
         &mut self, url: String, profile: ImageRequestProfile, bytes: Arc<[u8]>, generation: Option<u64>,
     ) {
+        self.seed_image_for_request(url, profile, bytes, None, generation);
+    }
+
+    /// `raster` is opaque at the intrinsic size; the cached bytes are only a BMP header giving that size.
+    pub fn seed_image_raster_for_request(
+        &mut self, url: String, profile: ImageRequestProfile, raster: Arc<Pixmap>, generation: Option<u64>,
+    ) {
+        let header = Arc::from(bmp_header(raster.width(), raster.height()));
+        self.seed_image_for_request(url, profile, header, Some(raster), generation);
+    }
+
+    pub fn holds_image_raster(&self, url: &str, profile: ImageRequestProfile, raster: &Arc<Pixmap>) -> bool {
+        matches!(self.entries.get(&image_resource_key(url, profile)),
+            Some(CachedResource::Bytes { decoded: Some(held), .. }) if Arc::ptr_eq(held, raster))
+    }
+
+    pub fn release_image_raster(&mut self, url: &str, profile: ImageRequestProfile, raster: &Arc<Pixmap>) {
+        if self.holds_image_raster(url, profile, raster) {
+            self.remove(&image_resource_key(url, profile));
+        }
+    }
+
+    fn seed_image_for_request(
+        &mut self, url: String, profile: ImageRequestProfile, bytes: Arc<[u8]>, decoded: Option<Arc<Pixmap>>,
+        generation: Option<u64>,
+    ) {
         let key = image_resource_key(&url, profile);
-        if generation.is_none() { self.seed_shared(key, bytes); return; }
+        if generation.is_none() { self.seed_decoded(key, bytes, decoded); return; }
         let intrinsic = generation.map(|_| image_intrinsic_metadata(&bytes));
         if let Some(intrinsic) = intrinsic {
             self.html_image_requests.get_mut().complete(&key, generation, intrinsic);
         }
-        self.seed_shared(key.clone(), bytes);
+        self.seed_decoded(key.clone(), bytes, decoded);
         if let (Some(intrinsic), Some(CachedResource::Bytes { intrinsic: cached, .. })) = (intrinsic, self.entries.get(&key)) {
             let _ = cached.set(intrinsic);
         }
@@ -626,10 +793,14 @@ impl RenderResourceCache {
 
     /// Seed already-shared bytes without copying a complete response body.
     pub fn seed_shared(&mut self, url: String, bytes: Arc<[u8]>) {
+        self.seed_decoded(url, bytes, None);
+    }
+
+    fn seed_decoded(&mut self, url: String, bytes: Arc<[u8]>, decoded: Option<Arc<Pixmap>>) {
         let url = network_resource_url(&url);
         self.stopped.remove(&url);
         self.remove(&url);
-        self.insert_bytes(url, bytes);
+        self.insert_bytes(url, bytes, decoded);
     }
 
     /// Keep a canceled request stopped until this document's cache is replaced.
@@ -665,7 +836,7 @@ impl RenderResourceCache {
         src: &str,
         base_url: Option<&str>,
     ) -> Option<(String, f32, f32)> {
-        let resolved_url = resolve_resource_url(src, base_url)?;
+        let resolved_url = self.resolved_url(src, base_url)?;
         let bytes = fetch_bytes(&resolved_url, None, self)?;
         let (width, height) = image_metadata_from_bytes(&bytes)?;
         Some((resolved_url, width, height))
@@ -681,7 +852,7 @@ impl RenderResourceCache {
         src: &str,
         base_url: Option<&str>,
     ) -> Option<Option<(String, f32, f32)>> {
-        let resolved_url = resolve_resource_url(src, base_url)?;
+        let resolved_url = self.resolved_url(src, base_url)?;
         if resolved_url.starts_with("data:") {
             let mut scratch = RenderResourceCache::with_loader_and_limits(|_url: &str| None, 0, 0);
             return Some(
@@ -710,7 +881,7 @@ impl RenderResourceCache {
         base_url: Option<&str>,
         profile: ImageRequestProfile,
     ) -> Option<Option<(String, f32, f32)>> {
-        let resolved_url = resolve_resource_url(src, base_url)?;
+        let resolved_url = self.resolved_url(src, base_url)?;
         if resolved_url.starts_with("data:") {
             return self.cached_image_metadata(&resolved_url, None);
         }
@@ -741,7 +912,7 @@ impl RenderResourceCache {
         base_url: Option<&str>,
     ) -> Option<(String, f32, Option<(f32, f32)>)> {
         let (src, density) = resolve_img_url(tree, id, viewport)?;
-        let resolved_url = resolve_resource_url(&src, base_url).unwrap_or(src);
+        let resolved_url = self.resolved_url(&src, base_url).unwrap_or(src);
         let profile = image_request_profile(tree, id);
         let dimensions = self.html_image_intrinsic(tree, id, &resolved_url, profile)
             .and_then(crate::ReplacedIntrinsic::natural_size)
@@ -760,7 +931,7 @@ impl RenderResourceCache {
         base_url: Option<&str>,
     ) -> Option<(String, f32, bool, Option<(f32, f32)>)> {
         let (src, density) = resolve_img_url(tree, id, viewport)?;
-        let resolved_url = resolve_resource_url(&src, base_url).unwrap_or(src);
+        let resolved_url = self.resolved_url(&src, base_url).unwrap_or(src);
         let profile = image_request_profile(tree, id);
         if let Some(intrinsic) = self.known_html_image(tree, id, &resolved_url, profile) {
             let dimensions = intrinsic.and_then(crate::ReplacedIntrinsic::natural_size)
@@ -812,7 +983,7 @@ impl RenderResourceCache {
         if poster.is_empty() {
             return None;
         }
-        let resolved_url = resolve_resource_url(poster, base_url)?;
+        let resolved_url = self.resolved_url(poster, base_url)?;
         let profile = image_request_profile(tree, id);
         match self.cached_profiled_image_metadata(&resolved_url, None, profile) {
             None => Some((resolved_url, profile, false, None)),
@@ -836,7 +1007,7 @@ impl RenderResourceCache {
         }
         // Preserve the loader's URL-resolution gate for unresolved paths and
         // unsupported schemes; memoization must not create new requests.
-        let resolved_url = resolve_resource_url(resolved_url, None)?;
+        let resolved_url = self.resolved_url(resolved_url, None)?;
         let key = image_resource_key(&resolved_url, profile);
         if let Some(entry @ CachedResource::Bytes { .. }) = self.entries.get(&key) {
             return entry.image_intrinsic();
@@ -870,7 +1041,7 @@ impl RenderResourceCache {
         let loaded = self.loader.load(&url).map(Arc::<[u8]>::from);
         match loaded {
             Some(bytes) => {
-                self.insert_bytes(url, Arc::clone(&bytes));
+                self.insert_bytes(url, Arc::clone(&bytes), None);
                 Some(bytes)
             }
             None => {
@@ -910,7 +1081,7 @@ impl RenderResourceCache {
                 if let Some(intrinsic) = intrinsic {
                     self.html_image_requests.get_mut().complete(&key, generation, intrinsic);
                 }
-                self.insert_bytes(key.clone(), Arc::clone(&bytes));
+                self.insert_bytes(key.clone(), Arc::clone(&bytes), None);
                 if let (Some(intrinsic), Some(CachedResource::Bytes { intrinsic: cached, .. })) = (intrinsic, self.entries.get(&key)) {
                     let _ = cached.set(intrinsic);
                 }
@@ -930,24 +1101,27 @@ impl RenderResourceCache {
         self.max_entries.saturating_add(self.html_image_requests.borrow().successful_keys)
     }
 
-    fn insert_bytes(&mut self, url: String, bytes: Arc<[u8]>) {
-        if self.max_entries == 0 || bytes.len() > self.max_bytes {
+    fn insert_bytes(&mut self, url: String, bytes: Arc<[u8]>, decoded: Option<Arc<Pixmap>>) {
+        // The byte budget counts encoded bytes only; a seeded decoded raster is not counted.
+        let size = bytes.len();
+        if self.max_entries == 0 || size > self.max_bytes {
             return;
         }
         while self.entries.len() >= self.entry_limit()
-            || self.retained_bytes.saturating_add(bytes.len()) > self.max_bytes
+            || self.retained_bytes.saturating_add(size) > self.max_bytes
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             self.remove_entry(&oldest);
         }
-        self.retained_bytes = self.retained_bytes.saturating_add(bytes.len());
+        self.retained_bytes = self.retained_bytes.saturating_add(size);
         self.order.push_back(url.clone());
         self.entries.insert(url, CachedResource::Bytes {
             bytes,
             intrinsic: std::sync::OnceLock::new(),
             static_raster: std::sync::OnceLock::new(),
+            decoded,
         });
     }
 
@@ -974,6 +1148,7 @@ impl RenderResourceCache {
     }
 
     fn remove_entry(&mut self, url: &str) {
+        self.canvas_origins.remove(url);
         if let Some(CachedResource::Bytes { bytes, .. }) = self.entries.remove(url) {
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes.len());
         }
@@ -994,8 +1169,19 @@ impl RenderResourceCache {
         width: u32,
         height: u32,
     ) -> Option<Arc<Pixmap>> {
+        self.raster_paint_with_options(resource_key, bytes, width, height, RasterOptions::default())
+    }
+
+    fn raster_paint_with_options(
+        &mut self,
+        resource_key: &str,
+        bytes: Arc<[u8]>,
+        width: u32,
+        height: u32,
+        options: RasterOptions,
+    ) -> Option<Arc<Pixmap>> {
         if let Some(index) = self.raster_paints.iter().position(|entry| {
-            entry.resource_key == resource_key && Arc::ptr_eq(&entry.bytes, &bytes)
+            entry.options == options && entry.resource_key == resource_key && Arc::ptr_eq(&entry.bytes, &bytes)
                 && entry.raster.width() == width && entry.raster.height() == height
         }) {
             let entry = self.raster_paints.remove(index)?;
@@ -1003,7 +1189,20 @@ impl RenderResourceCache {
             self.raster_paints.push_back(entry);
             return Some(raster);
         }
-        let raster = Arc::new(raster_to_pixmap(&bytes, width, height)?);
+        let decoded = match self.entries.get(resource_key) {
+            Some(CachedResource::Bytes { bytes: current, decoded: Some(raster), .. }) if Arc::ptr_eq(current, &bytes) => {
+                if raster.width() == width && raster.height() == height {
+                    return Some(Arc::clone(raster));
+                }
+                let pixels = image::RgbaImage::from_raw(raster.width(), raster.height(), raster.data().to_vec())?;
+                Some(fit_raster(pixels, width, height, options)?)
+            }
+            _ => None,
+        };
+        let raster = Arc::new(match decoded {
+            Some(raster) => raster,
+            None => decode_raster(&bytes, width, height, options)?,
+        });
         let size = raster.data().len();
         // Cache only bytes still owned by this page's normal resource cache.
         // This excludes disabled/over-budget caches and ephemeral data URLs.
@@ -1031,6 +1230,7 @@ impl RenderResourceCache {
         }
         self.raster_paint_bytes += size;
         self.raster_paints.push_back(CachedRasterPaint {
+            options,
             resource_key: resource_key.to_owned(), bytes, raster: Arc::clone(&raster),
         });
         Some(raster)
@@ -1038,7 +1238,7 @@ impl RenderResourceCache {
 
     /// Seed a prior stable `content:url(...)` selection into the ordinary
     /// intrinsic and selected-image maps before cascade. Node ids are scoped
-    /// to this page cache; removed/non-image ids are pruned eagerly.
+    /// to this page cache; removed elements are pruned eagerly.
     fn seed_content_image_intrinsics(
         &mut self,
         tree: &DomTree,
@@ -1052,11 +1252,7 @@ impl RenderResourceCache {
             .collect::<Vec<_>>();
         let mut seeded = HashSet::with_capacity(remembered.len());
         for (nid, value) in remembered {
-            let is_live_image = tree.get_node(nid).is_some_and(|node| {
-                node.as_element()
-                    .is_some_and(|element| element.local.as_ref() == "img")
-            });
-            if !is_live_image {
+            if !tree.with_node(nid, |node| node.as_element().is_some()).unwrap_or(false) {
                 self.forget_content_image_intrinsic(nid);
                 continue;
             }
@@ -1065,7 +1261,7 @@ impl RenderResourceCache {
                 nid,
                 SelectedImage {
                     resolved_url: value.resolved_url,
-                    density: 1.0,
+                    density: value.density,
                     profile: ImageRequestProfile::NoCorsInclude,
                 },
             );
@@ -1079,6 +1275,7 @@ impl RenderResourceCache {
         nid: obscura_dom::tree::NodeId,
         resolved_url: String,
         intrinsic: crate::ReplacedIntrinsic,
+        density: f32,
     ) {
         if self.max_content_image_intrinsics == 0 {
             return;
@@ -1097,6 +1294,7 @@ impl RenderResourceCache {
         self.content_image_intrinsics.insert(
             nid,
             RememberedContentImageIntrinsic {
+                density,
                 resolved_url,
                 intrinsic,
             },
@@ -1134,9 +1332,14 @@ pub struct CanvasSurface<'a> {
     width: u32,
     height: u32,
     rgba: &'a [u8],
+    premultiplied: bool,
 }
 
 impl<'a> CanvasSurface<'a> {
+    pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
+        Some(Self { premultiplied: true, ..Self::from_rgba8(width, height, rgba)? })
+    }
+
     pub fn from_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
         let expected = (width as usize)
             .checked_mul(height as usize)?
@@ -1145,6 +1348,7 @@ impl<'a> CanvasSurface<'a> {
             width,
             height,
             rgba,
+            premultiplied: false,
         })
     }
 }
@@ -1357,9 +1561,12 @@ impl ResolvedScrollState {
 /// A final image/font-aware document layout retained across viewport paints.
 /// The DOM must not be mutated while this value is reused.
 pub struct PreparedRender {
+    image_device_scale: crate::style::image_values::Resolution,
+    visual_sample_only: bool,
     viewport: (f32, f32),
     animation_sample: crate::AnimationSample,
     has_active_waapi_animations: bool,
+    unreferenced_custom_sample: Option<crate::AnimationSampleTime>,
     active_animation_impact: crate::AnimationEffectImpact,
     root_font_size: f32,
     base_url: Option<String>,
@@ -1369,7 +1576,7 @@ pub struct PreparedRender {
     sticky: crate::StickyLayout,
     scroll_tree: crate::dom::ScrollTree,
     selected_images: HashMap<obscura_dom::tree::NodeId, SelectedImage>,
-    svg_fonts: Arc<usvg::fontdb::Database>,
+    svg_fonts: Option<Arc<usvg::fontdb::Database>>,
     layout: crate::DomLayout,
     // Owned by the same document preparation as the final layout; replaced on
     // every rebuild and dropped with it on navigation or full invalidation.
@@ -1377,6 +1584,15 @@ pub struct PreparedRender {
 }
 
 impl PreparedRender {
+    pub fn font_x_height(&self, id: obscura_dom::tree::NodeId) -> Option<f32> {
+        self.layout.styles.get(&id).map(|style| self.layout.text_engine.x_height(style))
+    }
+
+    pub fn canvas_text(&mut self, text: &crate::canvas::Text, raster: Option<([u8; 4], f32, f32)>) -> Option<crate::canvas::TextRun> {
+        self.layout.text_engine.canvas_text(text, raster)
+    }
+    pub fn advanced_composite_sample(&self) -> bool { self.visual_sample_only }
+
     pub fn viewport(&self) -> (f32, f32) {
         self.viewport
     }
@@ -1393,11 +1609,15 @@ impl PreparedRender {
     /// animation. Finite animations stop producing compositor damage after
     /// their active interval; paused and zero-duration animations never do.
     pub fn has_active_css_animations(&self) -> bool {
-        self.has_active_waapi_animations || self.layout.styles.values().any(css_animation_is_active)
+        self.has_active_waapi_animations || self.has_active_declarative_css_animations()
     }
 
     fn has_active_declarative_css_animations(&self) -> bool {
-        self.layout.styles.values().any(css_animation_is_active)
+        self.unreferenced_custom_sample.is_none() && self.layout.styles.values().any(css_animation_is_active)
+    }
+
+    pub fn custom_sample_needs_refresh(&self, sample: crate::AnimationSampleTime) -> bool {
+        self.unreferenced_custom_sample.is_some_and(|materialized| materialized != sample)
     }
 
     /// Advance opacity/transform Web Animations without rebuilding normal-flow
@@ -1418,6 +1638,7 @@ impl PreparedRender {
                 && (node == tree.document() || tree.ancestors(node).contains(&tree.document()))
         };
         let mut updates = Vec::new();
+        let mut same_groups = true;
         let mut has_transform_effect = false;
         let mut has_opacity_effect = false;
         for node in timeline
@@ -1437,6 +1658,9 @@ impl PreparedRender {
             if sampled.establishes_transform_cb != established_transform_cb {
                 return false;
             }
+            let old = style.opacity.unwrap_or(1.0);
+            let new = sampled.opacity.unwrap_or(1.0);
+            same_groups &= (old >= 1.0) == (new >= 1.0) && (old <= 0.0) == (new <= 0.0);
             has_transform_effect |= sampled.has_transform_effect;
             has_opacity_effect |= sampled.has_opacity_effect;
             updates.push((node, sampled));
@@ -1470,6 +1694,7 @@ impl PreparedRender {
             self.sticky = derived.sticky;
             self.scroll_tree = derived.scroll_tree;
         }
+        self.visual_sample_only = same_groups;
         self.animation_sample = sample;
         self.has_active_waapi_animations = timeline.has_active_waapi(sample.time);
         self.active_animation_impact = timeline.active_waapi_effect_impact(sample.time);
@@ -1526,7 +1751,7 @@ impl PreparedRender {
     }
 
     pub fn clamp_scroll(&self, requested: (f32, f32)) -> (f32, f32) {
-        self.clamp_scroll_for_viewport(requested, self.viewport)
+        self.scroll_tree.destination(crate::dom::ScrollId::ROOT, requested)
     }
 
     fn clamp_scroll_for_viewport(&self, requested: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
@@ -1542,6 +1767,18 @@ impl PreparedRender {
             clamp_axis(requested.0, self.content_size.0, viewport.0),
             clamp_axis(requested.1, self.content_size.1, viewport.1),
         )
+    }
+
+    pub fn sticky_offset(&self, id: NodeId, scroll: &ResolvedScrollState) -> (f32, f32) {
+        let (mut x,mut y) = scroll.movement_for(id);
+        let mut owner = self.scroll_tree.movement_owner.get(id.index()).copied().flatten();
+        while let Some(index) = owner {
+            let offset = scroll.container_offsets[index.index()];
+            x += offset.0;
+            y += offset.1;
+            owner = self.scroll_tree.containers[index.index()].parent;
+        }
+        (x,y)
     }
 
     fn root_only_movement_for(
@@ -1611,7 +1848,8 @@ impl PreparedRender {
         requested_elements: &HashMap<obscura_dom::tree::NodeId, (f32, f32)>,
         viewport: (f32, f32),
     ) -> ResolvedScrollState {
-        let root = self.clamp_scroll_for_viewport(requested_root, viewport);
+        let root = if viewport == self.viewport { self.clamp_scroll(requested_root) }
+            else { self.clamp_scroll_for_viewport(requested_root, viewport) };
         let mut offsets = vec![(0.0, 0.0); self.scroll_tree.containers.len()];
         offsets[0] = root;
         for (index, container) in self.scroll_tree.containers.iter().enumerate().skip(1) {
@@ -1619,17 +1857,7 @@ impl PreparedRender {
                 .node
                 .and_then(|node| requested_elements.get(&node).copied())
                 .unwrap_or((0.0, 0.0));
-            let clamp = |value: f32, max: f32| {
-                if value.is_finite() {
-                    crate::quantize_scroll_value(value, 1.0).clamp(0.0, max)
-                } else {
-                    0.0
-                }
-            };
-            offsets[index] = (
-                clamp(requested.0, container.max_offset.0),
-                clamp(requested.1, container.max_offset.1),
-            );
+            offsets[index] = self.scroll_tree.destination(crate::dom::ScrollId(index as u32), requested);
         }
 
         let mut cumulative = vec![(0.0, 0.0); offsets.len()];
@@ -1641,8 +1869,8 @@ impl PreparedRender {
                 .map(|parent| cumulative[parent.index()])
                 .unwrap_or((0.0, 0.0));
             cumulative[index] = (
-                inherited.0 - offsets[index].0,
-                inherited.1 - offsets[index].1,
+                inherited.0 - offsets[index].0 - container.physical_origin.0,
+                inherited.1 - offsets[index].1 - container.physical_origin.1,
             );
         }
 
@@ -1674,7 +1902,7 @@ impl PreparedRender {
             out: &mut [Option<crate::dom::OverflowClip>],
         ) {
             // A fixed-position box whose containing block is the viewport
-            // escapes clips established by ancestors in document space. Only
+            // escapes overflow clips established by ancestors in document space. Only
             // reset at the boundary: descendants still inherit clips created
             // inside the fixed subtree, while transform/filter/contain-
             // captured fixed boxes are absent from `viewport_fixed` and retain
@@ -1683,16 +1911,24 @@ impl PreparedRender {
                 && crate::dom::rendered_parent(tree, id)
                     .is_none_or(|parent| !viewport_fixed.contains(&parent));
             let inherited = if starts_viewport_fixed {
-                None
+                fixed_ancestor_clip(tree, laid, id, |owner| movement.get(owner.index()).copied().unwrap_or_default())
             } else {
                 inherited
+            };
+            let inherited = match (laid.styles.get(&id), laid.rects.get(&id)) {
+                (Some(style), Some(rect)) if style.legacy_clip.is_some() => {
+                    let (tx, ty) = laid.translates.get(&id).copied().unwrap_or_default();
+                    let (sx, sy) = movement.get(id.index()).copied().unwrap_or_default();
+                    crate::dom::OverflowClip::with_legacy_rect(inherited, rect, style, tx + sx, ty + sy)
+                }
+                _ => inherited,
             };
             if let Some(slot) = out.get_mut(id.index()) {
                 *slot = inherited.clone();
             }
             let next = match (laid.styles.get(&id), laid.rects.get(&id)) {
                 (Some(style), Some(rect))
-                    if style.overflow_hidden && !style.overflow_propagated_to_viewport =>
+                    if style.clips_descendant_paint() =>
                 {
                     let authored = laid.translates.get(&id).copied().unwrap_or((0.0, 0.0));
                     let scroll = movement.get(id.index()).copied().unwrap_or((0.0, 0.0));
@@ -1743,6 +1979,12 @@ impl PreparedRender {
             node_movement,
             inherited_clips,
         }
+    }
+
+    /// The reachable CSSOM offset after snapping an intended end position in this layout.
+    pub fn element_scroll_destination(&self, id: NodeId, requested: (f32, f32)) -> (f32, f32) {
+        self.scroll_tree.node_container.get(id.index()).copied().flatten()
+            .map_or((0., 0.), |owner| self.scroll_tree.destination(owner, requested))
     }
 
     pub fn element_scroll_metrics(
@@ -1809,6 +2051,9 @@ impl PreparedRender {
         if style.ignores_used_box_sizes() {
             return Some((0.0, 0.0));
         }
+        if style.is_table_box {
+            return Some((rect.width.max(0.0), rect.height.max(0.0)));
+        }
         Some((
             (rect.width - style.border.left - style.border.right).max(0.0),
             (rect.height - style.border.top - style.border.bottom).max(0.0),
@@ -1824,14 +2069,34 @@ impl PreparedRender {
         if style.ignores_used_box_sizes() {
             return Some((0.0, 0.0));
         }
-        Some((rect.width.max(0.0), rect.height.max(0.0)))
+        Some(self.layout.offset_sizes.get(&id).copied().unwrap_or((rect.width.max(0.0), rect.height.max(0.0))))
+    }
+
+    pub fn hidden_content_ancestor(&self, tree: &DomTree, id: obscura_dom::tree::NodeId) -> Option<obscura_dom::tree::NodeId> {
+        if self.layout.rects.contains_key(&id) { return None; }
+        let mut node = Some(id);
+        let mut hidden = None;
+        while let Some(id) = node {
+            let Some(style) = self.layout.styles.get(&id) else { break };
+            if style.display == crate::Display::None { return None; }
+            if hidden.is_none() && style.content_hidden && !style.ignores_used_box_sizes() { hidden = Some(id); }
+            node = crate::dom::rendered_parent(tree, id);
+        }
+        hidden
+    }
+
+    pub fn measure_hidden_content(
+        &self, tree: &DomTree, owner: obscura_dom::tree::NodeId, resources: &mut RenderResourceCache,
+        fonts: &[DynamicFontFace], cache: &mut crate::css::StylesheetCache, media: crate::CssMediaType,
+        timeline: &crate::AnimationTimelineState,
+    ) -> Option<Self> {
+        prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(tree, self.viewport, self.base_url.as_deref(),
+            resources, fonts, cache, None, None, media, self.animation_sample, &mut timeline.clone(), Some(owner))
     }
 
     /// CSSOM View `checkVisibility()` over the retained cascade. An element
     /// without a generated box is hidden, including unslotted light children
-    /// and closed details content. Zero-size boxes still count. `content-visibility: hidden` is
-    /// not implemented by the renderer, which paints that content, so it is
-    /// not consulted here either.
+    /// and closed details content. Zero-size boxes still count.
     pub fn check_visibility(
         &self,
         tree: &DomTree,
@@ -1852,7 +2117,7 @@ impl PreparedRender {
             let Some(style) = self.layout.styles.get(&node) else {
                 return false;
             };
-            if style.display == crate::Display::None
+            if style.display == crate::Display::None || (node != id && style.content_hidden && !style.ignores_used_box_sizes())
                 || (check_opacity && style.opacity.is_some_and(|value| value <= 0.0))
             {
                 return false;
@@ -1889,52 +2154,27 @@ impl PreparedRender {
         x: f32,
         y: f32,
     ) -> Option<obscura_dom::tree::NodeId> {
-        fn stacking_path(
-            tree: &DomTree,
-            laid: &crate::DomLayout,
-            id: obscura_dom::tree::NodeId,
-        ) -> Vec<i32> {
-            // Stacking contexts are inherited through the DOM ancestor chain.
-            // The rendered-parent helper deliberately skips some framework
-            // wrapper boxes; using it here can detach a control from a fixed
-            // ancestor's context and make the ancestor win its own hit test.
-            let mut ancestors = tree.ancestors(id);
-            ancestors.insert(0, id);
-            ancestors.reverse();
-            ancestors
-                .into_iter()
-                .filter_map(|node| stacking_z_index(tree, laid, node))
-                .collect()
-        }
+        self.collect_hits(tree, scroll, x, y, None)
+    }
 
-        fn compare_stacking_paths(a: &[i32], b: &[i32]) -> std::cmp::Ordering {
-            use std::cmp::Ordering;
-            let common = a.len().min(b.len());
-            for index in 0..common {
-                let order = a[index].cmp(&b[index]);
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            if a.len() == b.len() {
-                return Ordering::Equal;
-            }
-            // Ending the path means normal-flow content in this stacking
-            // context: it paints after a negative child context and before a
-            // zero-or-positive child context.
-            if a.len() == common {
-                if b[common] < 0 {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            } else if a[common] < 0 {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
+    pub fn viewport_matrix(&self, id: NodeId, scroll: &ResolvedScrollState) -> Option<([f32; 16], f32, f32, bool)> {
+        let rect = self.layout.rects.get(&id)?;
+        let movement = scroll.movement_for(id);
+        let transform = self.layout.transforms.get(&id).copied().unwrap_or_default();
+        let matrix = crate::Matrix4::translate(movement.0, movement.1, 0.)
+            .then(transform).then(crate::Matrix4::translate(rect.x, rect.y, 0.));
+        Some((matrix.0, rect.width, rect.height, matrix.0.iter().enumerate().all(|(i, v)| matches!(i, 0 | 1 | 4 | 5 | 12 | 13) || *v == crate::Matrix4::IDENTITY.0[i])))
+    }
 
+    pub fn hit_candidates(&self, tree: &DomTree, scroll: &ResolvedScrollState,
+        x: f32, y: f32) -> Vec<NodeId> {
+        let mut hits = Vec::new();
+        self.collect_hits(tree, scroll, x, y, Some(&mut hits));
+        hits
+    }
+
+    fn collect_hits(&self, tree: &DomTree, scroll: &ResolvedScrollState, x: f32, y: f32,
+        all: Option<&mut Vec<NodeId>>) -> Option<NodeId> {
         if !x.is_finite()
             || !y.is_finite()
             || x < 0.0
@@ -1954,14 +2194,25 @@ impl PreparedRender {
             width: 0.001,
             height: 0.001,
         };
-        let mut best: Option<(Vec<i32>, bool, usize, usize, obscura_dom::tree::NodeId)> = None;
-        for (order, id) in crate::dom::rendered_descendants(tree, tree.document())
-            .into_iter()
-            .enumerate()
-        {
-            let Some(style) = self.layout.styles.get(&id) else {
-                continue;
+        let mut best = None;
+        let mut contexts = HashMap::new();
+        let mut hits = Vec::new();
+        let nodes = crate::dom::rendered_descendants(tree, tree.document());
+        let generated = hit_order::with_generated(&nodes, tree, &self.layout);
+        let ordinary = if generated.is_empty() { nodes.len() } else { 0 };
+        let subjects = nodes.into_iter().take(ordinary).map(|node| (node,None)).chain(generated);
+        for (order,(id, generated)) in subjects.enumerate() {
+            let Some(host) = self.layout.styles.get(&id) else { continue };
+            let style = match generated {
+                Some(index) => match self.layout.generated_boxes[index].style(host) { Some(s) => s, None => continue },
+                None => host,
             };
+            if generated.is_none() {
+                let stack = stacking_z_index(tree, &self.layout, id);
+                if stack.is_some() || style.position.is_some() || style.position_fixed || style.position_sticky {
+                    contexts.insert(id, (stack, order));
+                }
+            }
             if style.display == crate::Display::None
                 || style.display_contents
                 || style.visibility_hidden.unwrap_or(false)
@@ -1969,11 +2220,35 @@ impl PreparedRender {
             {
                 continue;
             }
-            let Some(rect) = self.viewport_rect_with_scroll(id, scroll) else {
-                continue;
+            let (bounds, matrix) = match generated {
+                Some(index) => {
+                    let matrix = self.layout.generated_transforms.by_index[&index].world;
+                    if matrix.hides_plane(style.backface_hidden) { continue; }
+                    (&self.layout.generated_boxes[index].rect, Some(matrix))
+                }
+                None => {
+                    let Some(bounds) = self.layout.rects.get(&id) else { continue };
+                    (bounds, self.layout.transforms.get(&id).copied())
+                }
             };
-            if x < rect.x || x >= rect.x + rect.width || y < rect.y || y >= rect.y + rect.height {
-                continue;
+            let movement = scroll.movement_for(id);
+            let (local_x,local_y) = (x - movement.0, y - movement.1);
+            if let Some(matrix) = matrix.filter(|m| !m.is_translation()) {
+                let probe = crate::Rect { x:(local_x*64.).floor()/64., y:(local_y*64.).floor()/64., width:1., height:1. };
+                let viewport = crate::Rect { x:-movement.0, y:-movement.1, width:self.viewport.0, height:self.viewport.1 };
+                if !matrix.intersects_hit_probe(*bounds, probe, viewport) { continue; }
+            } else {
+                let (tx,ty) = matrix.and_then(|m| m.planar_affine())
+                    .map_or((0.,0.), |m| (m.e,m.f));
+                if local_x < bounds.x+tx || local_x >= bounds.x+bounds.width+tx
+                    || local_y < bounds.y+ty || local_y >= bounds.y+bounds.height+ty { continue }
+            }
+            if generated.is_some() && host.overflow_hidden && !host.overflow_propagated_to_viewport {
+                let Some(rect) = self.layout.rects.get(&id) else { continue };
+                let matrix = self.layout.transforms.get(&id).copied().unwrap_or_default();
+                let Some((u,v)) = matrix.unproject_point(local_x,local_y) else { continue };
+                let clip = crate::dom::OverflowClip::for_box(rect,host,0.,0.);
+                if clip.intersect_rect(&crate::Rect { x:u, y:v, ..point }).is_none() { continue; }
             }
             if scroll
                 .inherited_clip_for(id)
@@ -1981,33 +2256,85 @@ impl PreparedRender {
             {
                 continue;
             }
-            let path = stacking_path(tree, &self.layout, id);
-            let positioned = style.position.is_some() || style.position_fixed || style.position_sticky;
-            let depth = tree.ancestors(id).len();
-            let replace = best
-                .as_ref()
-                .is_none_or(|(best_path, best_positioned, best_depth, best_order, best_id)| {
-                    let stacking = compare_stacking_paths(&path, best_path);
-                    if stacking != std::cmp::Ordering::Equal {
-                        return stacking.is_gt();
-                    }
-                    if tree.ancestors(id).contains(best_id) {
-                        return true;
-                    }
-                    if tree.ancestors(*best_id).contains(&id) {
+            let ancestors = tree.ancestors(id);
+            if std::iter::once(id)
+                .chain(ancestors.iter().copied())
+                .any(|node| {
+                    let Some(style) = self.layout.styles.get(&node) else {
+                        return false;
+                    };
+                    if style.clip_reference.is_none() && style.clip_shape.is_none() {
                         return false;
                     }
-                    positioned
-                        .cmp(best_positioned)
-                        .then_with(|| depth.cmp(best_depth))
-                        .then_with(|| order.cmp(best_order))
-                        .is_gt()
-                });
-            if replace {
-                best = Some((path, positioned, depth, order, id));
+                    let Some((matrix, width, height, _)) = self.viewport_matrix(node, scroll) else {
+                        return false;
+                    };
+                    let Some((u, v)) = crate::Matrix4(matrix).unproject_point(x, y) else {
+                        return true;
+                    };
+                    let owner = crate::Rect { x: 0.5 - u, y: 0.5 - v, width, height };
+                    if let Some(reference) = &style.clip_reference {
+                        return shape::reference(tree, reference, &owner, 1, 1, 1.0)
+                            .is_some_and(|p| p.pixels()[0].alpha() == 0);
+                    }
+                    let Some(clip) = &style.clip_shape else {
+                        return false;
+                    };
+                    let Some((path, rule)) =
+                        shape::path(clip, style, &owner, self.root_font_size, self.viewport)
+                    else {
+                        return true;
+                    };
+                    tiny_skia::Mask::new(1, 1).is_some_and(|mut m| {
+                        m.fill_path(&path, rule, false, Transform::identity());
+                        m.data()[0] == 0
+                    })
+                })
+            {
+                continue;
+            }
+            if ancestors.iter().copied().chain(std::iter::once(id)).any(|node|
+                self.layout.transforms.get(&node).is_some_and(|m|
+                    m.hides_plane(self.layout.styles.get(&node).is_some_and(|s| s.backface_hidden)))) {
+                continue;
+            }
+            let lineage = ancestors.iter().copied().rev().chain(std::iter::once(id));
+            let mut stacking = Vec::new();
+            let mut positioned = None;
+            for (z, index) in lineage.clone().filter_map(|n| contexts.get(&n).copied()) {
+                if let Some(z) = z {
+                    stacking.push((z, index));
+                    positioned = None;
+                } else {
+                    positioned = Some(index);
+                }
+            }
+            let mut planes = hit_order::planes(lineage, &self.layout);
+            if let Some(index) = generated {
+                stacking.push((box_z_index(tree, &self.layout, style, Some(id)).unwrap_or(0),order));
+                let transform = self.layout.generated_transforms.by_index[&index];
+                if host.used_preserve_3d() && transform.local.moves_out_of_plane() {
+                    if let Some((_,plane)) = planes.last_mut() { *plane = hit_order::Plane::Generated(index); }
+                }
+            }
+            let candidate = hit_order::Hit {
+                node: id, contexts: stacking, positioned, planes, generated: generated.is_some(),
+                depth: ancestors.len() + usize::from(generated.is_some()), order,
+            };
+            let compare = |a: &hit_order::Hit, b: &hit_order::Hit| a.compare(b, tree, &self.layout, scroll, x, y);
+            if all.is_some() {
+                let at = hits.partition_point(|other| compare(other, &candidate).is_gt());
+                hits.insert(at, candidate);
+            } else if best.as_ref().is_none_or(|old| compare(&candidate, old).is_gt()) {
+                best = Some(candidate);
             }
         }
-        best.map(|(_, _, _, _, id)| id)
+        if let Some(out) = all {
+            let mut seen = HashSet::new();
+            out.extend(hits.into_iter().map(|hit| hit.node).filter(|id|
+                self.layout.generated_transforms.by_host.is_empty() || seen.insert(*id)));
+        }
+        best.map(|hit| hit.node)
     }
 
     /// Shaped-text caret in the viewport. Hit testing selects the painted
@@ -2038,6 +2365,44 @@ impl PreparedRender {
         // Empty rendered line boxes have an element boundary, not a fabricated
         // text node. This also preserves the caret of an empty editable block.
         Some((hit, 0))
+    }
+
+    pub fn text_range_rects(&self, tree: &DomTree, scroll: &ResolvedScrollState,
+        node: NodeId, start: usize, end: usize) -> Vec<crate::Rect> {
+        let owner = crate::dom::rendered_parent(tree, node);
+        if owner.is_some_and(|id| tree.with_node(id, |node| node.as_element().is_some_and(|el| {
+            el.ns.as_ref() == "http://www.w3.org/2000/svg" && matches!(el.local.as_ref(), "text" | "tspan" | "textPath")
+        })).unwrap_or(false)) {
+            return self.svg_text_range(tree, scroll, node, start, end).into_iter().collect();
+        }
+        let screen_rects = |rects: Vec<crate::Rect>, id| {
+            let transform = self.layout.transforms.get(&id).copied().unwrap_or_default();
+            let (dx, dy) = scroll.movement_for(id);
+            rects.into_iter().map(|rect| {
+                let mut rect = transform.map_rect(rect);
+                rect.x += dx;
+                rect.y += dy;
+                rect
+            }).collect()
+        };
+        if let Some((items, parent)) = self.layout.word_ifc_items.get(&node).zip(owner) {
+            if let Some(style) = self.layout.styles.get(&parent) {
+                let rects = tree.with_node(node, |n| n.text_content_of_text_node().map(|raw|
+                    self.layout.text_engine.word_range_rects(items, node, raw, style, start, end))).flatten();
+                if let Some(rects) = rects { return screen_rects(rects, parent); }
+            }
+        }
+        for parent in std::iter::successors(owner, |id| crate::dom::rendered_parent(tree, *id)).take(tree.len() + 1) {
+            let indices = self.layout.ifc_items.get(&parent).into_iter().copied()
+                .chain(self.layout.run_ifc_items.get(&parent).into_iter().flatten().copied());
+            for index in indices {
+                let Some(rects) = self.layout.text_engine.text_range_rects(index, parent, tree,
+                    &self.layout.styles, node, start, end) else { continue; };
+                let id = owner.filter(|id| self.layout.rects.contains_key(id)).unwrap_or(parent);
+                return screen_rects(rects, id);
+            }
+        }
+        Vec::new()
     }
 
     /// Geometry for a previously obtained DOM caret, using current layout and
@@ -2077,6 +2442,12 @@ impl PreparedRender {
         Some(non_geometric_computed_style(self.layout.styles.get(&id)?))
     }
 
+    fn computed_inset(&self, style: &crate::LayoutStyle, index: usize) -> String {
+        style.inset_expressions[index].as_deref().filter(|value| value.contains('%'))
+            .and_then(|value| crate::style::computed_animation_length(value, style, self.root_font_size, self.viewport))
+            .unwrap_or_else(|| dimension_css(style.inset[index].unwrap_or_default(), "auto"))
+    }
+
     /// CSSOM insets use containing-block distances, before transforms and
     /// scrolling. Keep this separate from size/observer snapshots, which do
     /// not need to find a positioned element's containing block.
@@ -2086,12 +2457,7 @@ impl PreparedRender {
         id: obscura_dom::tree::NodeId,
     ) -> Option<[String; 4]> {
         let style = self.layout.styles.get(&id)?;
-        let computed = std::array::from_fn(|index| {
-            style.inset_expressions[index].as_ref().filter(|value| value.contains('%'))
-                .cloned().unwrap_or_else(|| {
-                dimension_css(style.inset[index].unwrap_or_default(), "auto")
-            })
-        });
+        let computed = std::array::from_fn(|index| self.computed_inset(style, index));
         let rect = self.layout.rects.get(&id);
         if style.position.is_none() || style.display == crate::Display::None
             || style.display_contents || rect.is_none()
@@ -2203,6 +2569,78 @@ impl PreparedRender {
         }))
     }
 
+    pub fn svg_css_transform(&self, id: NodeId) -> Option<[f32; 6]> {
+        let m = self.layout.styles.get(&id)?.svg_transform_reference.as_deref()?.matrix?;
+        Some([m.a, m.b, m.c, m.d, m.e, m.f])
+    }
+
+    pub fn computed_svg_paint(&self, tree: &DomTree, id: NodeId) -> HashMap<&'static str, String> {
+        let mut out = HashMap::new();
+        let svg = tree.borrow_node(id).is_some_and(|n| n.as_element().is_some_and(|e| e.ns.as_ref() == "http://www.w3.org/2000/svg"));
+        let style = self.layout.styles.get(&id);
+        let length_value = |name: &str, value: &str| {
+            let resolve = |v: &str| style.and_then(|s| crate::style::computed_animation_length(v, s, self.root_font_size, self.viewport))
+                .unwrap_or_else(|| v.to_owned());
+            match name {
+                "baseline-shift" | "stroke-dashoffset" => resolve(value),
+                "stroke-dasharray" => crate::style::split_top_level(value, ',').into_iter().map(|v| resolve(v.trim())).collect::<Vec<_>>().join(", "),
+                _ => value.to_owned(),
+            }
+        };
+        if let Some(style) = self.layout.styles.get(&id) {
+            let overflow = |axis| ["visible","clip","hidden","scroll","auto"].get(axis as usize).copied().unwrap_or("visible");
+            let (x,y) = crate::style::computed_overflow_axes(style);
+            out.insert("overflow", if x == y { overflow(x).into() } else { format!("{} {}", overflow(x), overflow(y)) });
+
+        }
+        let ancestors = tree.ancestors(id);
+        let declarations: Vec<_> = std::iter::once(&id).chain(&ancestors)
+            .map(|node| self.layout.styles.get(node).and_then(|style| style.svg_paint.as_deref())).collect();
+        for prop in crate::svg_style::PROPERTIES {
+            if crate::style::longhands::property(prop.name).is_some()
+                || !svg && crate::style::decoration::property(prop.name).is_some() { continue; }
+            let mut value = prop.initial;
+            for map in &declarations {
+                let declared = map.and_then(|entries| entries.get(prop.name)).map(String::as_str);
+                match declared {
+                    Some("inherit") => continue,
+                    None | Some("unset" | "revert" | "revert-layer") if prop.inherited => continue,
+                    Some("initial" | "unset" | "revert" | "revert-layer") | None => break,
+                    Some(v) => { value = v; break; }
+                }
+            }
+            let value = if matches!(prop.name, "stop-color" | "flood-color" | "lighting-color") {
+                self.layout.styles.get(&id).and_then(|s| crate::color::CssColor::parse(
+                    value, s.color_scheme_dark, s.color.unwrap_or(crate::color::BLACK),
+                )).map_or_else(|| value.to_owned(), crate::color::CssColor::to_css)
+            } else if matches!(prop.name, "color-interpolation" | "color-interpolation-filters") { value.to_ascii_lowercase() } else { length_value(prop.name, value) };
+            out.insert(prop.name, value);
+        }
+        out
+    }
+
+    pub fn add_resolved_insets(&self, tree: &DomTree, id: obscura_dom::tree::NodeId, out: &mut HashMap<&'static str, String>) {
+        if let (Some(style), Some(values)) = (self.layout.styles.get(&id), self.resolved_insets(tree, id)) {
+            crate::style::logical_flow::computed_insets(style, out, values);
+        }
+    }
+
+    pub fn computed_animation_control(&self, id: obscura_dom::tree::NodeId, name: &str) -> Option<String> {
+        let style = self.layout.styles.get(&id)?;
+        if matches!(name, "animation-range" | "animation-range-start" | "animation-range-end") {
+            let Some(range) = &style.animation_range else { return Some("normal".into()) };
+            let context = crate::style::math::NumericContext { font: style.font_size.unwrap_or(16.),
+                root: self.root_font_size, viewport: self.viewport, container: None, line: None };
+            return range.value(name, Some(context));
+        }
+        crate::css::animation_controls::computed(style, name)
+    }
+
+    pub fn has_animation_on(&self, id: obscura_dom::tree::NodeId) -> bool {
+        self.unreferenced_custom_sample.is_some() || self.layout.styles.get(&id).is_some_and(|style|
+            style.waapi_sample_state.is_some() || css_animation_is_active(style))
+    }
+
     /// A compact CSSOM snapshot derived from the same final cascade and
     /// layout used by paint and geometry. Keeping this on `PreparedRender`
     /// lets script fetch all high-traffic computed properties in one op,
@@ -2212,8 +2650,146 @@ impl PreparedRender {
         id: obscura_dom::tree::NodeId,
     ) -> Option<HashMap<&'static str, String>> {
         let style = self.layout.styles.get(&id)?;
-        let rect = self.layout.rects.get(&id);
+        let mut values = self.computed_style_values(style, self.layout.rects.get(&id));
+        if let Some(tracks) = self.layout.grid_tracks.get(&id) {
+            let vertical = style.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb;
+            for (column, name) in [(true, "grid-template-columns"), (false, "grid-template-rows")] {
+                if let Some(text) = crate::style::grid_serialization::resolved_template(style, column, &tracks[usize::from(column == vertical)], layout_unit_px) {
+                    values.insert(name, text);
+                }
+            }
+        }
+        Some(values)
+    }
+
+    pub fn add_typed_computed_dimensions(&self, node: obscura_dom::tree::NodeId, out: &mut HashMap<&'static str, String>) {
+        let Some(style) = self.layout.styles.get(&node) else { return };
+        if let Some(list) = self.computed_transform_list(node) { out.insert("transform", list); }
+        let physical = ["width", "height", "min-width", "min-height", "max-width", "max-height"];
+        for (i, name) in physical.into_iter().enumerate() {
+            out.insert(name, self.computed_size(style, i));
+        }
+        self.add_computed_edges(style, out);
+    }
+
+    fn computed_size(&self, style: &crate::LayoutStyle, index: usize) -> String {
+        if let Some(keyword) = crate::style::size_keyword::get(style, index) { return keyword.css(); }
+        if let Some(css) = style.size_expressions[index].as_deref().and_then(|v|
+            crate::style::computed_animation_length(v, style, self.root_font_size, self.viewport)) {
+            return css;
+        }
+        let height = style.indefinite_height_percentage.map(crate::Dimension::Percent).unwrap_or(style.height);
+        let dimension = [style.width, height, style.min_width, style.min_height, style.max_width, style.max_height][index];
+        dimension_css(dimension, if index >= 4 { "none" } else { "auto" })
+    }
+
+    fn add_computed_edges(&self, style: &crate::LayoutStyle, out: &mut HashMap<&'static str, String>) {
+        for (names, percentages, expressions) in [
+            (["padding-top", "padding-right", "padding-bottom", "padding-left"], &style.padding_percent, &style.padding_expressions),
+            (["margin-top", "margin-right", "margin-bottom", "margin-left"], &style.margin_percent, &style.margin_expressions),
+        ] {
+            for (i, name) in names.into_iter().enumerate() {
+                if let Some(pct) = percentages[i] {
+                    out.insert(name, dimension_css(crate::Dimension::Percent(pct), "0%"));
+                } else if let Some(css) = expressions[i].as_deref().and_then(|v|
+                    crate::style::computed_animation_length(v, style, self.root_font_size, self.viewport)) {
+                    out.insert(name, css);
+                }
+            }
+        }
+        crate::style::logical_flow::computed_box_values(style, out, self.root_font_size, self.viewport);
+    }
+
+    pub fn computed_pseudo_style(&self, id: obscura_dom::tree::NodeId, before: bool)
+        -> Option<HashMap<&'static str, String>> {
+        let host = self.layout.styles.get(&id)?;
+        let pseudo = if before { host.before_pseudo.as_deref() } else { host.after_pseudo.as_deref() }?;
+        let kind = if before { crate::dom::GeneratedBoxKind::Before } else { crate::dom::GeneratedBoxKind::After };
+        let rect = self.layout.generated_boxes.iter().find(|b| b.host == id && b.kind == kind).map(|b| &b.rect);
+        Some(self.computed_style_values(pseudo, rect))
+    }
+
+    pub fn computed_ungenerated_pseudo_style(&self, tree: &obscura_dom::tree::DomTree, id: obscura_dom::tree::NodeId,
+        before: bool, media: crate::CssMediaType, cache: &mut crate::css::StylesheetCache,
+        timeline: &crate::AnimationTimelineState) -> Option<HashMap<&'static str, String>> {
+        self.computed_named_pseudo_style(tree, id, if before { "before" } else { "after" }, media, cache, timeline)
+    }
+
+    pub fn computed_named_pseudo_style(&self, tree: &obscura_dom::tree::DomTree, id: obscura_dom::tree::NodeId,
+        name: &str, media: crate::CssMediaType, cache: &mut crate::css::StylesheetCache,
+        timeline: &crate::AnimationTimelineState) -> Option<HashMap<&'static str, String>> {
+        let host = self.layout.styles.get(&id)?;
+        let props = self.layout.custom_properties.get(&id)?;
+        let sources = crate::dom::document_stylesheet_sources(tree, self.viewport, media);
+        let (sheet, _) = cache.get_or_parse(tree, &sources, self.viewport, media);
+        let (candidate, _, _) = sheet.pseudo_styles_internal(tree, &mut tree.matcher(), id, props, host, None, Some(crate::css::pseudo_style::Query::Computed(name)));
+        let mut style = candidate.unwrap_or_else(|| {
+            let mut style = crate::LayoutStyle { display: crate::Display::Inline,
+                color_scheme_dark: host.color_scheme_dark, ..Default::default() };
+            if crate::css::pseudo_style::restricted(name) { crate::css::pseudo_style::inherit(&mut style, host, name); }
+            style
+        });
+        if name == "marker" && crate::style::longhands::raw(host, "list-style-position") == "outside" {
+            style.display = crate::Display::Block;
+        }
+        crate::style::inherit_layout_properties(&mut style, Some(host));
+        if style.color.is_none() { style.color = host.color; }
+        if style.font_size.is_none() { style.font_size = host.font_size; }
+        crate::css::sample_waapi_properties(timeline, id, &mut style, self.animation_sample,
+            Some(props), Some(&format!("::{name}")), Some(host));
+        crate::style::logical_flow::inherit_axes(&mut style, host.writing_mode.unwrap_or_default(),
+            host.direction.unwrap_or(taffy::Direction::Ltr));
+        let mut values = self.computed_style_values(&style, None);
+        crate::style::logical_flow::computed_insets(&style, &mut values, std::array::from_fn(|i| self.computed_inset(&style, i)));
+        Some(values)
+    }
+
+    fn computed_style_values(&self, style: &crate::LayoutStyle, rect: Option<&crate::Rect>)
+        -> HashMap<&'static str, String> {
         let mut out = non_geometric_computed_style(style);
+        crate::style::motion::computed(style, self.root_font_size, self.viewport, &mut out);
+        crate::style::longhands::computed(style, self.root_font_size, self.viewport, &mut out);
+        crate::style::text_decoration::computed_shorthands(style, &mut out);
+        crate::style::grid_serialization::computed(style, &mut out);
+        crate::css::transitions::TransitionList::computed(style.transitions.as_deref(), &mut out);
+        let (x, y) = style.border_spacing.unwrap_or_default();
+        let x = x.trunc();
+        let y = y.trunc();
+        out.insert("border-spacing", if x == y { css_px(x) } else { format!("{} {}", css_px(x), css_px(y)) });
+        for (key, values) in [("counter-increment", &style.counter_increment), ("counter-reset", &style.counter_reset), ("counter-set", &style.counter_set)] {
+            let css = values.iter().map(|directive| {
+                let mut name = String::new();
+                cssparser::serialize_identifier(&directive.name, &mut name).unwrap();
+                format!("{name} {}", directive.value)
+            }).collect::<Vec<_>>();
+            out.insert(key, if css.is_empty() { "none".into() } else { css.join(" ") });
+        }
+        out.insert("contain", crate::style::containment::css(style.containment, true));
+        out.insert("content-visibility", crate::style::containment::visibility(style).into());
+        out.insert("text-indent", dimension_css(style.text_indent.unwrap_or(crate::Dimension::Px(0.)), "0px"));
+        let basis = style.flex_basis_calc.as_ref().map_or_else(|| crate::css::dimension_to_css(style.flex_basis),
+            |calc| crate::style::computed_animation_length(&calc.expression, style, self.root_font_size, self.viewport)
+                .unwrap_or_else(|| calc.expression.clone()));
+        out.insert("flex-basis", basis);
+        out.insert("column-count", style.column_count.map_or_else(|| "auto".into(), |n| n.to_string()));
+        let width = &out["column-width"];
+        let count = &out["column-count"];
+        let columns = match (width.as_str(), count.as_str()) {
+            (_, "auto") => width.clone(), ("auto", _) => count.clone(), _ => format!("{width} {count}"),
+        };
+        out.insert("columns", columns);
+        if let Some(shadows) = style.text_shadow.as_deref().filter(|layers| !layers.is_empty()) {
+            let list: Vec<_> = shadows.iter().map(|s| format!("{} {} {} {}",
+                s.color.or(style.color).unwrap_or(crate::color::BLACK).to_css(),
+                dimension_css(s.offset_x, "0px"), dimension_css(s.offset_y, "0px"), dimension_css(s.blur, "0px"))).collect();
+            out.insert("text-shadow", list.join(", "));
+        } else { out.insert("text-shadow", "none".into()); }
+        if style.filter_blur.is_some() || style.filter_color_ops.is_some() {
+            out.insert("filter", filter_list_css(&crate::css::composition::filters(style), style, self));
+        }
+        if let Some(ops) = &style.backdrop_filter {
+            out.insert("backdrop-filter", filter_list_css(ops, style, self));
+        }
         out.insert(
             "vertical-align",
             match style.vertical_align {
@@ -2248,6 +2824,9 @@ impl PreparedRender {
             }
             .to_string(),
         );
+        if let Some(name) = style.longhands.as_ref().and_then(|m| m.get("list-style-type")) {
+            out.insert("list-style-type",name.clone());
+        }
         out.insert(
             "border-collapse",
             if style.border_collapse == Some(true) {
@@ -2266,6 +2845,24 @@ impl PreparedRender {
             }
             .to_string(),
         );
+        for &(key, initial) in crate::fonts::INITIAL {
+            let field = style.font_properties.as_ref().and_then(|fields| fields.get(key));
+            let fallback = if key == "font-style" && style.font_style_italic == Some(true) { "italic" } else { initial };
+            out.insert(key, field.map_or(fallback, String::as_str).to_string());
+        }
+        let variant = crate::fonts::variant_shorthand(crate::fonts::VARIANTS.iter().map(|k| out[*k].as_str()));
+        out.insert("font-variant", variant);
+        out.insert("font-synthesis", crate::fonts::synthesis(&style.font_properties));
+        out.insert("font-width", out["font-stretch"].clone());
+        out.insert("font-optical-sizing", if style.font_optical_sizing == Some(crate::FontOpticalSizing::None) { "none".into() } else { "auto".into() });
+        let settings = style.font_variation_settings.as_deref().unwrap_or(&[]);
+        let axes = settings.iter().map(|s| {
+            let mut tag = String::new();
+            cssparser::serialize_string(std::str::from_utf8(&s.tag).unwrap_or(""), &mut tag).unwrap();
+            format!("{tag} {}", crate::color::number(s.value))
+        }).collect::<Vec<_>>().join(", ");
+        out.insert("text-align-last", style.text_align_last.map_or("auto", |v| v.css()).into());
+        out.insert("font-variation-settings", if axes.is_empty() { "normal".into() } else { axes });
         out.insert("font-size", css_px(style.font_size.unwrap_or(16.0)));
         out.insert(
             "font-weight",
@@ -2284,25 +2881,31 @@ impl PreparedRender {
                 _ => css_px(self.layout.text_engine.selected_line_height(style)),
             },
         );
-        out.insert(
-            "letter-spacing",
-            match style.letter_spacing.unwrap_or(0.0) {
-                value if value == 0.0 => "normal".to_string(),
-                value => css_px(value),
-            },
-        );
-        out.insert(
-            "white-space",
-            match style.white_space.unwrap_or_default() {
-                crate::WhiteSpace::Normal => "normal",
-                crate::WhiteSpace::NoWrap => "nowrap",
-                crate::WhiteSpace::Pre => "pre",
-                crate::WhiteSpace::PreWrap => "pre-wrap",
-                crate::WhiteSpace::PreLine => "pre-line",
-                crate::WhiteSpace::BreakSpaces => "break-spaces",
-            }
-            .to_string(),
-        );
+        for (name, spacing, percent) in [
+            ("letter-spacing", style.letter_spacing.unwrap_or(0.), style.letter_spacing_fraction),
+            ("word-spacing", style.word_spacing.unwrap_or(0.), style.word_spacing_fraction),
+        ] {
+            let fixed = spacing - style.font_size.unwrap_or(16.) * percent;
+            out.insert(name, if percent == 0. {
+                if spacing == 0. && name == "letter-spacing" { "normal".into() } else { css_px(spacing) }
+            } else if fixed.abs() < 0.00001 { format!("{}%", css_number(100. * percent)) }
+            else { crate::style::pixel_percentage_css(Some(fixed), Some(100. * percent), true) });
+        }
+        let mut font = Vec::new();
+        for (key, default) in [("font-style","normal"), ("font-variant-caps","normal"), ("font-weight","400"), ("font-stretch","100%")] {
+            if out[key] != default { font.push(out[key].clone()); }
+        }
+        font.push(out["font-size"].clone());
+        if out["line-height"] != "normal" { font.push(format!("/ {}", out["line-height"])); }
+        font.push(style.font_family.as_deref().unwrap_or(crate::fonts::INITIAL_FAMILY).to_string());
+        out.insert("font", font.join(" "));
+        let space = style.white_space.unwrap_or_default();
+        let wrapping = style.text_wrap_style.unwrap_or_default();
+        out.insert("white-space", space.css().into());
+        out.insert("white-space-collapse", space.collapse().into());
+        out.insert("text-wrap-mode", if space.wraps() { "wrap".into() } else { "nowrap".into() });
+        out.insert("text-wrap-style", wrapping.css().into());
+        out.insert("text-wrap", wrapping.shorthand(space.wraps()));
         out.insert(
             "text-overflow",
             match style.text_overflow {
@@ -2332,6 +2935,7 @@ impl PreparedRender {
             crate::OverflowWrap::Anywhere => "anywhere",
         }
         .to_string();
+        out.insert("line-break", style.line_break.unwrap_or_default().css().into());
         out.insert("overflow-wrap", overflow_wrap.clone());
         // CSSOM retains the legacy alias as a separately addressable property.
         out.insert("word-wrap", overflow_wrap);
@@ -2345,20 +2949,18 @@ impl PreparedRender {
             }
             .to_string(),
         );
-        out.insert(
-            "text-align",
-            match style.text_align {
+        if style.longhands.as_ref().is_none_or(|values| !values.contains_key("text-align")) {
+            let alignment = match style.text_align {
                 Some(taffy::AlignItems::CENTER) => "center",
                 Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => "end",
                 _ => "start",
-            }
-            .to_string(),
-        );
+            };
+            out.insert("text-align", alignment.into());
+        }
 
-        if style.ignores_used_box_sizes() {
-            out.insert("width", dimension_css(style.width, "auto"));
-            out.insert("height", dimension_css(style.height, "auto"));
-        } else if let Some(rect) = rect {
+        let has_box = rect.is_some() && style.display != crate::Display::None && !style.display_contents;
+        let used_size = rect.filter(|_| has_box && !style.ignores_used_box_sizes());
+        if let Some(rect) = used_size {
             let horizontal_non_content =
                 style.border.left + style.border.right + style.padding.left + style.padding.right;
             let vertical_non_content =
@@ -2372,14 +2974,10 @@ impl PreparedRender {
             };
             out.insert("width", css_px(width));
             out.insert("height", css_px(height));
-        } else {
-            out.insert("width", dimension_css(style.width, "auto"));
-            out.insert("height", dimension_css(style.height, "auto"));
         }
-        out.insert("min-width", dimension_css(style.min_width, "auto"));
-        out.insert("min-height", dimension_css(style.min_height, "auto"));
-        out.insert("max-width", dimension_css(style.max_width, "none"));
-        out.insert("max-height", dimension_css(style.max_height, "none"));
+        for (index, name) in ["width", "height", "min-width", "min-height", "max-width", "max-height"].into_iter().enumerate() {
+            if index >= 2 || used_size.is_none() { out.insert(name, self.computed_size(style, index)); }
+        }
         out.insert(
             "box-sizing",
             if style.box_sizing == crate::BoxSizing::BorderBox {
@@ -2428,7 +3026,16 @@ impl PreparedRender {
         ] {
             out.insert(name, css_px(value));
         }
-        let current_color = style.color.unwrap_or([0, 0, 0, 255]);
+        if !has_box { self.add_computed_edges(style, &mut out); }
+        for (name, keys) in [
+            ("margin", ["margin-top", "margin-right", "margin-bottom", "margin-left"]),
+            ("padding", ["padding-top", "padding-right", "padding-bottom", "padding-left"]),
+        ] {
+            let [top, right, bottom, left] = keys.map(|key| out[key].as_str());
+            let count = if left != right { 4 } else if bottom != top { 3 } else if top != right { 2 } else { 1 };
+            out.insert(name, [top, right, bottom, left][..count].join(" "));
+        }
+        let current_color = style.color.unwrap_or(crate::color::BLACK);
         for (name, color) in [
             ("border-top-color", style.border_model.colors.top),
             ("border-right-color", style.border_model.colors.right),
@@ -2437,7 +3044,7 @@ impl PreparedRender {
         ] {
             out.insert(
                 name,
-                css_color(color.or(style.border_color).unwrap_or(current_color)),
+                color.or(style.border_color).unwrap_or(current_color).to_css(),
             );
         }
         let effective_border_styles = effective_border_styles(style);
@@ -2449,31 +3056,21 @@ impl PreparedRender {
         ] {
             out.insert(name, line_style.css_name().to_string());
         }
-        for (name, radius) in [
-            ("border-top-left-radius", style.border_model.radii.top_left),
-            (
-                "border-top-right-radius",
-                style.border_model.radii.top_right,
-            ),
-            (
-                "border-bottom-right-radius",
-                style.border_model.radii.bottom_right,
-            ),
-            (
-                "border-bottom-left-radius",
-                style.border_model.radii.bottom_left,
-            ),
-        ] {
-            out.insert(name, corner_radius_css(radius));
-        }
+        crate::style::border_values::computed(style, &mut out);
         out.insert("outline-width", css_px(style.outline.used_width()));
         out.insert("outline-style", style.outline.style.css_name().to_string());
         out.insert(
             "outline-color",
-            css_color(style.outline.color.unwrap_or(current_color)),
+            style.outline.color.unwrap_or(current_color).to_css(),
         );
         out.insert("outline-offset", css_px(style.outline.offset));
 
+        out.insert("order", style.order.to_string());
+        if style.flex_basis_calc.is_none() { out.insert("flex-basis", dimension_css(style.flex_basis, "auto")); }
+        out.insert("align-self", style.align_self.map_or_else(|| "auto".to_owned(), align_items_css));
+        out.insert("justify-self", style.justify_self.map_or_else(|| "auto".to_owned(), align_items_css));
+        out.insert("flex-grow", css_number(style.flex_grow.unwrap_or(0.0)));
+        out.insert("flex-shrink", css_number(style.flex_shrink.unwrap_or(1.0)));
         out.insert(
             "flex-direction",
             match style.flex_direction.unwrap_or(taffy::FlexDirection::Row) {
@@ -2493,6 +3090,7 @@ impl PreparedRender {
             }
             .to_string(),
         );
+        out.insert("flex-flow", format!("{} {}", out["flex-direction"], out["flex-wrap"]));
         out.insert(
             "align-items",
             style
@@ -2517,54 +3115,78 @@ impl PreparedRender {
                 .align_content
                 .map_or_else(|| "normal".to_string(), align_content_css),
         );
-        out.insert(
-            "column-gap",
-            style
-                .column_gap
-                .map_or_else(|| "normal".to_string(), css_px),
-        );
-        out.insert(
-            "row-gap",
-            style.row_gap.map_or_else(|| "normal".to_string(), css_px),
-        );
+        out.insert("align-self", style.align_self.map_or_else(|| "auto".into(), align_items_css));
+        out.insert("justify-self", style.justify_self.map_or_else(|| "auto".into(), align_items_css));
+        let gap = |expression: &Option<String>, px: Option<f32>| {
+            expression.as_deref().and_then(|v| crate::style::computed_animation_length(v, style, self.root_font_size, self.viewport))
+                .unwrap_or_else(|| px.map_or_else(|| "normal".into(), css_px))
+        };
+        let column = gap(&style.column_gap_expression, style.column_gap);
+        let row = gap(&style.row_gap_expression, style.row_gap);
+        out.insert("gap", if row == column { row.clone() } else { format!("{row} {column}") });
+        out.insert("row-gap", row);
+        out.insert("column-gap", column);
+        out.insert("aspect-ratio", style.preferred_ratio.css());
+        crate::style::alignment::computed(style, &mut out);
+        for (axis, key) in crate::style::intrinsic_size::NAMES.into_iter().enumerate() {
+            out.insert(key, crate::style::intrinsic_size::read(style,axis).css());
+        }
+        let width = &out["contain-intrinsic-width"];
+        let height = &out["contain-intrinsic-height"];
+        out.insert("contain-intrinsic-size", if width == height { width.clone() } else { format!("{width} {height}") });
         out.insert(
             "grid-auto-flow",
-            match style.grid_auto_flow.unwrap_or(taffy::GridAutoFlow::Row) {
-                taffy::GridAutoFlow::Row => "row",
-                taffy::GridAutoFlow::Column => "column",
-                taffy::GridAutoFlow::RowDense => "row dense",
-                taffy::GridAutoFlow::ColumnDense => "column dense",
-            }
-            .to_string(),
+            crate::style::grid_auto_flow_css(style.grid_auto_flow.unwrap_or(taffy::GridAutoFlow::Row)).to_string(),
         );
 
         out.insert(
             "transform",
             transform_css(style, rect, self.root_font_size, self.viewport),
         );
-        out.insert("transform-origin", transform_origin_css(style, rect));
-        out.insert(
-            "translate",
-            style.individual_translate.map_or_else(
-                || "none".to_string(),
-                |(x, y)| format!("{} {}", dimension_css(x, "0px"), dimension_css(y, "0px")),
-            ),
-        );
+        let box_rect = rect.copied().unwrap_or_default();
+        let length = |v| crate::dom::resolve_transform_length(v, 0, style, &box_rect, self.root_font_size, self.viewport);
+        let origin_css = |perspective| {
+            let [x,y] = crate::dom::resolved_origin(style,&box_rect,self.root_font_size,self.viewport,perspective);
+            format!("{} {}",css_px(x),css_px(y))
+        };
+        let mut origin = origin_css(false);
+        if let Some(z) = style.transform_origin_z.as_ref().map(length).filter(|z| *z != 0.) {
+            origin.push(' ');
+            origin.push_str(&css_px(z));
+        }
+        for name in ["transform-box", "transform-style", "backface-visibility"] {
+            if let Some(value) = crate::style::transform_inheritance::discrete(style, name) {
+                out.insert(name, value.to_owned());
+            }
+        }
+        out.insert("transform-origin", origin);
+        out.insert("perspective-origin", origin_css(true));
+        out.insert("perspective", style.perspective.as_ref().map_or_else(|| "none".to_string(), |v| css_px(length(v))));
+        out.insert("translate", crate::style::cssom::computed_translate(style, self.root_font_size, self.viewport));
         out.insert(
             "rotate",
             style.individual_rotate.map_or_else(
                 || "none".to_string(),
-                |angle| format!("{}deg", css_number(angle)),
+                |angle| crate::style::rotation::axis_angle_css(style.individual_rotate_axis.unwrap_or(crate::style::rotation::Z), &format!("{}deg", crate::style::math::numeric_text(angle.into()))),
             ),
         );
         out.insert(
             "scale",
             style.individual_scale.map_or_else(
                 || "none".to_string(),
-                |(x, y)| format!("{} {}", css_number(x), css_number(y)),
+                |(x, y)| crate::style::cssom::scale_css([x, y, style.individual_scale_z.unwrap_or(1.)]),
             ),
         );
-        Some(out)
+        crate::style::image_values::computed_properties(
+            style,
+            self.root_font_size,
+            &|| self.layout.text_engine.zero_advance(style),
+            self.viewport,
+            self.base_url.as_deref(),
+            &mut out,
+        );
+        crate::style::logical_flow::computed_box_values(style, &mut out, self.root_font_size, self.viewport);
+        out
     }
 
     pub fn computed_pseudo_content(
@@ -2580,7 +3202,7 @@ impl PreparedRender {
         };
         Some((
             pseudo.and_then(|style| style.before_content.as_deref()),
-            pseudo.map_or("none", computed_display),
+            pseudo.map_or("none", crate::style::computed_display),
         ))
     }
 
@@ -2766,7 +3388,7 @@ impl PreparedRender {
                 style.max_height,
                 crate::Dimension::Auto | crate::Dimension::Px(_)
             )
-            && !style.width_fit_content
+            && !style.width_fit_content && style.size_keywords.is_none()
             && style.size_expressions.iter().all(Option::is_none);
         if !fixed_box {
             return true;
@@ -2793,7 +3415,9 @@ impl PreparedRender {
 pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMap<&'static str, String> {
     let mut out = HashMap::new();
 
-    out.insert("display", computed_display(style).to_string());
+    out.insert("display", crate::style::computed_display(style).to_string());
+    out.insert("container-name", crate::style::container_names_css(&style.container_names));
+    out.insert("container-type", style.container_type.css().to_owned());
     out.insert(
         "float",
         match style.float {
@@ -2845,75 +3469,75 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     );
     out.insert(
         "pointer-events",
-        if style.pointer_events_none.unwrap_or(false) {
-            "none"
-        } else {
-            "auto"
-        }
-        .to_string(),
+        style.svg_pointer_events.map(|index| crate::style::POINTER_EVENTS[index as usize])
+            .unwrap_or(if style.pointer_events_none.unwrap_or(false) { "none" } else { "auto" }).into(),
     );
-    out.insert("opacity", css_number(style.opacity.unwrap_or(1.0)));
+    out.insert("opacity", css_number(style.opacity.unwrap_or(1.0).clamp(0.0, 1.0)));
+    out.insert("mix-blend-mode", style.mix_blend_mode.unwrap_or("normal").to_owned());
+    out.insert("isolation", if style.isolation_isolate { "isolate" } else { "auto" }.to_owned());
     out.insert(
         "background-color",
-        css_color(style.background_color.unwrap_or([0, 0, 0, 0])),
+        style.background_color.unwrap_or(crate::color::CssColor::Rgba([0; 4])).to_css(),
     );
     out.insert(
         "background-origin",
-        match style.background_origin {
+        style.image_longhands.as_ref().and_then(|values|values.get("background-origin")).cloned().unwrap_or_else(|| match style.background_origin {
             crate::BackgroundOrigin::BorderBox => "border-box",
             crate::BackgroundOrigin::PaddingBox => "padding-box",
             crate::BackgroundOrigin::ContentBox => "content-box",
         }
-        .to_string(),
+        .to_string()),
     );
     out.insert(
         "background-clip",
-        match style.background_clip {
+        style.image_longhands.as_ref().and_then(|values|values.get("background-clip")).cloned().unwrap_or_else(|| match style.background_clip {
             crate::BackgroundClip::BorderBox => "border-box",
             crate::BackgroundClip::PaddingBox => "padding-box",
             crate::BackgroundClip::ContentBox => "content-box",
             crate::BackgroundClip::Text => "text",
         }
-        .to_string(),
+        .to_string()),
     );
-    out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    for (property, value) in [("fill", style.svg_fill.as_deref()), ("stroke", style.svg_stroke.as_deref())] {
+        if let Some(value) = value {
+            let color = crate::color::CssColor::parse(value, style.color_scheme_dark, style.color.unwrap_or(crate::color::BLACK));
+            out.insert(property, color.map(crate::color::CssColor::to_css).unwrap_or_else(|| value.to_string()));
+        }
+    }
+    if let Some(width) = &style.svg_stroke_width {
+        out.insert("stroke-width", width.parse::<f32>().map_or_else(|_| width.to_string(), |n| format!("{}px", css_number(n))));
+    }
+    out.insert("writing-mode", style.writing_mode.unwrap_or_default().css().into());
+    if let Some(direction) = style.direction {
+        out.insert("direction", if direction == taffy::Direction::Rtl { "rtl" } else { "ltr" }.into());
+    }
+    out.insert("color", style.color.unwrap_or(crate::color::BLACK).to_css());
     out
 }
 
-fn computed_display(style: &crate::LayoutStyle) -> &'static str {
-    let active_webkit_clamp = style.webkit_box_display.is_some()
-        && style.webkit_box_orient_vertical
-        && style.webkit_line_clamp.is_some();
-    if style.display_contents {
-        "contents"
-    } else if style.display == crate::Display::None {
-        "none"
-    } else if let Some(display) = style.table_row_display {
-        match display {
-            crate::TableRowDisplay::Row => "table-row",
-            crate::TableRowDisplay::Group => "table-row-group",
-            crate::TableRowDisplay::Header => "table-header-group",
-            crate::TableRowDisplay::Footer => "table-footer-group",
+
+fn filter_list_css(operations: &[crate::FilterOperation], style: &crate::LayoutStyle, scene: &PreparedRender) -> String {
+    let length = |v: crate::Dimension| dimension_css(v.resolve(style.font_size.unwrap_or(16.),
+        scene.root_font_size, scene.viewport.0 / 100., scene.viewport.1 / 100.), "0px");
+    operations.iter().map(crate::style::filter_math::used).cloned().map(|op| {
+        use crate::FilterOperation::*;
+        match op {
+            Math(_) => unreachable!(),
+            Url(url) => crate::style::image_values::serialize_url(&url, scene.base_url(), true).unwrap_or_else(|| url.to_string()),
+            Blur(d) => format!("blur({})", length(d)),
+            Brightness(v) => format!("brightness({})", css_number(v)),
+            Contrast(v) => format!("contrast({})", css_number(v)),
+            Opacity(v) => format!("opacity({})", css_number(v)),
+            Grayscale(v) => format!("grayscale({})", css_number(v)),
+            Invert(v) => format!("invert({})", css_number(v)),
+            Sepia(v) => format!("sepia({})", css_number(v)),
+            Saturate(v) => format!("saturate({})", css_number(v)),
+            HueRotate(v) => format!("hue-rotate({}deg)", css_number(v)),
+            DropShadow(s) => format!("drop-shadow({} {} {} {})",
+                s.color.or(style.color).unwrap_or(crate::color::BLACK).to_css(),
+                length(s.offset_x), length(s.offset_y), length(s.blur)),
         }
-    } else if active_webkit_clamp && style.webkit_box_display == Some(false) {
-        "flow-root"
-    } else if style.webkit_box_display == Some(false) && !active_webkit_clamp {
-        "-webkit-box"
-    } else if style.webkit_box_display == Some(true) && !active_webkit_clamp {
-        "-webkit-inline-box"
-    } else if style.internal_flex_container {
-        "block"
-    } else {
-        match (style.display, style.is_inline_block) {
-            (crate::Display::Flex, true) => "inline-flex",
-            (crate::Display::Grid, true) => "inline-grid",
-            (crate::Display::Block | crate::Display::Inline, true) => "inline-block",
-            (crate::Display::Flex, false) => "flex",
-            (crate::Display::Grid, false) => "grid",
-            (crate::Display::Inline, false) => "inline",
-            _ => "block",
-        }
-    }
+    }).collect::<Vec<_>>().join(" ")
 }
 
 fn css_number(value: f32) -> String {
@@ -2922,6 +3546,16 @@ fn css_number(value: f32) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// A used length as layout units of 1/64 px, serialized with six significant digits.
+fn layout_unit_px(value: f32) -> String {
+    let units = (f64::from(value) * 64.0).round() / 64.0;
+    if units == 0.0 { return "0px".into(); }
+    let digits = units.abs().log10().floor() as i32 + 1;
+    let text = format!("{:.*}", (6 - digits).max(0) as usize, units);
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text };
+    format!("{text}px")
 }
 
 fn css_px(value: f32) -> String {
@@ -2934,38 +3568,13 @@ fn dimension_css(value: crate::Dimension, auto: &str) -> String {
         crate::Dimension::Px(v) => css_px(v),
         crate::Dimension::Percent(v) => format!("{}%", css_number(v * 100.0)),
         crate::Dimension::Em(v) => format!("{}em", css_number(v)),
+        crate::Dimension::Ch(v) => format!("{}ch", css_number(v)),
         crate::Dimension::Ex(v) => format!("{}ex", css_number(v)),
         crate::Dimension::Rem(v) => format!("{}rem", css_number(v)),
         crate::Dimension::Vw(v) => format!("{}vw", css_number(v)),
         crate::Dimension::Vh(v) => format!("{}vh", css_number(v)),
         crate::Dimension::Vmin(v) => format!("{}vmin", css_number(v)),
         crate::Dimension::Vmax(v) => format!("{}vmax", css_number(v)),
-    }
-}
-
-fn radius_value_css(value: crate::RadiusValue) -> String {
-    match (value.length, value.percentage) {
-        (length, 0.0) => css_px(length),
-        (0.0, percentage) => format!("{}%", css_number(percentage * 100.0)),
-        (length, percentage) => format!(
-            "calc({} + {}%)",
-            css_px(length),
-            css_number(percentage * 100.0)
-        ),
-    }
-}
-
-fn corner_radius_css(radius: crate::CornerRadius) -> String {
-    let x = radius_value_css(radius.x);
-    let y = radius_value_css(radius.y);
-    if x == y { x } else { format!("{x} {y}") }
-}
-
-fn css_color([r, g, b, a]: [u8; 4]) -> String {
-    if a == 255 {
-        format!("rgb({r}, {g}, {b})")
-    } else {
-        format!("rgba({r}, {g}, {b}, {})", css_number(a as f32 / 255.0))
     }
 }
 
@@ -2978,6 +3587,7 @@ fn align_items_css(value: taffy::AlignItems) -> String {
         taffy::AlignItemsKeyword::FlexEnd => "flex-end",
         taffy::AlignItemsKeyword::Center => "center",
         taffy::AlignItemsKeyword::Baseline => "baseline",
+        taffy::AlignItemsKeyword::LastBaseline => "last baseline",
         taffy::AlignItemsKeyword::Stretch => "stretch",
     };
     if value.safety == taffy::AlignmentSafety::Safe {
@@ -3021,34 +3631,27 @@ fn transform_css(
         width: 0.0,
         height: 0.0,
     };
+    let number = |value: f32| if value.is_finite() { crate::style::math::numeric_text(f64::from(value)) } else { "0".to_owned() };
     let matrix = crate::dom::resolved_transform_property_matrix(
         style,
         rect.unwrap_or(&fallback),
         root_font_size,
         viewport,
     );
+    if matrix != matrix.flattened() || matrix.planar_affine().is_none() {
+        let values = matrix.0.map(number);
+        return format!("matrix3d({})", values.join(", "));
+    }
+    let matrix = matrix.planar_affine().unwrap();
     format!(
         "matrix({}, {}, {}, {}, {}, {})",
-        css_number(matrix.a),
-        css_number(matrix.b),
-        css_number(matrix.c),
-        css_number(matrix.d),
-        css_number(matrix.e),
-        css_number(matrix.f),
+        number(matrix.a),
+        number(matrix.b),
+        number(matrix.c),
+        number(matrix.d),
+        number(matrix.e),
+        number(matrix.f),
     )
-}
-
-fn transform_origin_css(style: &crate::LayoutStyle, rect: Option<&crate::Rect>) -> String {
-    let (x, y) = style.transform_origin.unwrap_or((
-        crate::Dimension::Percent(0.5),
-        crate::Dimension::Percent(0.5),
-    ));
-    let resolve = |value: crate::Dimension, axis: f32| match value {
-        crate::Dimension::Percent(fraction) => css_px(fraction * axis),
-        other => dimension_css(other, "0px"),
-    };
-    let (width, height) = rect.map_or((0.0, 0.0), |rect| (rect.width, rect.height));
-    format!("{} {}", resolve(x, width), resolve(y, height))
 }
 
 /// Render `tree` at `viewport` (width, height) in CSS pixels to a Pixmap, or
@@ -3304,6 +3907,7 @@ pub fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animat
         media_type,
         animation_sample,
         animation_timeline,
+        None,
     )
 }
 
@@ -3418,12 +4022,15 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
 ) -> Option<PreparedRender> {
+    previous.visual_sample_only = false;
     let sample_changed = previous.animation_sample != animation_sample;
     let forward_document_sample = sample_changed
         && previous.animation_sample.mode == crate::AnimationSampleMode::DocumentTime
         && animation_sample.mode == crate::AnimationSampleMode::DocumentTime
         && animation_sample.time.milliseconds >= previous.animation_sample.time.milliseconds;
-    if (sample_changed && !forward_document_sample)
+    if previous.image_device_scale != resources.image_device_scale
+        || (previous.unreferenced_custom_sample.is_some() && !mutations.is_empty())
+        || (sample_changed && !forward_document_sample)
         || !cached_custom_properties_ignore_attributes(&previous, mutations)
     {
         drop(previous);
@@ -3438,6 +4045,8 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
             animation_timeline,
         );
     }
+    let mutations = if cached_custom_properties_ignore_attributes(&previous, mutations) { mutations }
+        else { &[crate::RetainedStyleMutation::Cascade] };
     if forward_document_sample
         && previous.viewport == viewport
         && previous.base_url.as_deref() == base_url
@@ -3577,6 +4186,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         crate::CssMediaType::Screen,
         animation_sample,
         animation_timeline,
+        None,
     )
 }
 
@@ -3592,7 +4202,7 @@ fn retained_animation_restyle_mutations(
     let mut css_nodes = styles
         .iter()
         .filter_map(|(node, style)| {
-            (style.animation_name.is_some() && style.animation_has_render_effect).then_some(*node)
+            (css_animation_is_active(style) || style.animation_has_render_effect).then_some(*node)
         })
         .collect::<std::collections::HashSet<_>>();
     css_nodes.retain(|node| connected(*node));
@@ -3622,7 +4232,9 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     media_type: crate::CssMediaType,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
+    forced: Option<obscura_dom::tree::NodeId>,
 ) -> Option<PreparedRender> {
+    let _layout = stage(FrameStage::LayoutAndCascade);
     if !viewport.0.is_finite() || !viewport.1.is_finite() || viewport.0 <= 0.0 || viewport.1 <= 0.0
     {
         return None;
@@ -3653,28 +4265,25 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         .collect::<HashMap<_, _>>();
     let seeded_content_images =
         resources.seed_content_image_intrinsics(tree, &mut intrinsic, &mut selected_images);
-    let fonts = collect_web_fonts(tree, base_url, resources, dynamic_fonts);
+    let fonts = collect_web_fonts(tree, base_url, resources, dynamic_fonts, viewport, media_type);
     // Most framework pages use web fonts and many decorative SVG icons, but
     // only SVG text needs the page font faces. Avoid cloning/loading the page
     // font database for ordinary icons and HTML-only text.
-    let svg_fonts = if has_inline_svg_text(tree) {
-        svg_font_database_with_web_fonts(&fonts)
-    } else {
-        svg_font_database()
-    };
+    let svg_fonts = (!fonts.is_empty() && has_inline_svg_text(tree))
+        .then(|| svg_font_database_with_web_fonts(&fonts));
     let (retained, mutations) = retained.map_or((None, &[][..]), |(styles, mutations)| {
         (Some(styles), mutations)
     });
     let mut laid = layout_dom_with_query_seed(
         tree, viewport, &intrinsic, &fonts, stylesheet_cache, retained, mutations,
         media_type, animation_sample, animation_timeline, &mut query_seed,
+        Some(&mut crate::dom::ShapeImages { base: base_url, cache: resources }), forced,
     );
     // `content:url(...)` is computed by the author cascade, whereas ordinary
     // HTML image sources are available before layout. Pay for a second layout
     // only on the uncommon pages that actually use a CSS image as replaced
     // content: its metadata then enters the same intrinsic-size map as `src`.
-    if collect_content_image_intrinsics(
-        tree,
+    let content_changed = collect_content_image_intrinsics(
         &laid.styles,
         base_url,
         resources,
@@ -3683,7 +4292,52 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         &source_intrinsic,
         &source_selected_images,
         &seeded_content_images,
-    ) {
+    );
+    let root_font_size = tree
+        .query_selector("html")
+        .ok()
+        .flatten()
+        .and_then(|root| laid.styles.get(&root))
+        .and_then(|style| style.font_size)
+        .unwrap_or(16.0);
+    let mut orientation_changed = false;
+    for (nid, source) in &selected_images {
+        let Some(style) = laid.styles.get(nid) else {
+            continue;
+        };
+        if !RasterOptions::from_style(style).ignore_orientation {
+            continue;
+        }
+        let Some(intrinsic) = intrinsic.get_mut(nid) else {
+            continue;
+        };
+        let bytes = if source.resolved_url.starts_with("data:") {
+            fetch_bytes(&source.resolved_url, None, resources)
+        } else {
+            resources.get_or_load_image(&source.resolved_url, source.profile)
+        };
+        let Some((width, height)) = bytes.and_then(|b| image_dimensions(&b)) else {
+            continue;
+        };
+        let raw = crate::ReplacedIntrinsic::from_dimensions(
+            width as f32 / source.density,
+            height as f32 / source.density,
+        );
+        if *intrinsic != raw {
+            *intrinsic = raw;
+            orientation_changed = true
+        }
+    }
+    let mut crop_changed = false;
+    for (nid, size) in &mut intrinsic {
+        let Some(view) = laid.styles.get(nid).and_then(|s| ViewBox::from_style(s, root_font_size, viewport, 1.0)) else { continue };
+        if let Some(rect) = size.natural_size().and_then(|(w,h)| view.bounds(w,h)) {
+            let cropped = crate::ReplacedIntrinsic::from_dimensions(rect.width, rect.height);
+            crop_changed |= *size != cropped;
+            *size = cropped;
+        }
+    }
+    if content_changed || orientation_changed || crop_changed {
         #[cfg(test)]
         {
             resources.content_image_layout_retries += 1;
@@ -3692,39 +4346,55 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         // cache together with the provisional layout; the next prepare may
         // populate it again from a complete cascade.
         query_seed = None;
-        laid = layout_dom_with_web_fonts_and_stylesheet_cache_for_media_with_animation_state(
-            tree,
-            viewport,
-            &intrinsic,
-            &fonts,
-            stylesheet_cache,
-            media_type,
-            animation_sample,
-            animation_timeline,
+        laid = layout_dom_with_query_seed(
+            tree, viewport, &intrinsic, &fonts, stylesheet_cache, None, &[], media_type, animation_sample,
+            animation_timeline, &mut None, Some(&mut crate::dom::ShapeImages { base: base_url, cache: resources }), forced,
         );
     }
+    let mut active_animation_impact = animation_timeline.active_waapi_effect_impact(animation_sample.time);
+    let mut custom_active = false;
+    let mut svg_transforms = Vec::new();
+    let mut svg_lengths = Vec::new();
+    for (&id, style) in &mut laid.styles {
+        if style.svg_paint.as_ref().is_some_and(|paint| crate::svg_style::GEOMETRY.iter()
+            .any(|name| paint.get(name).is_some_and(|v| svg_transform::unresolved_length(v)))) {
+            svg_lengths.push(id);
+        }
+        if (style.transform_declared || style.has_transform_values() || style.transform_origin.is_some())
+            && tree.with_node(id, |n| n.as_element().is_some_and(|el| el.ns.as_ref() == "http://www.w3.org/2000/svg")).unwrap_or(false) {
+            svg_transforms.push(id);
+        }
+        if css_animation_is_active(style) {
+            active_animation_impact = active_animation_impact.max(style.animation_effect_impact);
+            custom_active |= style.custom_animation_active;
+        }
+        if style.clip_reference.is_some() { shape::load_reference(style, base_url, resources); }
+        for pseudo in [style.before_pseudo.as_deref_mut(), style.after_pseudo.as_deref_mut()].into_iter().flatten() {
+            if pseudo.clip_reference.is_some() { shape::load_reference(pseudo, base_url, resources); }
+        }
+    }
+    if !svg_lengths.is_empty() {
+        svg_transform::resolve_lengths(tree, &mut laid, svg_lengths, viewport, root_font_size);
+    }
+    if !svg_transforms.is_empty() {
+        svg_transform::prepare(tree, &mut laid, svg_transforms, viewport, root_font_size, &svg_fonts);
+    }
+    if !laid.foreign_nodes.is_empty() {
+        laid.prepare_foreign_objects(tree, viewport, &intrinsic, &fonts,
+            &mut crate::dom::ShapeImages { base: base_url, cache: resources }, forced);
+    }
     let derived = laid.derived_layout_state(tree, viewport);
-    let root_font_size = tree
-        .query_selector("html")
-        .ok()
-        .flatten()
-        .and_then(|root| laid.styles.get(&root))
-        .and_then(|style| style.font_size)
-        .unwrap_or(16.0);
+    let only_custom = custom_active && !laid.styles.values().any(|s| css_animation_needs_sample(s, false))
+        && animation_timeline.waapi_nodes().is_empty()
+        && !crate::dom::document_may_consume_custom_animation(tree);
     Some(PreparedRender {
+        image_device_scale: resources.image_device_scale,
+        unreferenced_custom_sample: only_custom.then_some(animation_sample.time),
+        visual_sample_only: false,
         viewport,
         animation_sample,
         has_active_waapi_animations: animation_timeline.has_active_waapi(animation_sample.time),
-        active_animation_impact: laid
-            .styles
-            .values()
-            .filter(|style| css_animation_is_active(style))
-            .map(|style| style.animation_effect_impact)
-            .chain(std::iter::once(
-                animation_timeline.active_waapi_effect_impact(animation_sample.time),
-            ))
-            .max()
-            .unwrap_or_default(),
+        active_animation_impact,
         root_font_size,
         base_url: base_url.map(str::to_string),
         has_dynamic_fonts: !dynamic_fonts.is_empty(),
@@ -3740,17 +4410,13 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
 }
 
 fn css_animation_is_active(style: &crate::LayoutStyle) -> bool {
-    if style.animation_name.is_none()
-        || !style.animation_has_render_effect
-        || style.animation_timing.play_state == crate::AnimationPlayState::Paused
-        || style.animation_timing.duration_ms <= 0.0
-        || style.animation_timing.iteration_count <= 0.0
-    {
-        return false;
-    }
-    let end = style.animation_timing.delay_ms
-        + style.animation_timing.duration_ms * style.animation_timing.iteration_count;
-    end.is_infinite() || style.animation_local_time_ms < end.max(0.0)
+    css_animation_needs_sample(style, true)
+}
+
+fn css_animation_needs_sample(style: &crate::LayoutStyle, include_custom: bool) -> bool {
+    style.css_animation_active || style.transition_active || (include_custom && style.custom_animation_active)
+        || style.before_pseudo.as_deref().is_some_and(|s| css_animation_needs_sample(s, include_custom))
+        || style.after_pseudo.as_deref().is_some_and(|s| css_animation_needs_sample(s, include_custom))
 }
 
 /// Paint one root-scroll position from an already prepared resource-aware
@@ -3762,6 +4428,69 @@ pub fn paint_prepared(
     scroll: (f32, f32),
 ) -> Option<Pixmap> {
     paint_prepared_with_surface_color(tree, prepared, resources, scroll, [255, 255, 255, 255])
+}
+
+fn canvas_covers_surface(layout: &crate::DomLayout, canvas: Option<CanvasBackground>, raster_scale: f32) -> bool {
+    raster_scale == 1.0 && canvas.is_some_and(|canvas| {
+        layout.styles.get(&canvas.root).is_some_and(|style| !style.effectively_invisible && !style.has_css_mask_or_clip()
+            && style.opacity.unwrap_or(1.) >= 1. && style.filter_blur.is_none() && style.filter_color_ops.is_none()
+            && style.mix_blend_mode.is_none())
+            && layout.styles.get(&canvas.source).and_then(|style| style.background_rgba())
+                .is_some_and(|color| color[3] == 255)
+    })
+}
+
+fn root_surface(
+    width: u32,
+    height: u32,
+    surface_color: [u8; 4],
+    layout: &crate::DomLayout,
+    canvas: Option<CanvasBackground>,
+    raster_scale: f32,
+    root_group_blends: bool,
+    reuse: Option<(Pixmap, Option<&layers::ReplayRegion>)>,
+) -> Option<(Pixmap, Option<Color>)> {
+    let reused = reuse.is_some();
+    let (mut pixmap, replay) = match reuse {
+        Some(surface) => surface,
+        None => (Pixmap::new(width, height)?, None),
+    };
+    let opaque_canvas = canvas_covers_surface(layout, canvas, raster_scale);
+    let [r, g, b, a] = surface_color;
+    let surface = Color::from_rgba8(r, g, b, a);
+    // Compositing 1: blending inside the root element group starts from a transparent backdrop.
+    let beneath = (root_group_blends && !opaque_canvas && a != 0).then_some(surface);
+    let clear = if opaque_canvas || beneath.is_some() { Color::TRANSPARENT } else { surface };
+    if let Some(replay) = replay {
+        let color = clear.premultiply().to_color_u8();
+        let stride = pixmap.width() as usize;
+        for rect in &replay.regions {
+            for y in rect.top() as usize..rect.bottom() as usize {
+                pixmap.pixels_mut()[y * stride + rect.left() as usize..y * stride + rect.right() as usize].fill(color);
+            }
+        }
+    } else if clear.alpha() > 0. {
+        pixmap.fill(clear);
+    } else if reused {
+        pixmap.data_mut().fill(0);
+    }
+    Some((pixmap, beneath))
+}
+
+fn composite_beneath(mut pixmap: Pixmap, color: Option<Color>) -> Option<Pixmap> {
+    if let Some(color) = color {
+        let mut surface = Pixmap::new(1, 1)?;
+        surface.fill(color);
+        let paint = Paint {
+            shader: tiny_skia::Pattern::new(surface.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1., Transform::identity()),
+            blend_mode: tiny_skia::BlendMode::DestinationOver,
+            anti_alias: false,
+            ..Paint::default()
+        };
+        let bounds = tiny_skia::Rect::from_xywh(0., 0., pixmap.width() as f32, pixmap.height() as f32)?;
+        pixmap.fill_rect(bounds, &paint, Transform::identity(), None);
+    }
+    Some(pixmap)
 }
 
 fn paint_prepared_with_surface_color(
@@ -3780,14 +4509,11 @@ fn paint_prepared_with_surface_color(
     ))
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
-    let mut pixmap = Pixmap::new(w, h)?;
-    pixmap.fill(Color::from_rgba8(
-        surface_color[0],
-        surface_color[1],
-        surface_color[2],
-        surface_color[3],
-    ));
     let canvas_background = canvas_background_source(tree, &prepared.layout);
+    let order = PaintOrder::new(tree, &prepared.layout);
+    resources.text_fills.begin_paint();
+    let (pixmap, beneath) = root_surface(w, h, surface_color, &prepared.layout, canvas_background, 1.0,
+        order.blend_backdrops.contains(&tree.document()), None)?;
     paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
@@ -3804,6 +4530,7 @@ fn paint_prepared_with_surface_color(
         &prepared.viewport_fixed,
         &prepared.sticky,
         &prepared.scroll_tree,
+        &order,
         &mut prepared.layout,
         None,
         None,
@@ -3816,6 +4543,7 @@ fn paint_prepared_with_surface_color(
         false,
         canvas_background,
     )
+    .and_then(|pixmap| composite_beneath(pixmap, beneath))
 }
 
 /// Paint from the same resolved root + element scroll snapshot used by CSSOM
@@ -3869,14 +4597,11 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
     ))
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
-    let mut pixmap = Pixmap::new(w, h)?;
-    pixmap.fill(Color::from_rgba8(
-        surface_color[0],
-        surface_color[1],
-        surface_color[2],
-        surface_color[3],
-    ));
     let canvas_background = canvas_background_source(tree, &prepared.layout);
+    let order = PaintOrder::new(tree, &prepared.layout);
+    resources.text_fills.begin_paint();
+    let (pixmap, beneath) = root_surface(w, h, surface_color, &prepared.layout, canvas_background, 1.0,
+        order.blend_backdrops.contains(&tree.document()), None)?;
     paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
@@ -3893,6 +4618,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         &prepared.viewport_fixed,
         &prepared.sticky,
         &prepared.scroll_tree,
+        &order,
         &mut prepared.layout,
         None,
         None,
@@ -3905,6 +4631,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         false,
         canvas_background,
     )
+    .and_then(|pixmap| composite_beneath(pixmap, beneath))
 }
 
 /// Paint an arbitrary document-space rectangle from one retained layout and
@@ -3947,6 +4674,116 @@ pub fn paint_prepared_region_with_scroll_and_surface_color(
     )
 }
 
+pub fn paint_video_region(
+    tree: &DomTree, prepared: &mut PreparedRender, resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState, region: CaptureRegion, surface_color: [u8; 4],
+    canvas: &dyn CanvasSurfaceSource, video: Option<(&mut VideoLayers, Option<&Pixmap>, &mut crate::damage::FrameBuffers)>,
+) -> Result<Pixmap, CaptureError> {
+    let mut layers = None;
+    let mut surface = None;
+    let mut unanchored_area = None;
+    resources.layers.report_size();
+    if let Some((cache, previous, buffers)) = video {
+        buffers.set_replayed(None);
+        let owned = buffers.take_previous().filter(|_| previous.is_none());
+        let previous = previous.or(owned.as_ref());
+        cache.report_size();
+        cache.projection_viewport = None;
+        let damage = cache.placements.update(tree, &mut prepared.layout, region, &mut cache.ink, &cache.changed);
+        if let (true, Some(regions), Some(previous)) = (cache.partial, damage, previous) {
+            let frame_area = u64::from(previous.width()) * u64::from(previous.height());
+            let unanchored: u64 = regions.iter().map(|r| u64::from(r.width()) * u64::from(r.height())).sum();
+            unanchored_area = Some(unanchored.min(frame_area));
+            // Glyph rounding and projected sampling depend on the capture origin.
+            let projected = cache.placements.projected_extent();
+            let anchored = if prepared.layout.text_engine.is_empty() && projected.is_none() {
+                None
+            } else {
+                let (right, bottom) = regions.iter().fold(projected.unwrap_or_default(), |(x, y), r| (x.max(r.right()), y.max(r.bottom())));
+                tiny_skia::IntRect::from_ltrb(0, 0, right, bottom)
+            };
+            let patches = anchored.as_ref().map_or(regions.as_slice(), std::slice::from_ref);
+            let area: u64 = patches.iter().map(|r| u64::from(r.width()) * u64::from(r.height())).sum();
+            let replayable = |rects: &[tiny_skia::IntRect], area: u64| region.output_size.is_none()
+                && area * 3 < frame_area
+                && rects.iter().all(|r| r.left() >= 0 && r.top() >= 0 && r.right() <= previous.width() as i32 && r.bottom() <= previous.height() as i32)
+                && scroll.root_offset() == (0.,0.) && scroll.node_movement.iter().all(|p| *p == (0.,0.));
+            if anchored.is_some() && !cache.placements.reads_backdrop() && replayable(&regions, unanchored)
+                && region.width == previous.width() as f32 && region.height == previous.height() as f32 {
+                let clip = layers::ReplayRegion::new(regions)
+                    .ok_or(CaptureError::AllocationLimitExceeded)?;
+                let output = buffers.take_spare().filter(|p| p.width() == previous.width() && p.height() == previous.height())
+                    .or_else(|| Pixmap::new(previous.width(), previous.height())).ok_or(CaptureError::AllocationLimitExceeded)?;
+                cache.full_paint = false;
+                let mut output = paint_prepared_region_with_scroll_policy(
+                    tree, prepared, resources, scroll, region, false, surface_color, canvas, Some(cache), Some(output), Some(&clip),
+                )?;
+                frame_stats::unanchored_damage(unanchored);
+                if let Some(prior) = owned {
+                    frame_stats::replay_area(unanchored, 0);
+                    let _composite = stage(FrameStage::Composite);
+                    return Ok(buffers.patch_previous(prior, output, &clip.regions));
+                }
+                clip.finish(&mut output, previous);
+                frame_stats::replay_area(unanchored, frame_area - unanchored);
+                buffers.set_replayed(Some(clip.regions));
+                return Ok(output);
+            }
+            if anchored.is_some() && !replayable(patches, area) && replayable(&regions, unanchored) {
+                frame_stats::anchor_full_paint();
+            }
+            if replayable(patches, area) {
+                cache.full_paint = false;
+                cache.projection_viewport = projected.map(|_| crate::Rect {
+                    x: 0., y: 0., width: region.width, height: region.height,
+                });
+                let mut output = match buffers.take_spare().filter(|p| p.width() == previous.width() && p.height() == previous.height()) {
+                    Some(mut output) => {
+                        output.data_mut().copy_from_slice(previous.data());
+                        output
+                    }
+                    None => previous.clone(),
+                };
+                for rect in patches {
+                    let patch = CaptureRegion::new(rect.x() as f32, rect.y() as f32, rect.width() as f32, rect.height() as f32, 1.);
+                    let raster = paint_prepared_region_with_scroll_policy(tree, prepared, resources, scroll, patch, false, surface_color, canvas, Some(cache), None, None)?;
+                    let dirty = if anchored.is_some() { regions.as_slice() } else { std::slice::from_ref(rect) };
+                    for &bounds in dirty {
+                        copy_replayed_pixels(&mut output, &raster, *rect, bounds);
+                    }
+                }
+                frame_stats::replay_area(area, frame_area);
+                frame_stats::unanchored_damage(unanchored.min(frame_area));
+                buffers.set_replayed(Some(regions));
+                buffers.set_previous(owned);
+                return Ok(output);
+            }
+        }
+        buffers.set_previous(owned);
+        cache.full_paint = true;
+        cache.ink.clear();
+        layers = Some(cache);
+        surface = buffers.take_spare();
+    }
+    let pixels = paint_prepared_region_with_scroll_policy(tree, prepared, resources, scroll, region, false, surface_color, canvas, layers, surface, None)?;
+    frame_stats::replay_area(u64::from(pixels.width()) * u64::from(pixels.height()), 0);
+    frame_stats::unanchored_damage(unanchored_area.unwrap_or(u64::from(pixels.width()) * u64::from(pixels.height())));
+    Ok(pixels)
+
+}
+
+fn copy_replayed_pixels(output: &mut Pixmap, patch: &Pixmap, source: tiny_skia::IntRect, damage: tiny_skia::IntRect) {
+    let target_stride = output.width() as usize;
+    let patch_stride = patch.width() as usize;
+    let column = (damage.x() - source.x()) as usize;
+    let width = damage.width() as usize;
+    let rows = patch.pixels().chunks_exact(patch_stride).skip((damage.y() - source.y()) as usize);
+    for (y, row) in (damage.y()..damage.bottom()).zip(rows) {
+        let start = y as usize * target_stride + damage.x() as usize;
+        output.pixels_mut()[start..start + width].copy_from_slice(&row[column..column + width]);
+    }
+}
+
 pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
     tree: &DomTree,
     prepared: &mut PreparedRender,
@@ -3965,6 +4802,9 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
         false,
         surface_color,
         canvas_surfaces,
+        None,
+        None,
+        None,
     )
 }
 
@@ -3985,6 +4825,9 @@ fn paint_prepared_region_with_scroll_with_print_economy(
         true,
         [255, 255, 255, 255],
         canvas_surfaces,
+        None,
+        None,
+        None,
     )
 }
 
@@ -3997,6 +4840,9 @@ fn paint_prepared_region_with_scroll_policy(
     print_economy: bool,
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
+    video: Option<&mut VideoLayers>,
+    surface: Option<Pixmap>,
+    replay: Option<&layers::ReplayRegion>,
 ) -> Result<Pixmap, CaptureError> {
     let (native_width, native_height, output_width, output_height) =
         checked_capture_dimensions(region, false)?;
@@ -4015,15 +4861,6 @@ fn paint_prepared_region_with_scroll_policy(
     } else {
         (native_width, native_height, 1.0)
     };
-    let mut pixmap =
-        Pixmap::new(paint_width, paint_height).ok_or(CaptureError::AllocationLimitExceeded)?;
-    pixmap.fill(Color::from_rgba8(
-        surface_color[0],
-        surface_color[1],
-        surface_color[2],
-        surface_color[3],
-    ));
-
     // Resolved node movement already contains `-root_scroll` for ordinary
     // document content and zero root movement for fixed content. Adding the
     // live root offset back before subtracting the capture origin therefore
@@ -4032,13 +4869,21 @@ fn paint_prepared_region_with_scroll_policy(
     let root = scroll.root_offset();
     let surface_offset = (root.0 - region.x, root.1 - region.y);
     let canvas_background = canvas_background_source(tree, &prepared.layout);
+    let surface = surface.filter(|pixmap| pixmap.width() == paint_width && pixmap.height() == paint_height);
+    let order = PaintOrder::new(tree, &prepared.layout);
+    resources.text_fills.begin_paint();
+    let (pixmap, beneath) = root_surface(paint_width, paint_height, surface_color, &prepared.layout, canvas_background, raster_scale,
+        order.blend_backdrops.contains(&tree.document()), surface.map(|pixmap| (pixmap, replay)))
+        .ok_or(CaptureError::AllocationLimitExceeded)?;
+    let extent = video.as_ref().and_then(|v| v.projection_viewport)
+        .map_or((region.width, region.height), |full| (full.width, full.height));
     let pixmap = paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
         prepared.base_url.as_deref(),
         root,
         Some(scroll),
-        None,
+        video.map(|video| PaintContext { video: Some(video), replay, ..Default::default() }),
         pixmap,
         resources,
         &prepared.selected_images,
@@ -4048,18 +4893,20 @@ fn paint_prepared_region_with_scroll_policy(
         &prepared.viewport_fixed,
         &prepared.sticky,
         &prepared.scroll_tree,
+        &order,
         &mut prepared.layout,
         None,
         None,
         None,
         None,
         None,
-        Some((region.width, region.height)),
+        Some(extent),
         surface_offset,
         raster_scale,
         print_economy,
         canvas_background,
     )
+    .and_then(|pixmap| composite_beneath(pixmap, beneath))
     .ok_or(CaptureError::PaintFailed)?;
 
     if native_scaled || (output_width == native_width && output_height == native_height) {
@@ -4120,7 +4967,9 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         let has_gradient = style.background_gradient.is_some()
             || style.background_radial_gradient.is_some()
             || !style.background_gradient_layers.is_empty();
-        let gradients_supported = style.background_conic_gradient.is_none()
+        let gradients_supported = if let Some(images) = &style.background_images {
+            images.iter().all(|image| matches!(image, crate::style::image_values::ImageSource::Gradient(g) if g.ramp.is_some()))
+        } else { style.background_conic_gradient.is_none()
             && style
                 .background_gradient_layers
                 .iter()
@@ -4129,10 +4978,13 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
                     crate::BackgroundGradientLayer::Radial { .. } => true,
                     crate::BackgroundGradientLayer::Conic { .. } => false,
                 })
-            && (!has_gradient || direct_gradient_geometry_supported(style));
-        let simple = !has_authored_transform(style)
+            && (!has_gradient || direct_gradient_geometry_supported(style))
+        };
+        let simple = !style.has_authored_transform()
             && style.opacity.is_none_or(|opacity| opacity >= 1.0)
             && style.clip_path.is_none()
+            && style.border_image.is_none()
+            && style.mask_images.is_none()
             && style.background_image.is_none()
             && style.mask_image.is_none()
             && gradients_supported
@@ -4168,6 +5020,25 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
 /// otherwise-static flex and grid items. `display:contents` boxes are skipped
 /// while finding the item's formatting-context parent because they generate no
 /// box of their own.
+fn box_z_index(tree: &DomTree, laid: &crate::DomLayout, style: &crate::LayoutStyle, mut parent: Option<NodeId>) -> Option<i32> {
+    if style.position.is_some() || style.position_fixed || style.position_sticky {
+        style.z_index
+    } else {
+        style.z_index.filter(|_| {
+            while let Some(parent_id) = parent {
+                if let Some(parent_style) = laid.styles.get(&parent_id) {
+                    if !parent_style.display_contents {
+                        return parent_style.display == crate::Display::Grid
+                            || (parent_style.display == crate::Display::Flex && !parent_style.internal_flex_container);
+                    }
+                }
+                parent = crate::dom::rendered_parent(tree, parent_id);
+            }
+            false
+        })
+    }
+}
+
 fn stacking_z_index(
     tree: &DomTree,
     laid: &crate::DomLayout,
@@ -4177,36 +5048,16 @@ fn stacking_z_index(
     if style.display == crate::Display::None || style.display_contents {
         return None;
     }
-    if style.filter_blur.is_some() {
-        return Some(style.z_index.unwrap_or(0));
-    }
-    // Fixed and sticky positioned boxes establish stacking contexts even
-    // when their used z-index is `auto`. Treat that context as stack level
-    // zero so a high-z descendant cannot escape above a later sibling layer.
-    if style.position_fixed || style.position_sticky {
-        return Some(style.z_index.unwrap_or(0));
-    }
-    let z = style.z_index?;
-    if style.position.is_some() {
-        return Some(z);
-    }
-
-    let mut parent = crate::dom::rendered_parent(tree, id);
-    while let Some(parent_id) = parent {
-        let Some(parent_style) = laid.styles.get(&parent_id) else {
-            parent = crate::dom::rendered_parent(tree, parent_id);
-            continue;
-        };
-        if parent_style.display_contents {
-            parent = crate::dom::rendered_parent(tree, parent_id);
-            continue;
-        }
-        let is_flex_or_grid = parent_style.display == crate::Display::Grid
-            || (parent_style.display == crate::Display::Flex
-                && !parent_style.internal_flex_container);
-        return is_flex_or_grid.then_some(z);
-    }
-    None
+    let level = box_z_index(tree, laid, style, crate::dom::rendered_parent(tree,id));
+    level.or_else(|| (style.position_fixed || style.position_sticky
+        || style.longhands.as_ref().and_then(|map| map.get("view-transition-name")).is_some_and(|name| name != "none")
+        || style.opacity.is_some_and(|v| v < 1.0)
+        || style.has_authored_transform()
+        || style.containing_block_triggers & (crate::CB_TRIGGER_FILTER | crate::CB_TRIGGER_BACKDROP_FILTER) != 0
+        || style.accepts_box_transforms() && (style.perspective.is_some() || style.preserve_3d || style.backface_hidden || style.will_change_transform)
+        || style.will_change_backdrop_root
+        || style.has_css_mask_or_clip()
+        || style.mix_blend_mode.is_some() || style.isolation_isolate).then_some(0))
 }
 
 fn filter_blur_radius(style: &crate::LayoutStyle, root_font_size: f32, viewport: (f32, f32)) -> f32 {
@@ -4221,6 +5072,26 @@ fn filter_blur_radius(style: &crate::LayoutStyle, root_font_size: f32, viewport:
         }
     });
     (if style.filter_color_ops.is_some() { value } else { value.sqrt() }).min(f64::from(f32::MAX)) as f32
+}
+
+pub(crate) fn filter_length(value: crate::Dimension, em: f32, rem: f32, viewport: (f32, f32)) -> f32 {
+    match value.resolve(em, rem, viewport.0 / 100.0, viewport.1 / 100.0) {
+        crate::Dimension::Px(px) if px.is_finite() => px,
+        _ => 0.0,
+    }
+}
+
+fn filter_margin(blur: f32, operations: Option<&[crate::FilterOperation]>, length: impl Fn(crate::Dimension) -> f32) -> (f32, bool) {
+    let mut margin = (3.0 * blur).ceil();
+    let mut has_drop_shadow = false;
+    for op in operations.unwrap_or_default() {
+        if let crate::FilterOperation::DropShadow(shadow) = crate::style::filter_math::used(op) {
+            has_drop_shadow = true;
+            margin += (3.0 * length(shadow.blur)).ceil()
+                + length(shadow.offset_x).abs().max(length(shadow.offset_y).abs()).ceil();
+        }
+    }
+    (margin, has_drop_shadow)
 }
 
 /// Whether this box participates in the float painting band of its current
@@ -4260,12 +5131,20 @@ fn is_effective_float(
     true
 }
 
-fn has_authored_transform(style: &crate::LayoutStyle) -> bool {
-    !style.transform_ops.is_empty()
-        || style.individual_translate.is_some()
-        || style.individual_rotate.is_some()
-        || style.individual_scale.is_some()
+fn layer_matrix(
+    tree: &DomTree, laid: &crate::DomLayout, mut parent: Option<NodeId>, mut matrix: crate::Matrix4,
+    preserve: bool, rem: f32, viewport: (f32, f32),
+) -> crate::Matrix4 {
+    while let Some(id) = parent {
+        let (Some(style),Some(rect)) = (laid.styles.get(&id),laid.rects.get(&id)) else { break };
+        matrix = crate::dom::perspective_matrix(style,rect,rem,viewport).then(matrix);
+        if !preserve || !style.used_preserve_3d() { break; }
+        if let Some(own) = laid.local_transforms.get(&id) { matrix = own.then(matrix); }
+        parent = crate::dom::transform_parent(tree,id,&laid.styles);
+    }
+    matrix
 }
+
 
 /// Untransformed source bounds for one atomic transform layer, expressed in
 /// the parent surface's coordinates. Keeping this tight both preserves source
@@ -4276,36 +5155,74 @@ fn transform_subtree_source_bounds(
     laid: &crate::DomLayout,
     scroll_state: &ScrollPaintState<'_>,
     root: obscura_dom::tree::NodeId,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    padding: f32,
 ) -> Option<crate::Rect> {
     let mut bounds: Option<crate::Rect> = None;
+    let mut margins = HashMap::new();
+    let mut descendant_spaces = HashMap::new();
+    let root_translation = laid.translates.get(&root).copied().unwrap_or_default();
     for id in std::iter::once(root).chain(crate::dom::rendered_descendants(tree, root)) {
+        let parent = (id != root).then(|| crate::dom::rendered_parent(tree, id)).flatten();
+        let space = parent.and_then(|p| descendant_spaces.get(&p)).copied().unwrap_or(crate::Matrix4::IDENTITY);
+        let projection = if id == root { space } else {
+            laid.local_transforms.get(&id).map_or(space, |own| space.then(*own))
+        };
+        let style = laid.styles.get(&id);
+        let child_space = crate::dom::descendant_transform(projection, style, laid.rects.get(&id), root_font_size, viewport);
+        if child_space != crate::Matrix4::IDENTITY {
+            descendant_spaces.insert(id, child_space);
+        }
+        let mut margin = parent.and_then(|p| margins.get(&p)).copied().unwrap_or(0.0);
+        if let Some(style) = style {
+            let blur = filter_blur_radius(style, root_font_size, viewport);
+            margin += filter_margin(blur, style.filter_color_ops.as_deref(), |d|
+                filter_length(d, style.font_size.unwrap_or(16.0), root_font_size, viewport)).0;
+        }
+        if margin > 0.0 {
+            margins.insert(id, margin);
+        }
         let Some(rect) = laid.rects.get(&id) else {
             continue;
         };
-        let (x, y) = scroll_state.translation_for(laid, id);
-        let mut visual = crate::Rect {
-            x: rect.x + x,
-            y: rect.y + y,
-            width: rect.width,
-            height: rect.height,
-        };
-        if let Some(style) = laid.styles.get(&id) {
+        let mut visual = *rect;
+        if let Some(style) = style {
             // The atomic source surface must retain every primitive that can
             // extend beyond the border box. In particular, a thick outline
             // is transformed with the element and cannot be reconstructed
             // after the tight source layer has already clipped it.
             visual = non_text_ink_bounds(&visual, style);
         }
+        visual.x -= margin;
+        visual.y -= margin;
+        visual.width += margin * 2.0;
+        visual.height += margin * 2.0;
+        if projection != crate::Matrix4::IDENTITY { visual = projection.visible_bounds(visual); }
+        if let Some((host, indices)) = style.zip(laid.generated_transforms.by_host.get(&id)) {
+            for &index in indices.iter().flatten() {
+                let generated = &laid.generated_boxes[index];
+                if let Some(style) = generated.style(host) {
+                    let matrix = child_space.then(laid.generated_transforms.by_index[&index].local);
+                    let ink = non_text_ink_bounds(&generated.rect, style);
+                    visual = visual.union(&matrix.visible_bounds(ink));
+                }
+            }
+        }
+        let (x, y) = scroll_state.translation_for(laid, id);
+        let baked = laid.translates.get(&id).copied().unwrap_or_default();
+        visual.x += x + (root_translation.0 - baked.0);
+        visual.y += y + (root_translation.1 - baked.1);
         bounds = Some(match bounds {
             Some(current) => current.union(&visual),
             None => visual,
         });
     }
     bounds.map(|bounds| crate::Rect {
-        x: bounds.x - 2.0,
-        y: bounds.y - 2.0,
-        width: bounds.width + 4.0,
-        height: bounds.height + 4.0,
+        x: bounds.x - padding,
+        y: bounds.y - padding,
+        width: bounds.width + 2.0 * padding,
+        height: bounds.height + 2.0 * padding,
     })
 }
 
@@ -4318,8 +5235,9 @@ struct CanvasBackground {
     source: obscura_dom::tree::NodeId,
 }
 
-fn style_has_canvas_background(style: &crate::LayoutStyle) -> bool {
-    style.background_color.is_some_and(|color| color[3] != 0)
+pub(crate) fn has_background(style: &crate::LayoutStyle) -> bool {
+    style.background_rgba().is_some_and(|color| color[3] != 0)
+        || style.background_images.is_some()
         || style.background_image.is_some()
         || style.background_gradient.is_some()
         || style.background_radial_gradient.is_some()
@@ -4330,16 +5248,14 @@ fn style_has_canvas_background(style: &crate::LayoutStyle) -> bool {
 fn canvas_background_source(tree: &DomTree, laid: &crate::DomLayout) -> Option<CanvasBackground> {
     let root = tree.query_selector("html").ok().flatten()?;
     let root_style = laid.styles.get(&root)?;
-    let root_is_contained = root_style.containing_block_triggers & crate::CB_TRIGGER_CONTAIN != 0;
-    if root_is_contained || style_has_canvas_background(root_style) {
+    laid.rects.get(&root)?;
+    if root_style.content_image.is_some() || !root_style.permits_body_propagation() || has_background(root_style) {
         return Some(CanvasBackground { root, source: root });
     }
     let body = tree.query_selector("body").ok().flatten();
     let source = body
         .filter(|body| {
-            laid.styles.get(body).is_some_and(|style| {
-                style.containing_block_triggers & crate::CB_TRIGGER_CONTAIN == 0
-            })
+            laid.rects.contains_key(body) && laid.styles.get(body).is_some_and(crate::LayoutStyle::permits_body_propagation)
         })
         .unwrap_or(root);
     Some(CanvasBackground { root, source })
@@ -4348,7 +5264,8 @@ fn canvas_background_source(tree: &DomTree, laid: &crate::DomLayout) -> Option<C
 fn paint_canvas_background(
     pixmap: &mut Pixmap,
     style: &crate::LayoutStyle,
-    origin_rect: &crate::Rect,
+    root_style: &crate::LayoutStyle,
+    root_rect: &crate::Rect,
     surface_rect: &crate::Rect,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -4370,7 +5287,18 @@ fn paint_canvas_background(
         return;
     };
 
-    if let Some(color) = style.background_color {
+    let attachment = image_layers::Attachment {
+        canvas: Some(*surface_rect),
+        canvas_root: Some(root_style),
+        ..Default::default()
+    };
+    if let Some(images) = style.background_images.as_ref().filter(|_| crate::style::image_values::blends_background(style)) {
+        image_layers::paint_blended(pixmap, root_rect, attachment, style, None, images, base_url,
+            image_cache, root_font_size, viewport, None, raster_scale);
+        return;
+    }
+
+    if let Some(color) = style.background_rgba() {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
         pixmap.fill_path(
@@ -4382,6 +5310,25 @@ fn paint_canvas_background(
         );
     }
 
+    if let Some(images) = &style.background_images {
+        image_layers::paint_attached(
+            pixmap,
+            root_rect,
+            style,
+            None,
+            images,
+            false,
+            base_url,
+            image_cache,
+            root_font_size,
+            viewport,
+            None,
+            raster_scale,
+            attachment,
+        );
+        return;
+    }
+    let origin_rect = &background_origin_rect(root_rect, style.background_origin, root_style);
     if !style.background_gradient_layers.is_empty() {
         paint_background_gradient_layers(
             pixmap,
@@ -4403,7 +5350,7 @@ fn paint_canvas_background(
                 origin_rect,
                 *center,
                 stops,
-                style.background_radial_gradient_geometry,
+                style.background_radial_gradient_geometry.as_ref(),
                 style.font_size.unwrap_or(16.0),
                 root_font_size,
                 viewport,
@@ -4468,26 +5415,333 @@ fn paint_canvas_background(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PaintBand {
+    Background,
+    Negative(i32),
+    Block,
+    Float,
+    LineBackground,
+    InlineBox,
+    Inline,
+    Positioned(i32),
+}
+
+#[derive(Clone, Copy)]
+enum PaintStep {
+    Box(NodeId),
+    Text(NodeId, usize),
+    TextRange(NodeId, usize),
+    LineBackground(NodeId, usize),
+    LetterBackground(NodeId, usize),
+    Group(NodeId),
+    Generated(NodeId, usize),
+    Fragment(NodeId, usize),
+}
+
+impl PaintStep {
+    fn node(self) -> NodeId {
+        match self {
+            Self::Box(id) | Self::Text(id, _) | Self::TextRange(id, _) | Self::LineBackground(id, _) | Self::LetterBackground(id, _) | Self::Group(id) | Self::Generated(id, _) | Self::Fragment(id, _) => id,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PaintOrder {
+    groups: HashMap<NodeId, Vec<(PaintBand, PaintStep)>>,
+    blend_backdrops: HashSet<NodeId>,
+    backdrop_ancestors: HashSet<NodeId>,
+    scene_planes: HashSet<NodeId>,
+    generated_planes: HashSet<usize>,
+    fragments: Vec<crate::projection::scene::Part<PaintStep>>,
+    text_ranges: Vec<(usize, usize, usize)>,
+    text_backgrounds: Vec<crate::Rect>,
+}
+
+#[path = "css/scroll_timeline.rs"]
+mod scroll_timeline;
+mod transition_keyframes;
+mod view_transition;
+pub use view_transition::ViewSnapshot;
+
+impl PaintOrder {
+    fn schedule_text(&mut self, tree: &DomTree, laid: &crate::DomLayout, flow: NodeId, owner: NodeId, item: usize) {
+        let [line, letter] = laid.text_engine.typographic_backgrounds(item);
+        if let Some(rect) = line {
+            let index = self.text_backgrounds.len();
+            self.text_backgrounds.push(rect);
+            self.groups.entry(flow).or_default().push((PaintBand::LineBackground, PaintStep::LineBackground(owner, index)));
+        }
+        if let Some(rect) = letter {
+            let index = self.text_backgrounds.len();
+            self.text_backgrounds.push(rect);
+            self.groups.entry(flow).or_default().push((PaintBand::Inline, PaintStep::LetterBackground(owner, index)));
+        }
+        let mut add = |group: Option<NodeId>, start, end| {
+            let step = if start == 0 && end == usize::MAX {
+                PaintStep::Text(owner, item)
+            } else {
+                let index = self.text_ranges.len();
+                self.text_ranges.push((item, start, end));
+                PaintStep::TextRange(owner, index)
+            };
+            self.groups.entry(group.unwrap_or(flow)).or_default().push((PaintBand::Inline, step));
+        };
+        if !laid.text_engine.visit_paint_ranges(item,
+            |id| stacking_z_index(tree, laid, id).is_some(), &mut add)
+        {
+            add(None, 0, usize::MAX);
+        }
+    }
+
+    fn new(tree: &DomTree, laid: &crate::DomLayout) -> Self { Self::for_scope(tree, laid, None) }
+
+    fn for_scope(tree: &DomTree, laid: &crate::DomLayout, scope: Option<NodeId>) -> Self {
+        Self::from_root(tree, laid, scope, tree.document())
+    }
+
+    fn from_root(tree: &DomTree, laid: &crate::DomLayout, scope: Option<NodeId>, start: NodeId) -> Self {
+        let _order = stage(FrameStage::Order);
+        let mut order = Self::default();
+        let document = tree.document();
+        enum Visit {
+            Node(NodeId, NodeId, NodeId, Option<(NodeId, usize)>),
+            Generated(NodeId, usize),
+        }
+        let mut pending = vec![Visit::Node(start, document, document, None)];
+        let mut scene_roots = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(visit) = pending.pop() {
+            let (id, mut context, mut flow, inherited_text) = match visit {
+                Visit::Node(id, context, flow, text) => (id,context,flow,text),
+                Visit::Generated(context, index) => {
+                    let generated = laid.generated_boxes[index];
+                    let style = laid.styles.get(&generated.host).and_then(|host| generated.style(host));
+                    let z = style.and_then(|s| box_z_index(tree, laid, s, Some(generated.host))).unwrap_or(0);
+                    let band = if z < 0 { PaintBand::Negative(z) } else { PaintBand::Positioned(z) };
+                    order.groups.entry(context).or_default().push((band, PaintStep::Generated(generated.host, index)));
+                    continue;
+                }
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(style) = laid.styles.get(&id) {
+                if style.display == crate::Display::None {
+                    continue;
+                }
+                if style.used_preserve_3d() && !crate::dom::transform_parent(tree,id,&laid.styles)
+                    .and_then(|p| laid.styles.get(&p)).is_some_and(|s| s.used_preserve_3d()) {
+                    scene_roots.push(id);
+                }
+                if style.backdrop_filter.is_some() {
+                    let mut ancestor = crate::dom::rendered_parent(tree, id);
+                    while let Some(parent) = ancestor {
+                        if !order.backdrop_ancestors.insert(parent) { break }
+                        ancestor = crate::dom::rendered_parent(tree, parent);
+                    }
+                }
+                let z = stacking_z_index(tree, laid, id).or_else(|| (scope == Some(id)).then_some(0));
+                let positioned = !style.display_contents && style.position.is_some();
+                let floated = is_effective_float(tree, laid, id);
+                if style.mix_blend_mode.is_some() {
+                    order.blend_backdrops.insert(context);
+                }
+                let band = if let Some(z) = z {
+                    Some(if z < 0 { PaintBand::Negative(z) } else { PaintBand::Positioned(z) })
+                } else if positioned {
+                    Some(PaintBand::Positioned(0))
+                } else if floated {
+                    Some(PaintBand::Float)
+                } else {
+                    None
+                };
+                let box_band = if let Some(band) = band {
+                    let parent = if floated && z.is_none() && !positioned { flow } else { context };
+                    order.groups.entry(parent).or_default().push((band, PaintStep::Group(id)));
+                    if z.is_some() {
+                        context = id;
+                    }
+                    flow = id;
+                    PaintBand::Background
+                } else if style.is_inline_block {
+                    // CSS 2 Appendix E: an atomic inline paints its in-flow descendants with itself.
+                    order.groups.entry(flow).or_default().push((PaintBand::InlineBox, PaintStep::Group(id)));
+                    flow = id;
+                    PaintBand::Background
+                } else if crate::is_inline_level_box(style) {
+                    PaintBand::InlineBox
+                } else {
+                    PaintBand::Block
+                };
+                let steps = order.groups.entry(flow).or_default();
+                steps.push((box_band, PaintStep::Box(id)));
+                if let Some(items) = laid.run_ifc_items.get(&id) {
+                    for &item in items { order.schedule_text(tree, laid, flow, id, item); }
+                }
+            } else if id != document {
+                order.groups.entry(flow).or_default().push((PaintBand::Inline, PaintStep::Box(id)));
+            }
+            if tree.with_node(id, |node| node.as_element().is_some_and(|name| name.local.as_ref() == "svg")).unwrap_or(false) {
+                continue;
+            }
+            let children = crate::dom::rendered_children(tree, id);
+            let mut text = inherited_text.or_else(|| laid.ifc_items.get(&id).map(|&item| (id, item)));
+            let sole_inline = matches!(children.as_slice(), [child] if laid.inline_fragments.contains_key(child));
+            if !sole_inline {
+                if let Some((owner, item)) = text.take() {
+                    order.schedule_text(tree, laid, flow, owner, item);
+                }
+            }
+            let [before, after] = laid.generated_transforms.by_host.get(&id).copied().unwrap_or_default();
+            if let Some(index) = after { pending.push(Visit::Generated(context, index)); }
+            pending.extend(children.into_iter().rev().map(|child| Visit::Node(child, context, flow, text)));
+            if let Some(index) = before { pending.push(Visit::Generated(context, index)); }
+        }
+        for steps in order.groups.values_mut() {
+            steps.sort_by_key(|(band, _)| *band);
+        }
+        if !scene_roots.is_empty() {
+            let mut scenes = HashMap::new();
+            for root in scene_roots {
+                let mut planes = Vec::new();
+                let mut pending = vec![(PaintStep::Group(root), true)];
+                while let Some((step, separate)) = pending.pop() {
+                    if separate { planes.push(step); }
+                    let PaintStep::Group(id) = step else { continue };
+                    if separate { order.scene_planes.insert(id); }
+                    let Some(style) = laid.styles.get(&id).filter(|s| s.used_preserve_3d()) else { continue };
+                    let hidden_parent = style.backface_hidden && laid.transforms.get(&id).is_some_and(|m| m.hides_plane(true));
+                    if let Some(steps) = order.groups.get_mut(&id) {
+                        let first = pending.len();
+                        steps.retain(|(_,step)| {
+                            if let PaintStep::Generated(host, index) = *step {
+                                let generated = laid.generated_boxes[index];
+                                if host == id && (laid.generated_transforms.by_index[&index].local.moves_out_of_plane()
+                                    || hidden_parent && generated.style(style).is_some_and(|s| s.owns_transform_backface())) {
+                                    order.generated_planes.insert(index);
+                                    pending.push((*step, true));
+                                    return false;
+                                }
+                            }
+                            if let PaintStep::Group(child) = *step {
+                                if crate::dom::transform_parent(tree,child,&laid.styles) == Some(id)
+                                    && laid.styles.get(&child).is_some_and(|s| s.has_authored_transform() || s.owns_transform_backface()) {
+                                    let separate = laid.local_transforms.get(&child).is_some_and(|m| m.moves_out_of_plane())
+                                        || hidden_parent && laid.styles.get(&child).is_some_and(|s| s.owns_transform_backface());
+                                    pending.push((*step, separate));
+                                    return !separate
+                                }
+                            }
+                            true
+                        });
+                        pending[first..].reverse();
+                    }
+                }
+                let partition = crate::projection::order_planes(&mut planes, |step| match step {
+                    PaintStep::Generated(_, index) => (laid.generated_transforms.by_index[&index].world, laid.generated_boxes[index].rect),
+                    step => (laid.transforms.get(&step.node()).copied().unwrap_or_default(), laid.rects.get(&step.node()).copied().unwrap_or_default()),
+                });
+                if let Some(parts) = partition {
+                    planes.clear();
+                    for part in parts {
+                        let mut step = part.item;
+                        if !part.cuts.is_empty() {
+                            step = PaintStep::Fragment(step.node(),order.fragments.len());
+                            order.fragments.push(part);
+                        }
+                        planes.push(step);
+                    }
+                }
+                scenes.insert(root,planes);
+            }
+            for steps in order.groups.values_mut() {
+                if steps.iter().any(|(_,s)| matches!(s,PaintStep::Group(id) if scenes.contains_key(id))) {
+                    let mut expanded = Vec::with_capacity(steps.len());
+                    for (band,step) in steps.drain(..) {
+                        if let PaintStep::Group(id) = step {
+                            if let Some(planes) = scenes.remove(&id) {
+                                expanded.extend(planes.into_iter().map(|plane| (band,plane)));
+                                continue
+                            }
+                        }
+                        expanded.push((band,step));
+                    }
+                    *steps = expanded;
+                }
+            }
+        }
+        order
+    }
+}
+
+
+fn is_backdrop_root(style: &crate::LayoutStyle) -> bool {
+    style.opacity.is_some_and(|v| v < 1.) || style.filter_blur.is_some() || style.backdrop_filter.is_some()
+        || style.has_css_mask_or_clip() || style.mix_blend_mode.is_some() || style.filter_color_ops.is_some()
+        || style.longhands.as_ref().and_then(|props| props.get("view-transition-name")).is_some_and(|value| value != "none")
+        || style.will_change_backdrop_root
+}
+
+#[path = "projected_layer.rs"]
+mod projected_layer;
+#[path = "backdrop.rs"]
+mod backdrop;
+
+fn pixmap_blend_mode(mode: Option<&str>) -> tiny_skia::BlendMode {
+    use tiny_skia::BlendMode::*;
+    match mode {
+        Some("multiply") => Multiply,
+        Some("screen") => Screen,
+        Some("overlay") => Overlay,
+        Some("darken") => Darken,
+        Some("lighten") => Lighten,
+        Some("color-dodge") => ColorDodge,
+        Some("color-burn") => ColorBurn,
+        Some("hard-light") => HardLight,
+        Some("soft-light") => SoftLight,
+        Some("difference") => Difference,
+        Some("exclusion") => Exclusion,
+        Some("hue") => Hue,
+        Some("saturation") => Saturation,
+        Some("color") => Color,
+        Some("luminosity") => Luminosity,
+        Some("plus-lighter") => Plus,
+        _ => SourceOver,
+    }
+}
+
+#[derive(Default)]
+struct PaintContext<'a, 'b> {
+    cuts: Option<&'a [crate::projection::scene::Line]>,
+    parent: Option<&'a ScrollPaintState<'b>>,
+    backdrop: Option<&'a Pixmap>,
+    replay: Option<&'a layers::ReplayRegion>,
+    video: Option<&'a mut VideoLayers>,
+}
+
 fn paint_laid_dom_scrolled(
     tree: &DomTree,
     viewport: (f32, f32),
     base_url: Option<&str>,
     scroll: (f32, f32),
     resolved_scroll: Option<&ResolvedScrollState>,
-    shared_scroll_state: Option<&ScrollPaintState<'_>>,
+    context: Option<PaintContext<'_, '_>>,
     mut pixmap: Pixmap,
     image_cache: &mut RenderResourceCache,
     selected_images: &HashMap<obscura_dom::tree::NodeId, SelectedImage>,
     canvas_surfaces: &dyn CanvasSurfaceSource,
-    svg_fonts: &Arc<usvg::fontdb::Database>,
+    svg_fonts: &Option<Arc<usvg::fontdb::Database>>,
     content_size: (f32, f32),
     viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
     sticky: &crate::StickyLayout,
     scroll_tree: &crate::dom::ScrollTree,
+    order: &PaintOrder,
     laid: &mut crate::DomLayout,
     paint_root: Option<obscura_dom::tree::NodeId>,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
-    suppress_stacking_for: Option<obscura_dom::tree::NodeId>,
+    suppress_blend_for: Option<obscura_dom::tree::NodeId>,
     suppress_transform_for: Option<obscura_dom::tree::NodeId>,
     clip_scope_root: Option<obscura_dom::tree::NodeId>,
     surface_extent: Option<(f32, f32)>,
@@ -4496,6 +5750,7 @@ fn paint_laid_dom_scrolled(
     print_economy: bool,
     canvas_background: Option<CanvasBackground>,
 ) -> Option<Pixmap> {
+    let PaintContext { parent, backdrop: inherited_backdrop, replay, mut video, cuts: root_cuts } = context.unwrap_or_default();
     let scroll_state = match resolved_scroll {
         Some(resolved) => ScrollPaintState::from_resolved(
             tree,
@@ -4515,41 +5770,44 @@ fn paint_laid_dom_scrolled(
             sticky,
             scroll_tree,
             laid,
-            shared_scroll_state,
+            parent,
             clip_scope_root,
             surface_extent,
             surface_offset,
         ),
     };
-    let root_font_size = tree
-        .query_selector("html")
-        .ok()
-        .flatten()
+    let document_element = tree.query_selector("html").ok().flatten();
+    let root_font_size = document_element
         .and_then(|root| laid.styles.get(&root))
         .and_then(|style| style.font_size)
         .unwrap_or(16.0);
-    if paint_root.is_none() {
-        if let Some(canvas) = canvas_background {
-            let root_visible = laid
-                .styles
-                .get(&canvas.root)
-                .is_some_and(|style| !style.effectively_invisible);
-            if root_visible {
-                if let (Some(style), Some(source_rect)) = (
+    let has_group_effect = |nid, style: &crate::LayoutStyle| {
+        style.has_css_mask_or_clip() || style.opacity.is_some_and(|alpha| alpha < 1.0) || filter_blur_radius(style, root_font_size, viewport) > 0.0
+            || (order.backdrop_ancestors.contains(&nid) && is_backdrop_root(style))
+            || (style.backdrop_filter.is_some() && Some(nid) != document_element) || style.filter_color_ops.is_some() || (suppress_blend_for != Some(nid)
+                && (style.mix_blend_mode.is_some() || order.blend_backdrops.contains(&nid)))
+    };
+    if let Some(canvas) = canvas_background {
+        if let Some(root_style) = laid.styles.get(&canvas.root) {
+            let canvas_layer = paint_root == Some(canvas.root) && suppress_opacity_for == Some(canvas.root)
+                || paint_root.is_none() && !has_group_effect(canvas.root, root_style);
+            if canvas_layer && !root_style.effectively_invisible {
+                if let (Some(style), Some(root_rect)) = (
                     laid.styles.get(&canvas.source),
-                    laid.rects.get(&canvas.source).copied(),
+                    laid.rects.get(&canvas.root).copied(),
                 ) {
-                    let (x, y) = scroll_state.translation_for(laid, canvas.source);
+                    let (x, y) = scroll_state.translation_for(laid, canvas.root);
+                    let (tx, ty) = laid.translates.get(&canvas.root).copied().unwrap_or_default();
                     let origin_rect = crate::Rect {
-                        x: source_rect.x + x,
-                        y: source_rect.y + y,
-                        width: source_rect.width,
-                        height: source_rect.height,
+                        x: root_rect.x + x - tx,
+                        y: root_rect.y + y - ty,
+                        ..root_rect
                     };
-                    let surface_rect = paint_surface_rect(&pixmap, raster_scale);
-                    paint_canvas_background(
+                    let surface = paint_surface_rect(&pixmap, raster_scale);
+                    let mut paint_background = |surface_rect| paint_canvas_background(
                         &mut pixmap,
                         style,
+                        root_style,
                         &origin_rect,
                         &surface_rect,
                         root_font_size,
@@ -4558,119 +5816,34 @@ fn paint_laid_dom_scrolled(
                         image_cache,
                         raster_scale,
                     );
+                    if let Some(replay) = replay {
+                        for rect in &replay.regions {
+                            paint_background(crate::Rect { x: rect.x() as f32, y: rect.y() as f32, width: rect.width() as f32, height: rect.height() as f32 });
+                        }
+                    } else {
+                        paint_background(surface);
+                    }
                 }
             }
         }
     }
-    // Nodes that live inside an inline `<svg>` we rasterized as one document;
-    // their painting is owned by that raster, so they are skipped in both the
-    // box/text loop below and the inline-formatting loop after it (an svg
-    // `<text>` element must not also paint its glyphs on top of the raster).
-    let mut svg_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
-    // Text is painted in a second pass, after the box-order loop. Remember
-    // every subtree already painted into an opacity layer so its shaped text
-    // is not drawn a second time at full opacity in the outer pass.
-    let mut opacity_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
     // External sprite symbols, keyed by "url#id", extracted from a fetched
     // sprite file so a `<use href="url#id">` resolves. One sprite backs many
     // icons (a whole logo/icon band), so cache the parsed symbol across every
     // inline svg on the page rather than re-parsing the sprite per icon.
     let mut sprite_cache: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    // An overflow clip is inherited by every descendant until another clip
-    // joins the chain. Rasterizing the same full-surface alpha mask per child
-    // made clipped long pages scale as surface area times descendant count.
-    // Cache immutable masks for this one paint surface and share them by Arc.
-    let mut overflow_mask_cache: OverflowClipMaskCache = HashMap::new();
-    // Whether any element carries a `transform: translate()`. When none does
-    // (the overwhelmingly common case), every node's accumulated offset is
-    // zero, so skip the per-node ancestor walk entirely and keep the paint
-    // path free of any added cost.
-
-    // Paint order follows CSS2's stacking bands: in-flow block backgrounds
-    // and borders first, then non-positioned floats, then inline/text content
-    // (painted by the later text pass). A float is an atomic paint unit in
-    // this band, so its background, replaced content, and descendants cannot
-    // be covered by a later full-width normal block background.
-    //
-    // A positioned element or a flex/grid item
-    // with a non-auto z-index lifts its whole subtree into an atomic stacking
-    // unit: negative layers paint under the normal flow, non-negative ones
-    // above it, each sorted by z-index ascending (stable, so equal z keeps
-    // tree order). The unit is recursively painted at its sorted position,
-    // preventing its backgrounds, replaced content, and shaped text from
-    // leaking into different global paint phases.
-    let mut neg_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
-    let mut pos_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
-    let mut float_layers: Vec<obscura_dom::tree::NodeId> = Vec::new();
-    let mut normal: Vec<obscura_dom::tree::NodeId> = Vec::new();
-    let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
-    let mut paint_nodes = paint_root.into_iter().collect::<Vec<_>>();
-    paint_nodes.extend(crate::dom::rendered_descendants(
-        tree,
-        paint_root.unwrap_or_else(|| tree.document()),
-    ));
-    for nid in paint_nodes.iter().copied() {
-        if consumed.contains(&nid) {
-            continue;
-        }
-        let is_opacity_root = suppress_opacity_for != Some(nid)
-            && laid
-                .styles
-                .get(&nid)
-                .is_some_and(|style| style.opacity.is_some_and(|opacity| opacity.clamp(0.0, 1.0) < 1.0)
-                    || filter_blur_radius(style, root_font_size, viewport) > 0.0 || style.filter_color_ops.is_some());
-        let is_transform_root = suppress_transform_for != Some(nid)
-            && laid.styles.get(&nid).is_some_and(has_authored_transform);
-        let z = (suppress_stacking_for != Some(nid))
-            .then(|| stacking_z_index(tree, laid, nid))
-            .flatten();
-        let is_float_root = paint_root != Some(nid) && is_effective_float(tree, laid, nid);
-        if is_opacity_root || is_transform_root {
-            let mut sub = vec![nid];
-            sub.extend(crate::dom::rendered_descendants(tree, nid));
-            for &member in &sub {
-                consumed.insert(member);
-            }
-            // An opacity effect is one atomic paint-order unit. Its internal
-            // z-order is resolved while painting its isolated surface.
-            match z {
-                Some(z) if z < 0 => neg_layers.push((z, vec![nid])),
-                Some(z) => pos_layers.push((z, vec![nid])),
-                None if is_float_root => float_layers.push(nid),
-                None => normal.push(nid),
-            }
-        } else if let Some(z) = z {
-            let mut sub = vec![nid];
-            sub.extend(crate::dom::rendered_descendants(tree, nid));
-            for &m in &sub {
-                consumed.insert(m);
-            }
-            if z < 0 {
-                neg_layers.push((z, vec![nid]));
-            } else {
-                pos_layers.push((z, vec![nid]));
-            }
-        } else if is_float_root {
-            consumed.insert(nid);
-            consumed.extend(crate::dom::rendered_descendants(tree, nid));
-            float_layers.push(nid);
-        } else {
-            normal.push(nid);
-        }
-    }
-    neg_layers.sort_by_key(|(z, _)| *z);
-    pos_layers.sort_by_key(|(z, _)| *z);
-    let paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
-        .into_iter()
-        .flat_map(|(_, sub)| sub)
-        .chain(normal)
-        .chain(float_layers)
-        .chain(pos_layers.into_iter().flat_map(|(_, sub)| sub))
-        .collect();
+    let order_timer = stage(FrameStage::Order);
+    let root = paint_root.unwrap_or_else(|| tree.document());
+    let root_step = [(PaintBand::Background, PaintStep::Box(root))];
+    let wrapping_root = laid.styles.get(&root).is_some_and(|style|
+        (suppress_transform_for != Some(root) && (style.has_authored_transform() || order.scene_planes.contains(&root)))
+            || (suppress_opacity_for != Some(root) && has_group_effect(root, style)));
+    let paint_order = if wrapping_root {
+        root_step.as_slice()
+    } else {
+        order.groups.get(&root).map(Vec::as_slice).unwrap_or_default()
+    };
 
     // Generated boxes are anonymous layout children. ::before paints directly
     // after its host's own box; ::after paints after the host's last DOM
@@ -4689,11 +5862,12 @@ fn paint_laid_dom_scrolled(
             paint_order
                 .iter()
                 .enumerate()
-                .map(|(index, &nid)| (nid, index))
+                .filter(|(_, (_, step))| matches!(step, PaintStep::Box(..) | PaintStep::Group(..)))
+                .map(|(index, (_, step))| (step.node(), index))
                 .collect();
         let mut last_index: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
             paint_indices.clone();
-        let dom_preorder = paint_nodes.clone();
+        let dom_preorder = std::iter::once(root).chain(crate::dom::rendered_descendants(tree, root)).collect::<Vec<_>>();
         for nid in dom_preorder.into_iter().rev() {
             let Some(index) = last_index.get(&nid).copied() else {
                 continue;
@@ -4707,15 +5881,15 @@ fn paint_laid_dom_scrolled(
                 }
             }
         }
-        for generated in laid.generated_boxes.iter().copied() {
+        for (index, generated) in laid.generated_boxes.iter().copied().enumerate() {
+            if laid.generated_transforms.by_index.contains_key(&index) { continue; }
+            let Some(&host_index) = paint_indices.get(&generated.host) else { continue };
+            if !matches!(paint_order[host_index].1, PaintStep::Box(_)) || wrapping_root {
+                continue;
+            }
             match generated.kind {
                 crate::dom::GeneratedBoxKind::Before => {
-                    if paint_indices.contains_key(&generated.host) {
-                        generated_before
-                            .entry(generated.host)
-                            .or_default()
-                            .push(generated);
-                    }
+                    generated_before.entry(generated.host).or_default().push(generated);
                 }
                 crate::dom::GeneratedBoxKind::After => {
                     if let Some(index) = last_index.get(&generated.host) {
@@ -4726,26 +5900,119 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    for (paint_index, nid) in paint_order.into_iter().enumerate() {
-        if svg_subtree_skip.contains(&nid) {
+    drop(order_timer);
+    // An `::after` box paints after its host's text, so the text fill layer of a text-clipped one is made first.
+    for generated in generated_after_at.iter().flatten() {
+        let pseudo = laid.styles.get(&generated.host).and_then(|style| style.after_pseudo.as_deref());
+        if !pseudo.is_some_and(crate::inline::paints_text_clip) {
             continue;
         }
-        if suppress_stacking_for != Some(nid) && stacking_z_index(tree, laid, nid).is_some() {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
-            // A stacking context is one structural paint item in its parent.
-            // Re-enter the same display-list builder with this root suppressed
-            // so all of its decorations, descendants, and shaped inline text
-            // finish before the next sibling stacking unit starts. Passing the
-            // existing pixmap avoids a viewport-sized intermediate surface;
-            // opacity still takes the isolated-surface path below when needed.
+        if let Some(mut scratch) = Pixmap::new(pixmap.width(), pixmap.height()) {
+            paint_in_flow_generated_box(
+                tree, &mut scratch, generated,
+                scroll_state.translation_for(laid, generated.host),
+                scroll_state.descendant_overflow_clip_for(laid, generated.host),
+                laid.styles.get(&generated.host), &mut laid.text_engine,
+                scroll_state.surface_extent.unwrap_or(viewport), viewport,
+                root_font_size, base_url, image_cache, raster_scale, surface_offset,
+            );
+        }
+    }
+    let mut after_previous: &[crate::dom::GeneratedBox] = &[];
+    for (paint_index, step) in paint_order.iter().map(Some).chain(std::iter::once(None)).enumerate() {
+        for generated in after_previous {
+            paint_in_flow_generated_box(
+                tree, &mut pixmap, generated,
+                    scroll_state.translation_for(laid, generated.host),
+                    scroll_state.descendant_overflow_clip_for(laid, generated.host),
+                    laid.styles.get(&generated.host), &mut laid.text_engine,
+                    scroll_state.surface_extent.unwrap_or(viewport), viewport,
+                root_font_size, base_url, image_cache, raster_scale, surface_offset,
+            );
+        }
+        let Some(&(_, step)) = step else { break };
+        after_previous = &generated_after_at[paint_index];
+        let (step, cuts) = match step {
+            PaintStep::Fragment(_, index) => {
+                let part = &order.fragments[index];
+                (part.item, Some(part.cuts.as_slice()))
+            }
+            step => (step, None),
+        };
+        let nid = step.node();
+        if let PaintStep::Generated(host, index) = step {
+            let generated = laid.generated_boxes[index];
+            let transforms = laid.generated_transforms.by_index[&index];
+            let Some(host_style) = laid.styles.get(&host) else { continue; };
+            let Some(style) = generated.style(host_style) else { continue; };
+            if transforms.world.hides_plane(style.backface_hidden) { continue; }
+            let offset = scroll_state.translation_for(laid,host);
+            let matrix = layer_matrix(tree, laid, Some(host), transforms.local,
+                order.generated_planes.contains(&index), root_font_size, viewport);
+            let clip = scroll_state.descendant_overflow_clip_for(laid,host);
+            generated_layer::paint(tree, &mut pixmap, generated, host_style, &mut laid.text_engine,
+                matrix, offset, clip, scroll_state.surface_extent.unwrap_or(viewport), viewport,
+                root_font_size, base_url, image_cache, raster_scale, cuts);
+            continue;
+        }
+        let text = match step {
+            PaintStep::Text(_, item) => Some((item, 0, usize::MAX)),
+            PaintStep::TextRange(_, index) => Some(order.text_ranges[index]),
+            _ => None,
+        };
+        if text.is_some() || matches!(step, PaintStep::LineBackground(..) | PaintStep::LetterBackground(..)) {
+            if laid
+                .styles
+                .get(&nid)
+                .map(|s| s.effectively_invisible)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let off = scroll_state.translation_for(laid, nid);
+            let overflow_clip = scroll_state.shaped_text_overflow_clip_for(laid, nid);
+            let clip = overflow_clip
+                .as_ref()
+                .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+            let clip_mask = overflow_clip.as_ref().and_then(|clip| {
+                cached_overflow_clip_mask(
+                    &mut image_cache.overflow_masks,
+                    pixmap.width(),
+                    pixmap.height(),
+                    clip,
+                    scroll_state.surface_extent.unwrap_or(viewport),
+                )
+            });
+            if let Some((item, start, end)) = text {
+                let fills = TextFillView::Surface(&image_cache.text_fills, TextFillSurface::of(&pixmap, surface_offset, raster_scale));
+                laid.text_engine.paint_item_range(
+                    item, &mut pixmap, off, clip, clip_mask.as_deref(), raster_scale, print_economy, start..end, fills,
+                );
+            } else if let PaintStep::LineBackground(_, index) | PaintStep::LetterBackground(_, index) = step {
+                let rect = order.text_backgrounds[index];
+                if let Some(pseudo) = laid.styles.get(&nid).and_then(|style| match step {
+                    PaintStep::LetterBackground(..) => style.first_letter_style.as_deref(),
+                    _ => style.first_line_style.as_deref(),
+                }) {
+                    let union = crate::Rect { x: rect.x + off.0, y: rect.y + off.1, ..rect };
+                    paint_fragment_decorations(&mut pixmap, &[rect], off, &union, pseudo, clip, clip_mask.as_deref(),
+                        root_font_size, viewport, base_url, image_cache, raster_scale, false);
+                }
+            }
+            continue;
+        }
+        if matches!(step, PaintStep::Group(_)) {
+            if laid.styles.get(&nid).is_some_and(|s| s.accepts_box_transforms() && s.backface_hidden)
+                && laid.transforms.get(&nid).is_some_and(|matrix| matrix.hides_plane(true)) {
+                continue;
+            }
             pixmap = paint_laid_dom_scrolled(
                 tree,
                 viewport,
                 base_url,
                 scroll,
                 resolved_scroll,
-                Some(&scroll_state),
+                Some(PaintContext { cuts, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut() }),
                 pixmap,
                 image_cache,
                 selected_images,
@@ -4755,47 +6022,11 @@ fn paint_laid_dom_scrolled(
                 viewport_fixed,
                 sticky,
                 scroll_tree,
+                order,
                 laid,
                 Some(nid),
                 suppress_opacity_for,
-                Some(nid),
-                suppress_transform_for,
-                clip_scope_root,
-                surface_extent,
-                surface_offset,
-                raster_scale,
-                print_economy,
-                canvas_background,
-            )?;
-            continue;
-        }
-        if paint_root != Some(nid) && is_effective_float(tree, laid, nid) {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
-            // CSS paints each float as an atomic unit in the float band. The
-            // recursive display-list build preserves the float's own stacking,
-            // opacity, transforms, generated boxes, replaced content, and
-            // inline text while keeping outer in-flow inline content above it.
-            pixmap = paint_laid_dom_scrolled(
-                tree,
-                viewport,
-                base_url,
-                scroll,
-                resolved_scroll,
-                Some(&scroll_state),
-                pixmap,
-                image_cache,
-                selected_images,
-                canvas_surfaces,
-                svg_fonts,
-                content_size,
-                viewport_fixed,
-                sticky,
-                scroll_tree,
-                laid,
-                Some(nid),
-                suppress_opacity_for,
-                suppress_stacking_for,
+                suppress_blend_for,
                 suppress_transform_for,
                 clip_scope_root,
                 surface_extent,
@@ -4820,7 +6051,7 @@ fn paint_laid_dom_scrolled(
                 });
                 let clip_mask = overflow_clip.as_ref().and_then(|clip| {
                     cached_overflow_clip_mask(
-                        &mut overflow_mask_cache,
+                        &mut image_cache.overflow_masks,
                         pixmap.width(),
                         pixmap.height(),
                         clip,
@@ -4828,6 +6059,7 @@ fn paint_laid_dom_scrolled(
                     )
                 });
                 for &item in items {
+                    let fills = TextFillView::Surface(&image_cache.text_fills, TextFillSurface::of(&pixmap, surface_offset, raster_scale));
                     laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                         item,
                         &mut pixmap,
@@ -4836,22 +6068,14 @@ fn paint_laid_dom_scrolled(
                         clip_mask.as_deref(),
                         raster_scale,
                         print_economy,
+                        fills,
                     );
                 }
             } else {
-                paint_text_node(tree, nid, laid, &scroll_state, &mut pixmap, raster_scale);
-            }
-            for generated in &generated_after_at[paint_index] {
-                paint_in_flow_generated_box(
-                    &mut pixmap,
-                    generated,
-                    laid,
-                    &scroll_state,
-                    viewport,
-                    root_font_size,
-                    base_url,
-                    image_cache,
-                    raster_scale,
+                let surface = TextFillSurface::of(&pixmap, surface_offset, raster_scale);
+                paint_text_node(
+                    tree, nid, laid, &scroll_state, &mut pixmap, raster_scale,
+                    &mut image_cache.overflow_masks, TextFillView::Surface(&image_cache.text_fills, surface),
                 );
             }
             continue;
@@ -4871,22 +6095,39 @@ fn paint_laid_dom_scrolled(
             None => continue,
         };
 
-        if suppress_transform_for != Some(nid) && has_authored_transform(style) {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
-            let transform =
-                crate::dom::resolved_transform_matrix(style, &rect, root_font_size, viewport);
-            if transform.is_translation() {
-                // Translation-only transforms retain the direct offset path:
-                // no surface allocation and no resampling for carousels and
-                // centering utilities.
+        if style.opacity.is_some_and(|alpha| alpha <= 0.0) {
+            continue;
+        }
+        if suppress_transform_for != Some(nid) && (style.has_authored_transform() || order.scene_planes.contains(&nid)) {
+            let image_root = matches!(name.local.as_ref(), "img" | "svg" | "canvas" | "video");
+            let nearest_image = image_root && RasterOptions::from_style(style).nearest;
+            let sample_content = style.background_gradient_layers.is_empty()
+                && (node.first_child.is_some() || style.background_image.is_some()
+                    || image_root);
+            let world = laid.transforms.get(&nid).copied().unwrap_or_default();
+            if world.hides_plane(style.backface_hidden) { continue }
+            let own = laid.local_transforms.get(&nid).copied().unwrap_or_default();
+            let transform = layer_matrix(tree, laid, crate::dom::transform_parent(tree,nid,&laid.styles), own,
+                order.scene_planes.contains(&nid), root_font_size, viewport);
+            let direct_translation = transform.planar_affine().is_some_and(|m|
+                m.is_identity() || (m.is_translation() && own == own.flattened() && !style.used_preserve_3d()
+                    && !crate::dom::transform_parent(tree, nid, &laid.styles).and_then(|id| laid.styles.get(&id))
+                        .is_some_and(|parent| parent.used_preserve_3d())));
+            let local_effect = (direct_translation && own == world && raster_scale == 1.
+                && surface_offset == (0., 0.) && node.first_child.is_none()
+                && !laid.ifc_items.contains_key(&nid) && !laid.run_ifc_items.contains_key(&nid))
+                .then(|| transform.planar_affine()).flatten()
+                .filter(|m| scroll_state.translation_for(laid, nid) == (m.e, m.f))
+                .and_then(|m| layers::translated_blur_bounds(style, &rect, root_font_size, viewport)
+                    .map(|bounds| (bounds, m.e, m.f)));
+            if direct_translation && local_effect.is_none() && root_cuts.is_none() {
                 pixmap = paint_laid_dom_scrolled(
                     tree,
                     viewport,
                     base_url,
                     scroll,
                     resolved_scroll,
-                    Some(&scroll_state),
+                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut() }),
                     pixmap,
                     image_cache,
                     selected_images,
@@ -4896,10 +6137,11 @@ fn paint_laid_dom_scrolled(
                     viewport_fixed,
                     sticky,
                     scroll_tree,
+                    order,
                     laid,
                     Some(nid),
                     suppress_opacity_for,
-                    suppress_stacking_for,
+                    suppress_blend_for,
                     Some(nid),
                     clip_scope_root,
                     surface_extent,
@@ -4921,15 +6163,10 @@ fn paint_laid_dom_scrolled(
                 .as_ref()
                 .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
             let movement = scroll_state.translation_for(laid, nid);
-            let display_transform = crate::Affine2::translate(movement.0, movement.1)
+            let display_transform = crate::Matrix4::translate(movement.0, movement.1, 0.)
                 .then(transform)
-                .then(crate::Affine2::translate(-movement.0, -movement.1));
-            let target = crate::Rect {
-                x: 0.0,
-                y: 0.0,
-                width: pixmap.width() as f32,
-                height: pixmap.height() as f32,
-            };
+                .then(crate::Matrix4::translate(-movement.0, -movement.1, 0.));
+            let target = paint_surface_rect(&pixmap, raster_scale);
             let target = match outside_clip {
                 Some(clip) => match target.intersect(&clip) {
                     Some(target) => target,
@@ -4941,93 +6178,122 @@ fn paint_laid_dom_scrolled(
                 // A singular transform has no two-dimensional painted area.
                 continue;
             };
-            let needed_source = inverse.map_rect(target);
-            let Some(source_bounds) =
-                transform_subtree_source_bounds(tree, laid, &scroll_state, nid)
-                    .and_then(|bounds| bounds.intersect(&needed_source))
-            else {
-                continue;
-            };
+            let source_target = if paint_root.is_none() && !display_transform.is_translation() {
+                video.as_ref().and_then(|v| v.projection_viewport)
+                    .and_then(|full| outside_clip.map_or(Some(full), |clip| full.intersect(&clip)))
+                    .unwrap_or(target)
+            } else { target };
+            let needed_source = inverse.visible_bounds(source_target);
+            let Some(ink) = local_effect.map(|(ink, _, _)| ink).or_else(||
+                transform_subtree_source_bounds(tree, laid, &scroll_state, nid, root_font_size, viewport,
+                    if display_transform.planar_affine().is_some() { 2. } else { 0. })) else { continue };
+            let Some(visible) = ink.intersect(&needed_source) else { continue };
+            let affine_scale = display_transform.planar_affine().is_some_and(|m| m.b == 0. && m.c == 0. && m.a >= 1. && m.d >= 1.);
+            let full_area = ink.width * ink.height;
+            let source_bounds = if local_effect.is_some() || affine_scale && !style.background_gradient_layers.is_empty()
+                && style.backdrop_filter.is_none() && !order.backdrop_ancestors.contains(&nid)
+                && full_area <= 3_000_000. && visible.width * visible.height >= full_area * 0.7 {
+                ink
+            } else { visible };
             let left = source_bounds.x.floor();
             let top = source_bounds.y.floor();
             let right = (source_bounds.x + source_bounds.width).ceil();
             let bottom = (source_bounds.y + source_bounds.height).ceil();
-            let layer_width = (right - left).max(1.0) as u32;
-            let layer_height = (bottom - top).max(1.0) as u32;
-            // A near-singular transform can inverse-map the viewport to a layer
-            // far larger than any sane allocation. tiny-skia's Pixmap::new would
-            // try to allocate the buffer and OOM-abort the process, so cap the
-            // dimensions here (same limits as the capture path) and skip that
-            // one element rather than aborting the whole page paint (#1019).
-            if layer_width > MAX_CAPTURE_DIMENSION
-                || layer_height > MAX_CAPTURE_DIMENSION
-                || u64::from(layer_width).saturating_mul(u64::from(layer_height))
-                    > MAX_CAPTURE_PIXELS
-            {
-                continue;
-            }
-            let layer_delta = (-left, -top);
-            let Some(layer) = Pixmap::new(layer_width, layer_height) else {
-                continue;
+            let extent = [right - left, bottom - top];
+            let Some((layer_scale, [layer_width, layer_height])) = projected_layer::raster_size(
+                extent, || display_transform.visible_bounds(source_bounds), raster_scale,
+            ) else { continue };
+            let layer_delta = local_effect.map_or((-left, -top), |(_, x, y)| (-left - x, -top - y));
+            let style_blend = style.mix_blend_mode;
+            let layer_transform = crate::Matrix4::scale(raster_scale, raster_scale, 1.)
+                .then(display_transform).then(crate::Matrix4::translate(left, top, 0.))
+                .then(crate::Matrix4::scale(1. / layer_scale, 1. / layer_scale, 1.));
+            let source_key = video.as_ref().and_then(|_| layers::source_key(tree, laid, order, &scroll_state, root_font_size, viewport,
+                nid, (layer_width, layer_height), (left, top), layer_scale,
+                true, suppress_opacity_for)).map(|mut key| {
+                    if let Some((_, x, y)) = local_effect {
+                        key.set_leaf_movement(x + layer_delta.0, y + layer_delta.1);
+                    }
+                    key
+                });
+            let cached = source_key.as_ref().and_then(|key| video.as_mut()?.get(key));
+            let layer = if let Some(source) = cached {
+                source.image
+            } else {
+                frame_stats::source_work(false);
+                let Some(layer) = Pixmap::new(layer_width, layer_height) else {
+                    continue;
+                };
+                let sampled_backdrop = if style.backdrop_filter.is_some() || (order.backdrop_ancestors.contains(&nid) && !is_backdrop_root(style)) {
+                    layer_transform.inverse().and_then(|inverse| backdrop::mapped(&pixmap, inherited_backdrop, layer_width, layer_height, inverse))
+                } else { None };
+                let layer = paint_laid_dom_scrolled(
+                    tree,
+                    viewport,
+                    base_url,
+                    scroll,
+                    resolved_scroll,
+                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: sampled_backdrop.as_ref(), replay: None, video: video.as_deref_mut() }),
+                    layer,
+                    image_cache,
+                    selected_images,
+                    canvas_surfaces,
+                    svg_fonts,
+                    content_size,
+                    viewport_fixed,
+                    sticky,
+                    scroll_tree,
+                    order,
+                    laid,
+                    Some(nid),
+                    suppress_opacity_for,
+                    Some(nid),
+                    Some(nid),
+                    Some(nid),
+                    surface_extent,
+                    (
+                        surface_offset.0 + layer_delta.0,
+                        surface_offset.1 + layer_delta.1,
+                    ),
+                    layer_scale,
+                    print_economy,
+                    canvas_background,
+                )?;
+                let image = Arc::new(layer);
+                if let (Some(cache), Some(key)) = (video.as_mut(), source_key) {
+                    cache.remember(key, layers::Source { image: Arc::clone(&image), offset: (0, 0) });
+                }
+                image
             };
-            let layer = paint_laid_dom_scrolled(
-                tree,
-                viewport,
-                base_url,
-                scroll,
-                resolved_scroll,
-                Some(&scroll_state),
-                layer,
-                image_cache,
-                selected_images,
-                canvas_surfaces,
-                svg_fonts,
-                content_size,
-                viewport_fixed,
-                sticky,
-                scroll_tree,
-                laid,
-                Some(nid),
-                suppress_opacity_for,
-                suppress_stacking_for,
-                Some(nid),
-                Some(nid),
-                surface_extent,
-                (
-                    surface_offset.0 + layer_delta.0,
-                    surface_offset.1 + layer_delta.1,
-                ),
-                raster_scale,
-                print_economy,
-                canvas_background,
-            )?;
-            let transform =
-                display_transform.then(crate::Affine2::translate(-layer_delta.0, -layer_delta.1));
-            let transform = Transform::from_row(
-                transform.a,
-                transform.b,
-                transform.c,
-                transform.d,
-                transform.e,
-                transform.f,
-            );
-            let clip_mask = outside_overflow_clip.as_ref().and_then(|clip| {
+            let transform = layer_transform;
+            let target = crate::Rect { x: target.x * raster_scale, y: target.y * raster_scale,
+                width: target.width * raster_scale, height: target.height * raster_scale };
+            let clip_mask = outside_overflow_clip.as_ref()
+                .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap))
+                .and_then(|clip| {
                 cached_overflow_clip_mask(
-                    &mut overflow_mask_cache,
+                    &mut image_cache.overflow_masks,
                     pixmap.width(),
                     pixmap.height(),
                     clip,
                     scroll_state.surface_extent.unwrap_or(viewport),
                 )
             });
-            pixmap.draw_pixmap(
-                0,
-                0,
-                layer.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                transform,
-                clip_mask.as_deref(),
-            );
+            let _composite = stage(FrameStage::Composite);
+            let paint = tiny_skia::PixmapPaint {
+                blend_mode: pixmap_blend_mode(style_blend),
+                quality: if local_effect.is_some() || (!nearest_image && transform.planar_affine().is_some_and(|m| {
+                    m.b != 0. || m.c != 0. || (sample_content && (m.a != 1. || m.d != 1.))
+                })) {
+                    tiny_skia::FilterQuality::Bilinear
+                } else {
+                    tiny_skia::FilterQuality::Nearest
+                },
+                ..Default::default()
+            };
+            let fragment = root_cuts.map(|cuts| (cuts, crate::Matrix4::scale(raster_scale,raster_scale,1.)
+                .then(display_transform).then(crate::Matrix4::translate(movement.0,movement.1,0.))));
+            projected_layer::composite(&layer, transform, target, &mut pixmap, &paint, clip_mask.as_deref(), fragment, video.is_some());
             continue;
         }
 
@@ -5038,23 +6304,31 @@ fn paint_laid_dom_scrolled(
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
         let blur = filter_blur_radius(style, root_font_size, viewport);
-        let filter_color_ops = style.filter_color_ops.clone();
+        let filter_color_ops = style.filter_color_ops.as_ref().map(|ops| svg_filter::expand(ops, tree, &laid.styles));
+        let reference_blur = if filter_color_ops.as_ref().is_some_and(|p| matches!(p.css, std::borrow::Cow::Owned(_))) {
+            filter_color_ops.as_ref().unwrap().css.iter().filter_map(|op| match op {
+                crate::FilterOperation::Blur(r) => Some(filter_length(*r, style.font_size.unwrap_or(16.), root_font_size, viewport)),
+                _ => None,
+            }).sum()
+        } else { blur };
+        let filter_color_ops = filter_color_ops.map(svg_filter::Pipeline::into_owned);
         let filter_font_size = style.font_size.unwrap_or(16.0);
-        if suppress_opacity_for != Some(nid) && (own_opacity < 1.0 || blur > 0.0 || filter_color_ops.is_some()) {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
-            if own_opacity <= 0.0 {
-                continue;
-            }
+        let filter_ink = style.foreground_rgba().unwrap_or([0, 0, 0, 255]);
+        let length = |d| filter_length(d, filter_font_size, root_font_size, viewport) * raster_scale;
+        let blend_mode = pixmap_blend_mode(style.mix_blend_mode.filter(|_| suppress_blend_for != Some(nid)));
+        if suppress_opacity_for != Some(nid) && has_group_effect(nid, style) {
             // Opacity is applied to the finished stacking context, never to
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
             // Paint outside the viewport too: those pixels can contribute to
             // the blur after filtering. Bound the expanded allocation with the
             // same limits used by transformed capture surfaces.
-            let requested_margin = (blur * raster_scale * 3.0).ceil();
-            let margin = if blur > 0.0 && raster_scale.is_finite() && raster_scale > 0.0
-                && requested_margin.is_finite() && requested_margin >= 0.0
+            let (requested_margin, has_drop_shadow) =
+                filter_margin(reference_blur * raster_scale, filter_color_ops.as_ref().map(|p| p.css.as_ref()), length);
+            let requested_margin = requested_margin
+                + filter_color_ops.as_ref().map_or(0., |p| (p.margin() * raster_scale).ceil());
+            let margin = if requested_margin > 0.0 && raster_scale.is_finite() && raster_scale > 0.0
+                && requested_margin.is_finite()
                 && requested_margin <= MAX_CAPTURE_DIMENSION as f32 {
                 let margin = requested_margin as u32;
                 let dimensions = margin.checked_mul(2).and_then(|extra| {
@@ -5066,81 +6340,212 @@ fn paint_laid_dom_scrolled(
                     _ => 0,
                 }
             } else { 0 };
-            let extra = margin * 2;
-            let layer = Pixmap::new(pixmap.width() + extra, pixmap.height() + extra)?;
-            let layer_offset = if margin == 0 { 0.0 } else { margin as f32 / raster_scale };
-            let layer = paint_laid_dom_scrolled(
-                tree,
-                viewport,
-                base_url,
-                scroll,
-                resolved_scroll,
-                Some(&scroll_state),
-                layer,
-                image_cache,
-                selected_images,
-                canvas_surfaces,
-                svg_fonts,
-                content_size,
-                viewport_fixed,
-                sticky,
-                scroll_tree,
-                laid,
-                Some(nid),
-                Some(nid),
-                suppress_stacking_for,
-                suppress_transform_for,
-                if blur > 0.0 { Some(nid) } else { clip_scope_root },
-                surface_extent,
-                (surface_offset.0 + layer_offset, surface_offset.1 + layer_offset),
-                raster_scale,
-                print_economy,
-                canvas_background,
-            )?;
-            let (layer, content_x, content_y) = if let Some(operations) = filter_color_ops.as_ref() {
-                // Mixed lists must retain their authored order. Crop once with
-                // enough margin for every blur, then apply the whole list to
-                // that surface instead of repeatedly processing the viewport.
-                let padding = ((blur * raster_scale * 3.0).ceil() + 2.0) as usize;
-                let Some((mut layer, content_x, content_y)) = crop_isolated_layer(layer, padding) else { continue };
-                for operation in operations.iter().copied() {
-                    if let crate::FilterOperation::Blur(radius) = operation {
-                        if let crate::Dimension::Px(value) = radius.resolve(
-                            filter_font_size, root_font_size, viewport.0 / 100.0, viewport.1 / 100.0,
-                        ) {
-                            gaussian_blur_pixmap(&mut layer, value * raster_scale);
-                        }
-                    } else {
-                        apply_filter_color(&mut layer, operation);
-                    }
-                }
-                (layer, content_x, content_y)
-            } else if blur > 0.0 {
-                let Some(result) = blur_isolated_layer(layer, blur * raster_scale) else { continue };
-                result
-            } else { (layer, 0, 0) };
+            let mut left = -(margin as i32);
+            let mut top = left;
+            let mut right = pixmap.width() as i32 + margin as i32;
+            let mut bottom = pixmap.height() as i32 + margin as i32;
+            let bounded_source = canvas_background.is_none_or(|canvas| canvas.root != nid)
+                && (has_drop_shadow || reference_blur > 0.0 || style.backdrop_filter.is_some()) && !style.ignores_used_box_sizes()
+                && !matches!(name.local.as_ref(), "html" | "body" | "li" | "input" | "select" | "textarea")
+                && style.before_pseudo.is_none() && style.after_pseudo.is_none()
+                && style.before_content.is_none() && style.after_content.is_none()
+                && !laid.ifc_items.contains_key(&nid) && !laid.run_ifc_items.contains_key(&nid)
+                && crate::dom::rendered_children(tree, nid).is_empty()
+                && order.groups.get(&nid).is_some_and(|steps|
+                    matches!(steps.as_slice(), [(_, PaintStep::Box(id))] if *id == nid));
+            if bounded_source {
+                let (dx, dy) = scroll_state.translation_for(laid, nid);
+                let ink = non_text_ink_bounds(&rect, style);
+                let pad = margin as f32 + 2.0;
+                left = left.max(((ink.x + dx) * raster_scale - pad).floor() as i32);
+                top = top.max(((ink.y + dy) * raster_scale - pad).floor() as i32);
+                right = right.min(((ink.x + ink.width + dx) * raster_scale + pad).ceil() as i32);
+                bottom = bottom.min(((ink.y + ink.height + dy) * raster_scale + pad).ceil() as i32);
+                if right <= left || bottom <= top { continue; }
+            }
+            let solid = style.background_rgba().filter(|_| bounded_source && style.backdrop_filter.is_none() && filter_color_ops.is_none()
+                && !print_economy && !style.effectively_invisible && !crate::inline::is_replaced(name.local.as_ref())
+                && style.content_image.is_none() && style.background_image.is_none()
+                && style.background_gradient.is_none() && style.background_radial_gradient.is_none()
+                && style.background_conic_gradient.is_none() && style.background_gradient_layers.is_empty()
+                && !style.background_clip_text && !style.has_css_mask_or_clip() && style.background_images.is_none() && style.border_image.is_none()
+                && style.box_shadow.is_none() && style.border == crate::Edges::default()
+                && style.outline.used_width() == 0.0);
             let group_paint = tiny_skia::PixmapPaint {
                 opacity: own_opacity,
+                blend_mode,
                 ..tiny_skia::PixmapPaint::default()
             };
-            let outside_clip = (blur > 0.0).then(|| scroll_state.overflow_clip_for(laid, nid)).flatten();
+            let outside_clip = (requested_margin > 0.0).then(|| scroll_state.overflow_clip_for(laid, nid)).flatten();
             let clip_mask = outside_clip.as_ref().and_then(|clip| {
                 cached_overflow_clip_mask(
-                    &mut overflow_mask_cache,
+                    &mut image_cache.overflow_masks,
                     pixmap.width(),
                     pixmap.height(),
                     clip,
                     scroll_state.surface_extent.unwrap_or(viewport),
                 )
             });
-            pixmap.draw_pixmap(
-                content_x as i32 - margin as i32,
-                content_y as i32 - margin as i32,
-                layer.as_ref(),
-                &group_paint,
-                Transform::identity(),
-                clip_mask.as_deref(),
-            );
+            let source_key = video.as_ref().filter(|_| blend_mode == tiny_skia::BlendMode::SourceOver)
+                .and_then(|_| layers::source_key(tree, laid, order, &scroll_state, root_font_size, viewport, nid,
+                    ((right - left) as u32, (bottom - top) as u32), (left as f32, top as f32), raster_scale, false, suppress_opacity_for));
+            if let Some(source) = source_key.as_ref().and_then(|key| video.as_mut()?.get(key)) {
+                let _composite = stage(FrameStage::Composite);
+                if video.as_ref().is_some_and(|v| v.full_paint) && surface_offset == (0., 0.) && clip_scope_root.is_none() && suppress_opacity_for.is_none() {
+                    if let Some(rect) = tiny_skia::IntRect::from_xywh(left + source.offset.0, top + source.offset.1,
+                        source.image.width(), source.image.height()) { video.as_mut()?.ink.insert(nid, rect); }
+                }
+                layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, source.image.as_ref().as_ref(),
+                    &group_paint, clip_mask.as_deref(), replay);
+                continue;
+            }
+            frame_stats::source_work(false);
+            let mut layer = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
+            if let Some(ops) = style.backdrop_filter.as_ref().filter(|_| Some(nid) != document_element) {
+                let _effect = stage(FrameStage::Effect);
+                let (dx,dy) = scroll_state.translation_for(laid,nid);
+                let bounds = crate::Rect { x: (rect.x+dx)*raster_scale, y: (rect.y+dy)*raster_scale,
+                    width: rect.width*raster_scale, height: rect.height*raster_scale };
+                let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width,rect.height).scaled(raster_scale);
+                let outside = scroll_state.overflow_clip_for(laid,nid);
+                let mask = outside.as_ref()
+                    .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap))
+                    .and_then(|clip| cached_overflow_clip_mask(&mut image_cache.overflow_masks,
+                    pixmap.width(), pixmap.height(), clip, scroll_state.surface_extent.unwrap_or(viewport)));
+                let operations = svg_filter::expand(ops, tree, &laid.styles);
+                let local = crate::Rect { x: 0., y: 0., ..rect };
+                let shape = border_shape::Contours::for_box(style, &local, root_font_size, viewport);
+                backdrop::paint(&pixmap,inherited_backdrop,&mut layer,(left,top),bounds,radii,
+                    shape.as_ref().map(|s| (s,raster_scale)), &operations,length,filter_ink,mask.as_deref());
+            }
+            let group_backdrop = if order.backdrop_ancestors.contains(&nid) && !is_backdrop_root(style) {
+                backdrop::mapped(&pixmap, inherited_backdrop, layer.width(), layer.height(),
+                    crate::Matrix4::translate(-left as f32, -top as f32, 0.))
+            } else { None };
+            let layer = if let Some(color) = solid {
+                let _effect = stage(FrameStage::Effect);
+                let (dx, dy) = scroll_state.translation_for(laid, nid);
+                let geometry = background_geometry(&rect, style);
+                let clip = geometry.clip_rect;
+                let local = crate::Rect {
+                    x: (clip.x + dx) * raster_scale - left as f32, y: (clip.y + dy) * raster_scale - top as f32,
+                    width: clip.width * raster_scale, height: clip.height * raster_scale,
+                };
+                blur_solid_background(&mut image_cache.layers, layer, local, geometry.clip_radii.scaled(raster_scale), color, blur * raster_scale)?
+            } else {
+                paint_laid_dom_scrolled(
+                    tree,
+                    viewport,
+                    base_url,
+                    scroll,
+                    resolved_scroll,
+                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: group_backdrop.as_ref(), replay: None, video: video.as_deref_mut() }),
+                    layer,
+                    image_cache,
+                    selected_images,
+                    canvas_surfaces,
+                    svg_fonts,
+                    content_size,
+                    viewport_fixed,
+                    sticky,
+                    scroll_tree,
+                    order,
+                    laid,
+                    Some(nid),
+                    Some(nid),
+                    suppress_blend_for,
+                    suppress_transform_for,
+                    if requested_margin > 0.0 { Some(nid) } else { clip_scope_root },
+                    surface_extent,
+                    (surface_offset.0 - left as f32 / raster_scale, surface_offset.1 - top as f32 / raster_scale),
+                    raster_scale,
+                    print_economy,
+                    canvas_background,
+                )?
+            };
+            let (mut layer, content_x, content_y) = if solid.is_some() {
+                (layer, 0, 0)
+            } else if let Some(operations) = filter_color_ops.as_ref() {
+                // Mixed lists must retain their authored order. Crop once with
+                // enough margin for every blur, then apply the whole list to
+                // that surface instead of repeatedly processing the viewport.
+                let _effect = stage(FrameStage::Effect);
+                let padding = (requested_margin + 2.0) as usize;
+                let Some((mut layer, content_x, content_y)) = (if bounded_source { Some((layer, 0, 0)) }
+                    else { crop_isolated_layer(layer, padding) }) else { continue };
+                for pass in operations.passes() {
+                    let op = match pass {
+                        svg_filter::Pass::Css(op) => op.clone(),
+                        svg_filter::Pass::Color(kernel) => { kernel.apply(&mut layer); continue; }
+                        svg_filter::Pass::Blur(sigma) => {
+                            gaussian_blur_pixmap_xy(&mut layer, sigma.map(|s| s * raster_scale));
+                            continue;
+                        }
+                        svg_filter::Pass::Shadow { offset, sigma, color } => {
+                            apply_drop_shadow_xy(&mut layer, offset[0] * raster_scale, offset[1] * raster_scale,
+                                sigma.map(|s| s * raster_scale), color);
+                            continue;
+                        }
+                    };
+                    match op {
+                        crate::FilterOperation::Blur(radius) => gaussian_blur_pixmap(&mut layer, length(radius)),
+                        crate::FilterOperation::DropShadow(shadow) => apply_drop_shadow(
+                            &mut layer, length(shadow.offset_x), length(shadow.offset_y),
+                            length(shadow.blur), shadow.color.map(crate::color::CssColor::to_rgba8).unwrap_or(filter_ink),
+                        ),
+                        color => apply_filter_color(&mut layer, color),
+                    }
+                }
+                (layer, content_x, content_y)
+            } else if bounded_source {
+                let _effect = stage(FrameStage::Effect);
+                let mut layer = layer;
+                gaussian_blur_pixmap(&mut layer, blur * raster_scale);
+                (layer, 0, 0)
+            } else if blur > 0.0 {
+                let Some(result) = blur_isolated_layer(layer, blur * raster_scale) else { continue };
+                result
+            } else { (layer, 0, 0) };
+            let style = &laid.styles[&nid];
+            if style.has_css_mask_or_clip()
+            {
+                let _effect = stage(FrameStage::Effect);
+                let (dx, dy) = scroll_state.translation_for(laid, nid);
+                let mask_rect = crate::Rect {
+                    x: rect.x + dx - (left + content_x as i32) as f32 / raster_scale,
+                    y: rect.y + dy - (top + content_y as i32) as f32 / raster_scale,
+                    ..rect
+                };
+                apply_group_mask(tree, style, &mask_rect, &mut layer, base_url, image_cache,
+                    root_font_size, viewport, raster_scale)?;
+            }
+            let _composite = stage(FrameStage::Composite);
+            if style.backdrop_filter.is_some() && blend_mode == tiny_skia::BlendMode::SourceOver && own_opacity == 1.
+                && clip_mask.is_none() && content_x as i32 + left == 0 && content_y as i32 + top == 0
+                && layer.width() == pixmap.width() && layer.height() == pixmap.height()
+                && layer.pixels().iter().all(|p| p.alpha() == 255) {
+                pixmap = layer;
+                continue;
+            }
+            if let (Some(key), Some(cache)) = (source_key, video.as_mut()) {
+                if let Some((crop, x, y)) = crop_isolated_layer(layer, 0) {
+                    let source = layers::Source { image: Arc::new(crop), offset: ((content_x + x) as i32, (content_y + y) as i32) };
+                    layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, source.image.as_ref().as_ref(),
+                        &group_paint, clip_mask.as_deref(), replay);
+                    if cache.full_paint && surface_offset == (0., 0.) && clip_scope_root.is_none() && suppress_opacity_for.is_none() {
+                        if let Some(rect) = tiny_skia::IntRect::from_xywh(left + source.offset.0, top + source.offset.1,
+                            source.image.width(), source.image.height()) { cache.ink.insert(nid, rect); }
+                    }
+                    cache.remember(key, source);
+                }
+                continue;
+            }
+            let (layer, x, y) = if blend_mode == tiny_skia::BlendMode::SourceOver {
+                let Some(occupied) = crop_isolated_layer(layer, 0) else { continue };
+                occupied
+            } else { (layer, 0, 0) };
+            layers::draw_group(&mut pixmap, (content_x + x) as i32 + left, (content_y + y) as i32 + top,
+                layer.as_ref(), &group_paint, clip_mask.as_deref(), replay);
             continue;
         }
 
@@ -5190,7 +6595,8 @@ fn paint_laid_dom_scrolled(
             None => continue,
         };
         let surface = paint_surface_rect(&pixmap, raster_scale);
-        let box_on_surface = visible_rect.intersect(&surface).is_some();
+        let paint_bounds = replay.map_or(surface, |clip| clip.bounds);
+        let box_on_surface = visible_rect.intersect(&paint_bounds).is_some();
         let ink_bounds = non_text_ink_bounds(&rect, style);
         // Mask allocation follows the raw ink bounds, not the already-clipped
         // bounds. A distant box can cast a large offset shadow onto the paint
@@ -5213,33 +6619,21 @@ fn paint_laid_dom_scrolled(
         let ancestor_clip_mask = needs_host_masks
             .then(|| {
                 overflow_clip.as_ref().and_then(|clip| {
-                    cached_overflow_clip_mask(
-                        &mut overflow_mask_cache,
+                    cached_box_overflow_clip_mask(
+                        &mut image_cache.overflow_masks,
                         pixmap.width(),
                         pixmap.height(),
                         clip,
                         scroll_state.surface_extent.unwrap_or(viewport),
-                    )
-                })
-            })
-            .flatten();
-        let clip_path_mask = needs_host_masks
-            .then(|| {
-                style.clip_path.as_ref().and_then(|polygon| {
-                    polygon_clip_mask(
-                        pixmap.width(),
-                        pixmap.height(),
-                        polygon,
-                        &rect,
-                        style.font_size.unwrap_or(16.0),
-                        root_font_size,
-                        viewport,
+                        style.used_border_radii(rect.width, rect.height),
                     )
                 })
             })
             .flatten();
         let has_background_box_paint = !style.background_clip_text
             && (style.background_color.is_some()
+                || style.background_images.is_some()
+                || style.border_image.is_some()
                 || style.background_image.is_some()
                 || style.mask_image.is_some()
                 || style.background_gradient.is_some()
@@ -5249,12 +6643,12 @@ fn paint_laid_dom_scrolled(
         let has_inline_box_paint = style.box_shadow.is_some()
             || has_background_box_paint
             || style.border != crate::Edges::default();
-        let inline_pieces = (style.ignores_used_box_sizes() && has_inline_box_paint)
+        let inline_pieces = has_inline_box_paint
             .then(|| laid.inline_fragments.get(&nid))
             .flatten();
         let paints_inline_fragments = inline_pieces.is_some();
         if let Some(pieces) = inline_pieces {
-            paint_inline_fragment_decorations(
+            paint_fragment_decorations(
                 &mut pixmap,
                 pieces,
                 (ox, oy),
@@ -5267,20 +6661,46 @@ fn paint_laid_dom_scrolled(
                 base_url,
                 image_cache,
                 raster_scale,
+                false,
             );
         }
+        if style.ignores_used_box_sizes() && crate::inline::paints_text_clip(style) {
+            if let Some(pieces) = laid.inline_fragments.get(&nid) {
+                let mut fragment_style = style.clone();
+                let ink = pieces.iter().enumerate().map(|(index, fragment)| {
+                    let fragment = crate::Rect { x: fragment.x + ox, y: fragment.y + oy, ..*fragment };
+                    set_fragment_edges(&mut fragment_style, style, &fragment, index, pieces.len());
+                    text_fill::bounds(fragment, &fragment_style, root_font_size, viewport, raster_scale)
+                }).reduce(|a, b| a.union(&b));
+                if let Some(ink) = ink {
+                    let owner = crate::inline::TextFillOwner::Element(nid);
+                    let mut layer = image_cache.text_fills.take(owner);
+                    layer.begin(&mut pixmap, ink, raster_scale, style);
+                    paint_fragment_decorations(&mut pixmap, pieces, (ox, oy), &rect, style, clip, ancestor_clip_mask.as_deref(),
+                        root_font_size, viewport, base_url, image_cache, raster_scale, true);
+                    layer.finish(&mut pixmap);
+                    image_cache.text_fills.live.insert(owner, (TextFillSurface::of(&pixmap, surface_offset, raster_scale), layer));
+                }
+            }
+        }
 
+        let border_contours = border_shape::Contours::for_box(style, &rect, root_font_size, viewport);
         // Outset box-shadow paints behind this element's own background/border.
         // Geometry comes from the full (translate-adjusted) border box; the
         // ancestor overflow clip is reapplied inside so the shadow is clipped by
         // an ancestor exactly as the box itself is.
         if !paints_inline_fragments {
-            if let Some(shadow) = style.box_shadow {
+            for shadow in style.box_shadows().rev() {
+                if let Some(shape) = &border_contours {
+                    if !shadow.inset { shape.shadow(&mut pixmap, shadow, Some(&mut image_cache.layers), ancestor_clip_mask.as_deref(), raster_scale); }
+                    continue;
+                }
                 paint_box_shadow(
+                    &mut image_cache.layers,
                     &mut pixmap,
-                    &shadow,
+                    shadow,
                     &rect,
-                    style.border_model.radii,
+                    style.used_border_radii(rect.width, rect.height),
                     ancestor_clip_mask.as_deref(),
                 );
             }
@@ -5290,164 +6710,180 @@ fn paint_laid_dom_scrolled(
         // authored gradient/image coordinates tied to the origin box even
         // when the clip box or an ancestor overflow clip reveals only a
         // smaller portion.
-        let radius = style.border_model.radii.resolve(rect.width, rect.height);
+        let radius = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height);
         let has_radius = !radius.is_zero();
-        let background = background_geometry(&rect, style);
-        let background_path = background_clip_path(background);
-        let combined_clip_mask = clip_path_mask.as_ref().and_then(|polygon| {
-            intersect_clip_masks(ancestor_clip_mask.as_deref().cloned(), Some(polygon))
-        });
-        let element_clip_mask = combined_clip_mask
-            .as_ref()
-            .or_else(|| ancestor_clip_mask.as_deref());
-        let background_mask = element_clip_mask;
-        // A linear-gradient background (heavily used by modern hero sections);
-        // without this it paints white. Takes precedence over a solid color.
-        // `background-clip: text` clips the background to the glyphs, so it must
-        // not paint as a box here; the text paint path fills the glyphs instead.
-        if box_on_surface
-            && !paints_inline_fragments
-            && !background_transfers_to_canvas
-            && style.mask_image.is_none()
-            && !style.background_clip_text
-        {
-            if let Some(bg) = style.background_color {
-                if let Some(path) = background_path.as_ref() {
-                    let mut paint = Paint::default();
-                    paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
-                    paint.anti_alias = !background.clip_radii.is_zero();
-                    pixmap.fill_path(
-                        path,
-                        &paint,
-                        FillRule::Winding,
-                        raster_transform(raster_scale),
-                        background_mask,
-                    );
+        let element_clip_mask = ancestor_clip_mask.as_deref();
+        let element_style = style;
+        let element_border_mask = image_layers::color_border_area_mask(&pixmap,&rect,style,element_clip_mask,raster_scale,root_font_size,viewport);
+        // `background-clip: text` clips the background to the glyphs: it paints
+        // on a transparent layer that the element's glyphs then sample.
+        let text_fill_style = (box_on_surface && !paints_inline_fragments && !background_transfers_to_canvas
+            && crate::inline::paints_text_clip(style)).then(|| image_layers::text_fill_style(style));
+        for to_layer in [false, true] {
+            let (style, border_mask) = match (to_layer, &text_fill_style) {
+                (false, _) => (element_style, element_border_mask.as_ref()),
+                (true, Some(fill_style)) => (&**fill_style, None),
+                (true, None) => continue,
+            };
+            let paints_background = to_layer || !style.background_clip_text || border_mask.is_some();
+            let owner = crate::inline::TextFillOwner::Element(nid);
+            let fill = to_layer.then(|| {
+                let mut layer = image_cache.text_fills.take(owner);
+                let ink = text_fill::bounds(rect, style, root_font_size, viewport, raster_scale);
+                layer.begin(&mut pixmap, ink, raster_scale, style);
+                layer
+            });
+            let background = background_geometry(&rect, style);
+            let background_path = match &border_contours {
+                Some(shape) => shape.background_path(image_layers::color_clip(style), border_mask.is_some(), style, raster_scale),
+                None => background_clip_path(background),
+            };
+            let background_mask = border_mask.or(element_clip_mask);
+            if box_on_surface
+                && !paints_inline_fragments
+                && !background_transfers_to_canvas
+                && paints_background
+            {
+                if let Some(bg) = image_layers::separate_color(style) {
+                    if let Some(path) = background_path.as_ref() {
+                        let mut paint = Paint::default();
+                        paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
+                        paint.anti_alias = border_contours.is_some() || !background.clip_radii.is_zero();
+                        pixmap.fill_path(
+                            path,
+                            &paint,
+                            FillRule::Winding,
+                            raster_transform(raster_scale),
+                            background_mask,
+                        );
+                    }
                 }
-            }
-            if !style.background_gradient_layers.is_empty() {
-                if let Some(path) = background_path.as_ref() {
-                    paint_background_gradient_layers(
+                if let Some(images) = &style.background_images {
+                    let attachments = style.image_longhands.as_ref().and_then(|v| v.get("background-attachment"));
+                    let fixed_containing_block = attachments.is_some_and(|v| v.contains("fixed")) &&
+                        std::iter::successors(Some(nid), |&id| crate::dom::rendered_parent(tree, id))
+                            .any(|id| laid.styles.get(&id).is_some_and(crate::LayoutStyle::has_authored_transform));
+                    let local = attachments.filter(|v| v.contains("local")).and_then(|_| {
+                        let container = scroll_tree.node_container.get(nid.index()).copied().flatten()?;
+                        let offset = resolved_scroll.and_then(|s| s.container_offsets.get(container.index())).copied().unwrap_or_default();
+                        Some((scroll_tree.containers[container.index()].content_size, offset))
+                    });
+                    image_layers::paint_attached(
                         &mut pixmap,
-                        path,
-                        &background.origin_rect,
-                        &background.clip_rect,
-                        background.clip_radii,
+                        &rect,
                         style,
+                        None,
+                        images,
+                        false,
+                        base_url,
+                        image_cache,
                         root_font_size,
                         viewport,
-                        background_mask,
+                        element_clip_mask,
                         raster_scale,
+                        image_layers::Attachment { fixed_containing_block, surface_offset, local, ..Default::default() },
                     );
-                }
-            } else {
-                if let Some((center, stops)) = &style.background_radial_gradient {
+                } else if !style.background_gradient_layers.is_empty() {
                     if let Some(path) = background_path.as_ref() {
-                        paint_radial_gradient(
+                        paint_background_gradient_layers(
+                            &mut pixmap, path, &background.origin_rect, &background.clip_rect,
+                            background.clip_radii, style, root_font_size, viewport, background_mask, raster_scale,
+                        );
+                    }
+                } else {
+                    if let Some((center, stops)) = &style.background_radial_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_radial_gradient(
+                                &mut pixmap,
+                                path,
+                                &background.origin_rect,
+                                *center,
+                                stops,
+                                style.background_radial_gradient_geometry.as_ref(),
+                                style.font_size.unwrap_or(16.0),
+                                root_font_size,
+                                viewport,
+                                background_mask,
+                                raster_scale,
+                            );
+                        }
+                    }
+                    if let Some((angle, center, stops)) = &style.background_conic_gradient {
+                        paint_conic_gradient_sampled(
                             &mut pixmap,
-                            path,
+                            &background.clip_rect,
                             &background.origin_rect,
+                            background.clip_radii,
+                            *angle,
                             *center,
                             stops,
-                            style.background_radial_gradient_geometry,
-                            style.font_size.unwrap_or(16.0),
-                            root_font_size,
-                            viewport,
                             background_mask,
-                            raster_scale,
                         );
                     }
-                }
-                if let Some((angle, center, stops)) = &style.background_conic_gradient {
-                    paint_conic_gradient_sampled(
-                        &mut pixmap,
-                        &background.clip_rect,
-                        &background.origin_rect,
-                        background.clip_radii,
-                        *angle,
-                        *center,
-                        stops,
-                        background_mask,
-                    );
-                }
-                if let Some((angle, stops)) = &style.background_gradient {
-                    if let Some(path) = background_path.as_ref() {
-                        paint_linear_gradient(
-                            &mut pixmap,
-                            path,
-                            &background.origin_rect,
-                            *angle,
-                            stops,
-                            background_mask,
-                            raster_scale,
-                        );
+                    if let Some((angle, stops)) = &style.background_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_linear_gradient(
+                                &mut pixmap,
+                                path,
+                                &background.origin_rect,
+                                *angle,
+                                stops,
+                                background_mask,
+                                raster_scale,
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        if box_on_surface && !paints_inline_fragments && !background_transfers_to_canvas {
-            if let Some(mask_url) = &style.mask_image {
-                let fill = style
-                    .background_color
-                    .or(style.color)
-                    .unwrap_or([0, 0, 0, 255]);
-                paint_mask(
-                    mask_url,
-                    base_url,
-                    &visible_rect,
-                    radius,
-                    fill,
-                    style.background_radial_gradient.as_ref(),
-                    style.background_radial_gradient_geometry,
-                    style.font_size.unwrap_or(16.0),
-                    root_font_size,
-                    viewport,
-                    style.background_gradient.as_ref(),
-                    style.background_conic_gradient.as_ref(),
-                    style.mask_size,
-                    style.mask_repeat,
-                    element_clip_mask,
-                    &mut pixmap,
-                    image_cache,
-                );
-            } else if let Some(bg_url) = &style.background_image {
-                if let Some(img_rect) = background_image_rect(
-                    bg_url,
-                    base_url,
-                    &background.origin_rect,
-                    style.background_size,
-                    style.background_size_expression.as_deref(),
-                    style.background_size_fit,
-                    style.background_position,
-                    style.font_size.unwrap_or(16.0),
-                    root_font_size,
-                    viewport,
-                    image_cache,
-                ) {
-                    // A background layer is always clipped to its owner's border
-                    // box and then to inherited overflow. Keep its full destination
-                    // rect separate from that clip: intersecting first and then
-                    // scaling would resize a partially clipped image.
-                    if background.clip_rect.width > 0.0 && background.clip_rect.height > 0.0 {
-                        paint_image(
-                            bg_url,
-                            base_url,
-                            &img_rect,
-                            &background.clip_rect,
-                            crate::ObjectFit::Fill,
-                            crate::ObjectPosition::default(),
-                            &mut pixmap,
-                            image_cache,
-                            None,
-                            None,
-                            background.clip_radii,
-                            background_mask,
-                        );
+            if box_on_surface && !paints_inline_fragments && !background_transfers_to_canvas && paints_background {
+                if let Some(bg_url) = style
+                    .background_image
+                    .as_ref()
+                    .filter(|_| style.background_images.is_none())
+                {
+                    if let Some(img_rect) = background_image_rect(
+                        bg_url,
+                        base_url,
+                        &background.origin_rect,
+                        style.background_size,
+                        style.background_size_expression.as_deref(),
+                        style.background_size_fit,
+                        style.background_position,
+                        style.font_size.unwrap_or(16.0),
+                        root_font_size,
+                        viewport,
+                        image_cache,
+                    ) {
+                        // A background layer is always clipped to its owner's border
+                        // box and then to inherited overflow. Keep its full destination
+                        // rect separate from that clip: intersecting first and then
+                        // scaling would resize a partially clipped image.
+                        if background.clip_rect.width > 0.0 && background.clip_rect.height > 0.0 {
+                            paint_image(
+                                bg_url,
+                                base_url,
+                                &img_rect,
+                                &background.clip_rect,
+                                crate::ObjectFit::Fill,
+                                crate::ObjectPosition::default(),
+                                &mut pixmap,
+                                image_cache,
+                                None,
+                                None,
+                                background.clip_radii,
+                                background_mask,
+                            );
+                        }
                     }
                 }
             }
+            if let Some(mut layer) = fill {
+                layer.finish(&mut pixmap);
+                image_cache.text_fills.live.insert(owner, (TextFillSurface::of(&pixmap, surface_offset, raster_scale), layer));
+            }
         }
+        let style = element_style;
         let has_positioned_pseudo = [
             style.before_pseudo.as_deref(),
             style.after_pseudo.as_deref(),
@@ -5497,7 +6933,7 @@ fn paint_laid_dom_scrolled(
             .flatten()
             {
                 paint_positioned_pseudo(
-                    &mut laid.text_engine,
+                    tree, &mut laid.text_engine,
                     &mut pixmap,
                     pseudo,
                     &positioned_pseudo_containing_block,
@@ -5513,7 +6949,8 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if box_on_surface && name.local.as_ref() == "canvas" {
+        let content_tag = if style.content_image.is_some() { "img" } else { name.local.as_ref() };
+        if box_on_surface && content_tag == "canvas" {
             if let Some(surface) = canvas_surfaces.surface(nid) {
                 // A canvas bitmap is replaced content: CSS sizing and
                 // object-fit operate on the content box, never the padding or
@@ -5536,6 +6973,7 @@ fn paint_laid_dom_scrolled(
                     surface,
                     &content_rect,
                     &content_visible,
+                    ViewBox::from_style(style, root_font_size, viewport, 1.0),
                     style.object_fit,
                     style.object_position,
                     &mut pixmap,
@@ -5545,33 +6983,66 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if !paints_inline_fragments {
-            paint_css_border(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
+        if !paints_inline_fragments
+            && !border_image::paint(
+                &mut pixmap,
+                &rect,
+                style,
+                element_clip_mask,
+                raster_scale,
+                base_url,
+                image_cache,
+                root_font_size,
+                viewport,
+            )
+        {
+            border_shape::paint_border(border_contours.as_ref(), &mut pixmap, &rect, style, element_clip_mask, raster_scale);
         }
-        paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
+        if let Some(rules) = laid.column_rules.get(&nid) {
+            paint_column_rules(&mut pixmap, rules, (ox, oy), style, root_font_size, viewport, element_clip_mask, raster_scale);
+        }
+        border_shape::paint_outline(border_contours.as_ref(), &mut pixmap, &rect, style, element_clip_mask, raster_scale);
 
-        if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
+        if box_on_surface && matches!(content_tag, "img" | "video" | "object" | "embed" | "iframe") {
+            let shaped_clip = border_contours.as_ref().filter(|_| style.corner_shapes.is_some() ||
+                (style.clips_overflow_x() && style.clips_overflow_y()))
+                .and_then(|shape| shape.content_mask(&pixmap, element_clip_mask, raster_scale));
+            let radius = if shaped_clip.is_some() { Default::default() } else { radius };
+            let element_clip_mask = shaped_clip.as_ref().or(element_clip_mask);
             if let Some(source) = selected_images.get(&nid) {
                 // `visible_rect` is the border box already intersected with the
                 // ancestor overflow clip: the raster must not paint past it (a
                 // half-scrolled carousel slide's image otherwise bleeds over
                 // the viewport edge).
-                let failed = name.local.as_ref() == "img"
+                let failed = content_tag == "img"
                     && style.content_image.is_none()
                     && image_cache.failed_html_image(tree, nid, &source.resolved_url, source.profile);
-                let painted = !failed && paint_image(
+                let document = if matches!(content_tag, "object" | "embed" | "iframe") {
+                    image_cache.embedded_documents.get(&nid).map(|d| Arc::clone(&d.bytes))
+                } else { None };
+                let insets = crate::Sides {
+                    top: style.border.top + style.padding.top, right: style.border.right + style.padding.right,
+                    bottom: style.border.bottom + style.padding.bottom, left: style.border.left + style.padding.left,
+                };
+                let content = inset_rect(&rect, insets);
+                let painted = !failed && paint_image_with_options(
                     &source.resolved_url,
                     None,
-                    &rect,
-                    &visible_rect,
+                    &content,
+                    &visible_rect.intersect(&content).unwrap_or_default(),
                     style.object_fit,
                     style.object_position,
                     &mut pixmap,
                     image_cache,
                     Some(source.profile),
                     None,
-                    radius,
+                    radius.inset(insets),
                     element_clip_mask,
+                    RasterOptions::from_style(style),
+                    ViewBox::from_style(style, root_font_size, viewport, source.density),
+                    laid.fractional_image_sizes.get(&nid).map(|(w, h)|
+                        ((w - insets.left - insets.right).max(0.), (h - insets.top - insets.bottom).max(0.))),
+                    document,
                 );
                 // Fall back when the image itself did not paint, following
                 // what browsers show for a broken image: a non-empty alt
@@ -5596,6 +7067,7 @@ fn paint_laid_dom_scrolled(
                                 clip,
                                 element_clip_mask,
                                 raster_scale,
+                                None,
                             );
                         }
                         Some(_) => {}
@@ -5620,17 +7092,24 @@ fn paint_laid_dom_scrolled(
         // standalone SVG document and rasterize it as a unit, so a
         // `<use href="#id">` resolves against the `<symbol>`/`<defs>` in the
         // same svg. The raster owns the subtree, so its DOM children are not
-        // painted individually (they are added to `svg_subtree_skip`). The svg
+        // painted individually. The svg
         // is drawn at its full border-box size (undistorted) and clipped to the
         // overflow-visible region.
-        if name.local.as_ref() == "svg" {
+        if content_tag == "svg" {
             if box_on_surface {
-                let mut markup = serialize_svg_styled(
+                let mut effects = Vec::new();
+                let embedded = foreign_object::rasterize(tree, nid, &mut laid.foreign_objects, base_url,
+                    image_cache, selected_images, canvas_surfaces, svg_fonts);
+                let mut markup = String::new();
+                serialize_svg_node_with_effects(tree, nid, true, Some(&laid.styles), Some(&laid.custom_properties),
+                    (suppress_opacity_for == Some(nid)).then_some(nid), &mut markup, &mut effects, Some(&embedded), None);
+                svg_effect::apply(
+                    &mut markup,
                     tree,
-                    nid,
                     &laid.styles,
-                    &laid.custom_properties,
-                    (suppress_opacity_for == Some(nid)).then_some(nid),
+                    effects,
+                    root_font_size,
+                    viewport,
                 );
                 // Resolve referenced symbols before carrying the host color into
                 // the standalone document. A document-level/external symbol may
@@ -5651,7 +7130,7 @@ fn paint_laid_dom_scrolled(
                 // host element's computed `color` so paths using `currentColor`
                 // (the standard framework-logo/icon pattern) do not fall back to
                 // black.
-                if let Some(color) = style.color {
+                if let Some(color) = style.foreground_rgba() {
                     inject_svg_current_color(&mut markup, color);
                 }
                 // `<use href="url#id">` pointing at an EXTERNAL sprite file resolves
@@ -5659,12 +7138,39 @@ fn paint_laid_dom_scrolled(
                 // the sprite, splice the referenced `<symbol>` into a local `<defs>`,
                 // and rewrite the href to a same-document `#id`. Same-document
                 // `<use href="#id">` (empty url) is untouched.
-                if let Some(content) = render_svg_with_font_database(
+                let mut images = HashMap::new();
+                if markup.contains("<image") {
+                    for child in tree.descendants(nid) {
+                        let Some(node) = tree.get_node(child) else { continue };
+                        if node.as_element().is_none_or(|element| element.local.as_ref() != "image") { continue; }
+                        let Some(href) = node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")) else { continue };
+                        if href.starts_with("data:") || images.contains_key(href) { continue; }
+                        if let Some(data) = fetch_bytes(href, base_url, image_cache) {
+                            images.insert(href.to_owned(), data);
+                        }
+                    }
+                }
+                let visible_x = style.overflow_axes_set && !style.clips_overflow_x();
+                let visible_y = style.overflow_axes_set && !style.clips_overflow_y();
+                let overflow = (visible_x || visible_y).then(|| crate::Rect {
+                    x: if visible_x { -rect.x } else { 0. },
+                    y: if visible_y { -rect.y } else { 0. },
+                    width: if visible_x { pixmap.width() as f32 } else { rect.width },
+                    height: if visible_y { pixmap.height() as f32 } else { rect.height },
+                });
+                for image in embedded.into_values() {
+                    images.insert(image.url, image.bytes);
+                }
+                if let Some((content, x, y)) = render_svg_region(
                     markup.as_bytes(),
                     rect.width as u32,
                     rect.height as u32,
-                    &svg_fonts,
+                    &svg_fonts.clone().unwrap_or_else(svg_font_database),
                     true,
+                    &images,
+                    overflow,
+                    (rect.width, rect.height),
+                    tree.svg_view_scale(nid),
                 ) {
                     let mut mask = element_clip_mask.cloned();
                     if has_radius {
@@ -5677,8 +7183,8 @@ fn paint_laid_dom_scrolled(
                         mask = intersect_clip_masks(mask, own.as_ref());
                     }
                     pixmap.draw_pixmap(
-                        rect.x as i32,
-                        rect.y as i32,
+                        rect.x as i32 + x,
+                        rect.y as i32 + y,
                         content.as_ref(),
                         &tiny_skia::PixmapPaint::default(),
                         Transform::identity(),
@@ -5686,23 +7192,22 @@ fn paint_laid_dom_scrolled(
                     );
                 }
             }
-            for child in crate::dom::rendered_descendants(tree, nid) {
-                svg_subtree_skip.insert(child);
-            }
         }
 
         if let Some(generated) = generated_before.get(&nid) {
             for generated in generated {
                 paint_in_flow_generated_box(
-                    &mut pixmap,
+                    tree, &mut pixmap,
                     generated,
-                    laid,
-                    &scroll_state,
-                    viewport,
+                    scroll_state.translation_for(laid, generated.host),
+                    scroll_state.descendant_overflow_clip_for(laid, generated.host),
+                    laid.styles.get(&generated.host), &mut laid.text_engine,
+                    scroll_state.surface_extent.unwrap_or(viewport), viewport,
                     root_font_size,
                     base_url,
                     image_cache,
                     raster_scale,
+                    surface_offset,
                 );
             }
         }
@@ -5710,24 +7215,25 @@ fn paint_laid_dom_scrolled(
         // List-item marker (bullet or number), drawn in the indent to the left
         // of the item's content box. `list_style` is inherited and resolved,
         // so `None` (e.g. a nav `<ul style="list-style:none">`) suppresses it.
-        if name.local.as_ref() == "li" {
-            if let Some(marker) = list_marker_text(tree, nid, style.list_style) {
-                let fsize = style.font_size.unwrap_or(16.0);
-                let color = style.color.unwrap_or([0, 0, 0, 255]);
-                let mx = rect.x + style.padding.left - 6.0;
-                let my = rect.y + style.border.top + style.padding.top;
+        if let Some(marker) = style.marker.as_deref().filter(|m| !m.inside && (m.image.is_some() || !m.text.is_empty())) {
+            let marker_style = marker.pseudo.as_deref().unwrap_or(style);
+            let font_size = marker_style.font_size.or(style.font_size).unwrap_or(16.);
+            let rtl = style.direction == Some(taffy::Direction::Rtl);
+            let x = if rtl { rect.x + rect.width - style.border.right - style.padding.right }
+                else { rect.x + style.border.left + style.padding.left };
+            let (ascent, descent) = laid.text_engine.inline_font_box_metrics(style);
+            let leading = laid.text_engine.selected_line_height(style) - ascent - descent;
+            let baseline = rect.y + style.border.top + style.padding.top + leading * 0.5 + ascent;
+            let painted = marker.image.as_deref().is_some_and(|source| list_marker::paint_image_marker(
+                &mut pixmap, source, (x, baseline), rtl, marker_style, base_url, image_cache,
+                root_font_size, viewport, clip, element_clip_mask, raster_scale,
+            ));
+            if !painted && !marker.text.is_empty() {
+                let (marker_ascent, _) = laid.text_engine.inline_font_box_metrics(marker_style);
+                let color = marker_style.foreground_rgba().or_else(|| style.foreground_rgba()).unwrap_or([0, 0, 0, 255]);
                 laid.text_engine.paint_direct_text(
-                    &mut pixmap,
-                    &marker,
-                    mx,
-                    my,
-                    color,
-                    fsize,
-                    Some(style),
-                    true,
-                    clip,
-                    element_clip_mask,
-                    raster_scale,
+                    &mut pixmap, &marker.text, x, baseline - marker_ascent, color, font_size,
+                    Some(marker_style), !rtl, clip, element_clip_mask, raster_scale, None,
                 );
             }
         }
@@ -5739,6 +7245,7 @@ fn paint_laid_dom_scrolled(
         if let Some(items) = laid.word_ifc_items.get(&nid) {
             let offset = scroll_state.translation_for(laid, nid);
             for &item in items {
+                let fills = TextFillView::Surface(&image_cache.text_fills, TextFillSurface::of(&pixmap, surface_offset, raster_scale));
                 laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                     item,
                     &mut pixmap,
@@ -5747,10 +7254,11 @@ fn paint_laid_dom_scrolled(
                     element_clip_mask,
                     raster_scale,
                     print_economy,
+                    fills,
                 );
             }
         } else if let Some(runs) = laid.text_runs.get(&nid) {
-            let color = style.color.unwrap_or([0, 0, 0, 255]);
+            let color = style.foreground_rgba().unwrap_or([0, 0, 0, 255]);
             let fsize = style.font_size.unwrap_or(16.0);
             for (word_rect, word) in runs {
                 laid.text_engine.paint_direct_text(
@@ -5765,6 +7273,7 @@ fn paint_laid_dom_scrolled(
                     clip,
                     element_clip_mask,
                     raster_scale,
+                    None,
                 );
             }
         }
@@ -5772,7 +7281,7 @@ fn paint_laid_dom_scrolled(
         // A closed native `<select>` paints only its selected option. Options
         // themselves are popup content (`display:none` in the layout tree),
         // so the label and disclosure arrow belong to the atomic control.
-        if name.local.as_ref() == "select" {
+        if content_tag == "select" {
             if let Some(label) = selected_option_label(tree, nid) {
                 let fsize = style.font_size.unwrap_or(13.333_333);
                 let line_height = laid.text_engine.selected_line_height(style);
@@ -5783,13 +7292,14 @@ fn paint_laid_dom_scrolled(
                     &label,
                     text_x,
                     text_y,
-                    style.color.unwrap_or([0, 0, 0, 255]),
+                    style.foreground_rgba().unwrap_or([0, 0, 0, 255]),
                     fsize,
                     Some(style),
                     false,
                     Some(visible_rect),
                     element_clip_mask,
                     raster_scale,
+                    None,
                 );
             }
             if rect.width >= 12.0 && rect.height >= 8.0 {
@@ -5802,7 +7312,7 @@ fn paint_laid_dom_scrolled(
                 arrow.close();
                 if let Some(arrow) = arrow.finish() {
                     let mut arrow_paint = Paint::default();
-                    let color = style.color.unwrap_or([0, 0, 0, 255]);
+                    let color = style.foreground_rgba().unwrap_or([0, 0, 0, 255]);
                     arrow_paint
                         .set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
                     pixmap.fill_path(
@@ -5817,7 +7327,7 @@ fn paint_laid_dom_scrolled(
         }
 
         let input_type =
-            (name.local.as_ref() == "input").then(|| node.get_attribute("type").unwrap_or("text"));
+            (content_tag == "input").then(|| node.get_attribute("type").unwrap_or("text"));
         let checkable = input_type.is_some_and(|kind| {
             kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
         });
@@ -5852,7 +7362,7 @@ fn paint_laid_dom_scrolled(
                 let color = if disabled {
                     [160, 160, 160, 255]
                 } else if selected {
-                    [0, 117, 255, 255]
+                    crate::style::longhands::accent_color(style).map_or([0, 117, 255, 255], crate::color::CssColor::to_rgba8)
                 } else {
                     [118, 118, 118, 255]
                 };
@@ -5902,7 +7412,18 @@ fn paint_laid_dom_scrolled(
                             mark.line_to(x + size * 0.82, y + size * 0.25);
                         }
                         if let Some(mark) = mark.finish() {
-                            control_paint.set_color(Color::WHITE);
+                            let [r, g, b, alpha] = color;
+                            let background = if style.color_scheme_dark { 59. } else { 255. };
+                            let components = [r, g, b].map(|v| (background
+                                + (f32::from(v) - background) * f32::from(alpha) / 255.) / 255.);
+                            let luminance = color::OpaqueColor::<color::Srgb>::new(components).relative_luminance();
+                            let dark_mark = if style.color_scheme_dark {
+                                let dark = color::OpaqueColor::<color::Srgb>::new([59. / 255.; 3]).relative_luminance();
+                                (luminance + 0.05) / (dark + 0.05) >= 3.
+                            } else {
+                                1.05 / (luminance + 0.05) < 3.
+                            };
+                            control_paint.set_color(if !disabled && dark_mark { Color::from_rgba8(59, 59, 59, 255) } else { Color::WHITE });
                             let stroke = tiny_skia::Stroke {
                                 width: (size * 0.14).max(1.0),
                                 ..Default::default()
@@ -5924,7 +7445,7 @@ fn paint_laid_dom_scrolled(
         // attribute as muted text; there is no DOM text node for it (it is
         // not real content), so paint it directly from the attribute instead
         // of going through `paint_text_node`.
-        if !checkable && (name.local.as_ref() == "input" || name.local.as_ref() == "textarea") {
+        if !checkable && (content_tag == "input" || content_tag == "textarea") {
             let live_value = tree
                 .form_control_state(nid)
                 .and_then(|control| control.value);
@@ -5932,8 +7453,8 @@ fn paint_laid_dom_scrolled(
                 .as_deref()
                 .or_else(|| node.get_attribute("value"));
             let has_value = value.is_some_and(|v| !v.is_empty())
-                || (name.local.as_ref() == "textarea" && !tree.text_content(nid).is_empty());
-            let single_line = name.local.as_ref() == "input";
+                || (content_tag == "textarea" && !tree.text_content(nid).is_empty());
+            let single_line = content_tag == "input";
             let text_x = rect.x + style.padding.left + style.border.left;
             // Single-line editors clip horizontally to the content box, but
             // glyph ink may use the vertical padding. Textareas use the
@@ -5961,10 +7482,10 @@ fn paint_laid_dom_scrolled(
             // from script, or by typing — while its `value` reads back
             // correctly, so only a screenshot or PDF shows anything wrong.
             // `<textarea>` is unaffected: its value *is* a text node.
-            if has_value && name.local.as_ref() == "input" {
+            if has_value && content_tag == "input" {
                 if let Some(value) = value {
                     if !value.is_empty() {
-                        let color = style.color.unwrap_or([0, 0, 0, 255]);
+                        let color = style.foreground_rgba().unwrap_or([0, 0, 0, 255]);
                         let masked;
                         let shown = if input_type
                             .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
@@ -5987,6 +7508,7 @@ fn paint_laid_dom_scrolled(
                                 Some(text_clip),
                                 element_clip_mask,
                                 raster_scale,
+                                None,
                             );
                         }
                     }
@@ -5997,7 +7519,7 @@ fn paint_laid_dom_scrolled(
                     if !placeholder.is_empty() {
                         let placeholder_style = style.placeholder_pseudo.as_deref();
                         let mut color = placeholder_style
-                            .and_then(|pseudo| pseudo.color)
+                            .and_then(|pseudo| pseudo.foreground_rgba())
                             .unwrap_or([117, 117, 117, 255]);
                         let opacity = placeholder_style
                             .and_then(|pseudo| pseudo.opacity)
@@ -6017,89 +7539,11 @@ fn paint_laid_dom_scrolled(
                                 Some(text_clip),
                                 element_clip_mask,
                                 raster_scale,
+                                None,
                             );
                         }
                     }
                 }
-            }
-        }
-        for generated in &generated_after_at[paint_index] {
-            paint_in_flow_generated_box(
-                &mut pixmap,
-                generated,
-                laid,
-                &scroll_state,
-                viewport,
-                root_font_size,
-                base_url,
-                image_cache,
-                raster_scale,
-            );
-        }
-    }
-
-    // Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
-    // cells, labels) draw last, in tree order, so their glyphs sit above the
-    // box backgrounds/borders painted in the loop above. Each item already
-    // carries its final origin and clip from `TextEngine::finalize`.
-    for nid in paint_nodes {
-        if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
-            continue;
-        }
-        let whole = laid.ifc_items.get(&nid).copied();
-        let run_items = laid.run_ifc_items.get(&nid).cloned();
-        if whole.is_none() && run_items.is_none() {
-            continue;
-        }
-        if laid
-            .styles
-            .get(&nid)
-            .map(|s| s.effectively_invisible)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        // Shift the shaped glyphs by the same accumulated translate as the
-        // container's box so text under a transformed ancestor moves with
-        // it. Computed before the mutable `paint_item` borrow.
-        let off = scroll_state.translation_for(laid, nid);
-        let overflow_clip = scroll_state.shaped_text_overflow_clip_for(laid, nid);
-        let clip = overflow_clip
-            .as_ref()
-            .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
-        let clip_mask = overflow_clip.as_ref().and_then(|clip| {
-            cached_overflow_clip_mask(
-                &mut overflow_mask_cache,
-                pixmap.width(),
-                pixmap.height(),
-                clip,
-                scroll_state.surface_extent.unwrap_or(viewport),
-            )
-        });
-        if let Some(idx) = whole {
-            laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
-                idx,
-                &mut pixmap,
-                off,
-                clip,
-                clip_mask.as_deref(),
-                raster_scale,
-                print_economy,
-            );
-        }
-        // Anonymous inline-run leaves of a mixed block (see
-        // `build_mixed_block`), pinned to their own boxes at finalize.
-        if let Some(items) = run_items {
-            for idx in items {
-                laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
-                    idx,
-                    &mut pixmap,
-                    off,
-                    clip,
-                    clip_mask.as_deref(),
-                    raster_scale,
-                    print_economy,
-                );
             }
         }
     }
@@ -6143,11 +7587,8 @@ fn rect_intersects_paint_surface(rect: &crate::Rect, pixmap: &Pixmap, raster_sca
 /// the box itself remains outside it.
 fn non_text_ink_bounds(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate::Rect {
     let mut bounds = *rect;
-    if let Some(shadow) = style
-        .box_shadow
-        .filter(|shadow| !shadow.inset && shadow.color[3] != 0)
-    {
-        let expansion = shadow.spread + shadow.blur.max(0.0);
+    for shadow in style.box_shadows().filter(|s| !s.inset && s.color.to_rgba8()[3] != 0) {
+        let expansion = shadow.spread + (1.5 * shadow.blur.max(0.0)).ceil();
         let shadow_bounds = crate::Rect {
             x: rect.x + shadow.offset_x - expansion,
             y: rect.y + shadow.offset_y - expansion,
@@ -6170,12 +7611,44 @@ fn non_text_ink_bounds(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate:
     bounds
 }
 
+fn set_fragment_edges(fragment_style: &mut crate::LayoutStyle, style: &crate::LayoutStyle,
+    fragment: &crate::Rect, index: usize, count: usize,
+) {
+    let vertical_slices = !style.ignores_used_box_sizes();
+    let first = index == 0 || style.clones_box_decoration();
+    let last = index + 1 == count || style.clones_box_decoration();
+    fragment_style.computed_corners = None;
+    fragment_style.border_model.radii = style.used_border_radii(fragment.width, fragment.height);
+    fragment_style.border = style.border;
+    fragment_style.padding = style.padding;
+    if vertical_slices && !first {
+        fragment_style.border.top = 0.;
+        fragment_style.padding.top = 0.;
+        fragment_style.border_model.radii.top_left = crate::CornerRadius::default();
+        fragment_style.border_model.radii.top_right = crate::CornerRadius::default();
+    } else if !first {
+        fragment_style.border.left = 0.0;
+        fragment_style.border_model.radii.top_left = crate::CornerRadius::default();
+        fragment_style.border_model.radii.bottom_left = crate::CornerRadius::default();
+    }
+    if vertical_slices && !last {
+        fragment_style.border.bottom = 0.;
+        fragment_style.padding.bottom = 0.;
+        fragment_style.border_model.radii.bottom_left = crate::CornerRadius::default();
+        fragment_style.border_model.radii.bottom_right = crate::CornerRadius::default();
+    } else if !last {
+        fragment_style.border.right = 0.0;
+        fragment_style.border_model.radii.top_right = crate::CornerRadius::default();
+        fragment_style.border_model.radii.bottom_right = crate::CornerRadius::default();
+    }
+}
+
 /// Paint an ordinary inline's sliced border boxes instead of its multiline
 /// bounding union. Background coordinates stay anchored to the union so
 /// gradients and images remain one joined `box-decoration-break:slice`
 /// decoration, while left/right borders and radii appear only on the first
 /// and last continuation respectively.
-fn paint_inline_fragment_decorations(
+fn paint_fragment_decorations(
     pixmap: &mut Pixmap,
     fragments: &[crate::Rect],
     offset: (f32, f32),
@@ -6188,6 +7661,7 @@ fn paint_inline_fragment_decorations(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    text_fill: bool,
 ) {
     let union = crate::Rect {
         x: union.x,
@@ -6195,6 +7669,9 @@ fn paint_inline_fragment_decorations(
         width: union.width,
         height: union.height,
     };
+    let vertical_slices = !style.ignores_used_box_sizes();
+    let continuous_height: f32 = if vertical_slices { fragments.iter().map(|r| r.height).sum() } else { 0. };
+    let mut consumed = 0.;
     let mut fragment_style = style.clone();
     for (index, fragment) in fragments.iter().enumerate() {
         let fragment = crate::Rect {
@@ -6202,24 +7679,12 @@ fn paint_inline_fragment_decorations(
             y: fragment.y + offset.1,
             ..*fragment
         };
+        let slice_offset = consumed;
+        consumed += fragment.height;
         if clip.is_some_and(|clip| fragment.intersect(&clip).is_none()) {
             continue;
         }
-        let first = index == 0;
-        let last = index + 1 == fragments.len();
-        fragment_style.border.left = style.border.left;
-        fragment_style.border.right = style.border.right;
-        fragment_style.border_model.radii = style.border_model.radii;
-        if !first {
-            fragment_style.border.left = 0.0;
-            fragment_style.border_model.radii.top_left = crate::CornerRadius::default();
-            fragment_style.border_model.radii.bottom_left = crate::CornerRadius::default();
-        }
-        if !last {
-            fragment_style.border.right = 0.0;
-            fragment_style.border_model.radii.top_right = crate::CornerRadius::default();
-            fragment_style.border_model.radii.bottom_right = crate::CornerRadius::default();
-        }
+        set_fragment_edges(&mut fragment_style, style, &fragment, index, fragments.len());
         let ink = non_text_ink_bounds(&fragment, &fragment_style);
         let visible_ink = match clip {
             Some(clip) => ink.intersect(&clip),
@@ -6229,42 +7694,42 @@ fn paint_inline_fragment_decorations(
         {
             continue;
         }
-        let radius = fragment_style
-            .border_model
-            .radii
-            .resolve(fragment.width, fragment.height);
-        let clip_path_mask = fragment_style.clip_path.as_ref().and_then(|polygon| {
-            polygon_clip_mask(
-                pixmap.width(),
-                pixmap.height(),
-                polygon,
-                &fragment,
-                fragment_style.font_size.unwrap_or(16.0),
-                root_font_size,
-                viewport,
-            )
-        });
         let background = background_geometry(&fragment, &fragment_style);
         // Keep the positioning area stable across fragments.  The per-fragment
         // style has its sliced edge borders removed, which is correct for the
         // clip but must not move the shared background coordinate system.
-        let background_origin = background_geometry(&union, style).origin_rect;
-        let background_path = background_clip_path(background);
-        let element_clip_mask = background_extra_clip(ancestor_clip_mask, clip_path_mask.as_ref());
-        let background_mask = element_clip_mask.clone();
+        let positioning_box = if style.clones_box_decoration() { fragment }
+            else if vertical_slices {
+                crate::Rect { y: fragment.y - slice_offset, height: continuous_height, ..fragment }
+            } else { union };
+        let background_origin = background_geometry(&positioning_box, style).origin_rect;
+        let contours = border_shape::Contours::for_box(&fragment_style, &fragment, root_font_size, viewport);
+        let element_clip_mask = ancestor_clip_mask;
+        let border_mask = image_layers::color_border_area_mask(pixmap,&fragment,&fragment_style,element_clip_mask,raster_scale,root_font_size,viewport);
+        let background_path = match &contours {
+            Some(shape) => shape.background_path(image_layers::color_clip(&fragment_style), border_mask.is_some(), &fragment_style, raster_scale),
+            None => background_clip_path(background),
+        };
+        let background_mask = border_mask.as_ref().or(element_clip_mask);
 
-        if let Some(shadow) = fragment_style.box_shadow {
+        for shadow in fragment_style.box_shadows().rev().filter(|_| !text_fill) {
+            if let Some(shape) = &contours {
+                if !shadow.inset { shape.shadow(pixmap, shadow, Some(&mut image_cache.layers), element_clip_mask, raster_scale); }
+                continue;
+            }
             paint_box_shadow(
+                &mut image_cache.layers,
                 pixmap,
-                &shadow,
+                shadow,
                 &fragment,
                 fragment_style.border_model.radii,
                 ancestor_clip_mask,
             );
         }
-        if fragment_style.mask_image.is_none() && !fragment_style.background_clip_text {
+        let paints_background = text_fill || !fragment_style.background_clip_text || border_mask.is_some();
+        if paints_background {
             if let (Some(color), Some(path)) =
-                (fragment_style.background_color, background_path.as_ref())
+                (image_layers::separate_color(&fragment_style), background_path.as_ref())
             {
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -6274,10 +7739,13 @@ fn paint_inline_fragment_decorations(
                     &paint,
                     FillRule::Winding,
                     raster_transform(raster_scale),
-                    background_mask.as_ref(),
+                    background_mask,
                 );
             }
-            if !fragment_style.background_gradient_layers.is_empty() {
+            if let Some(images)=&fragment_style.background_images {
+                image_layers::paint(pixmap, &fragment, &fragment_style, Some((positioning_box, style)),
+                    images, false, base_url, image_cache, root_font_size, viewport, element_clip_mask, raster_scale);
+            } else if !fragment_style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
                     paint_background_gradient_layers(
                         pixmap,
@@ -6288,7 +7756,7 @@ fn paint_inline_fragment_decorations(
                         &fragment_style,
                         root_font_size,
                         viewport,
-                        background_mask.as_ref(),
+                        background_mask,
                         raster_scale,
                     );
                 }
@@ -6303,11 +7771,11 @@ fn paint_inline_fragment_decorations(
                         &background_origin,
                         *center,
                         stops,
-                        fragment_style.background_radial_gradient_geometry,
+                        fragment_style.background_radial_gradient_geometry.as_ref(),
                         fragment_style.font_size.unwrap_or(16.0),
                         root_font_size,
                         viewport,
-                        background_mask.as_ref(),
+                        background_mask,
                         raster_scale,
                     );
                 }
@@ -6320,7 +7788,7 @@ fn paint_inline_fragment_decorations(
                         *angle,
                         *center,
                         stops,
-                        background_mask.as_ref(),
+                        background_mask,
                     );
                 }
                 if let (Some((angle, stops)), Some(path)) = (
@@ -6333,38 +7801,18 @@ fn paint_inline_fragment_decorations(
                         &background_origin,
                         *angle,
                         stops,
-                        background_mask.as_ref(),
+                        background_mask,
                         raster_scale,
                     );
                 }
             }
         }
 
-        if let Some(mask_url) = &fragment_style.mask_image {
-            let fill = fragment_style
-                .background_color
-                .or(fragment_style.color)
-                .unwrap_or([0, 0, 0, 255]);
-            paint_mask(
-                mask_url,
-                base_url,
-                &fragment,
-                radius,
-                fill,
-                fragment_style.background_radial_gradient.as_ref(),
-                fragment_style.background_radial_gradient_geometry,
-                fragment_style.font_size.unwrap_or(16.0),
-                root_font_size,
-                viewport,
-                fragment_style.background_gradient.as_ref(),
-                fragment_style.background_conic_gradient.as_ref(),
-                fragment_style.mask_size,
-                fragment_style.mask_repeat,
-                element_clip_mask.as_ref(),
-                pixmap,
-                image_cache,
-            );
-        } else if let Some(background_url) = &fragment_style.background_image {
+        if let Some(background_url) = fragment_style
+            .background_image
+            .as_ref()
+            .filter(|_| fragment_style.background_images.is_none() && paints_background)
+        {
             if let Some(image_rect) = background_image_rect(
                 background_url,
                 base_url,
@@ -6390,17 +7838,19 @@ fn paint_inline_fragment_decorations(
                     None,
                     None,
                     background.clip_radii,
-                    background_mask.as_ref(),
+                    background_mask,
                 );
             }
         }
-        paint_css_border(
-            pixmap,
-            &fragment,
-            &fragment_style,
-            element_clip_mask.as_ref(),
-            raster_scale,
-        );
+        if !text_fill {
+            border_shape::paint_border(
+                contours.as_ref(), pixmap,
+                &fragment,
+                &fragment_style,
+                element_clip_mask,
+                raster_scale,
+            );
+        }
     }
 }
 
@@ -6424,11 +7874,30 @@ struct ScrollPaintState<'a> {
     active: bool,
 }
 
+fn fixed_ancestor_clip(
+    tree: &DomTree, laid: &crate::DomLayout, id: NodeId,
+    movement: impl Fn(NodeId) -> (f32, f32),
+) -> Option<crate::dom::OverflowClip> {
+    laid.clip_rects.get(&id)?.as_ref()?;
+    let mut clip = None;
+    let mut ancestor = crate::dom::rendered_parent(tree, id);
+    while let Some(owner) = ancestor {
+        ancestor = crate::dom::rendered_parent(tree, owner);
+        let Some(style) = laid.styles.get(&owner).filter(|s| s.legacy_clip.is_some()) else { continue };
+        let Some(rect) = laid.rects.get(&owner) else { continue };
+        let (tx, ty) = laid.translates.get(&owner).copied().unwrap_or_default();
+        let (x, y) = movement(owner);
+        clip = crate::dom::OverflowClip::with_legacy_rect(clip, rect, style, x + tx, y + ty);
+    }
+    clip
+}
+
 fn viewport_fixed_clip_map(
     tree: &DomTree,
     laid: &crate::DomLayout,
     viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
     sticky: &std::collections::HashMap<obscura_dom::tree::NodeId, (f32, f32)>,
+    scroll: (f32, f32),
 ) -> std::collections::HashMap<obscura_dom::tree::NodeId, Option<crate::dom::OverflowClip>> {
     fn walk(
         tree: &DomTree,
@@ -6442,10 +7911,18 @@ fn viewport_fixed_clip_map(
             Option<crate::dom::OverflowClip>,
         >,
     ) {
+        let inherited = match (laid.styles.get(&id), laid.rects.get(&id)) {
+            (Some(style), Some(rect)) if style.legacy_clip.is_some() => {
+                let (tx, ty) = laid.translates.get(&id).copied().unwrap_or_default();
+                let (sx, sy) = sticky.get(&id).copied().unwrap_or_default();
+                crate::dom::OverflowClip::with_legacy_rect(inherited, rect, style, tx + sx, ty + sy)
+            }
+            _ => inherited,
+        };
         out.insert(id, inherited.clone());
         let next = match (laid.styles.get(&id), laid.rects.get(&id)) {
             (Some(style), Some(rect))
-                if style.overflow_hidden && !style.overflow_propagated_to_viewport =>
+                if style.clips_descendant_paint() =>
             {
                 let base = laid.translates.get(&id).copied().unwrap_or((0.0, 0.0));
                 let movement = sticky.get(&id).copied().unwrap_or((0.0, 0.0));
@@ -6474,7 +7951,11 @@ fn viewport_fixed_clip_map(
         let starts_subtree = crate::dom::rendered_parent(tree, id)
             .is_none_or(|parent| !viewport_fixed.contains(&parent));
         if starts_subtree {
-            walk(tree, laid, viewport_fixed, sticky, id, None, &mut out);
+            let clip = fixed_ancestor_clip(tree, laid, id, |owner| {
+                let (x, y) = sticky.get(&owner).copied().unwrap_or_default();
+                (x - scroll.0, y - scroll.1)
+            });
+            walk(tree, laid, viewport_fixed, sticky, id, clip, &mut out);
         }
     }
     out
@@ -6527,7 +8008,7 @@ impl<'a> ScrollPaintState<'a> {
             });
             let sticky_clips = Arc::new(sticky_layout.clip_translations_from(&sticky));
             let viewport_fixed_clips =
-                Arc::new(viewport_fixed_clip_map(tree, laid, viewport_fixed, &sticky));
+                Arc::new(viewport_fixed_clip_map(tree, laid, viewport_fixed, &sticky, scroll));
             (sticky, sticky_clips, viewport_fixed_clips)
         };
         Self {
@@ -6629,38 +8110,27 @@ impl<'a> ScrollPaintState<'a> {
             let mut found_scope = self.clip_scope_root.is_none();
             let mut found_fixed_boundary = false;
             while let Some(owner) = current {
-                // Crossing out of a viewport-fixed subtree would reintroduce
-                // a document-space clip that fixed positioning escapes.
-                if in_viewport_fixed_subtree && !self.viewport_fixed.contains(&owner) {
-                    found_fixed_boundary = true;
-                    break;
-                }
-                owners.push(owner);
+                let escapes_overflow = in_viewport_fixed_subtree && !self.viewport_fixed.contains(&owner);
+                found_fixed_boundary |= escapes_overflow;
+                owners.push((owner, escapes_overflow));
                 if self.clip_scope_root == Some(owner) {
                     found_scope = true;
-                    break;
-                }
-                if in_viewport_fixed_subtree
-                    && crate::dom::rendered_parent(self.tree, owner)
-                        .is_none_or(|parent| !self.viewport_fixed.contains(&parent))
-                {
-                    found_fixed_boundary = true;
                     break;
                 }
                 current = crate::dom::rendered_parent(self.tree, owner);
             }
             if found_scope || found_fixed_boundary {
                 let mut clip: Option<crate::dom::OverflowClip> = None;
-                for owner in owners.into_iter().rev() {
+                for (owner, escapes_overflow) in owners.into_iter().rev() {
                     let (Some(style), Some(rect)) =
                         (laid.styles.get(&owner), laid.rects.get(&owner))
                     else {
                         continue;
                     };
-                    if !style.overflow_hidden || style.overflow_propagated_to_viewport {
-                        continue;
-                    }
+                    if style.legacy_clip.is_none() && !style.clips_descendant_paint() { continue }
                     let (x, y) = self.translation_for(laid, owner);
+                    clip = crate::dom::OverflowClip::with_legacy_rect(clip, rect, style, x, y);
+                    if escapes_overflow || !style.clips_descendant_paint() { continue }
                     let own = crate::dom::OverflowClip::for_box(rect, style, x, y);
                     clip = Some(match clip {
                         Some(current) => current.intersect(own),
@@ -6693,7 +8163,7 @@ impl<'a> ScrollPaintState<'a> {
         let Some(style) = laid.styles.get(&id) else {
             return inherited;
         };
-        if !style.overflow_hidden || style.overflow_propagated_to_viewport {
+        if !style.clips_descendant_paint() {
             return inherited;
         }
         let Some(rect) = laid.rects.get(&id) else {
@@ -6716,25 +8186,6 @@ impl<'a> ScrollPaintState<'a> {
     }
 }
 
-/// A closed rounded-rectangle path, corners approximated by quadratic curves
-/// (visually indistinguishable from true arcs at typical UI radii). The
-/// horizontal and vertical radii are scaled together when necessary, matching
-/// CSS's overlap rule while preserving percentage ellipses.
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
-    rounded_rect_path_radii(
-        x,
-        y,
-        w,
-        h,
-        crate::ResolvedBorderRadii {
-            top_left: (rx, ry),
-            top_right: (rx, ry),
-            bottom_right: (rx, ry),
-            bottom_left: (rx, ry),
-        },
-    )
-}
-
 fn rounded_rect_path_radii(
     x: f32,
     y: f32,
@@ -6750,20 +8201,22 @@ fn rounded_rect_path_radii(
         pb.push_rect(Rect::from_xywh(x, y, w, h)?);
         return pb.finish();
     }
-    let tl = radii.top_left;
-    let tr = radii.top_right;
-    let br = radii.bottom_right;
-    let bl = radii.bottom_left;
+    if radii.is_ellipse_for(w, h) {
+        return PathBuilder::from_oval(Rect::from_xywh(x, y, w, h)?);
+    }
+    if rounded_box::overlapping(radii, w, h) {
+        return rounded_box::clipped(x, y, w, h, radii);
+    }
     let mut pb = PathBuilder::new();
-    pb.move_to(x + tl.0, y);
-    pb.line_to(x + w - tr.0, y);
-    pb.quad_to(x + w, y, x + w, y + tr.1);
-    pb.line_to(x + w, y + h - br.1);
-    pb.quad_to(x + w, y + h, x + w - br.0, y + h);
-    pb.line_to(x + bl.0, y + h);
-    pb.quad_to(x, y + h, x, y + h - bl.1);
-    pb.line_to(x, y + tl.1);
-    pb.quad_to(x, y, x + tl.0, y);
+    pb.move_to(x + radii.top_left.0, y);
+    for (center, radius, start, end) in [
+        ((x + w - radii.top_right.0, y + radii.top_right.1), radii.top_right, 270., 360.),
+        ((x + w - radii.bottom_right.0, y + h - radii.bottom_right.1), radii.bottom_right, 0., 90.),
+        ((x + radii.bottom_left.0, y + h - radii.bottom_left.1), radii.bottom_left, 90., 180.),
+        ((x + radii.top_left.0, y + radii.top_left.1), radii.top_left, 180., 270.),
+    ] {
+        rounded_box::append_arc(&mut pb, center, radius, start, end);
+    }
     pb.close();
     pb.finish()
 }
@@ -6810,19 +8263,37 @@ fn paint_css_border(
         bottom: style.border.bottom,
         left: style.border.left,
     };
+    for shadow in style.box_shadows().rev().filter(|s| s.inset) {
+        let padding_box = inset_rect(rect, widths);
+        let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).inset(widths);
+        raster_box_shadow(None, pixmap, shadow, &padding_box, radii, mask);
+    }
     if widths.as_array().iter().all(|width| *width <= 0.0) {
         return;
     }
     if !rect_intersects_paint_surface(rect, pixmap, raster_scale) {
         return;
     }
-    let current = style.color.unwrap_or([0, 0, 0, 255]);
+    let current = style.color.unwrap_or(crate::color::BLACK);
     let colors = style
         .border_model
         .colors
-        .map(|color| color.or(style.border_color).unwrap_or(current));
+        .map(|color| color.or(style.border_color).unwrap_or(current).to_rgba8());
     let styles = effective_border_styles(style);
-    let radii = style.border_model.radii.resolve(rect.width, rect.height);
+    let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height);
+    let mut visible = widths.as_array().into_iter().zip(styles.as_array()).zip(colors.as_array())
+        .filter(|((width, _), _)| *width > 0.);
+    if let Some(((_, line_style), color)) = visible.next() {
+        if matches!(line_style, crate::BorderStyle::Solid | crate::BorderStyle::Double)
+            && visible.all(|((_, style), other)| style == line_style && other == color) {
+            if line_style == crate::BorderStyle::Double {
+                paint_double_border(pixmap, rect, widths, radii, None, color, mask, raster_scale);
+            } else {
+                paint_solid_border(pixmap, rect, widths, radii, color, mask, raster_scale);
+            }
+            return;
+        }
+    }
     let uniform = widths.top == widths.right
         && widths.right == widths.bottom
         && widths.bottom == widths.left
@@ -6903,40 +8374,10 @@ fn paint_css_border(
                 );
             }
             crate::BorderStyle::Double => {
-                if width < 3.0 {
-                    fill_solid_border_side(
-                        pixmap,
-                        rect,
-                        widths,
-                        radii,
-                        side,
-                        color,
-                        mask,
-                        raster_scale,
-                    );
+                if width < 3. {
+                    fill_solid_border_side(pixmap, rect, widths, radii, side, color, mask, raster_scale);
                 } else {
-                    paint_straight_border_side(
-                        pixmap,
-                        rect,
-                        side,
-                        width / 3.0,
-                        width / 6.0,
-                        color,
-                        None,
-                        mask,
-                        raster_scale,
-                    );
-                    paint_straight_border_side(
-                        pixmap,
-                        rect,
-                        side,
-                        width / 3.0,
-                        width * 5.0 / 6.0,
-                        color,
-                        None,
-                        mask,
-                        raster_scale,
-                    );
+                    paint_double_border(pixmap, rect, widths, radii, Some(side), color, mask, raster_scale);
                 }
             }
             crate::BorderStyle::Dashed | crate::BorderStyle::Dotted => {
@@ -6957,9 +8398,33 @@ fn paint_css_border(
     }
 }
 
+fn paint_column_rules(
+    pixmap: &mut Pixmap, rules: &[crate::Rect], offset: (f32, f32), style: &crate::LayoutStyle,
+    root_font: f32, viewport: (f32, f32), mask: Option<&tiny_skia::Mask>, scale: f32,
+) {
+    use crate::style::longhands::{length_keyword, raw};
+    let pattern = crate::style::border_style(raw(style, "column-rule-style"));
+    let Some(pattern) = pattern else { return };
+    let Some(width) = crate::style::resolve_contextual_length(length_keyword(raw(style, "column-rule-width")),
+        style.font_size.unwrap_or(16.), root_font, viewport.0 / 100., viewport.1 / 100., 0.) else { return };
+    if width <= 0. { return; }
+    let current = style.color.unwrap_or(crate::color::BLACK);
+    let color = Some(crate::color::line_ink(style, 1));
+    let mut rule_style = crate::LayoutStyle::default();
+    rule_style.border.left = width;
+    rule_style.border_model.styles.left = pattern;
+    rule_style.border_model.colors.left = color;
+    rule_style.color = Some(current);
+    for rule in rules {
+        let rect = crate::Rect { x: rule.x + offset.0 - width / 2., y: rule.y + offset.1, width, height: rule.height };
+        paint_css_border(pixmap, &rect, &rule_style, mask, scale);
+    }
+}
+
 fn paint_css_outline(
     pixmap: &mut Pixmap,
     rect: &crate::Rect,
+    resolved_radii: Option<crate::ResolvedBorderRadii>,
     style: &crate::LayoutStyle,
     mask: Option<&tiny_skia::Mask>,
     raster_scale: f32,
@@ -6968,46 +8433,95 @@ fn paint_css_outline(
     if width <= 0.0 {
         return;
     }
-    let outer_expansion = (style.outline.offset + width).max(0.0);
-    let outline_bounds = crate::Rect {
-        x: rect.x - outer_expansion,
-        y: rect.y - outer_expansion,
-        width: rect.width + 2.0 * outer_expansion,
-        height: rect.height + 2.0 * outer_expansion,
+    let offset_x = style.outline.offset.max(-rect.width * 0.5);
+    let offset_y = style.outline.offset.max(-rect.height * 0.5);
+    let expansion = |distance: f32| crate::Sides {
+        left: offset_x + distance,
+        right: offset_x + distance,
+        top: offset_y + distance,
+        bottom: offset_y + distance,
     };
-    if !rect_intersects_paint_surface(&outline_bounds, pixmap, raster_scale) {
+    let bounds = |distance| inset_rect(rect, expansion(distance).map(|v| -v));
+    if !rect_intersects_paint_surface(&bounds(width), pixmap, raster_scale) {
         return;
     }
-    let center_expansion = style.outline.offset + width / 2.0;
-    let center_rect = crate::Rect {
-        x: rect.x - center_expansion,
-        y: rect.y - center_expansion,
-        width: rect.width + 2.0 * center_expansion,
-        height: rect.height + 2.0 * center_expansion,
-    };
-    if center_rect.width <= 0.0 || center_rect.height <= 0.0 {
-        return;
-    }
-    let radii = style
-        .border_model
-        .radii
-        .resolve(rect.width, rect.height)
-        .outset(crate::Sides::all(center_expansion));
+    let radii = resolved_radii.unwrap_or_else(|| style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height));
     let color = style
         .outline
         .color
         .or(style.color)
-        .unwrap_or([0, 0, 0, 255]);
+        .unwrap_or(crate::color::BLACK).to_rgba8();
+    if matches!(style.outline.style, crate::BorderStyle::Solid | crate::BorderStyle::Double) {
+        let contour = |distance| {
+            let r = bounds(distance);
+            rounded_rect_path_radii(r.x, r.y, r.width, r.height, radii.outset(expansion(distance)))
+        };
+        style.outline.paint_bands(|inner, outer| {
+            fill_rounded_band(pixmap, contour(outer), contour(inner), color, mask, raster_scale);
+        });
+        return;
+    }
+    let center = width * 0.5;
     stroke_rounded_border_path(
-        pixmap,
-        &center_rect,
-        width,
-        style.outline.style,
-        color,
-        radii,
-        mask,
-        raster_scale,
+        pixmap, &bounds(center), width, style.outline.style, color,
+        radii.outset(expansion(center)), mask, raster_scale,
     );
+}
+
+fn fill_rounded_band(
+    pixmap: &mut Pixmap,
+    outer: Option<tiny_skia::Path>,
+    inner: Option<tiny_skia::Path>,
+    color: [u8; 4],
+    mask: Option<&tiny_skia::Mask>,
+    raster_scale: f32,
+) {
+    let Some(outer) = outer else { return };
+    let path = if let Some(inner) = inner {
+        let mut ring = PathBuilder::new();
+        ring.push_path(&outer);
+        ring.push_path(&inner);
+        let Some(path) = ring.finish() else { return };
+        path
+    } else {
+        outer
+    };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+    paint.anti_alias = true;
+    pixmap.fill_path(&path, &paint, FillRule::EvenOdd, raster_transform(raster_scale), mask);
+}
+
+fn paint_solid_border(
+    pixmap: &mut Pixmap,
+    rect: &crate::Rect,
+    widths: crate::Sides<f32>,
+    radii: crate::ResolvedBorderRadii,
+    color: [u8; 4],
+    mask: Option<&tiny_skia::Mask>,
+    raster_scale: f32,
+) {
+    let outer = rounded_rect_path_radii(rect.x, rect.y, rect.width, rect.height, radii);
+    let inner = inset_rect(rect, widths);
+    let hole = rounded_rect_path_radii(inner.x, inner.y, inner.width, inner.height, radii.inset(widths));
+    fill_rounded_band(pixmap, outer, hole, color, mask, raster_scale);
+}
+
+fn paint_double_border(
+    pixmap: &mut Pixmap, rect: &crate::Rect, widths: crate::Sides<f32>, radii: crate::ResolvedBorderRadii,
+    side: Option<Side>, color: [u8; 4], mask: Option<&tiny_skia::Mask>, raster_scale: f32,
+) {
+    let mut fill = |rect: &crate::Rect, stripe, radii| match side {
+        Some(side) => fill_solid_border_side(pixmap, rect, stripe, radii, side, color, mask, raster_scale),
+        None => paint_solid_border(pixmap, rect, stripe, radii, color, mask, raster_scale),
+    };
+    let outer = widths.map(|w| if w < 3. { w } else { crate::border::border_stripe(w) });
+    fill(rect, outer, radii);
+    let inner = widths.map(|w| if w < 3. { 0. } else { crate::border::border_stripe(w) });
+    if inner.as_array().iter().any(|&w| w > 0.) {
+        let inset = widths.map(|w| if w < 3. { w } else { w - crate::border::border_stripe(w) });
+        fill(&inset_rect(rect, inset), inner, radii.inset(inset));
+    }
 }
 
 fn paint_uniform_border(
@@ -7023,28 +8537,8 @@ fn paint_uniform_border(
     if width <= 0.0 || !line_style.is_visible() {
         return;
     }
-    if line_style == crate::BorderStyle::Double && width >= 3.0 {
-        let stripe = width / 3.0;
-        for inset in [stripe / 2.0, width - stripe / 2.0] {
-            let stripe_rect = crate::Rect {
-                x: rect.x + inset,
-                y: rect.y + inset,
-                width: rect.width - 2.0 * inset,
-                height: rect.height - 2.0 * inset,
-            };
-            if stripe_rect.width > 0.0 && stripe_rect.height > 0.0 {
-                stroke_rounded_border_path(
-                    pixmap,
-                    &stripe_rect,
-                    stripe,
-                    crate::BorderStyle::Solid,
-                    color,
-                    radii.inset(crate::Sides::all(inset)),
-                    mask,
-                    raster_scale,
-                );
-            }
-        }
+    if line_style == crate::BorderStyle::Solid {
+        paint_solid_border(pixmap, rect, crate::Sides::all(width), radii, color, mask, raster_scale);
         return;
     }
     let center = width / 2.0;
@@ -7133,28 +8627,6 @@ fn fill_solid_border_side(
     );
 }
 
-fn arc_point(center: (f32, f32), radius: (f32, f32), degrees: f32) -> (f32, f32) {
-    let angle = degrees.to_radians();
-    (
-        center.0 + radius.0 * angle.cos(),
-        center.1 + radius.1 * angle.sin(),
-    )
-}
-
-fn append_arc(
-    path: &mut PathBuilder,
-    center: (f32, f32),
-    radius: (f32, f32),
-    start: f32,
-    end: f32,
-) {
-    for step in 0..=4 {
-        let angle = start + (end - start) * step as f32 / 4.0;
-        let point = arc_point(center, radius, angle);
-        path.line_to(point.0, point.1);
-    }
-}
-
 fn solid_border_side_path(
     rect: &crate::Rect,
     widths: crate::Sides<f32>,
@@ -7197,55 +8669,36 @@ fn solid_border_side_path(
         inner.bottom_right,
         inner.bottom_left,
     ];
-    let (a, b, outer_a, outer_b, inner_b, inner_a) = match side {
-        Side::Top => (225.0, 270.0, 0, 1, 1, 0),
-        Side::Right => (315.0, 360.0, 1, 2, 2, 1),
-        Side::Bottom => (45.0, 90.0, 2, 3, 3, 2),
-        Side::Left => (135.0, 180.0, 3, 0, 0, 3),
+    let first = match side { Side::Top => 0, Side::Right => 1, Side::Bottom => 2, Side::Left => 3 };
+    let second = (first + 1) % 4;
+    let adjacent = [
+        (widths.left, widths.top), (widths.right, widths.top),
+        (widths.right, widths.bottom), (widths.left, widths.bottom),
+    ];
+    let join = |corner: usize, (rx, ry): (f32, f32)| {
+        let (horizontal, vertical) = adjacent[corner];
+        let angle = if horizontal == 0. { 0. } else if vertical == 0. { 90. }
+        else if rx == 0. || ry == 0. { 45. }
+        else {
+            let a = f64::from(horizontal) / f64::from(rx);
+            let b = f64::from(vertical) / f64::from(ry);
+            let t = (a + b + (2. * a * b).sqrt()).recip();
+            (1. - b * t).atan2(1. - a * t).to_degrees() as f32
+        };
+        match corner {
+            0 => 180. + angle, 1 => 360. - angle, 2 => angle, _ => 180. - angle,
+        }
     };
-    let second_start = match side {
-        Side::Top => 270.0,
-        Side::Right => 0.0,
-        Side::Bottom => 90.0,
-        Side::Left => 180.0,
-    };
-    let second_end = match side {
-        Side::Top => 315.0,
-        Side::Right => 45.0,
-        Side::Bottom => 135.0,
-        Side::Left => 225.0,
-    };
+    let tangent = [270., 360., 90., 180.][first];
+    let next_tangent = tangent % 360.;
     let mut path = PathBuilder::new();
-    let start = arc_point(outer_centers[outer_a], outer_radii[outer_a], a);
+    let start_angle = join(first, outer_radii[first]);
+    let start = rounded_box::arc_point(outer_centers[first], outer_radii[first], start_angle);
     path.move_to(start.0, start.1);
-    append_arc(
-        &mut path,
-        outer_centers[outer_a],
-        outer_radii[outer_a],
-        a,
-        b,
-    );
-    append_arc(
-        &mut path,
-        outer_centers[outer_b],
-        outer_radii[outer_b],
-        second_start,
-        second_end,
-    );
-    append_arc(
-        &mut path,
-        inner_centers[inner_b],
-        inner_radii[inner_b],
-        second_end,
-        second_start,
-    );
-    append_arc(
-        &mut path,
-        inner_centers[inner_a],
-        inner_radii[inner_a],
-        b,
-        a,
-    );
+    rounded_box::append_arc(&mut path, outer_centers[first], outer_radii[first], start_angle, tangent);
+    rounded_box::append_arc(&mut path, outer_centers[second], outer_radii[second], next_tangent, join(second, outer_radii[second]));
+    rounded_box::append_arc(&mut path, inner_centers[second], inner_radii[second], join(second, inner_radii[second]), next_tangent);
+    rounded_box::append_arc(&mut path, inner_centers[first], inner_radii[first], tangent, join(first, inner_radii[first]));
     path.close();
     path.finish()
 }
@@ -7290,7 +8743,25 @@ fn paint_straight_border_side(
     if pattern == Some(crate::BorderStyle::Dashed) {
         stroke.dash = tiny_skia::StrokeDash::new(vec![stroke_width * 3.0, stroke_width * 3.0], 0.0);
     } else if pattern == Some(crate::BorderStyle::Dotted) {
-        stroke.dash = tiny_skia::StrokeDash::new(vec![0.0, stroke_width * 2.0], 0.0);
+        let horizontal = matches!(side, Side::Top | Side::Bottom);
+        let length = if horizontal { rect.width } else { rect.height };
+        let intervals = ((length - stroke_width) / (2. * stroke_width)).round();
+        if intervals < 1. {
+            let (cx, cy) = match side {
+                Side::Top => (rect.x + length * 0.5, rect.y + inward),
+                Side::Right => (rect.x + rect.width - inward, rect.y + length * 0.5),
+                Side::Bottom => (rect.x + length * 0.5, rect.y + rect.height - inward),
+                Side::Left => (rect.x + inward, rect.y + length * 0.5),
+            };
+            let along = length.min(stroke_width);
+            let (w, h) = if horizontal { (along, stroke_width) } else { (stroke_width, along) };
+            if let Some(dot) = Rect::from_xywh(cx - w * 0.5, cy - h * 0.5, w, h).and_then(PathBuilder::from_oval) {
+                pixmap.fill_path(&dot, &paint, FillRule::Winding, raster_transform(raster_scale), mask);
+            }
+            return;
+        }
+        let period = (length - stroke_width) / intervals;
+        stroke.dash = tiny_skia::StrokeDash::new(vec![0., period], period - stroke_width * 0.5);
         stroke.line_cap = tiny_skia::LineCap::Round;
     }
     pixmap.stroke_path(&path, &paint, &stroke, raster_transform(raster_scale), mask);
@@ -7312,31 +8783,59 @@ fn shade_border_color(color: [u8; 4], amount: f32) -> [u8; 4] {
     ]
 }
 
-fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOperation) {
+pub(crate) fn apply_drop_shadow(layer: &mut Pixmap, dx: f32, dy: f32, sigma: f32, color: [u8; 4]) {
+    apply_drop_shadow_xy(layer, dx, dy, [sigma; 2], color);
+}
+
+pub(crate) fn apply_drop_shadow_xy(layer: &mut Pixmap, dx: f32, dy: f32, sigma: [f32; 2], color: [u8; 4]) {
+    if color[3] == 0 { return; }
+    let (w, h) = (layer.width(), layer.height());
+    let mut alpha: Vec<_> = layer.pixels().iter().map(|p| p.alpha()).collect();
+    blur::gaussian_xy::<1>(&mut alpha, w as usize, h as usize, sigma);
+    let Some(mut tinted) = Pixmap::new(w, h) else { return };
+    let palette: [_; 256] = std::array::from_fn(|a| {
+        let opacity = ((a as u16 * u16::from(color[3]) + 127) / 255) as u8;
+        tiny_skia::ColorU8::from_rgba(color[0], color[1], color[2], opacity).premultiply()
+    });
+    for (p, a) in tinted.pixels_mut().iter_mut().zip(alpha) { *p = palette[usize::from(a)]; }
+    let paint = tiny_skia::PixmapPaint {
+        blend_mode: tiny_skia::BlendMode::DestinationOver, quality: FilterQuality::Bilinear,
+        ..tiny_skia::PixmapPaint::default()
+    };
+    layer.draw_pixmap(0, 0, tinted.as_ref(), &paint, Transform::from_translate(dx, dy), None);
+}
+
+pub(crate) fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOperation) {
+    let _effect = stage(FrameStage::Effect);
     use crate::FilterOperation as Op;
-    for pixel in pixmap.pixels_mut() {
-        let alpha = f32::from(pixel.alpha());
-        if alpha == 0.0 { continue; }
-        let (mut r, mut g, mut b, mut a) = (
-            f32::from(pixel.red()), f32::from(pixel.green()), f32::from(pixel.blue()), alpha,
-        );
-        match operation {
-            Op::Brightness(v) => { let v = v.min(65536.0); r *= v; g *= v; b *= v; }
-            Op::Contrast(v) => {
-                let v = v.min(65536.0);
-                let bias = alpha * 0.5 * (1.0 - v);
-                r = r * v + bias; g = g * v + bias; b = b * v + bias;
-            }
-            Op::Grayscale(v) => {
-                let gray = r * 0.2126 + g * 0.7152 + b * 0.0722;
-                r += (gray - r) * v; g += (gray - g) * v; b += (gray - b) * v;
-            }
-            Op::Opacity(v) => { r *= v; g *= v; b *= v; a *= v; }
-            Op::Blur(_) => continue,
+    let diagonal = |v, bias| [[v, 0., 0., bias], [0., v, 0., bias], [0., 0., v, bias]];
+    let (matrix, amount) = match operation {
+        Op::Brightness(v) => (diagonal(v.min(65536.), 0.), 1.),
+        Op::Contrast(v) => (diagonal(v.min(65536.), (1. - v.min(65536.)) * 0.5), 1.),
+        Op::Grayscale(v) => ([[0.2126, 0.7152, 0.0722, 0.]; 3], v),
+        Op::Invert(v) => (diagonal(-1., 1.), v),
+        Op::Sepia(v) => ([[0.393, 0.769, 0.189, 0.], [0.349, 0.686, 0.168, 0.],
+            [0.272, 0.534, 0.131, 0.]], v),
+        Op::Saturate(v) => ([[0.213, 0.715, 0.072, 0.]; 3], 1. - v.min(65536.)),
+        Op::HueRotate(v) => {
+            let (s, c) = v.rem_euclid(360.).to_radians().sin_cos();
+            ([[0.213 + 0.787*c - 0.213*s, 0.715 - 0.715*c - 0.715*s, 0.072 - 0.072*c + 0.928*s, 0.],
+             [0.213 - 0.213*c + 0.143*s, 0.715 + 0.285*c + 0.140*s, 0.072 - 0.072*c - 0.283*s, 0.],
+             [0.213 - 0.213*c - 0.787*s, 0.715 - 0.715*c + 0.715*s, 0.072 + 0.928*c + 0.072*s, 0.]], 1.)
         }
-        let a = a.round().clamp(0.0, 255.0) as u8;
-        let component = |v: f32| v.round().clamp(0.0, f32::from(a)) as u8;
-        *pixel = tiny_skia::PremultipliedColorU8::from_rgba(component(r), component(g), component(b), a).unwrap_or(*pixel);
+        Op::Opacity(v) => {
+            for channel in pixmap.data_mut() { *channel = (f32::from(*channel) * v).round() as u8; }
+            return;
+        }
+        Op::Blur(_) | Op::DropShadow(_) | Op::Math(_) | Op::Url(_) => return,
+    };
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let [r, g, b, alpha] = pixel.map(f32::from);
+        for (channel, row) in pixel[..3].iter_mut().zip(matrix) {
+            let value = r * row[0] + g * row[1] + b * row[2] + alpha * row[3];
+            let from = f32::from(*channel);
+            *channel = (from + amount * (value - from)).round_ties_even().clamp(0., alpha) as u8;
+        }
     }
 }
 
@@ -7344,14 +8843,15 @@ fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOperation) {
 fn crop_isolated_layer(layer: Pixmap, padding: usize) -> Option<(Pixmap, u32, u32)> {
     let (width, height) = (layer.width() as usize, layer.height() as usize);
     let (mut left, mut top, mut right, mut bottom) = (width, height, 0usize, 0usize);
-    for (y, row) in layer.pixels().chunks_exact(width).enumerate() {
-        if let Some(first) = row.iter().position(|pixel| pixel.alpha() != 0) {
-            let last = row.iter().rposition(|pixel| pixel.alpha() != 0).unwrap_or(first);
-            left = left.min(first);
-            right = right.max(last + 1);
-            top = top.min(y);
-            bottom = y + 1;
-        }
+    for (y, row) in layer.data().chunks_exact(width * 4).enumerate() {
+        let occupied = |block: &[u8]| block != &([0u8; 64])[..block.len()];
+        let blocks = row.chunks(64);
+        let Some(first) = blocks.clone().position(occupied) else { continue };
+        let last = blocks.rev().position(occupied).unwrap();
+        left = left.min(first * 16);
+        right = right.max(((row.len().div_ceil(64) - last) * 16).min(width));
+        top = top.min(y);
+        bottom = y + 1;
     }
     if right <= left || bottom <= top { return None; }
     left = left.saturating_sub(padding);
@@ -7373,355 +8873,191 @@ fn crop_isolated_layer(layer: Pixmap, padding: usize) -> Option<(Pixmap, u32, u3
 /// Blur only the nontransparent part of an isolated surface and its kernel
 /// margin. Small filtered elements should not blur a whole viewport.
 fn blur_isolated_layer(layer: Pixmap, sigma: f32) -> Option<(Pixmap, u32, u32)> {
+    let _effect = stage(FrameStage::Effect);
     let padding = ((sigma.max(0.0) * 3.0).ceil() + 2.0) as usize;
     let (mut layer, left, top) = crop_isolated_layer(layer, padding)?;
     gaussian_blur_pixmap(&mut layer, sigma);
     Some((layer, left, top))
 }
 
-/// Approximate a Gaussian using three separable box filters. Work is linear in
-/// surface pixels, including for very large author-provided blur radii.
+#[path = "blur.rs"]
+mod blur;
+
 pub(crate) fn gaussian_blur_pixmap(pixmap: &mut Pixmap, sigma: f32) {
-    if !sigma.is_finite() || sigma <= 0.0 { return; }
-    let sigma = f64::from(sigma);
-    let ideal = (4.0 * sigma * sigma + 1.0).sqrt();
-    let mut lower = ideal.floor().max(1.0) as u32;
-    if lower % 2 == 0 { lower -= 1; }
-    let upper = lower.saturating_add(2);
-    let l = f64::from(lower);
-    let count = ((12.0 * sigma * sigma - 3.0 * l * l - 12.0 * l - 9.0)
-        / (-4.0 * l - 4.0)).round().clamp(0.0, 3.0) as usize;
+    gaussian_blur_pixmap_xy(pixmap, [sigma; 2]);
+}
+
+pub(crate) fn gaussian_blur_pixmap_xy(pixmap: &mut Pixmap, sigma: [f32; 2]) {
     let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-    let mut src = pixmap.data().to_vec();
-    let mut dst = vec![0u8; src.len()];
-    for pass in 0..3 {
-        let radius = (if pass < count { lower } else { upper } / 2) as usize;
-        if radius == 0 { continue; }
-        box_blur_axis(&src, &mut dst, width, height, radius, true);
-        box_blur_axis(&dst, &mut src, width, height, radius, false);
-    }
-    pixmap.data_mut().copy_from_slice(&src);
+    blur::gaussian_xy::<4>(pixmap.data_mut(), width, height, sigma);
 }
 
-/// Blur an alpha-only shadow mask with the same box kernel as RGBA surfaces.
 pub(crate) fn gaussian_blur_alpha(alpha: &mut [u8], width: usize, height: usize, sigma: f32) {
-    if !sigma.is_finite() || sigma <= 0.0 || width == 0 || height == 0 || width.checked_mul(height) != Some(alpha.len()) { return; }
-    let sigma = f64::from(sigma);
-    let ideal = (4.0 * sigma * sigma + 1.0).sqrt();
-    let mut lower = ideal.floor().max(1.0) as u32;
-    if lower % 2 == 0 { lower -= 1; }
-    let upper = lower.saturating_add(2);
-    let l = f64::from(lower);
-    let count = ((12.0 * sigma * sigma - 3.0 * l * l - 12.0 * l - 9.0)
-        / (-4.0 * l - 4.0)).round().clamp(0.0, 3.0) as usize;
-    let mut src = alpha.to_vec();
-    let mut dst = vec![0u8; src.len()];
-    for pass in 0..3 {
-        let radius = (if pass < count { lower } else { upper } / 2) as usize;
-        if radius == 0 { continue; }
-        match radius {
-            1 => { box_blur_alpha_small::<true, 1>(&src, &mut dst, width, height); box_blur_alpha_small::<false, 1>(&dst, &mut src, width, height); }
-            2 => { box_blur_alpha_small::<true, 2>(&src, &mut dst, width, height); box_blur_alpha_small::<false, 2>(&dst, &mut src, width, height); }
-            3 => { box_blur_alpha_small::<true, 3>(&src, &mut dst, width, height); box_blur_alpha_small::<false, 3>(&dst, &mut src, width, height); }
-            _ => { box_blur_alpha_axis::<true>(&src, &mut dst, width, height, radius); box_blur_alpha_axis::<false>(&dst, &mut src, width, height, radius); }
-        }
-    }
-    alpha.copy_from_slice(&src);
+    blur::gaussian::<1>(alpha, width, height, sigma);
 }
 
-fn box_blur_alpha_small<const HORIZONTAL: bool, const RADIUS: usize>(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
-    if !HORIZONTAL {
-        // Keep each vertical pass in row order: striding down one column at a
-        // time defeats cache locality on the wide, shallow masks used by text.
-        let mut sums = vec![0u32; width];
-        for row in src.chunks_exact(width).take(height.min(RADIUS + 1)) {
-            for (sum, value) in sums.iter_mut().zip(row) { *sum += u32::from(*value); }
-        }
-        for y in 0..height {
-            let out = &mut dst[y * width..(y + 1) * width];
-            for (pixel, sum) in out.iter_mut().zip(&sums) {
-                *pixel = ((*sum + RADIUS as u32) / (2 * RADIUS as u32 + 1)) as u8;
-            }
-            if y >= RADIUS {
-                let row = &src[(y - RADIUS) * width..(y - RADIUS + 1) * width];
-                for (sum, value) in sums.iter_mut().zip(row) { *sum -= u32::from(*value); }
-            }
-            if y < height.saturating_sub(RADIUS + 1) {
-                let row = &src[(y + RADIUS + 1) * width..(y + RADIUS + 2) * width];
-                for (sum, value) in sums.iter_mut().zip(row) { *sum += u32::from(*value); }
-            }
-        }
-        return;
-    }
-    let (lines, length) = if HORIZONTAL { (height, width) } else { (width, height) };
-    for line in 0..lines {
-        let index = |p: usize| if HORIZONTAL { line * width + p } else { p * width + line };
-        let mut sum = 0u32;
-        for p in 0..length.min(RADIUS + 1) { sum += u32::from(src[index(p)]); }
-        for p in 0..length {
-            dst[index(p)] = ((sum + RADIUS as u32) / (2 * RADIUS as u32 + 1)) as u8;
-            if p >= RADIUS { sum -= u32::from(src[index(p - RADIUS)]); }
-            if p < length.saturating_sub(RADIUS + 1) { sum += u32::from(src[index(p + RADIUS + 1)]); }
-        }
-    }
+fn blur_solid_background(layers: &mut layers::RasterLayers, mut layer: Pixmap, rect: crate::Rect, radii: crate::ResolvedBorderRadii,
+    color: [u8; 4], sigma: f32) -> Option<Pixmap> {
+    let (width, height) = (layer.width(), layer.height());
+    let mask = layers.coverage(layers::Coverage { size: (width, height), rect, radii, sigma })?;
+    let palette: [_; 256] = std::array::from_fn(|a| {
+        let alpha = ((a as u16 * u16::from(color[3]) + 127) / 255) as u8;
+        tiny_skia::ColorU8::from_rgba(color[0], color[1], color[2], alpha).premultiply()
+    });
+    for (p, &a) in layer.pixels_mut().iter_mut().zip(mask.data()) { *p = palette[usize::from(a)]; }
+    Some(layer)
 }
 
-fn box_blur_alpha_axis<const HORIZONTAL: bool>(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    let (lines, length) = if HORIZONTAL { (height, width) } else { (width, height) };
-    let divisor = (radius as u64).saturating_mul(2).saturating_add(1);
-    if divisor <= u64::from(u32::MAX)
-        && (length as u64).saturating_mul(255).saturating_add(divisor / 2) <= u64::from(u32::MAX) {
-        let divisor = divisor as u32;
-        let reciprocal = (1u64 << 32) / u64::from(divisor);
-        for line in 0..lines {
-            let index = |p: usize| if HORIZONTAL { line * width + p } else { p * width + line };
-            let mut sum = 0u32;
-            for p in 0..length.min(radius.saturating_add(1)) { sum += u32::from(src[index(p)]); }
-            for p in 0..length {
-                let value = u64::from(sum) + u64::from(divisor / 2);
-                let mut quotient = (value * reciprocal >> 32) as u32;
-                if value - u64::from(quotient) * u64::from(divisor) >= u64::from(divisor) { quotient += 1; }
-                dst[index(p)] = quotient as u8;
-                if p >= radius { sum -= u32::from(src[index(p - radius)]); }
-                if let Some(next) = p.checked_add(radius).and_then(|v| v.checked_add(1)).filter(|&v| v < length) {
-                    sum += u32::from(src[index(next)]);
-                }
-            }
-        }
-        return;
-    }
-    for line in 0..lines {
-        let index = |p: usize| if HORIZONTAL { line * width + p } else { p * width + line };
-        let mut sum = 0u64;
-        for p in 0..length.min(radius.saturating_add(1)) { sum += u64::from(src[index(p)]); }
-        for p in 0..length {
-            dst[index(p)] = ((sum + divisor / 2) / divisor) as u8;
-            if p >= radius { sum -= u64::from(src[index(p - radius)]); }
-            if let Some(next) = p.checked_add(radius).and_then(|v| v.checked_add(1)).filter(|&v| v < length) {
-                sum += u64::from(src[index(next)]);
-            }
-        }
-    }
-}
-
-fn box_blur_axis(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize, horizontal: bool) {
-    let (lines, length) = if horizontal { (height, width) } else { (width, height) };
-    let divisor = (radius as u64).saturating_mul(2).saturating_add(1);
-    for line in 0..lines {
-        let index = |p: usize| if horizontal { (line * width + p) * 4 } else { (p * width + line) * 4 };
-        let mut sum = [0u64; 4];
-        for p in 0..length.min(radius.saturating_add(1)) {
-            let i = index(p);
-            for channel in 0..4 { sum[channel] += u64::from(src[i + channel]); }
-        }
-        for p in 0..length {
-            let i = index(p);
-            for channel in 0..4 { dst[i + channel] = ((sum[channel] + divisor / 2) / divisor) as u8; }
-            if p >= radius {
-                let i = index(p - radius);
-                for channel in 0..4 { sum[channel] -= u64::from(src[i + channel]); }
-            }
-            if let Some(next) = p.checked_add(radius).and_then(|v| v.checked_add(1)).filter(|&v| v < length) {
-                let i = index(next);
-                for channel in 0..4 { sum[channel] += u64::from(src[i + channel]); }
-            }
-        }
-    }
-}
-
-/// Paint an outset `box-shadow` layer behind the element's own box. `rect` is
-/// the element's (translate-adjusted) border box; the shadow is that box offset
-/// by (offset_x, offset_y), expanded by `spread`, with a `blur`-wide soft edge.
-/// tiny-skia has no gaussian blur, so the blur is approximated by nested
-/// rounded rects from a solid core out to the blur radius, each at a fraction of
-/// the shadow alpha so source-over accumulation ramps the coverage from full at
-/// the core to near-zero at the outer edge. A shared mask removes the element's
-/// original border box from every outset layer. `inset` shadows are parsed but
-/// not painted. `clip`, when set, is the ancestor `overflow: hidden` region and
-/// is intersected with the shadow mask.
 fn paint_box_shadow(
+    layers: &mut layers::RasterLayers,
     pixmap: &mut Pixmap,
     shadow: &crate::BoxShadow,
     rect: &crate::Rect,
     border_radius: crate::BorderRadii,
     ancestor_clip: Option<&tiny_skia::Mask>,
 ) {
-    if shadow.inset || shadow.color[3] == 0 {
-        return;
+    let _effect = stage(FrameStage::Effect);
+    if !shadow.inset {
+        raster_box_shadow(Some(layers), pixmap, shadow, rect, border_radius.resolve(rect.width, rect.height), ancestor_clip);
     }
-    let spread = shadow.spread;
-    let x0 = rect.x + shadow.offset_x - spread;
-    let y0 = rect.y + shadow.offset_y - spread;
-    let w0 = rect.width + 2.0 * spread;
-    let h0 = rect.height + 2.0 * spread;
-    if w0 <= 0.0 || h0 <= 0.0 {
-        return;
-    }
-    let border_radii = border_radius.resolve(rect.width, rect.height);
-    let radius = border_radii.top_left;
-    let rx0 = (radius.0 + spread).max(0.0);
-    let ry0 = (radius.1 + spread).max(0.0);
-    let blur = shadow.blur.max(0.0);
-    let shadow_bounds = crate::Rect {
-        x: x0 - blur,
-        y: y0 - blur,
-        width: w0 + 2.0 * blur,
-        height: h0 + 2.0 * blur,
-    };
-    // Shadows disable the native >1x path, so their paint coordinate space is
-    // the pixmap's one-CSS-pixel-per-pixel surface.
-    if !rect_intersects_paint_surface(&shadow_bounds, pixmap, 1.0) {
-        return;
-    }
-    let left = shadow_bounds.x.floor().max(0.0) as i32;
-    let top = shadow_bounds.y.floor().max(0.0) as i32;
-    let right = (shadow_bounds.x + shadow_bounds.width)
-        .ceil()
-        .min(pixmap.width() as f32) as i32;
-    let bottom = (shadow_bounds.y + shadow_bounds.height)
-        .ceil()
-        .min(pixmap.height() as f32) as i32;
-    let Some(mut shadow_pixmap) = Pixmap::new((right - left) as u32, (bottom - top) as u32) else {
-        return;
-    };
-    let local_rect = crate::Rect {
-        x: rect.x - left as f32,
-        y: rect.y - top as f32,
-        ..*rect
-    };
-    let Some(mut shadow_mask) = rounded_box_clip_mask_radii(
-            shadow_pixmap.width(),
-            shadow_pixmap.height(),
-            &local_rect,
-            border_radii,
-    ) else {
-        return;
-    };
-    shadow_mask.invert();
-    let color = shadow.color;
-    if blur < 0.5 {
-        // No blur: a single crisp, offset (and spread) rounded rect.
-        fill_shadow_rect(
-            &mut shadow_pixmap,
-            x0 - left as f32,
-            y0 - top as f32,
-            w0,
-            h0,
-            rx0,
-            ry0,
-            color,
-            Some(&shadow_mask),
-        );
-    } else {
-        let steps: u32 = (blur.ceil() as u32).clamp(2, 24);
-        // Per-layer alpha chosen so `steps` source-over composites reach the target
-        // alpha at the core: 1 - (1 - a)^steps == A  =>  a = 1 - (1 - A)^(1/steps).
-        let a_frac = color[3] as f32 / 255.0;
-        let per = 1.0 - (1.0 - a_frac).powf(1.0 / steps as f32);
-        let layer_alpha = (per * 255.0).round().clamp(1.0, 255.0) as u8;
-        let layer_color = [color[0], color[1], color[2], layer_alpha];
-        for j in 0..steps {
-            // j = 0 is the solid core (expansion 0); j = steps-1 reaches the blur
-            // radius. Larger rects paint first, smaller (more-covered) ones on top.
-            let e = blur * (j as f32) / ((steps - 1) as f32);
-            fill_shadow_rect(
-                &mut shadow_pixmap,
-                x0 - e - left as f32,
-                y0 - e - top as f32,
-                w0 + 2.0 * e,
-                h0 + 2.0 * e,
-                rx0 + e,
-                ry0 + e,
-                layer_color,
-                Some(&shadow_mask),
-            );
-        }
-    }
-    // Ancestor overflow clip is already the complete rect/rounded chain.
-    pixmap.draw_pixmap(
-        left,
-        top,
-        shadow_pixmap.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        Transform::identity(),
-        ancestor_clip,
-    );
 }
 
-/// Fill one (possibly rounded) shadow rectangle with a flat color, optionally
-/// constrained by an alpha mask. A helper for `paint_box_shadow`'s layers.
-fn fill_shadow_rect(
+fn rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crate::ResolvedBorderRadii) -> Option<tiny_skia::Mask> {
+    let mut mask = tiny_skia::Mask::new(width, height)?;
+    if rect.width <= 0.0 || rect.height <= 0.0 { return Some(mask); }
+    let corner_inset = |y: f32, top: (f32, f32), bottom: (f32, f32)| {
+        let (rx, ry, distance) = if y < top.1 {
+            (top.0, top.1, y)
+        } else if rect.height - y < bottom.1 {
+            (bottom.0, bottom.1, rect.height - y)
+        } else { return 0.0 };
+        let t = 1.0 - distance / ry;
+        rx * (1.0 - (1.0 - t * t).max(0.0).sqrt())
+    };
+    let index = |x: f32| x.clamp(0.0, width as f32) as usize;
+    for (y, row) in mask.data_mut().chunks_exact_mut(width as usize).enumerate() {
+        let top = (y as f32).max(rect.y);
+        let bottom = (y as f32 + 1.0).min(rect.y + rect.height);
+        if bottom <= top { continue; }
+        let dy = bottom - top;
+        let spans: [_; 4] = std::array::from_fn(|i| {
+            let y = top - rect.y + dy * (i as f32 + 0.5) / 4.0;
+            let x0 = rect.x + corner_inset(y, radii.top_left, radii.bottom_left);
+            let x1 = rect.x + rect.width - corner_inset(y, radii.top_right, radii.bottom_right);
+            (x0, x1)
+        });
+        let left = index(spans.iter().map(|s| s.0).fold(f32::INFINITY, f32::min).floor());
+        let right = index(spans.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max).ceil());
+        if left >= right { continue; }
+        let inner_left = index(spans.iter().map(|s| s.0).fold(f32::NEG_INFINITY, f32::max).ceil()).min(right);
+        let inner_right = index(spans.iter().map(|s| s.1).fold(f32::INFINITY, f32::min).floor()).max(inner_left);
+        row[inner_left..inner_right].fill((255.0 * dy).round() as u8);
+        for x in (left..inner_left).chain(inner_right..right) {
+            let area: f32 = spans.iter().map(|&(l, r)| {
+                ((x as f32 + 1.0).min(r) - (x as f32).max(l)).max(0.0)
+            }).sum();
+            row[x] = (area * dy * (255.0 / 4.0)).round() as u8;
+        }
+    }
+    Some(mask)
+}
+
+fn raster_box_shadow(
+    layers: Option<&mut layers::RasterLayers>,
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius_x: f32,
-    radius_y: f32,
-    color: [u8; 4],
-    mask: Option<&tiny_skia::Mask>,
+    shadow: &crate::BoxShadow,
+    rect: &crate::Rect,
+    radii: crate::ResolvedBorderRadii,
+    ancestor_clip: Option<&tiny_skia::Mask>,
 ) {
-    if w <= 0.0 || h <= 0.0 || color[3] == 0 {
-        return;
-    }
-    let path = if radius_x > 0.5 && radius_y > 0.5 {
-        match rounded_rect_path(x, y, w, h, radius_x, radius_y) {
-            Some(p) => p,
-            None => return,
-        }
-    } else {
-        let r = match Rect::from_xywh(x, y, w, h) {
-            Some(r) => r,
-            None => return,
-        };
-        let mut pb = PathBuilder::new();
-        pb.push_rect(r);
-        match pb.finish() {
-            Some(p) => p,
-            None => return,
-        }
+    let [r, g, b, opacity] = shadow.color.to_rgba8();
+    if opacity == 0 { return; }
+    let spread = if shadow.inset { -shadow.spread } else { shadow.spread };
+    let shape = crate::Rect {
+        x: rect.x + shadow.offset_x - spread, y: rect.y + shadow.offset_y - spread,
+        width: rect.width + 2.0 * spread, height: rect.height + 2.0 * spread,
     };
-    let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        FillRule::Winding,
-        Transform::identity(),
-        mask,
-    );
-}
-
-/// The marker text for a list item, or `None` when markers are suppressed
-/// (`list-style: none`). `Decimal` numbers the item by its position among
-/// sibling list items so `<ol>`s count 1, 2, 3.
-fn list_marker_text(
-    tree: &DomTree,
-    nid: obscura_dom::tree::NodeId,
-    style: Option<crate::ListStyle>,
-) -> Option<String> {
-    match style {
-        Some(crate::ListStyle::Disc) => Some("\u{2022}".to_string()),
-        Some(crate::ListStyle::Circle) => Some("\u{25E6}".to_string()),
-        Some(crate::ListStyle::Square) => Some("\u{25AA}".to_string()),
-        Some(crate::ListStyle::Decimal) => {
-            let mut n = 1usize;
-            let mut cur = tree.get_node(nid).and_then(|node| node.prev_sibling);
-            while let Some(sib) = cur {
-                if tree
-                    .get_node(sib)
-                    .and_then(|s| s.as_element().map(|e| e.local.to_string()))
-                    .as_deref()
-                    == Some("li")
-                {
-                    n += 1;
-                }
-                cur = tree.get_node(sib).and_then(|s| s.prev_sibling);
+    if !shadow.inset && (shape.width <= 0.0 || shape.height <= 0.0) { return; }
+    let sigma = shadow.blur.max(0.0) * 0.5;
+    let pad = (3.0 * sigma).ceil();
+    let bounds = if shadow.inset { *rect } else { crate::Rect {
+        x: shape.x - pad, y: shape.y - pad,
+        width: shape.width + 2.0 * pad, height: shape.height + 2.0 * pad,
+    } };
+    let Some(visible) = bounds.intersect(&paint_surface_rect(pixmap, 1.0)) else { return };
+    let left = (visible.x.floor() - pad).max(shape.x.floor() - pad).min(visible.x.floor());
+    let top = (visible.y.floor() - pad).max(shape.y.floor() - pad).min(visible.y.floor());
+    let right = ((visible.x + visible.width).ceil() + pad)
+        .min((shape.x + shape.width).ceil() + pad).max((visible.x + visible.width).ceil());
+    let bottom = ((visible.y + visible.height).ceil() + pad)
+        .min((shape.y + shape.height).ceil() + pad).max((visible.y + visible.height).ceil());
+    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    if width > MAX_CAPTURE_DIMENSION || height > MAX_CAPTURE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS { return; }
+    let corner = |(x, y): (f32, f32)| {
+        let expand = |r: f32| {
+            if r <= 0.0 { 0.0 } else if r < spread {
+                r + spread * (1.0 + (r / spread - 1.0).powi(3))
+            } else { (r + spread).max(0.0) }
+        };
+        crate::CornerRadius { x: crate::RadiusValue::pixels(expand(x)), y: crate::RadiusValue::pixels(expand(y)) }
+    };
+    let shadow_radii = crate::BorderRadii {
+        top_left: corner(radii.top_left), top_right: corner(radii.top_right),
+        bottom_left: corner(radii.bottom_left), bottom_right: corner(radii.bottom_right),
+    }.resolve(shape.width, shape.height);
+    let local_shape = crate::Rect { x: shape.x - left, y: shape.y - top, ..shape };
+    let key = layers::Coverage { size: (width, height), rect: local_shape, radii: shadow_radii, sigma };
+    let Some(coverage) = (match layers {
+        Some(cache) => cache.coverage(key),
+        None => key.raster().map(Arc::new),
+    }) else { return };
+    let local = crate::Rect { x: rect.x - left, y: rect.y - top, ..*rect };
+    let Some(mut clip) = rounded_rect_coverage(width, height, local, radii) else { return };
+    if !shadow.inset { clip.invert(); }
+    let x0 = visible.x.floor() as usize;
+    let x1 = (visible.x + visible.width).ceil().min(pixmap.width() as f32) as usize;
+    let y0 = visible.y.floor() as usize;
+    let y1 = (visible.y + visible.height).ceil().min(pixmap.height() as f32) as usize;
+    let stride = pixmap.width() as usize;
+    let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+    let mut sharp = if sigma == 0.0 {
+        let width = (x1 - x0) as u32;
+        let Some(mask) = tiny_skia::Mask::new(width, 1) else { return };
+        let Some(row) = Rect::from_xywh(0., 0., width as f32, 1.) else { return };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, opacity);
+        paint.anti_alias = false;
+        Some((mask, row, paint))
+    } else { None };
+    for y in y0..y1 {
+        let start = (y as i32 - top as i32) as usize * width as usize + (x0 as i32 - left as i32) as usize;
+        let dst = &mut pixmap.data_mut()[(y * stride + x0) * 4..(y * stride + x1) * 4];
+        let coverage_at = |i: usize| {
+            let c = coverage.data()[start + i];
+            mul(if shadow.inset { 255 - c } else { c }, clip.data()[start + i])
+        };
+        if let Some((mask, row, paint)) = &mut sharp {
+            for (i, alpha) in mask.data_mut().iter_mut().enumerate() {
+                let a = coverage_at(i);
+                *alpha = ancestor_clip.map_or(a, |m| mul(a, m.data()[y * stride + x0 + i]));
             }
-            Some(format!("{}.", n))
+            if let Some(mut pixels) = tiny_skia::PixmapMut::from_bytes(dst, mask.width(), 1) {
+                pixels.fill_rect(*row, paint, Transform::identity(), Some(mask));
+            }
+            continue;
         }
-        Some(crate::ListStyle::None) | None => None,
+        for (i, pixel) in dst.chunks_exact_mut(4).enumerate() {
+            let a = coverage_at(i);
+            if a == 0 { continue; }
+            let mut alpha = mul(a, opacity);
+            if let Some(mask) = ancestor_clip { alpha = mul(alpha, mask.data()[y * stride + x0 + i]); }
+            let inv = 255 - alpha;
+            pixel[0] = mul(r, alpha) + mul(pixel[0], inv);
+            pixel[1] = mul(g, alpha) + mul(pixel[1], inv);
+            pixel[2] = mul(b, alpha) + mul(pixel[2], inv);
+            pixel[3] = alpha + mul(pixel[3], inv);
+        }
     }
 }
 
@@ -8022,13 +9358,13 @@ pub fn screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surface
 }
 
 struct PrintEconomyStyleSnapshot {
-    background_color: Option<[u8; 4]>,
+    background_color: Option<crate::color::CssColor>,
     background_gradient: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,
     background_radial_gradient: Option<((f32, f32), Vec<([u8; 4], Option<f32>)>)>,
     background_conic_gradient: Option<(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)>,
     background_gradient_layers: Vec<crate::BackgroundGradientLayer>,
     background_image: Option<String>,
-    color: Option<[u8; 4]>,
+    color: Option<crate::color::CssColor>,
     before_pseudo: Option<Box<PrintEconomyStyleSnapshot>>,
     after_pseudo: Option<Box<PrintEconomyStyleSnapshot>>,
 }
@@ -8041,15 +9377,15 @@ impl PrintEconomyStyleSnapshot {
         let background_conic_gradient = style.background_conic_gradient.take();
         let background_gradient_layers = std::mem::take(&mut style.background_gradient_layers);
         let background_image = style.background_image.take();
-        let had_background = background_color.is_some_and(|color| color[3] != 0)
+        let had_background = background_color.is_some_and(|color| color.to_rgba8()[3] != 0)
             || background_gradient.is_some()
             || background_radial_gradient.is_some()
             || background_conic_gradient.is_some()
             || !background_gradient_layers.is_empty()
             || background_image.is_some();
-        style.background_color = had_background.then_some([255, 255, 255, 255]);
+        style.background_color = had_background.then_some(crate::color::CssColor::Rgba([255; 4]));
         let color = style.color;
-        style.color = color.map(print_economy_color);
+        style.color = color.map(|c| crate::color::CssColor::Rgba(print_economy_color(c.to_rgba8())));
         let before_pseudo = style
             .before_pseudo
             .as_deref_mut()
@@ -8125,29 +9461,6 @@ pub(crate) fn print_economy_color(color: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-/// A representative visible color for `background-clip: text` text whose own
-/// color is transparent, used on the word-split paint path (the cosmic-text IFC
-/// path samples the gradient per glyph in `inline`). Returns the gradient's mid
-/// stop or the background color so a transparent-colored label still paints;
-/// `None` when the element is not a transparent-text clip-to-text box.
-fn clip_text_fill_color(style: &crate::LayoutStyle) -> Option<[u8; 4]> {
-    if !style.background_clip_text {
-        return None;
-    }
-    if style.color.map(|c| c[3] != 0).unwrap_or(true) {
-        return None;
-    }
-    if let Some((_, stops)) = &style.background_gradient {
-        if !stops.is_empty() {
-            let mid = stops[stops.len() / 2].0;
-            return Some([mid[0], mid[1], mid[2], 255]);
-        }
-    }
-    style
-        .background_color
-        .filter(|c| c[3] != 0)
-        .map(|c| [c[0], c[1], c[2], 255])
-}
 
 /// Paint every word of a text node at its own laid-out position. A text node
 /// lays out as one taffy leaf per word (see `dom::build_text_words`), each
@@ -8161,6 +9474,8 @@ fn paint_text_node(
     scroll_state: &ScrollPaintState,
     pixmap: &mut Pixmap,
     raster_scale: f32,
+    masks: &mut OverflowClipMaskCache,
+    fills: TextFillView<'_>,
 ) -> Option<()> {
     let parent = crate::dom::rendered_parent(tree, nid)?;
     if laid.styles.get(&parent)?.effectively_invisible {
@@ -8172,7 +9487,8 @@ fn paint_text_node(
         clip.viewport_rect(scroll_state.surface_extent.unwrap_or(scroll_state.viewport))
     });
     let clip_mask = overflow_clip.as_ref().and_then(|clip| {
-        overflow_clip_mask(
+        cached_overflow_clip_mask(
+            masks,
             pixmap.width(),
             pixmap.height(),
             clip,
@@ -8182,8 +9498,11 @@ fn paint_text_node(
 
     let runs = laid.text_runs.get(&nid)?;
     let style = laid.styles.get(&parent)?;
-    let color =
-        clip_text_fill_color(style).unwrap_or_else(|| style.color.unwrap_or([0, 0, 0, 255]));
+    let fill = match crate::inline::text_clip_owner(tree, &laid.styles, parent) {
+        Some(owner) => Some(fills.layer(crate::inline::TextFillOwner::Element(owner))?),
+        None => None,
+    };
+    let color = if fill.is_some() { [0, 0, 0, 255] } else { style.foreground_rgba().unwrap_or([0, 0, 0, 255]) };
     let fsize = style.font_size.unwrap_or(16.0);
     for (rect, word) in runs {
         laid.text_engine.paint_direct_text(
@@ -8196,8 +9515,9 @@ fn paint_text_node(
             Some(style),
             false,
             clip,
-            clip_mask.as_ref(),
+            clip_mask.as_deref(),
             raster_scale,
+            fill,
         );
     }
     Some(())
@@ -8212,7 +9532,10 @@ fn native_font_scale(font: &impl Font, size: f32) -> PxScale {
 }
 
 pub fn measure_text(text: &str, size: f32, is_bold: bool, family: Option<&str>) -> f32 {
-    let font = FontRef::try_from_slice(crate::inline::bundled_font_bytes(family, is_bold)).unwrap();
+    crate::inline::with_measurement_font(family, is_bold, |font| measured_advances(text, size, font))
+}
+
+fn measured_advances(text: &str, size: f32, font: FontRef<'_>) -> f32 {
     let scaled_font = font.as_scaled(native_font_scale(&font, size));
     let mut width = 0.0;
     let mut previous = None;
@@ -8223,15 +9546,16 @@ pub fn measure_text(text: &str, size: f32, is_bold: bool, family: Option<&str>) 
         let glyph = font.glyph_id(c);
         if glyph.0 == 0 {
             if let Some(fallback) = crate::inline::system_outline_font(c) {
-                width += fallback.as_scaled(native_font_scale(&*fallback, size)).h_advance(fallback.glyph_id(c));
+                let scaled = fallback.as_scaled(native_font_scale(&*fallback, size));
+                width += cosmic_text::grid_fit_advance(scaled.h_advance(fallback.glyph_id(c)));
                 previous = None;
                 continue;
             }
         }
         if let Some(previous) = previous {
-            width += scaled_font.kern(previous, glyph);
+            width += scaled_font.kern(previous, glyph).round();
         }
-        width += scaled_font.h_advance(glyph);
+        width += cosmic_text::grid_fit_advance(scaled_font.h_advance(glyph));
         previous = Some(glyph);
     }
     width
@@ -8276,7 +9600,7 @@ fn fetch_bytes_with_kind(
         }?;
         return Some(Arc::from(bytes));
     }
-    let resolved = resolve_resource_url(src, base_url)?;
+    let resolved = cache.resolved_url(src, base_url)?;
     cache.get_or_load(&resolved, is_font)
 }
 
@@ -8309,54 +9633,80 @@ fn resolve_resource_url(src: &str, base_url: Option<&str>) -> Option<String> {
     }
 }
 
-/// Fetch the Latin/ASCII face from each authored `@font-face` rule and decode
-/// WOFF/WOFF2 into the sfnt bytes consumed by fontdb/cosmic-text. Unicode-range
-/// filtering is load-bearing for performance: generated font packages commonly
-/// emit six or seven script subsets per face, while an English page needs only
-/// the subset containing ASCII.
+/// Fetch the used character subsets from each authored `@font-face` rule and decode
+/// WOFF/WOFF2 into the sfnt bytes consumed by fontdb/cosmic-text.
 fn collect_web_fonts(
     tree: &DomTree,
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
     dynamic_fonts: &[DynamicFontFace],
+    viewport: (f32, f32),
+    media_type: crate::CssMediaType,
 ) -> Vec<crate::inline::WebFont> {
     struct FontRule {
+        descriptors: Option<Arc<crate::inline::font_face::Descriptors>>,
+        ranges: crate::fonts::UnicodeRanges,
         sources: Vec<(String, String)>,
         family: Option<String>,
         weight: Option<(u16, u16)>,
         italic: Option<bool>,
     }
 
-    let mut seen = std::collections::HashSet::new();
+    let mut resources = HashMap::new();
     let mut fonts = Vec::new();
     let mut rules = Vec::new();
 
-    for nid in crate::dom::rendered_descendants(tree, tree.document()) {
-        // Inspect tags without copying unrelated script/text payloads.
-        if !tree.with_node(nid, |node| {
-            node.as_element().is_some_and(|element| element.local.as_ref() == "style")
-        }).unwrap_or(false) {
-            continue;
+    let mut characters = None;
+    let mut used = |ranges: &crate::fonts::UnicodeRanges| {
+        let Some(ranges) = ranges else { return true; };
+        let chars = characters.get_or_insert_with(|| {
+            let mut chars = HashSet::new();
+            for id in crate::dom::rendered_descendants(tree, tree.document()) {
+                if let Some(node) = tree.borrow_node(id) {
+                    if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+                        if node.parent.and_then(|id| tree.borrow_node(id)).and_then(|n| n.as_element().map(|e|
+                            !matches!(e.local.as_ref(), "script" | "style"))).unwrap_or(true) {
+                            chars.extend(contents.chars());
+                        }
+                    }
+                }
+            }
+            chars
+        });
+        chars.iter().any(|&ch| ranges.iter().any(|&(a, b)| (a..=b).contains(&(ch as u32))))
+    };
+    let mut add_rule = |face: &str| {
+        let ranges = font_face_declaration(face, "unicode-range").and_then(crate::fonts::ranges);
+        if !used(&ranges) {
+            return;
         }
-        let css = tree.text_content(nid);
-        for face in font_face_blocks(&css) {
-            if !font_face_covers_ascii(face) {
-                continue;
+        let sources: Vec<_> = font_face_urls(face)
+            .into_iter()
+            .filter(|src| font_source_may_be_supported(src))
+            .map(|src| (font_resource_key(&src, base_url), src))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        rules.push(FontRule {
+            ranges,
+            sources,
+            family: font_face_family(face),
+            descriptors: crate::inline::font_face::Descriptors::parse(face),
+            weight: font_face_weight(face),
+            italic: font_face_italic(face),
+        });
+    };
+    for nid in crate::dom::rendered_descendants(tree, tree.document()) {
+        let Some(node) = tree.borrow_node(nid) else { continue };
+        match node.as_element().map(|element| element.local.as_ref()) {
+            Some("style") => {
+                for face in font_face_blocks(&tree.text_content(nid)) {
+                    add_rule(face);
+                }
             }
-            let sources: Vec<_> = font_face_urls(face)
-                .into_iter()
-                .filter(|src| font_source_may_be_supported(src))
-                .map(|src| (font_resource_key(&src, base_url), src))
-                .collect();
-            if sources.is_empty() {
-                continue;
-            }
-            rules.push(FontRule {
-                sources,
-                family: font_face_family(face),
-                weight: font_face_weight(face),
-                italic: font_face_italic(face),
-            });
+            Some("link") => visit_linked_font_faces(tree, nid, viewport, media_type, |face| add_rule(face.0)),
+            _ => {}
         }
     }
     for face in dynamic_fonts {
@@ -8364,7 +9714,8 @@ fn collect_web_fonts(
             "src:{};font-weight:{};font-style:{};unicode-range:{}",
             face.source, face.weight, face.style, face.unicode_range
         );
-        if !font_face_covers_ascii(&descriptor_block) {
+        let ranges = crate::fonts::ranges(&face.unicode_range);
+        if !used(&ranges) {
             continue;
         }
         let sources: Vec<_> = font_face_urls(&descriptor_block)
@@ -8376,8 +9727,10 @@ fn collect_web_fonts(
             continue;
         }
         rules.push(FontRule {
+            ranges,
             sources,
             family: (!face.family.is_empty()).then(|| face.family.clone()),
+            descriptors: crate::inline::font_face::Descriptors::parse(&descriptor_block),
             weight: font_face_weight(&descriptor_block),
             italic: font_face_italic(&descriptor_block),
         });
@@ -8406,40 +9759,39 @@ fn collect_web_fonts(
             preloads.push(href);
         }
     }
-    for src in preloads.iter().take(16) {
+    let mut decoded_resources = 0;
+    let mut preload_order = HashMap::new();
+    for (index, src) in preloads.iter().take(16).enumerate() {
         let key = font_resource_key(src, base_url);
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        if let Some(decoded) = fetch_and_decode_font(src, base_url, cache) {
-            let metadata = rules.iter().find(|rule| {
-                rule.sources
-                    .iter()
-                    .any(|(source_key, _)| *source_key == key)
-            });
-            fonts.push(crate::inline::WebFont {
-                data: decoded,
-                family: metadata.and_then(|rule| rule.family.clone()),
-                weight: metadata.and_then(|rule| rule.weight),
-                italic: metadata.and_then(|rule| rule.italic),
-            });
-        }
-    }
-
-    for rule in rules {
-        if fonts.len() >= 16 {
-            break;
-        }
-        for (key, src) in rule.sources {
-            if !seen.insert(key) {
-                continue;
+        if resources.contains_key(&key) { continue; }
+        let data = fetch_and_decode_font(src, base_url, cache);
+        if !rules.iter().any(|r| r.sources.iter().any(|(k, _)| k == &key)) {
+            if let Some(data) = &data {
+                fonts.push(crate::inline::WebFont { descriptors: None, data: Arc::clone(data), family: None,
+                    weight: None, italic: None, ranges: None });
             }
-            if let Some(decoded) = fetch_and_decode_font(&src, base_url, cache) {
+        }
+        if data.is_some() {
+            decoded_resources += 1;
+            preload_order.insert(key.clone(), index);
+        }
+        resources.insert(key, data);
+    }
+    if !preload_order.is_empty() {
+        rules.sort_by_key(|rule| rule.sources.iter().filter_map(|(key, _)| preload_order.get(key)).min().copied().unwrap_or(usize::MAX));
+    }
+    for rule in rules {
+        for (key, src) in rule.sources {
+            if decoded_resources >= 16 && !resources.contains_key(&key) { continue; }
+            let data = resources.entry(key).or_insert_with(|| {
+                let data = fetch_and_decode_font(&src, base_url, cache);
+                decoded_resources += usize::from(data.is_some());
+                data
+            });
+            if let Some(decoded) = data {
                 fonts.push(crate::inline::WebFont {
-                    data: decoded,
-                    family: rule.family,
-                    weight: rule.weight,
-                    italic: rule.italic,
+                    descriptors: rule.descriptors, data: Arc::clone(decoded), ranges: rule.ranges, family: rule.family,
+                    weight: rule.weight, italic: rule.italic,
                 });
                 break;
             }
@@ -8498,6 +9850,83 @@ fn fetch_and_decode_font(
     (decoded.len() <= 32 * 1024 * 1024).then_some(decoded)
 }
 
+pub struct LinkedFontFaceRule<'a>(&'a str);
+
+impl<'a> LinkedFontFaceRule<'a> {
+    pub fn descriptor(&self, name: &str) -> Option<&'a str> {
+        font_face_declaration(self.0, name)
+    }
+
+    pub fn sources(&self) -> Vec<String> {
+        font_face_urls(self.0).into_iter().filter(|url| font_source_may_be_supported(url)).collect()
+    }
+}
+
+/// Linked sheets carry URLs rebased against each stylesheet response, including imports.
+pub fn visit_linked_font_faces(
+    tree: &DomTree, owner: NodeId, viewport: (f32, f32), media: crate::CssMediaType,
+    mut visit: impl FnMut(LinkedFontFaceRule<'_>),
+) {
+    let Some(sheet) = tree.external_stylesheet(owner) else { return };
+    let Some(node) = tree.borrow_node(owner) else { return };
+    if node.get_attribute("disabled").is_some()
+        || !node.get_attribute("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("stylesheet")))
+        || node.get_attribute("media").is_some_and(|query| !query.trim().is_empty() && !crate::css::media_query_applies_for_viewport_and_type(query, viewport, media)) {
+        return;
+    }
+    for css in sheet.cssom_rules.as_ref().unwrap_or(&sheet.sources) {
+        if !css.as_bytes().contains(&b'@') { continue; }
+        let mut input = cssparser::ParserInput::new(css);
+        visit_font_rules(&mut cssparser::Parser::new(&mut input), viewport, media, 0, &mut visit);
+    }
+}
+
+fn visit_font_rules<'i>(
+    parser: &mut cssparser::Parser<'i, '_>, viewport: (f32, f32), media: crate::CssMediaType,
+    depth: u8, visit: &mut impl FnMut(LinkedFontFaceRule<'_>),
+) {
+    if depth >= 32 { return; }
+    let mut first = true;
+    let mut at = None;
+    let mut prelude = parser.position();
+    loop {
+        let position = parser.position();
+        let Ok(token) = parser.next() else { break };
+        match token {
+            cssparser::Token::AtKeyword(name) if first => {
+                at = Some(name.clone());
+                prelude = parser.position();
+            }
+            cssparser::Token::Semicolon => { first = true; at = None; continue; }
+            cssparser::Token::CurlyBracketBlock => {
+                if let Some(name) = at.take() {
+                    let query = parser.slice(prelude..position).trim();
+                    let face = name.eq_ignore_ascii_case("font-face") && query.is_empty();
+                    let group = name.eq_ignore_ascii_case("layer")
+                        || (name.eq_ignore_ascii_case("media") && crate::css::media_query_applies_for_viewport_and_type(query, viewport, media))
+                        || (name.eq_ignore_ascii_case("supports") && crate::css::supports_condition_applies(query));
+                    if face || group {
+                        let _ = parser.parse_nested_block::<_, _, ()>(|inner| {
+                            if face {
+                                let start = inner.position();
+                                while inner.next_including_whitespace_and_comments().is_ok() {}
+                                visit(LinkedFontFaceRule(inner.slice_from(start)));
+                            } else {
+                                visit_font_rules(inner, viewport, media, depth + 1, visit);
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                first = true;
+                continue;
+            }
+            _ => {}
+        }
+        first = false;
+    }
+}
+
 fn font_face_blocks(css: &str) -> Vec<&str> {
     let lower = css.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -8550,15 +9979,15 @@ fn font_face_blocks(css: &str) -> Vec<&str> {
     out
 }
 
-fn font_face_declaration<'a>(face: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn font_face_declaration<'a>(face: &'a str, name: &str) -> Option<&'a str> {
     split_css_top_level(face, ';')
         .into_iter()
         .filter_map(|declaration| {
             let (property, value) = declaration.split_once(':')?;
-            property
-                .trim()
-                .eq_ignore_ascii_case(name)
-                .then_some(value.trim())
+            let mut input = cssparser::ParserInput::new(property);
+            let mut parser = cssparser::Parser::new(&mut input);
+            parser.expect_ident_matching(name).ok()?;
+            parser.is_exhausted().then_some(value.trim())
         })
         .last()
 }
@@ -8607,56 +10036,11 @@ fn font_face_italic(face: &str) -> Option<bool> {
     })
 }
 
-fn font_face_covers_ascii(face: &str) -> bool {
-    let Some(range) = font_face_declaration(face, "unicode-range") else {
-        return true;
-    };
-    range.split(',').any(|part| {
-        let token = part.trim().to_ascii_lowercase();
-        let Some(value) = token.strip_prefix("u+") else {
-            return false;
-        };
-        let (start, end) = if value.contains('?') {
-            (
-                u32::from_str_radix(&value.replace('?', "0"), 16).ok(),
-                u32::from_str_radix(&value.replace('?', "f"), 16).ok(),
-            )
-        } else if let Some((start, end)) = value.split_once('-') {
-            (
-                u32::from_str_radix(start, 16).ok(),
-                u32::from_str_radix(end, 16).ok(),
-            )
-        } else {
-            let point = u32::from_str_radix(value, 16).ok();
-            (point, point)
-        };
-        matches!((start, end), (Some(start), Some(end)) if start <= 0x7e && end >= 0x20)
-    })
-}
-
 fn font_face_urls(face: &str) -> Vec<String> {
     let Some(src) = font_face_declaration(face, "src") else {
         return Vec::new();
     };
-    let lower = src.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    while let Some(relative) = lower[cursor..].find("url(") {
-        let start = cursor + relative + 4;
-        let Some(end_relative) = src[start..].find(')') else {
-            break;
-        };
-        let end = start + end_relative;
-        let value = src[start..end]
-            .trim()
-            .trim_matches(|ch| ch == '"' || ch == '\'')
-            .trim();
-        if !value.is_empty() {
-            out.push(value.to_string());
-        }
-        cursor = end + 1;
-    }
-    out
+    crate::fonts::sources(src).into_iter().filter_map(|s| s.url).collect()
 }
 
 fn split_css_top_level(value: &str, separator: char) -> Vec<&str> {
@@ -8746,6 +10130,14 @@ fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
     None
 }
 
+static IMAGE_USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sets the User-Agent of the standalone image loader. The engine sets its own
+/// identity here so image requests describe the same browser as the document.
+pub fn set_image_user_agent(user_agent: &str) {
+    let _ = IMAGE_USER_AGENT.set(user_agent.to_string());
+}
+
 /// One shared HTTP agent for all image fetches in the process, with a browser
 /// User-Agent and keep-alive connection pooling. A CDN's bot rate-limiter keys
 /// on connection churn as much as on rate: a fresh TLS handshake per image (the
@@ -8755,14 +10147,12 @@ fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
 fn image_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(10))
-            // Present the same normal browser identity the engine uses for the
-            // document. A bot-identifying UA got image requests filtered by CDNs
-            // that gate on User-Agent (Akamai/Cloudflare image endpoints on
-            // cnbc, techcrunch, arstechnica), so the images Chrome loads came
-            // back blank; a real browser UA loads the same bytes Chrome does.
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(user_agent) = IMAGE_USER_AGENT.get() {
+            builder = builder.user_agent(user_agent);
+        }
+        builder
             .resolver(SsrfGuardResolver)
             .build()
     })
@@ -8867,8 +10257,66 @@ fn static_raster_cacheable(bytes: &[u8]) -> bool {
 /// Decode raster image bytes (GIF/JPEG/PNG/WebP) to a premultiplied-alpha pixmap
 /// resized to `w`x`h`.
 fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+    decode_raster(bytes, w, h, RasterOptions::default())
+}
+
+fn bmp_header(width: u32, height: u32) -> [u8; 54] {
+    let stride = (width as usize * 3).next_multiple_of(4);
+    let size = (54 + stride * height as usize).min(u32::MAX as usize) as u32;
+    let mut header = [0; 54];
+    header[..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&size.to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&width.to_le_bytes());
+    header[22..26].copy_from_slice(&(height as i32).wrapping_neg().to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&24u16.to_le_bytes());
+    header
+}
+
+fn decode_raster(bytes: &[u8], w: u32, h: u32, options: RasterOptions) -> Option<Pixmap> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = if options.ignore_orientation {
+        image::metadata::Orientation::NoTransforms
+    } else {
+        decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms)
+    };
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    if let image::DynamicImage::ImageRgb8(rgb) = &image {
+        if rgb.dimensions() == (w, h) {
+            let mut image = Pixmap::new(w, h)?;
+            for (dest, src) in image.data_mut().chunks_exact_mut(4).zip(rgb.as_raw().chunks_exact(3)) {
+                dest.copy_from_slice(&[src[0], src[1], src[2], 255]);
+            }
+            return Some(image);
+        }
+    }
+    fit_raster(image.into_rgba8(), w, h, options)
+}
+
+fn fit_raster(image: image::RgbaImage, w: u32, h: u32, options: RasterOptions) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(w, h)?;
+    let resized = if image.dimensions() == (w, h) {
+        image
+    } else if options.nearest {
+        let sample = |dst: u32, src_size: u32, dst_size: u32| {
+            (((2 * u64::from(dst) + 1) * u64::from(src_size) - 1) / (2 * u64::from(dst_size))) as u32
+        };
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            *image.get_pixel(sample(x, image.width(), w), sample(y, image.height(), h))
+        })
+    } else {
+        image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle)
+    };
     let mut raw = resized.into_raw();
     for pixel in raw.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
@@ -8876,7 +10324,6 @@ fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
         pixel[1] = ((pixel[1] as u32 * a) / 255) as u8;
         pixel[2] = ((pixel[2] as u32 * a) / 255) as u8;
     }
-    let size = tiny_skia::IntSize::from_wh(w, h)?;
     Pixmap::from_vec(raw, size)
 }
 
@@ -8986,29 +10433,8 @@ fn paint_linear_gradient_layer(
                 .or(*legacy)
         })
         .collect();
-    if positions.first().is_some_and(Option::is_none) {
-        positions[0] = Some(0.0);
-    }
+    fixup_stop_positions(&mut positions);
     let last_index = positions.len() - 1;
-    if positions[last_index].is_none() {
-        positions[last_index] = Some(1.0);
-    }
-    let mut previous = 0usize;
-    for index in 1..positions.len() {
-        let Some(mut position) = positions[index] else {
-            continue;
-        };
-        let previous_position = positions[previous].unwrap_or(0.0);
-        position = position.max(previous_position);
-        positions[index] = Some(position);
-        let gap = index - previous;
-        for offset in 1..gap {
-            positions[previous + offset] = Some(
-                previous_position + (position - previous_position) * offset as f32 / gap as f32,
-            );
-        }
-        previous = index;
-    }
     let first = positions[0].unwrap_or(0.0);
     let last = positions[last_index].unwrap_or(first);
     if repeating && last - first <= 1e-6 {
@@ -9041,21 +10467,39 @@ fn paint_linear_gradient_layer(
         (base_start, base_end, SpreadMode::Pad, None)
     };
     let mut gradient_stops = Vec::with_capacity(stops.len());
-    let mut monotonic = 0.0f32;
+    let add_stop = |stops: &mut Vec<GradientStop>, position, color: [u8; 4]| {
+        stops.push(GradientStop::new(position, Color::from_rgba8(color[0], color[1], color[2], color[3])));
+    };
+    let edge_color = |edge: f32| {
+        let right = positions.partition_point(|p| p.unwrap_or(0.0) < edge);
+        if right == 0 { return gradient_stop_color(stops, 0) }
+        if right == stops.len() { return gradient_stop_color(stops, last_index) }
+        let lo = positions[right - 1].unwrap_or(0.0) as f64;
+        let hi = positions[right].unwrap_or(0.0) as f64;
+        let fraction = ((f64::from(edge) - lo) / (hi - lo)) as f32;
+        let left = crate::color::CssColor::Rgba(gradient_stop_color(stops, right - 1));
+        let right = crate::color::CssColor::Rgba(gradient_stop_color(stops, right));
+        left.interpolate(right, crate::color::ColorSpace::Srgb, Default::default(), fraction).to_rgba8()
+    };
+    if !repeating && first < 0.0 {
+        add_stop(&mut gradient_stops, 0.0, edge_color(0.0));
+    }
     for (index, _) in stops.iter().enumerate() {
         let color = gradient_stop_color(stops, index);
         let position = match normalize {
             Some((origin, span)) => {
                 ((positions[index].unwrap_or(origin) - origin) / span).clamp(0.0, 1.0)
             }
-            None => positions[index].unwrap_or(0.0).clamp(0.0, 1.0),
-        }
-        .max(monotonic);
-        monotonic = position;
-        gradient_stops.push(GradientStop::new(
-            position,
-            Color::from_rgba8(color[0], color[1], color[2], color[3]),
-        ));
+            None => {
+                let position = positions[index].unwrap_or(0.0);
+                if !(0.0..=1.0).contains(&position) { continue }
+                position
+            }
+        };
+        add_stop(&mut gradient_stops, position, color);
+    }
+    if !repeating && last > 1.0 {
+        add_stop(&mut gradient_stops, 1.0, edge_color(1.0));
     }
     if let Some(shader) =
         LinearGradient::new(start, end, gradient_stops, spread, Transform::identity())
@@ -9098,6 +10542,15 @@ fn add_sides(a: crate::Sides<f32>, b: crate::Sides<f32>) -> crate::Sides<f32> {
     }
 }
 
+fn background_origin_rect(rect: &crate::Rect, origin: crate::BackgroundOrigin, style: &crate::LayoutStyle) -> crate::Rect {
+    let name = match origin {
+        crate::BackgroundOrigin::BorderBox => "border-box",
+        crate::BackgroundOrigin::PaddingBox => "padding-box",
+        crate::BackgroundOrigin::ContentBox => "content-box",
+    };
+    image_layers::bounds(name, rect, style)
+}
+
 fn background_geometry(rect: &crate::Rect, style: &crate::LayoutStyle) -> BackgroundGeometry {
     let border = crate::Sides {
         top: style.border.top,
@@ -9112,19 +10565,14 @@ fn background_geometry(rect: &crate::Rect, style: &crate::LayoutStyle) -> Backgr
         left: style.padding.left,
     };
     let content = add_sides(border, padding);
-    let origin_insets = match style.background_origin {
-        crate::BackgroundOrigin::BorderBox => crate::Sides::all(0.0),
-        crate::BackgroundOrigin::PaddingBox => border,
-        crate::BackgroundOrigin::ContentBox => content,
-    };
-    let clip_insets = match style.background_clip {
+    let clip_insets = match image_layers::color_clip(style) {
         crate::BackgroundClip::BorderBox | crate::BackgroundClip::Text => crate::Sides::all(0.0),
         crate::BackgroundClip::PaddingBox => border,
         crate::BackgroundClip::ContentBox => content,
     };
-    let outer_radii = style.border_model.radii.resolve(rect.width, rect.height);
+    let outer_radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height);
     BackgroundGeometry {
-        origin_rect: inset_rect(rect, origin_insets),
+        origin_rect: background_origin_rect(rect, style.background_origin, style),
         clip_rect: inset_rect(rect, clip_insets),
         clip_radii: outer_radii.inset(clip_insets),
     }
@@ -9156,12 +10604,6 @@ fn background_clip_path(geometry: BackgroundGeometry) -> Option<tiny_skia::Path>
     })
 }
 
-fn background_extra_clip(
-    ancestor_clip: Option<&tiny_skia::Mask>,
-    polygon_clip: Option<&tiny_skia::Mask>,
-) -> Option<tiny_skia::Mask> {
-    intersect_clip_masks(ancestor_clip.cloned(), polygon_clip)
-}
 
 fn paint_radial_gradient(
     pixmap: &mut Pixmap,
@@ -9169,7 +10611,7 @@ fn paint_radial_gradient(
     rect: &crate::Rect,
     center: (f32, f32),
     stops: &[([u8; 4], Option<f32>)],
-    geometry: Option<crate::RadialGradientGeometry>,
+    geometry: Option<&crate::RadialGradientGeometry>,
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9235,7 +10677,7 @@ fn paint_radial_gradient(
 fn resolve_radial_gradient_radii(
     rect: &crate::Rect,
     center: Point,
-    geometry: Option<crate::RadialGradientGeometry>,
+    geometry: Option<&crate::RadialGradientGeometry>,
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9262,7 +10704,7 @@ fn resolve_radial_gradient_radii(
         return (radius > f32::EPSILON).then_some((radius, radius));
     };
 
-    let (mut radius_x, mut radius_y) = match geometry.size {
+    let (mut radius_x, mut radius_y) = match &geometry.size {
         Size::ClosestSide => (left.min(right), top.min(bottom)),
         Size::FarthestSide => (left.max(right), top.max(bottom)),
         Size::ClosestCorner => {
@@ -9274,17 +10716,23 @@ fn resolve_radial_gradient_radii(
             (left.max(right) * sqrt_two, top.max(bottom) * sqrt_two)
         }
         Size::Explicit(x, y) => (
-            resolve_radial_radius(x, rect.width, em, root_font_size, viewport)?,
-            resolve_radial_radius(y, rect.height, em, root_font_size, viewport)?,
+            resolve_radial_radius(*x, rect.width, em, root_font_size, viewport)?,
+            resolve_radial_radius(*y, rect.height, em, root_font_size, viewport)?,
         ),
+        Size::Calculated(axes) => {
+            let resolve = |css: &str, basis| crate::style::resolve_contextual_length(
+                css, em, root_font_size, viewport.0 / 100., viewport.1 / 100., basis,
+            ).map(|v| v.max(0.));
+            (resolve(&axes[0], rect.width)?, resolve(&axes[1], rect.height)?)
+        }
     };
-    if geometry.shape == Shape::Circle && !matches!(geometry.size, Size::Explicit(..)) {
-        let radius = match geometry.size {
+    if geometry.shape == Shape::Circle && !matches!(geometry.size, Size::Explicit(..) | Size::Calculated(..)) {
+        let radius = match &geometry.size {
             Size::ClosestSide => radius_x.min(radius_y),
             Size::FarthestSide => radius_x.max(radius_y),
             Size::ClosestCorner => left.min(right).hypot(top.min(bottom)),
             Size::FarthestCorner => left.max(right).hypot(top.max(bottom)),
-            Size::Explicit(..) => unreachable!(),
+            Size::Explicit(..) | Size::Calculated(..) => unreachable!(),
         };
         radius_x = radius;
         radius_y = radius;
@@ -9508,7 +10956,7 @@ fn paint_gradient_layer_stack(
                     sampling_rect,
                     *center,
                     stops,
-                    radial_geometries.get(index).copied().flatten(),
+                    radial_geometries.get(index).and_then(Option::as_ref),
                     em,
                     root_font_size,
                     viewport,
@@ -9638,26 +11086,28 @@ fn paint_conic_gradient_sampled(
     );
 }
 
-fn normalized_stops(stops: &[([u8; 4], Option<f32>)]) -> Vec<(f32, [u8; 4])> {
-    let count = stops.len();
-    let mut normalized = Vec::with_capacity(count);
-    let mut last = 0.0f32;
-    for (index, (_, position)) in stops.iter().enumerate() {
-        let color = gradient_stop_color(stops, index);
-        let position = position
-            .unwrap_or_else(|| {
-                if count <= 1 {
-                    0.0
-                } else {
-                    index as f32 / (count - 1) as f32
-                }
-            })
-            .clamp(0.0, 1.0)
-            .max(last);
-        last = position;
-        normalized.push((position, color));
+fn fixup_stop_positions(positions: &mut [Option<f32>]) {
+    let Some((first, rest)) = positions.split_first_mut() else { return };
+    let mut previous = *first.get_or_insert(0.);
+    let Some(last) = rest.last_mut() else { return };
+    last.get_or_insert(1.);
+    let mut remaining = rest;
+    while let Some(end) = remaining.iter().position(Option::is_some) {
+        let (run, tail) = remaining.split_at_mut(end + 1);
+        let next = run[end].unwrap().max(previous);
+        for (i, stop) in run[..end].iter_mut().enumerate() {
+            *stop = Some(previous + (next - previous) * (i + 1) as f32 / (end + 1) as f32);
+        }
+        run[end] = Some(next);
+        remaining = tail;
+        previous = next;
     }
-    normalized
+}
+
+fn normalized_stops(stops: &[([u8; 4], Option<f32>)]) -> Vec<(f32, [u8; 4])> {
+    let mut positions: Vec<_> = stops.iter().map(|(_, p)| *p).collect();
+    fixup_stop_positions(&mut positions);
+    positions.into_iter().enumerate().map(|(i, p)| (p.unwrap(), gradient_stop_color(stops, i))).collect()
 }
 
 fn gradient_stop_color(stops: &[([u8; 4], Option<f32>)], index: usize) -> [u8; 4] {
@@ -9679,7 +11129,7 @@ fn gradient_stop_color(stops: &[([u8; 4], Option<f32>)], index: usize) -> [u8; 4
         .unwrap_or(color)
 }
 
-fn sample_normalized_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
+pub(crate) fn sample_normalized_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
     let t = t.clamp(0.0, 1.0);
     let Some(&(first_position, first_color)) = stops.first() else {
         return [0, 0, 0, 0];
@@ -9753,33 +11203,6 @@ fn linear_color_at(
     sample_normalized_stops(stops, position)
 }
 
-fn radial_color_at(
-    rect: &crate::Rect,
-    center: (f32, f32),
-    stops: &[(f32, [u8; 4])],
-    geometry: Option<crate::RadialGradientGeometry>,
-    em: f32,
-    root_font_size: f32,
-    viewport: (f32, f32),
-    x: f32,
-    y: f32,
-) -> [u8; 4] {
-    let center_x = rect.x + rect.width * center.0;
-    let center_y = rect.y + rect.height * center.1;
-    let radii = resolve_radial_gradient_radii(
-        rect,
-        Point::from_xy(center_x, center_y),
-        geometry,
-        em,
-        root_font_size,
-        viewport,
-    );
-    let position = radii.map_or(0.0, |(radius_x, radius_y)| {
-        (((x - center_x) / radius_x).powi(2) + ((y - center_y) / radius_y).powi(2)).sqrt()
-    });
-    sample_normalized_stops(stops, position)
-}
-
 fn premultiplied(color: [u8; 4]) -> tiny_skia::PremultipliedColorU8 {
     let alpha = color[3] as u32;
     tiny_skia::PremultipliedColorU8::from_rgba(
@@ -9791,6 +11214,23 @@ fn premultiplied(color: [u8; 4]) -> tiny_skia::PremultipliedColorU8 {
     .unwrap_or_else(|| {
         tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0)
             .expect("transparent premultiplied color")
+    })
+}
+
+fn oriented_dimensions(bytes: &[u8], options: RasterOptions) -> Option<(u32, u32)> {
+    use image::{metadata::Orientation::*, ImageDecoder};
+    if options.ignore_orientation {
+        return image_dimensions(bytes);
+    }
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    Some(match decoder.orientation().ok() {
+        Some(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) => (height, width),
+        _ => (width, height),
     })
 }
 
@@ -9807,13 +11247,13 @@ fn image_metadata_from_bytes(bytes: &[u8]) -> Option<(f32, f32)> {
 }
 
 fn image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
-    let metadata = image_dimensions(bytes)
+    let metadata = oriented_dimensions(bytes, RasterOptions::default())
         .map(|(width, height)| {
             crate::ReplacedIntrinsic::from_dimensions(width as f32, height as f32)
         })
         .or_else(|| svg_image_intrinsic_metadata(bytes))?;
     let (width, height) = metadata.natural_size()?;
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
         return None;
     }
     Some(metadata)
@@ -9930,40 +11370,99 @@ fn split_background_size_components(value: &str) -> Vec<&str> {
     components
 }
 
+fn apply_group_mask(
+    tree: &DomTree, style: &crate::LayoutStyle, mask_rect: &crate::Rect, layer: &mut Pixmap,
+    base_url: Option<&str>, image_cache: &mut RenderResourceCache, root_font_size: f32,
+    viewport: (f32, f32), raster_scale: f32,
+) -> Option<()> {
+    let filter_font_size = style.font_size.unwrap_or(16.0);
+    if let Some(reference) = &style.clip_reference {
+        if let Some(alpha) = shape::reference(
+            tree,
+            reference,
+            mask_rect,
+            layer.width(),
+            layer.height(),
+            raster_scale,
+        ) {
+            layer.apply_mask(&tiny_skia::Mask::from_pixmap(
+                alpha.as_ref(),
+                tiny_skia::MaskType::Alpha,
+            ));
+        }
+    } else if let Some(shape) = &style.clip_shape {
+        let mut mask = tiny_skia::Mask::new(layer.width(), layer.height())?;
+        if let Some((path, rule)) =
+            shape::path(shape, style, mask_rect, root_font_size, viewport)
+        {
+            mask.fill_path(&path, rule, true, raster_transform(raster_scale));
+        }
+        layer.apply_mask(&mask);
+    } else if let Some(polygon) = &style.clip_path {
+        if let Some(mask) = polygon_clip_mask(layer.width(), layer.height(), polygon,
+            mask_rect, filter_font_size, root_font_size, viewport) {
+            layer.apply_mask(&mask);
+        }
+    }
+    if let Some(images) = &style.mask_images {
+        image_layers::paint(
+            layer,
+            mask_rect,
+            style,
+            None,
+            images,
+            true,
+            base_url,
+            image_cache,
+            root_font_size,
+            viewport,
+            None,
+            raster_scale,
+        );
+    } else if let Some(url) = &style.mask_image {
+        let mut alpha = Pixmap::new(layer.width(), layer.height())?;
+        paint_mask(url, base_url, mask_rect, Default::default(), [255; 4],
+            None, None, filter_font_size, root_font_size, viewport, None, None,
+            style.mask_size, style.mask_repeat, None, &mut alpha, image_cache);
+        layer.apply_mask(&tiny_skia::Mask::from_pixmap(alpha.as_ref(), tiny_skia::MaskType::Alpha));
+    }
+    Some(())
+}
+
 fn paint_in_flow_generated_box(
+    tree: &DomTree,
     pixmap: &mut Pixmap,
     generated: &crate::dom::GeneratedBox,
-    laid: &crate::dom::DomLayout,
-    scroll_state: &ScrollPaintState,
+    offset: (f32, f32),
+    overflow_clip: Option<crate::dom::OverflowClip>,
+    host_style: Option<&crate::LayoutStyle>,
+    text_engine: &mut crate::inline::TextEngine,
+    clip_extent: (f32, f32),
     viewport: (f32, f32),
     root_font_size: f32,
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    surface_offset: (f32, f32),
 ) {
-    let Some(host_style) = laid.styles.get(&generated.host) else {
+    let Some(host_style) = host_style else {
         return;
     };
-    let style = match generated.kind {
-        crate::dom::GeneratedBoxKind::Before => host_style.before_pseudo.as_deref(),
-        crate::dom::GeneratedBoxKind::After => host_style.after_pseudo.as_deref(),
-    };
-    let Some(style) = style else { return };
+    let Some(style) = generated.style(host_style) else { return };
     if style.effectively_invisible {
         return;
     }
 
-    let (ox, oy) = scroll_state.translation_for(laid, generated.host);
+    let (ox, oy) = offset;
     let rect = crate::Rect {
         x: generated.rect.x + ox,
         y: generated.rect.y + oy,
         width: generated.rect.width,
         height: generated.rect.height,
     };
-    let overflow_clip = scroll_state.descendant_overflow_clip_for(laid, generated.host);
     let clip = overflow_clip
         .as_ref()
-        .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+        .map(|clip| clip.viewport_rect(clip_extent));
     let visible = match clip {
         Some(clip) => rect.intersect(&clip),
         None => Some(rect),
@@ -9981,185 +11480,34 @@ fn paint_in_flow_generated_box(
         return;
     }
     let ancestor_clip_mask = overflow_clip.as_ref().and_then(|clip| {
-        overflow_clip_mask(
+        cached_box_overflow_clip_mask(
+            &mut image_cache.overflow_masks,
             pixmap.width(),
             pixmap.height(),
             clip,
-            scroll_state.surface_extent.unwrap_or(viewport),
+            clip_extent,
+            style.used_border_radii(rect.width, rect.height),
         )
     });
 
-    if let Some(shadow) = style.box_shadow {
-        paint_box_shadow(
-            pixmap,
-            &shadow,
-            &rect,
-            style.border_model.radii,
-            ancestor_clip_mask.as_ref(),
-        );
+    let owner = match generated.kind {
+        crate::dom::GeneratedBoxKind::Before => crate::inline::TextFillOwner::Before(generated.host),
+        crate::dom::GeneratedBoxKind::After => crate::inline::TextFillOwner::After(generated.host),
+    };
+    let fill = paint_generated_group(tree, pixmap, style, rect, visible, ancestor_clip_mask.as_deref(),
+        viewport, root_font_size, base_url, image_cache, raster_scale, owner, |pixmap, local, _, clip, fill| {
+            let offset = (ox + local.x - rect.x, oy + local.y - rect.y);
+            for item in generated.text_start..generated.text_end {
+                text_engine.paint_item_with_clip_mask_scaled_for_print(item, pixmap, offset, None, clip, raster_scale, false, TextFillView::Generated(fill));
+            }
+        });
+    if let Some(layer) = fill {
+        image_cache.text_fills.live.insert(owner, (TextFillSurface::of(pixmap, surface_offset, raster_scale), layer));
     }
-    let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-        )
-    });
-    let background = background_geometry(&rect, style);
-    let background_path = background_clip_path(background);
-    let element_clip_mask =
-        background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
-    let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
-        if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-            paint.anti_alias = !background.clip_radii.is_zero();
-            pixmap.fill_path(
-                path,
-                &paint,
-                FillRule::Winding,
-                raster_transform(raster_scale),
-                background_mask.as_ref(),
-            );
-        }
-        if !style.background_gradient_layers.is_empty() {
-            if let Some(path) = background_path.as_ref() {
-                paint_background_gradient_layers(
-                    pixmap,
-                    path,
-                    &background.origin_rect,
-                    &background.clip_rect,
-                    background.clip_radii,
-                    style,
-                    root_font_size,
-                    viewport,
-                    background_mask.as_ref(),
-                    raster_scale,
-                );
-            }
-        } else {
-            if let Some((center, stops)) = &style.background_radial_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_radial_gradient(
-                        pixmap,
-                        path,
-                        &background.origin_rect,
-                        *center,
-                        stops,
-                        style.background_radial_gradient_geometry,
-                        style.font_size.unwrap_or(16.0),
-                        root_font_size,
-                        viewport,
-                        background_mask.as_ref(),
-                        raster_scale,
-                    );
-                }
-            }
-            if let Some((angle, center, stops)) = &style.background_conic_gradient {
-                paint_conic_gradient_sampled(
-                    pixmap,
-                    &background.clip_rect,
-                    &background.origin_rect,
-                    background.clip_radii,
-                    *angle,
-                    *center,
-                    stops,
-                    background_mask.as_ref(),
-                );
-            }
-            if let Some((angle, stops)) = &style.background_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_linear_gradient(
-                        pixmap,
-                        path,
-                        &background.origin_rect,
-                        *angle,
-                        stops,
-                        background_mask.as_ref(),
-                        raster_scale,
-                    );
-                }
-            }
-        }
-    }
-    if let Some(mask_url) = &style.mask_image {
-        let fill = style
-            .background_color
-            .or(style.color)
-            .unwrap_or([0, 0, 0, 255]);
-        paint_mask(
-            mask_url,
-            base_url,
-            &visible,
-            radius,
-            fill,
-            style.background_radial_gradient.as_ref(),
-            style.background_radial_gradient_geometry,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-            style.background_gradient.as_ref(),
-            style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
-            element_clip_mask.as_ref(),
-            pixmap,
-            image_cache,
-        );
-    } else if let Some(background_url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
-            background_url,
-            base_url,
-            &background.origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-            image_cache,
-        ) {
-            paint_image(
-                background_url,
-                base_url,
-                &image_rect,
-                &background.clip_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                background.clip_radii,
-                background_mask.as_ref(),
-            );
-        }
-    }
-
-    paint_css_border(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
-    paint_css_outline(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
 }
 
 fn paint_positioned_pseudo(
+    tree: &DomTree,
     text_engine: &mut crate::inline::TextEngine,
     pixmap: &mut Pixmap,
     style: &crate::LayoutStyle,
@@ -10199,7 +11547,7 @@ fn paint_positioned_pseudo(
         .before_content
         .as_deref()
         .filter(|content| !content.is_empty())
-        .and_then(|content| text_engine.push_generated_text(content, style));
+        .and_then(|content| text_engine.push_generated_text(content, style, crate::inline::paints_text_clip(style).then_some(crate::inline::TextFillOwner::Own)));
     let generated_intrinsic = generated_item.map(|item| text_engine.measure(item, None));
     let width = resolve(style.width, containing_block.width)
         .or_else(|| Some(containing_block.width - left? - right?))
@@ -10238,27 +11586,118 @@ fn paint_positioned_pseudo(
     if !rect_intersects_paint_surface(&non_text_ink_bounds(&rect, style), pixmap, raster_scale) {
         return;
     }
-    let ancestor_clip_mask = ancestor_overflow_clip
-        .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
-    let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            em,
-            root_font_size,
-            viewport,
+    let ancestor_clip_mask = ancestor_overflow_clip.and_then(|clip| {
+        cached_box_overflow_clip_mask(
+            &mut image_cache.overflow_masks, pixmap.width(), pixmap.height(), clip, clip_extent,
+            style.used_border_radii(rect.width, rect.height),
         )
     });
+    let fill = paint_generated_group(tree, pixmap, style, rect, visible, ancestor_clip_mask.as_deref(),
+        viewport, root_font_size, base_url, image_cache, raster_scale, crate::inline::TextFillOwner::Own, |pixmap, rect, visible, clip, fill| {
+            if let Some(item) = generated_item {
+                let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
+                // `text-align` positions inline content within the pseudo's content
+                // box. It is independent of flex/grid `justify-content`: Tailwind's
+                // absolutely positioned line-number gutters are inline-block pseudos,
+                // so consulting only `justify-content` left every counter at the
+                // gutter's start edge even though its inherited computed alignment
+                // was `right`.
+                let x = if style.display == crate::Display::Flex {
+                    match style.justify_content {
+                        Some(taffy::JustifyContent::CENTER) => rect.x + (rect.width - text_width) / 2.0,
+                        Some(taffy::JustifyContent::FLEX_END | taffy::JustifyContent::END) => {
+                            rect.x + rect.width - style.padding.right - text_width
+                        }
+                        _ => rect.x + style.padding.left,
+                    }
+                } else {
+                    match style.text_align {
+                        Some(taffy::AlignItems::CENTER) => rect.x + (rect.width - text_width) / 2.0,
+                        Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
+                            rect.x + rect.width - style.padding.right - text_width
+                        }
+                        _ => rect.x + style.padding.left,
+                    }
+                };
+                let y = match style.align_items {
+                    Some(taffy::AlignItems::CENTER) => rect.y + (rect.height - text_height) / 2.0,
+                    Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
+                        rect.y + rect.height - style.padding.bottom - text_height
+                    }
+                    _ => rect.y + style.padding.top,
+                };
+                text_engine.finalize(item, (x, y), text_width, Some(visible));
+                text_engine.paint_item_with_clip_mask_scaled_for_print(
+                    item,
+                    pixmap,
+                    (0.0, 0.0),
+                    Some(visible),
+                    clip,
+                    raster_scale,
+                    false,
+                    TextFillView::Generated(fill),
+                );
+            }
+        });
+    if let Some(layer) = fill { image_cache.text_fills.recycle(layer); }
+}
+
+fn paint_generated_group(
+    tree: &DomTree, target: &mut Pixmap, style: &crate::LayoutStyle, rect: crate::Rect,
+    visible: crate::Rect, ancestor_clip: Option<&tiny_skia::Mask>, viewport: (f32, f32),
+    root_font_size: f32, base_url: Option<&str>, image_cache: &mut RenderResourceCache, raster_scale: f32,
+    owner: crate::inline::TextFillOwner,
+    paint_text: impl FnOnce(&mut Pixmap, crate::Rect, crate::Rect, Option<&tiny_skia::Mask>, Option<&TextFill>),
+) -> Option<TextFill> {
+    let em = style.font_size.unwrap_or(16.0);
+    let masked = style.has_css_mask_or_clip();
+    let (left, top, mut surface) = if masked {
+        let ink = non_text_ink_bounds(&rect, style);
+        let left = (ink.x * raster_scale).floor().max(0.0) as i32;
+        let top = (ink.y * raster_scale).floor().max(0.0) as i32;
+        let right = ((ink.x + ink.width) * raster_scale).ceil().min(target.width() as f32) as i32;
+        let bottom = ((ink.y + ink.height) * raster_scale).ceil().min(target.height() as f32) as i32;
+        if right <= left || bottom <= top { return None; }
+        let Some(layer) = Pixmap::new((right-left) as u32, (bottom-top) as u32) else { return None };
+        (left, top, Some(layer))
+    } else { (0, 0, None) };
+    let local = |r: crate::Rect| crate::Rect {
+        x: r.x - left as f32 / raster_scale, y: r.y - top as f32 / raster_scale, ..r
+    };
+    let rect = local(rect);
+    let clip = if masked { None } else { ancestor_clip };
+    let pixmap = surface.as_mut().unwrap_or(target);
+    let contours = border_shape::Contours::for_box(style, &rect, root_font_size, viewport);
+    for shadow in style.box_shadows().rev() {
+        if let Some(shape) = &contours {
+            if !shadow.inset { shape.shadow(pixmap, shadow, Some(&mut image_cache.layers), clip, raster_scale); }
+            continue;
+        }
+        paint_box_shadow(
+            &mut image_cache.layers,
+            pixmap,
+            shadow,
+            &rect,
+            style.used_border_radii(rect.width, rect.height),
+            clip,
+        );
+    }
     let background = background_geometry(&rect, style);
-    let background_path = background_clip_path(background);
-    let element_clip_mask =
-        background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
-    let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
-        if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
+    let border_mask = image_layers::color_border_area_mask(pixmap, &rect, style, clip,raster_scale,root_font_size,viewport);
+    let background_path = match &contours {
+        Some(shape) => shape.background_path(image_layers::color_clip(style), border_mask.is_some(), style, raster_scale),
+        None => background_clip_path(background),
+    };
+    let mut fill = (border_mask.is_none() && crate::inline::paints_text_clip(style)).then(|| {
+        let mut layer = image_cache.text_fills.take(owner);
+        layer.begin(pixmap, text_fill::bounds(rect, style, root_font_size, viewport, raster_scale), raster_scale, style);
+        layer
+    });
+    let paints_background = !style.background_clip_text || border_mask.is_some() || fill.is_some();
+    if paints_background {
+        let outer_clip = clip;
+        let clip = border_mask.as_ref().or(clip);
+        if let (Some(color), Some(path)) = (image_layers::separate_color(style), background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
             pixmap.fill_path(
@@ -10266,10 +11705,25 @@ fn paint_positioned_pseudo(
                 &paint,
                 FillRule::Winding,
                 raster_transform(raster_scale),
-                background_mask.as_ref(),
+                clip,
             );
         }
-        if !style.background_gradient_layers.is_empty() {
+        if let Some(images) = &style.background_images {
+            image_layers::paint(
+                pixmap,
+                &rect,
+                style,
+                None,
+                images,
+                false,
+                base_url,
+                image_cache,
+                root_font_size,
+                viewport,
+                outer_clip,
+                raster_scale,
+            );
+        } else if !style.background_gradient_layers.is_empty() {
             if let Some(path) = background_path.as_ref() {
                 paint_background_gradient_layers(
                     pixmap,
@@ -10280,7 +11734,7 @@ fn paint_positioned_pseudo(
                     style,
                     root_font_size,
                     viewport,
-                    background_mask.as_ref(),
+                    clip,
                     raster_scale,
                 );
             }
@@ -10293,11 +11747,11 @@ fn paint_positioned_pseudo(
                         &background.origin_rect,
                         *center,
                         stops,
-                        style.background_radial_gradient_geometry,
+                        style.background_radial_gradient_geometry.as_ref(),
                         em,
                         root_font_size,
                         viewport,
-                        background_mask.as_ref(),
+                        clip,
                         raster_scale,
                     );
                 }
@@ -10311,7 +11765,7 @@ fn paint_positioned_pseudo(
                     *angle,
                     *center,
                     stops,
-                    background_mask.as_ref(),
+                    clip,
                 );
             }
             if let Some((angle, stops)) = &style.background_gradient {
@@ -10322,38 +11776,18 @@ fn paint_positioned_pseudo(
                         &background.origin_rect,
                         *angle,
                         stops,
-                        background_mask.as_ref(),
+                        clip,
                         raster_scale,
                     );
                 }
             }
         }
     }
-    if let Some(mask_url) = &style.mask_image {
-        let fill = style
-            .background_color
-            .or(style.color)
-            .unwrap_or([0, 0, 0, 255]);
-        paint_mask(
-            mask_url,
-            base_url,
-            &visible,
-            radius,
-            fill,
-            style.background_radial_gradient.as_ref(),
-            style.background_radial_gradient_geometry,
-            em,
-            root_font_size,
-            viewport,
-            style.background_gradient.as_ref(),
-            style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
-            element_clip_mask.as_ref(),
-            pixmap,
-            image_cache,
-        );
-    } else if let Some(bg_url) = &style.background_image {
+    if let Some(bg_url) = style
+        .background_image
+        .as_ref()
+        .filter(|_| style.background_images.is_none() && paints_background)
+    {
         if let Some(image_rect) = background_image_rect(
             bg_url,
             base_url,
@@ -10379,66 +11813,23 @@ fn paint_positioned_pseudo(
                 None,
                 None,
                 background.clip_radii,
-                background_mask.as_ref(),
+                clip,
             );
         }
     }
-    paint_css_border(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
-    paint_css_outline(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
-    if let Some(item) = generated_item {
-        let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
-        // `text-align` positions inline content within the pseudo's content
-        // box. It is independent of flex/grid `justify-content`: Tailwind's
-        // absolutely positioned line-number gutters are inline-block pseudos,
-        // so consulting only `justify-content` left every counter at the
-        // gutter's start edge even though its inherited computed alignment
-        // was `right`.
-        let x = if style.display == crate::Display::Flex {
-            match style.justify_content {
-                Some(taffy::JustifyContent::CENTER) => rect.x + (rect.width - text_width) / 2.0,
-                Some(taffy::JustifyContent::FLEX_END | taffy::JustifyContent::END) => {
-                    rect.x + rect.width - style.padding.right - text_width
-                }
-                _ => rect.x + style.padding.left,
-            }
-        } else {
-            match style.text_align {
-                Some(taffy::AlignItems::CENTER) => rect.x + (rect.width - text_width) / 2.0,
-                Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
-                    rect.x + rect.width - style.padding.right - text_width
-                }
-                _ => rect.x + style.padding.left,
-            }
-        };
-        let y = match style.align_items {
-            Some(taffy::AlignItems::CENTER) => rect.y + (rect.height - text_height) / 2.0,
-            Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
-                rect.y + rect.height - style.padding.bottom - text_height
-            }
-            _ => rect.y + style.padding.top,
-        };
-        text_engine.finalize(item, (x, y), text_width, Some(visible));
-        text_engine.paint_item_with_clip_mask_scaled(
-            item,
-            pixmap,
-            (0.0, 0.0),
-            Some(visible),
-            element_clip_mask.as_ref(),
-            raster_scale,
-        );
+    if let Some(layer) = &mut fill { layer.finish(pixmap); }
+    border_shape::paint_border(contours.as_ref(), pixmap, &rect, style, clip, raster_scale);
+    border_shape::paint_outline(contours.as_ref(), pixmap, &rect, style, clip, raster_scale);
+    paint_text(pixmap, rect, local(visible), clip, fill.as_ref());
+    if let Some(mut layer) = surface {
+        if apply_group_mask(tree, style, &rect, &mut layer, base_url, image_cache,
+            root_font_size, viewport, raster_scale).is_some() {
+            target.draw_pixmap(left, top, layer.as_ref(), &Default::default(), Transform::identity(), ancestor_clip);
+        }
+        if let Some(layer) = fill { image_cache.text_fills.recycle(layer); }
+        return None;
     }
+    fill
 }
 
 /// Fetch every `<img>` once (seeding `cache` for the paint pass) and record its
@@ -10458,6 +11849,7 @@ fn collect_image_intrinsics(
 ) {
     enum Source {
         Image,
+        SvgDocument(String),
         VideoPoster(String),
     }
     let mut out = std::collections::HashMap::new();
@@ -10466,6 +11858,11 @@ fn collect_image_intrinsics(
         let source = tree.with_node(nid, |node| {
             match node.as_element()?.local.as_ref() {
                 "img" => Some(Source::Image),
+                "object" | "embed" | "iframe" => {
+                    let src = node.get_attribute(if node.as_element()?.local.as_ref() == "object" { "data" } else { "src" })?;
+                    (cache.embedded_documents.contains_key(&nid) || src.get(..19).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/svg+xml,")) ||
+                      src.get(..19).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/svg+xml;"))).then(|| Source::SvgDocument(src.to_owned()))
+                }
                 "video" => node.get_attribute("poster").map(str::trim)
                     .filter(|poster| !poster.is_empty())
                     .map(|poster| Source::VideoPoster(poster.to_owned())),
@@ -10474,6 +11871,7 @@ fn collect_image_intrinsics(
         }).flatten();
         // Release the scoped borrow before responsive selection reads the tree.
         let is_html_image = matches!(&source, Some(Source::Image));
+        let is_document = matches!(&source, Some(Source::SvgDocument(_)));
         let (url, density) = match source {
             Some(Source::Image) => {
                 let Some(candidate) = resolve_img_url(tree, nid, viewport) else {
@@ -10481,7 +11879,7 @@ fn collect_image_intrinsics(
                 };
                 candidate
             }
-            Some(Source::VideoPoster(poster)) => (poster, 1.0),
+            Some(Source::SvgDocument(src)) | Some(Source::VideoPoster(src)) => (src, 1.0),
             None => continue,
         };
         let resolved_url = resolve_resource_url(&url, base_url).unwrap_or(url);
@@ -10494,7 +11892,12 @@ fn collect_image_intrinsics(
                 profile,
             },
         );
-        let intrinsic = if is_html_image {
+        let intrinsic = if is_document && tree.with_node(nid, |n| n.as_element().is_some_and(|el| el.local.as_ref() == "iframe")).unwrap_or(false) {
+            crate::inline::default_replaced_intrinsic_size("iframe", 0., false, true).map(|(width, height)|
+                crate::ReplacedIntrinsic { width: Some(width), height: Some(height), ratio: None })
+        } else if let Some(doc) = cache.embedded_documents.get(&nid).filter(|_| is_document) {
+            Some(doc.intrinsic)
+        } else if is_html_image {
             cache.html_image_intrinsic(tree, nid, &resolved_url, profile)
         } else {
             cache.profiled_image_intrinsic(&resolved_url, profile)
@@ -10514,7 +11917,6 @@ fn collect_image_intrinsics(
 /// cascade has exposed their computed URL. Returns true when a new intrinsic
 /// entry was added and layout therefore needs one resource-aware retry.
 fn collect_content_image_intrinsics(
-    tree: &DomTree,
     styles: &std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
@@ -10527,16 +11929,12 @@ fn collect_content_image_intrinsics(
     let mut changed = false;
     let mut active = HashSet::new();
     for (&nid, style) in styles {
-        if !tree.with_node(nid, |node| {
-            node.as_element().is_some_and(|name| name.local.as_ref() == "img")
-        }).unwrap_or(false) {
-            continue;
-        }
         let Some(url) = style.content_image.as_deref() else {
             continue;
         };
         active.insert(nid);
         let resolved_url = resolve_resource_url(url, base_url).unwrap_or_else(|| url.to_string());
+        let density = style.content_image_density.0;
         let remembered_url_changed = cache
             .content_image_intrinsics
             .get(&nid)
@@ -10545,7 +11943,7 @@ fn collect_content_image_intrinsics(
             nid,
             SelectedImage {
                 resolved_url: resolved_url.clone(),
-                density: 1.0,
+                density,
                 profile: ImageRequestProfile::NoCorsInclude,
             },
         );
@@ -10558,14 +11956,18 @@ fn collect_content_image_intrinsics(
             cache.forget_content_image_intrinsic(nid);
             continue;
         };
-        let Some(intrinsic) = image_intrinsic_metadata(&bytes) else {
+        let Some(mut intrinsic) = image_intrinsic_metadata(&bytes) else {
             changed |= previous_dimensions.is_some() || remembered_url_changed;
             cache.forget_content_image_intrinsic(nid);
             continue;
         };
+        if density > 0.0 && !is_svg(&bytes) {
+            intrinsic.width = intrinsic.width.map(|w| w / density);
+            intrinsic.height = intrinsic.height.map(|h| h / density);
+        }
         changed |= previous_dimensions != Some(intrinsic) || remembered_url_changed;
         out.insert(nid, intrinsic);
-        cache.remember_content_image_intrinsic(nid, resolved_url, intrinsic);
+        cache.remember_content_image_intrinsic(nid, resolved_url, intrinsic, density);
     }
 
     // A remembered selection whose computed content disappeared must stop
@@ -10854,6 +12256,7 @@ fn paint_canvas_surface(
     surface: CanvasSurface<'_>,
     rect: &crate::Rect,
     visible_rect: &crate::Rect,
+    view: Option<ViewBox>,
     object_fit: crate::ObjectFit,
     object_position: crate::ObjectPosition,
     pixmap: &mut Pixmap,
@@ -10869,30 +12272,24 @@ fn paint_canvas_surface(
         return false;
     }
 
-    // Canvas ImageData is straight-alpha RGBA; tiny-skia consumes
-    // premultiplied RGBA. Convert once per actual canvas paint while borrowing
-    // the live V8 backing directly—there is no JS-to-Rust surface copy on each
-    // Canvas2D operation.
-    let mut premultiplied = surface.rgba.to_vec();
-    for pixel in premultiplied.chunks_exact_mut(4) {
-        let alpha = pixel[3] as u32;
-        pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
-        pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
-        pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
-    }
-    let Some(content) =
-        tiny_skia::PixmapRef::from_bytes(&premultiplied, surface.width, surface.height)
+    let converted;
+    let pixels = if surface.premultiplied { surface.rgba } else {
+        converted = surface.rgba.chunks_exact(4).flat_map(|p| {
+            let alpha = u32::from(p[3]);
+            let channel = |c: u8| ((u32::from(c) * alpha + 127) / 255) as u8;
+            [channel(p[0]), channel(p[1]), channel(p[2]), p[3]]
+        }).collect::<Vec<_>>();
+        &converted
+    };
+    let Some(content) = tiny_skia::PixmapRef::from_bytes(pixels, surface.width, surface.height)
     else {
         return false;
     };
 
-    let dest = object_fit_dest_positioned(
-        rect,
-        surface.width as f32,
-        surface.height as f32,
-        object_fit,
-        object_position,
-    );
+    let size = (surface.width as f32, surface.height as f32);
+    let cropped = view.and_then(|view| view.destination(rect, size, object_fit, object_position));
+    let (dest, clip_rect) = cropped.unwrap_or_else(|| (object_fit_dest_positioned(rect, size.0, size.1, object_fit, object_position), *rect));
+    let Some(visible_rect) = visible_rect.intersect(&clip_rect) else { return true };
     if dest.width <= 0.0 || dest.height <= 0.0 {
         return false;
     }
@@ -10934,7 +12331,7 @@ fn paint_canvas_surface(
                 clip = rounded_box_clip_mask_radii(
                     pixmap.width(),
                     pixmap.height(),
-                    visible_rect,
+                    &visible_rect,
                     clip_radius,
                 );
             }
@@ -10978,6 +12375,44 @@ fn paint_image(
     clip_radius: crate::ResolvedBorderRadii,
     extra_clip: Option<&tiny_skia::Mask>,
 ) -> bool {
+    paint_image_with_options(
+        src,
+        base_url,
+        rect,
+        visible_rect,
+        object_fit,
+        object_position,
+        pixmap,
+        cache,
+        profile,
+        transform,
+        clip_radius,
+        extra_clip,
+        RasterOptions::default(),
+        None,
+        None,
+        None,
+    )
+}
+
+fn paint_image_with_options(
+    src: &str,
+    base_url: Option<&str>,
+    rect: &crate::Rect,
+    visible_rect: &crate::Rect,
+    object_fit: crate::ObjectFit,
+    object_position: crate::ObjectPosition,
+    pixmap: &mut Pixmap,
+    cache: &mut RenderResourceCache,
+    profile: Option<ImageRequestProfile>,
+    transform: Option<crate::Affine2>,
+    clip_radius: crate::ResolvedBorderRadii,
+    extra_clip: Option<&tiny_skia::Mask>,
+    options: RasterOptions,
+    view: Option<ViewBox>,
+    logical_size: Option<(f32, f32)>,
+    document: Option<Arc<[u8]>>,
+) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return false;
     }
@@ -10992,9 +12427,9 @@ fn paint_image(
     let resolved = if src.starts_with("data:") {
         None
     } else {
-        resolve_resource_url(src, base_url)
+        cache.resolved_url(src, base_url)
     };
-    let bytes = if src.starts_with("data:") {
+    let bytes = if let Some(document) = document { Some(document) } else if src.starts_with("data:") {
         fetch_bytes(src, base_url, cache)
     } else {
         resolved.as_deref().and_then(|url| match profile {
@@ -11011,19 +12446,19 @@ fn paint_image(
     // behavior (stretch the image to the whole box); the other modes need the
     // image's intrinsic size to preserve its aspect ratio, and fall back to
     // fill when it cannot be read.
-    let dest = if object_fit == crate::ObjectFit::Fill {
-        *rect
+    let (dest, clip_rect) = if object_fit == crate::ObjectFit::Fill && view.is_none() {
+        (*rect, *rect)
     } else {
-        let intrinsic = if svg {
-            svg_intrinsic(&bytes)
-        } else {
-            image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32))
+        let intrinsic = if svg { svg_intrinsic(&bytes) } else {
+            oriented_dimensions(&bytes, options).map(|(w, h)| (w as f32, h as f32))
         };
         match intrinsic {
-            Some((iw, ih)) => object_fit_dest_positioned(rect, iw, ih, object_fit, object_position),
-            None => *rect,
+            Some(size) => view.and_then(|v| v.destination(rect, size, object_fit, object_position))
+                .unwrap_or_else(|| (object_fit_dest_positioned(rect, size.0, size.1, object_fit, object_position), *rect)),
+            None => (*rect, *rect),
         }
     };
+    let Some(visible_rect) = visible_rect.intersect(&clip_rect) else { return true };
 
     let (dw, dh) = (
         dest.width.round().max(1.0) as u32,
@@ -11033,18 +12468,20 @@ fn paint_image(
     // result up on draw when the destination is larger.
     let (rw, rh) = bounded_raster_size(dw, dh);
     let content = if svg {
-        render_svg(&bytes, rw, rh).map(Arc::new)
+        let size = logical_size.unwrap_or((rect.width, rect.height));
+        let viewport = (size.0 * (dest.width / rect.width), size.1 * (dest.height / rect.height));
+        render_svg_image(&bytes, rw, rh, viewport, src.split_once('#').filter(|_| !src.starts_with("data:")).map(|(_,id)| id)).map(Arc::new)
     } else if !src.starts_with("data:") {
         let key = resolved.map(|url| match profile {
             Some(profile) => image_resource_key(&url, profile),
             None => network_resource_url(&url),
         });
         match key {
-            Some(key) => cache.raster_paint(&key, bytes, rw, rh),
-            None => raster_to_pixmap(&bytes, rw, rh).map(Arc::new),
+            Some(key) => cache.raster_paint_with_options(&key, bytes, rw, rh, options),
+            None => decode_raster(&bytes, rw, rh, options).map(Arc::new),
         }
     } else {
-        raster_to_pixmap(&bytes, rw, rh).map(Arc::new)
+        decode_raster(&bytes, rw, rh, options).map(Arc::new)
     };
     let Some(content) = content else { return false };
 
@@ -11089,7 +12526,7 @@ fn paint_image(
                 clip = rounded_box_clip_mask_radii(
                     pixmap.width(),
                     pixmap.height(),
-                    visible_rect,
+                    &visible_rect,
                     clip_radius,
                 );
             }
@@ -11109,6 +12546,10 @@ fn paint_image(
         })
         .unwrap_or_else(Transform::identity);
     if (rw, rh) == (dw, dh) {
+        if clip.is_none() && base.is_identity()
+            && layers::copy_opaque(pixmap, &content, dest.x as i32, dest.y as i32) {
+            return true;
+        }
         pixmap.draw_pixmap(
             dest.x as i32,
             dest.y as i32,
@@ -11175,12 +12616,18 @@ fn object_fit_dest_positioned(
     }
 }
 
+fn svg_metadata_options() -> usvg::Options<'static> {
+    let mut options = usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options
+}
+
 /// The intrinsic `(width, height)` of an SVG image from its size/`viewBox`,
 /// used to preserve aspect ratio under `object-fit`. Parses the SVG once; the
 /// eventual raster re-parses in `render_svg` (only reached for a non-`fill`
 /// object-fit on an SVG image, which is rare).
 fn svg_intrinsic(bytes: &[u8]) -> Option<(f32, f32)> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(bytes, &svg_metadata_options()).ok()?;
     let size = tree.size();
     if size.width() > 0.0 && size.height() > 0.0 {
         Some((size.width(), size.height()))
@@ -11194,278 +12641,12 @@ fn svg_intrinsic(bytes: &[u8]) -> Option<(f32, f32)> {
 /// resolves percentage/missing root dimensions to its rendering viewport, so
 /// it cannot preserve the distinction required by CSS replaced sizing.
 fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
-    // The lightweight attribute pass below preserves missing/percentage axes,
-    // which `Tree::size()` necessarily resolves. It must not, however, turn a
-    // malformed XML prefix that merely resembles an SVG root into successful
-    // image metadata. Use the same parser as paint as the validity gate first.
-    let _validated = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
-    let source = std::str::from_utf8(bytes).ok()?;
-    let mut remaining = source.trim_start_matches('\u{feff}').trim_start();
-    let tail = loop {
-        if let Some(after) = remaining.strip_prefix("<!--") {
-            let end = after.find("-->")?;
-            remaining = after[end + 3..].trim_start();
-            continue;
-        }
-        if let Some(after) = remaining.strip_prefix("<?") {
-            let end = after.find("?>")?;
-            remaining = after[end + 2..].trim_start();
-            continue;
-        }
-        if remaining.starts_with("<!") {
-            // Skip a validated DOCTYPE/declaration, including an internal
-            // subset whose quoted declarations may themselves contain `>`.
-            let mut quote = None;
-            let mut subset_depth = 0usize;
-            let end = remaining
-                .char_indices()
-                .find_map(|(index, ch)| match quote {
-                Some(open) if ch == open => {
-                    quote = None;
-                    None
-                }
-                Some(_) => None,
-                None if ch == '\'' || ch == '"' => {
-                    quote = Some(ch);
-                    None
-                }
-                None if ch == '[' => {
-                    subset_depth += 1;
-                    None
-                }
-                None if ch == ']' => {
-                    subset_depth = subset_depth.saturating_sub(1);
-                    None
-                }
-                None if ch == '>' && subset_depth == 0 => Some(index),
-                None => None,
-            })?;
-            remaining = remaining[end + 1..].trim_start();
-            continue;
-        }
-        let after_open = remaining.strip_prefix('<')?;
-        let name_end = after_open
-            .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
-            .unwrap_or(after_open.len());
-        let root_name = &after_open[..name_end];
-        if root_name.rsplit(':').next()? != "svg" {
-            return None;
-        }
-        break &after_open[name_end..];
-    };
-    let mut quote = None;
-    let end = tail.char_indices().find_map(|(index, ch)| match quote {
-        Some(open) if ch == open => {
-            quote = None;
-            None
-        }
-        Some(_) => None,
-        None if ch == '\'' || ch == '"' => {
-            quote = Some(ch);
-            None
-        }
-        None if ch == '>' => Some(index),
-        None => None,
-    })?;
-    let attributes = &tail[..end];
-    let attribute = |name: &str| -> Option<&str> {
-        let bytes = attributes.as_bytes();
-        let mut cursor = 0;
-        while cursor < bytes.len() {
-            while cursor < bytes.len()
-                && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
-            {
-                cursor += 1;
-            }
-            let name_start = cursor;
-            while cursor < bytes.len()
-                && !bytes[cursor].is_ascii_whitespace()
-                && bytes[cursor] != b'='
-            {
-                cursor += 1;
-            }
-            let found = &attributes[name_start..cursor];
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() || bytes[cursor] != b'=' {
-                continue;
-            }
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() || !matches!(bytes[cursor], b'\'' | b'"') {
-                continue;
-            }
-            let quote = bytes[cursor];
-            cursor += 1;
-            let value_start = cursor;
-            while cursor < bytes.len() && bytes[cursor] != quote {
-                cursor += 1;
-            }
-            let value = &attributes[value_start..cursor];
-            cursor = cursor.saturating_add(1);
-            if found == name {
-                return Some(value);
-            }
-        }
-        None
-    };
-    let width = attribute("width").and_then(svg_absolute_length);
-    let height = attribute("height").and_then(svg_absolute_length);
-    let view_box_ratio = attribute("viewBox").and_then(|value| {
-        let values = value
-            .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-            .filter(|value| !value.is_empty())
-            .map(str::parse::<f32>)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        (values.len() == 4
-            && values[2].is_finite()
-            && values[3].is_finite()
-            && values[2] > 0.0
-            && values[3] > 0.0)
-            .then(|| values[2] / values[3])
-    });
-    let ratio = match (width, height) {
-        (Some(width), Some(height)) => Some(width / height),
-        _ => view_box_ratio,
-    };
-    Some(crate::ReplacedIntrinsic {
-        width,
-        height,
-        ratio,
-    })
+    let doc = svg_view::parse(std::str::from_utf8(bytes).ok()?)?;
+    let root = doc.root_element();
+    if !root.has_tag_name(("http://www.w3.org/2000/svg", "svg")) { return None; }
+    Some(svg_view::natural_dimensions(root.attribute("width"), root.attribute("height"), root.attribute("viewBox")))
 }
 
-fn svg_absolute_length(value: &str) -> Option<f32> {
-    let value = value.trim();
-    if value.is_empty() || value.ends_with('%') || value.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    let split = value
-        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | 'e' | 'E')))
-        .unwrap_or(value.len());
-    let number = value[..split].parse::<f32>().ok()?;
-    let factor = match value[split..].trim().to_ascii_lowercase().as_str() {
-        "" | "px" => 1.0,
-        "in" => 96.0,
-        "cm" => 96.0 / 2.54,
-        "mm" => 96.0 / 25.4,
-        "q" => 96.0 / 101.6,
-        "pt" => 96.0 / 72.0,
-        "pc" => 16.0,
-        _ => return None,
-    };
-    let result = number * factor;
-    (result.is_finite() && result > 0.0).then_some(result)
-}
-
-/// A full-pixmap clip mask admitting only the pixels inside `rect`, used to
-/// crop an `object-fit: cover|none` image to its element box.
-fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<tiny_skia::Mask> {
-    let mut mask = tiny_skia::Mask::new(pw, ph)?;
-    let r = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)?;
-    let mut pb = PathBuilder::new();
-    pb.push_rect(r);
-    let path = pb.finish()?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-    Some(mask)
-}
-
-/// Rasterize the complete inherited overflow clip chain. Rectangular axis
-/// bounds provide the cheap culling envelope; every rounded padding-box node
-/// remains an independent path intersection so nested rounded scrollers do
-/// not collapse to one bounding rectangle and leak through either corner.
-fn overflow_clip_mask(
-    pw: u32,
-    ph: u32,
-    clip: &crate::dom::OverflowClip,
-    viewport: (f32, f32),
-) -> Option<tiny_skia::Mask> {
-    let bounds = clip.viewport_rect(viewport);
-    let mut mask = box_clip_mask(pw, ph, &bounds)?;
-    let offset = clip.rounded_offset();
-    let mut current = clip.rounded_chain().map(AsRef::as_ref);
-    while let Some(node) = current {
-        let rect = crate::Rect {
-            x: node.clip.rect.x + offset.0,
-            y: node.clip.rect.y + offset.1,
-            ..node.clip.rect
-        };
-        if let Some(path) =
-            rounded_rect_path_radii(rect.x, rect.y, rect.width, rect.height, node.clip.radii)
-        {
-            mask.intersect_path(&path, FillRule::Winding, true, Transform::identity());
-        }
-        current = node.parent.as_deref();
-    }
-    Some(mask)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct OverflowClipMaskKey {
-    bounds: [u32; 4],
-    rounded_chain: usize,
-    rounded_offset: [u32; 2],
-}
-
-type OverflowClipMaskCache = HashMap<
-    OverflowClipMaskKey,
-    (
-        Option<Arc<crate::dom::RoundedOverflowClipChain>>,
-        Arc<tiny_skia::Mask>,
-    ),
->;
-
-const MAX_OVERFLOW_CLIP_MASK_CACHE_ENTRIES: usize = 2;
-
-fn overflow_clip_mask_key(
-    clip: &crate::dom::OverflowClip,
-    viewport: (f32, f32),
-) -> OverflowClipMaskKey {
-    let bounds = clip.viewport_rect(viewport);
-    let rounded_offset = clip.rounded_offset();
-    OverflowClipMaskKey {
-        bounds: [
-            bounds.x.to_bits(),
-            bounds.y.to_bits(),
-            bounds.width.to_bits(),
-            bounds.height.to_bits(),
-        ],
-        rounded_chain: clip
-            .rounded_chain()
-            .map_or(0, |chain| Arc::as_ptr(chain) as usize),
-        rounded_offset: [rounded_offset.0.to_bits(), rounded_offset.1.to_bits()],
-    }
-}
-
-fn cached_overflow_clip_mask(
-    cache: &mut OverflowClipMaskCache,
-    pw: u32,
-    ph: u32,
-    clip: &crate::dom::OverflowClip,
-    viewport: (f32, f32),
-) -> Option<Arc<tiny_skia::Mask>> {
-    let key = overflow_clip_mask_key(clip, viewport);
-    if let Some((_, mask)) = cache.get(&key) {
-        return Some(Arc::clone(mask));
-    }
-    let mask = Arc::new(overflow_clip_mask(pw, ph, clip, viewport)?);
-    // A mask is one byte per output pixel. Two entries keep the ubiquitous
-    // shared scrollport fast without turning a page with many distinct clips
-    // into an unbounded surface-sized memory cache. DOM traversal is locally
-    // ordered, so clearing at the bound retains the useful descendant burst.
-    if cache.len() >= MAX_OVERFLOW_CLIP_MASK_CACHE_ENTRIES {
-        cache.clear();
-    }
-    // `clip_scope_root` can synthesize a temporary rounded chain. Keeping its
-    // root Arc alongside the pointer-based key prevents allocator reuse from
-    // making a later, different chain alias this entry during the same paint.
-    cache.insert(key, (clip.rounded_chain().cloned(), Arc::clone(&mask)));
-    Some(mask)
-}
 
 fn intersect_clip_masks(
     mut first: Option<tiny_skia::Mask>,
@@ -11559,17 +12740,45 @@ fn is_svg(bytes: &[u8]) -> bool {
 /// Rasterize SVG bytes to a `width` x `height` pixmap, scaled to fit (matching
 /// how a replaced element like `<img>` sizes its intrinsic content).
 fn render_svg(bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
-    let fonts = svg_font_database();
-    render_svg_with_font_database(bytes, width, height, &fonts, false)
+    render_svg_image(bytes, width, height, (width as f32, height as f32), None)
 }
 
+fn render_svg_image(bytes: &[u8], width: u32, height: u32, viewport: (f32, f32), fragment: Option<&str>) -> Option<Pixmap> {
+    let selected;
+    let bytes = if let Some(id) = fragment.filter(|id| !id.is_empty()) {
+        selected = svg_view::select(bytes, id);
+        selected.as_deref().unwrap_or(bytes)
+    } else { bytes };
+    if svg_view::has_foreign_content(bytes) {
+        return foreign_object::image_document(bytes, width, height);
+    }
+    let fonts = svg_font_database();
+    render_svg_region(bytes, width, height, &fonts, false, &HashMap::new(), None, viewport, 1.).map(|(pixmap, _, _)| pixmap)
+}
+
+#[cfg(test)]
 fn render_svg_with_font_database(
     bytes: &[u8],
     width: u32,
     height: u32,
     fonts: &std::sync::Arc<usvg::fontdb::Database>,
     inline_viewport: bool,
+    images: &HashMap<String, Arc<[u8]>>,
 ) -> Option<Pixmap> {
+    render_svg_region(bytes, width, height, fonts, inline_viewport, images, None, (width as f32, height as f32), 1.).map(|(pixels, _, _)| pixels)
+}
+
+fn render_svg_region(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &std::sync::Arc<usvg::fontdb::Database>,
+    inline_viewport: bool,
+    images: &HashMap<String, Arc<[u8]>>,
+    overflow: Option<crate::Rect>,
+    viewport: (f32, f32),
+    zoom: f32,
+) -> Option<(Pixmap, i32, i32)> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -11583,54 +12792,49 @@ fn render_svg_with_font_database(
     // Author `preserveAspectRatio` still controls fitting inside this viewport.
     // usvg resolves root dimensions before an injected stylesheet can
     // override them, so provide the used viewport as actual root attributes.
-    let viewport_svg = svg_with_root_viewport(bytes, width, height, inline_viewport)?;
+    let viewport_svg = svg_with_root_viewport(bytes, viewport.0, viewport.1, inline_viewport)?;
     opts.default_size = usvg::Size::from_wh(width as f32, height as f32)?;
-    opts.font_family = "Liberation Serif".to_string();
+    opts.font_family = fonts.family_name(&usvg::fontdb::Family::Serif).to_owned();
     opts.fontdb = std::sync::Arc::clone(fonts);
-    let tree = usvg::Tree::from_data(&viewport_svg, &opts).ok()?;
+    opts.font_resolver.select_font = crate::inline::platform_fonts::svg_font_selector();
+    opts.image_href_resolver.resolve_string = Box::new(|href, options| {
+        let data = images.get(href)?;
+        (options.image_href_resolver.resolve_data)("text/plain", Arc::new(data.to_vec()), options)
+    });
+    let tree = svg_view::tree(&viewport_svg, &opts)?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         return None;
     }
-    let mut svg_pixmap = Pixmap::new(width, height)?;
-    let transform =
-        Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
+    let sx = width as f32 / size.width() * zoom;
+    let sy = height as f32 / size.height() * zoom;
+    let (mut x, mut y, mut w, mut h) = (0, 0, width, height);
+    if let Some(clip) = overflow {
+        let bounds = tree.root().abs_layer_bounding_box();
+        let (x0, x1) = (bounds.left() * sx, bounds.right() * sx);
+        let (y0, y1) = (bounds.top() * sy, bounds.bottom() * sy);
+        x = x0.min(x1).max(clip.x).floor() as i32;
+        y = y0.min(y1).max(clip.y).floor() as i32;
+        let right = x1.max(x0).min(clip.x + clip.width).ceil() as i32;
+        let bottom = y1.max(y0).min(clip.y + clip.height).ceil() as i32;
+        w = right.checked_sub(x)?.try_into().ok()?;
+        h = bottom.checked_sub(y)?.try_into().ok()?;
+    }
+    if w > MAX_CAPTURE_DIMENSION || h > MAX_CAPTURE_DIMENSION || u64::from(w) * u64::from(h) > MAX_CAPTURE_PIXELS {
+        return None;
+    }
+    let mut svg_pixmap = Pixmap::new(w, h)?;
+    let transform = Transform::from_scale(sx, sy).post_translate(-(x as f32), -(y as f32));
     resvg::render(&tree, transform, &mut svg_pixmap.as_mut());
-    Some(svg_pixmap)
+    Some((svg_pixmap, x, y))
 }
 
-/// A deterministic font database shared by every SVG raster in the process.
-/// Constructing/scanning a database per icon is far too expensive for pages
-/// with SVG-heavy navigation and would be prohibitive for future repeated
-/// frame capture. The embedded faces are the same stable browser-generic
-/// families used by the HTML text engine.
 fn svg_font_database() -> std::sync::Arc<usvg::fontdb::Database> {
     static DATABASE: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
         std::sync::OnceLock::new();
     std::sync::Arc::clone(DATABASE.get_or_init(|| {
         let mut database = usvg::fontdb::Database::new();
-        for bytes in [
-            FONT_BYTES,
-            FONT_BOLD_BYTES,
-            FONT_OBLIQUE_BYTES,
-            FONT_BOLD_OBLIQUE_BYTES,
-            SERIF_FONT_BYTES,
-            MONO_FONT_BYTES,
-            // The Liberation families stop at Latin/Greek/Cyrillic: an SVG
-            // text run with a symbol glyph (★/U+2605 and friends) had no face
-            // covering it anywhere in the database, so usvg's per-glyph
-            // fallback dropped the glyph and warned per character (#701).
-            // DejaVu Sans is the same embedded broad-coverage face the HTML
-            // engine already keeps for `system-ui`; family selection is
-            // unchanged (Liberation stays the sans/serif/mono default), it
-            // only extends what the fallback search can find.
-            SYSTEM_FONT_BYTES,
-        ] {
-            database.load_font_data(bytes.to_vec());
-        }
-        database.set_sans_serif_family("Liberation Sans");
-        database.set_serif_family("Liberation Serif");
-        database.set_monospace_family("Liberation Mono");
+        crate::inline::platform_fonts::configure_svg_fonts(&mut database);
         std::sync::Arc::new(database)
     }))
 }
@@ -11648,7 +12852,18 @@ fn svg_font_database_with_web_fonts(
     // is the cost of keeping the rasterizer and layout engine deterministic.
     let mut database = (*base).clone();
     for font in web_fonts {
-        database.load_font_data(font.data.as_ref().clone());
+        let faces = database.load_font_source(usvg::fontdb::Source::Binary(font.data.clone()));
+        let Some(family) = &font.family else { continue };
+        for id in faces {
+            let Some(mut face) = database.face(id).cloned() else { continue };
+            for name in [family.clone(), family.to_ascii_lowercase()] {
+                if !face.families.iter().any(|(existing, _)| *existing == name) {
+                    face.families.push((name, usvg::fontdb::Language::English_UnitedStates));
+                }
+            }
+            database.remove_face(id);
+            database.push_face_info(face);
+        }
     }
     std::sync::Arc::new(database)
 }
@@ -11672,7 +12887,7 @@ fn has_inline_svg_text(tree: &DomTree) -> bool {
 /// remain byte-for-byte intact. Existing attribute values are replaced;
 /// missing ones are appended. Quoted `>` characters are respected while
 /// finding the end of the root tag.
-fn svg_with_root_viewport(bytes: &[u8], width: u32, height: u32, inline_viewport: bool) -> Option<Vec<u8>> {
+fn svg_with_root_viewport(bytes: &[u8], width: f32, height: f32, inline_viewport: bool) -> Option<Vec<u8>> {
     let source = std::str::from_utf8(bytes).ok()?;
     let start = source.find("<svg")?;
     let tail = &source[start..];
@@ -11794,6 +13009,7 @@ fn serialize_svg(tree: &DomTree, root: obscura_dom::tree::NodeId) -> String {
 /// into the standalone document consumed by resvg. External page stylesheets
 /// are otherwise outside that document, so class-driven SVG text and icons
 /// silently fall back to presentation attributes or SVG defaults.
+#[cfg(test)]
 fn serialize_svg_styled(
     tree: &DomTree,
     root: obscura_dom::tree::NodeId,
@@ -11803,9 +13019,10 @@ fn serialize_svg_styled(
         std::rc::Rc<std::collections::HashMap<String, String>>,
     >,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
+    effects: &mut Vec<svg_effect::Effect>,
 ) -> String {
     let mut buf = String::new();
-    serialize_svg_node(
+    serialize_svg_node_with_effects(
         tree,
         root,
         true,
@@ -11813,6 +13030,9 @@ fn serialize_svg_styled(
         Some(custom_properties),
         suppress_opacity_for,
         &mut buf,
+        effects,
+        None,
+        None,
     );
     buf
 }
@@ -11851,12 +13071,43 @@ fn serialize_svg_node(
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
     buf: &mut String,
 ) {
+    serialize_svg_node_with_effects(
+        tree,
+        nid,
+        is_root,
+        styles,
+        custom_properties,
+        suppress_opacity_for,
+        buf,
+        &mut Vec::new(),
+        None,
+        None,
+    )
+}
+
+fn serialize_svg_node_with_effects(
+    tree: &DomTree,
+    nid: obscura_dom::tree::NodeId,
+    is_root: bool,
+    styles: Option<&std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>>,
+    custom_properties: Option<
+        &std::collections::HashMap<
+            obscura_dom::tree::NodeId,
+            std::rc::Rc<std::collections::HashMap<String, String>>,
+        >,
+    >,
+    suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
+    buf: &mut String,
+    effects: &mut Vec<svg_effect::Effect>,
+    embedded: Option<&HashMap<NodeId, foreign_object::Image>>,
+    measurement: Option<&svg_transform::Geometry>,
+) {
     let node = match tree.get_node(nid) {
         Some(n) => n,
         None => return,
     };
     if let Some(text) = node.text_content_of_text_node() {
-        svg_escape_text(text, buf);
+        svg_escape_text(&svg_text::display_text(tree, node.parent, styles, text), buf);
         return;
     }
     let name = match node.as_element() {
@@ -11864,7 +13115,7 @@ fn serialize_svg_node(
         // Document/comment/PI: no tag of its own, emit only element children.
         None => {
             for child in tree.children(nid) {
-                serialize_svg_node(
+                serialize_svg_node_with_effects(
                     tree,
                     child,
                     false,
@@ -11872,14 +13123,30 @@ fn serialize_svg_node(
                     custom_properties,
                     suppress_opacity_for,
                     buf,
+                    effects,
+                    embedded,
+                    measurement,
                 );
             }
             return;
         }
     };
-    let tag = name.local.as_ref();
+    let image = embedded.and_then(|images| images.get(&nid));
+    let foreign_rect = measurement.and_then(|g| g.foreign.get(&nid));
+    let tag = if foreign_rect.is_some() { "rect" } else if image.is_some() { "image" } else { name.local.as_ref() };
     buf.push('<');
     buf.push_str(tag);
+    let style = styles.and_then(|all| all.get(&nid));
+    let transform = style.filter(|_| !is_root).and_then(|s| s.svg_transform_reference.as_deref())
+        .and_then(|reference| reference.matrix);
+    let rect_size = style.filter(|_| tag == "rect" && foreign_rect.is_none());
+    let sizes = [
+        ("width", rect_size.map_or(crate::Dimension::Auto, |s| s.width)),
+        ("height", rect_size.map_or(crate::Dimension::Auto, |s| s.height)),
+    ];
+    let geometry = style.and_then(|s| s.svg_paint.as_deref());
+    let path_data = geometry.and_then(|m| m.get("d")).filter(|_| tag == "path");
+    let animated = style.and_then(|s| s.svg_animated.as_deref());
     let mut has_xmlns = false;
     let mut source_style: Option<String> = None;
     if let Some(attrs) = node.attrs() {
@@ -11888,13 +13155,25 @@ fn serialize_svg_node(
             // `href`): resvg reads both, and a bare local avoids needing an
             // `xmlns:xlink` declaration in the standalone document.
             let aname = attr.name.local.as_ref();
+            if foreign_rect.is_some() && matches!(aname, "x" | "y" | "width" | "height") { continue; }
+            if aname == "d" && path_data.is_some() { continue; }
+            if aname == "transform" && transform.is_some() { continue; }
+            if image.is_some() && matches!(aname, "width" | "height" | "href" | "preserveAspectRatio") { continue; }
             // HTML frameworks commonly stamp hydration attributes such as
             // `q:id` onto inline SVG. In an HTML document that name is fine,
             // but our standalone XML serialization has no matching `xmlns:q`,
             // so one irrelevant attribute makes usvg reject the entire logo.
             // Namespace-aware attributes arrive with a clean local name;
             // discard only literal, unbound colon names from the HTML parser.
-            if aname.contains(':') {
+            if aname == "href" && attr.name.ns.as_ref() == "http://www.w3.org/1999/xlink"
+                && node.get_attribute_ns("", "href").is_some() {
+                continue;
+            }
+            if sizes.iter().any(|&(key, value)| key == aname && value != crate::Dimension::Auto) {
+                continue;
+            }
+            if animated.is_some_and(|values| values.contains_key(aname)) { continue; }
+            if aname.contains(':') || (crate::svg_style::GEOMETRY.contains(&aname) && geometry.is_some_and(|m| m.contains_key(aname))) {
                 continue;
             }
             if aname == "xmlns" {
@@ -11930,6 +13209,58 @@ fn serialize_svg_node(
             buf.push('"');
         }
     }
+    if let Some(m) = transform {
+        buf.push_str(&format!(" transform=\"matrix({} {} {} {} {} {})\"", m.a,m.b,m.c,m.d,m.e,m.f));
+    }
+    for (key, value) in sizes {
+        if value != crate::Dimension::Auto {
+            buf.push(' ');
+            buf.push_str(key);
+            buf.push_str("=\"");
+            let length = match value {
+                crate::Dimension::Px(value) => css_number(value),
+                _ => dimension_css(value, "auto"),
+            };
+            buf.push_str(&length);
+            buf.push('"');
+        }
+    }
+    if let Some(path) = path_data {
+        buf.push_str(" d=\"");
+        if let Some(data) = path.strip_prefix("path(\"").and_then(|s| s.strip_suffix("\")")) {
+            svg_escape_attr(data, buf);
+        }
+        buf.push('"');
+    }
+    for (name, value) in animated.into_iter().flatten() {
+        if foreign_rect.is_some() && matches!(name.as_str(), "x" | "y" | "width" | "height") { continue; }
+        if name == "d" && path_data.is_some() { continue; }
+        if name == "transform" && transform.is_some() { continue; }
+        if sizes.iter().any(|&(key, size)| key == name && size != crate::Dimension::Auto) {
+            continue;
+        }
+        if crate::svg_style::GEOMETRY.contains(&name.as_str())
+            && geometry.is_some_and(|properties| properties.contains_key(name.as_str())) {
+            continue;
+        }
+        buf.push(' ');
+        buf.push_str(name);
+        buf.push_str("=\"");
+        svg_escape_attr(value, buf);
+        buf.push('\"');
+    }
+    if let Some(properties) = geometry {
+        for &key in &crate::svg_style::GEOMETRY {
+            if foreign_rect.is_some() && matches!(key, "x" | "y") { continue; }
+            if let Some(value) = properties.get(key) {
+                buf.push(' ');
+                buf.push_str(key);
+                buf.push_str("=\"");
+                svg_escape_attr(value, buf);
+                buf.push('"');
+            }
+        }
+    }
     if styles.is_some() {
         let mut declarations = String::new();
         if let Some(source) = source_style.as_deref() {
@@ -11952,28 +13283,31 @@ fn serialize_svg_node(
             let properties = custom_properties
                 .and_then(|all| all.get(&nid))
                 .map_or(&empty, std::rc::Rc::as_ref);
-            if let Some(value) = computed.svg_fill.as_deref() {
-                if let Some(value) = resolve_svg_presentation_value("fill", value, properties) {
-                    append(
-                        "fill",
-                        if value.eq_ignore_ascii_case("currentcolor") {
-                            "currentColor"
-                        } else {
-                            value.as_ref()
-                        },
-                    );
+            if let Some(m) = transform {
+                append("transform", &format!("matrix({} {} {} {} {} {})", m.a, m.b, m.c, m.d, m.e, m.f));
+                append("transform-origin", "0 0");
+            }
+            let mut paint_value = |name: &str, value: &str| {
+                if matches!(name, "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color") {
+                    if let Some(color) = crate::color::CssColor::parse(value, computed.color_scheme_dark, computed.color.unwrap_or(crate::color::BLACK)) {
+                        let [r, g, b, a] = color.to_rgba8();
+                        let hex = if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") };
+                        append(name, &hex);
+                        return;
+                    }
+                }
+                append(name, value);
+            };
+            let dashes = styles.map(|all| svg_path_length::dash_declarations(tree, all, nid)).unwrap_or_default();
+            if let Some(declarations) = &computed.svg_paint {
+                for (&name, value) in declarations.iter() {
+                    if !dashes.iter().any(|(dash, _)| *dash == name) { paint_value(name, value); }
                 }
             }
-            if let Some(value) = computed.svg_stroke.as_deref() {
-                if let Some(value) = resolve_svg_presentation_value("stroke", value, properties) {
-                    append(
-                        "stroke",
-                        if value.eq_ignore_ascii_case("currentcolor") {
-                            "currentColor"
-                        } else {
-                            value.as_ref()
-                        },
-                    );
+            for (name, value) in &dashes { paint_value(name, value); }
+            for (name, ink) in [("fill", &computed.svg_fill), ("stroke", &computed.svg_stroke)] {
+                if let Some(value) = ink.as_deref().and_then(|v| resolve_svg_presentation_value(name, v, properties)) {
+                    paint_value(name, value.as_ref());
                 }
             }
             if let Some(value) = computed.svg_stroke_width.as_deref() {
@@ -11984,6 +13318,10 @@ fn serialize_svg_node(
                 }
             }
             if matches!(tag, "svg" | "text" | "textPath" | "textpath" | "tspan") {
+                if let Some(mode) = computed.writing_mode {
+                    let mode = if mode == crate::WritingMode::SidewaysRl { "vertical-rl" } else { mode.css() };
+                    append("writing-mode", mode);
+                }
                 if let Some(value) = computed.font_size {
                     append("font-size", &format!("{value}px"));
                 }
@@ -11997,7 +13335,7 @@ fn serialize_svg_node(
                     append("font-style", "italic");
                 }
             }
-            if let Some(color) = computed.color {
+            if let Some(color) = computed.foreground_rgba() {
                 append(
                     "color",
                     &format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]),
@@ -12014,18 +13352,48 @@ fn serialize_svg_node(
                 }
             }
         }
-        if !declarations.is_empty() {
+        let scoped = !is_root
+            && (measurement.is_some_and(|g| g.targets.contains(&nid))
+                || style.is_some_and(|s| s.clip_shape.is_some() || s.mask_images.is_some()));
+        let scope_id = scoped.then(|| {
+            node.get_attribute("id")
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let id = svg_effect::free_id(tree, nid, "object");
+                    buf.push_str(&format!(" id=\"{id}\""));
+                    id
+                })
+        });
+        if !declarations.is_empty() || scoped {
             buf.push_str(" style=\"");
             svg_escape_attr(&declarations, buf);
+            if let Some(id) = scope_id {
+                effects.push(svg_effect::Effect {
+                    node: nid,
+                    id,
+                    offset: buf.len(),
+                });
+            }
             buf.push('"');
         }
     }
     if is_root && !has_xmlns {
         buf.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
     }
+    if let Some(r) = foreign_rect {
+        buf.push_str(&format!(" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",r.x,r.y,r.width,r.height));
+        return;
+    }
+    if let Some(image) = image {
+        buf.push_str(&format!(" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"", image.width, image.height));
+        buf.push_str(&image.url);
+        buf.push_str("\"/>");
+        return;
+    }
     buf.push('>');
     for child in tree.children(nid) {
-        serialize_svg_node(
+        serialize_svg_node_with_effects(
             tree,
             child,
             false,
@@ -12033,6 +13401,9 @@ fn serialize_svg_node(
             custom_properties,
             suppress_opacity_for,
             buf,
+            effects,
+            embedded,
+            measurement,
         );
     }
     buf.push_str("</");
@@ -12045,79 +13416,6 @@ fn serialize_svg_node(
 /// final geometry group is backed by per-element SVG animated properties with
 /// CSS property IDs. XML-only attributes such as `d`, `viewBox`, and `id` must
 /// remain literal even when their text happens to contain `var()`.
-fn svg_css_presentation_attribute(name: &str) -> bool {
-    matches!(
-        name,
-        "alignment-baseline"
-            | "baseline-shift"
-            | "buffered-rendering"
-            | "clip"
-            | "clip-path"
-            | "clip-rule"
-            | "color"
-            | "color-interpolation"
-            | "color-interpolation-filters"
-            | "color-rendering"
-            | "cursor"
-            | "direction"
-            | "display"
-            | "dominant-baseline"
-            | "fill"
-            | "fill-opacity"
-            | "fill-rule"
-            | "filter"
-            | "flood-color"
-            | "flood-opacity"
-            | "font-family"
-            | "font-size"
-            | "font-stretch"
-            | "font-style"
-            | "font-variant"
-            | "font-weight"
-            | "image-rendering"
-            | "letter-spacing"
-            | "lighting-color"
-            | "marker-end"
-            | "marker-mid"
-            | "marker-start"
-            | "mask"
-            | "mask-type"
-            | "opacity"
-            | "overflow"
-            | "paint-order"
-            | "pointer-events"
-            | "shape-rendering"
-            | "stop-color"
-            | "stop-opacity"
-            | "stroke"
-            | "stroke-dasharray"
-            | "stroke-dashoffset"
-            | "stroke-linecap"
-            | "stroke-linejoin"
-            | "stroke-miterlimit"
-            | "stroke-opacity"
-            | "stroke-width"
-            | "text-anchor"
-            | "text-decoration"
-            | "text-rendering"
-            | "transform-origin"
-            | "unicode-bidi"
-            | "vector-effect"
-            | "visibility"
-            | "word-spacing"
-            | "writing-mode"
-            | "x"
-            | "y"
-            | "cx"
-            | "cy"
-            | "r"
-            | "rx"
-            | "ry"
-            | "width"
-            | "height"
-    )
-}
-
 fn resolve_svg_presentation_value<'a>(
     name: &str,
     value: &'a str,
@@ -12661,7 +13959,7 @@ fn paint_mask(
     border_radius: crate::ResolvedBorderRadii,
     fill: [u8; 4],
     radial_gradient: Option<&((f32, f32), Vec<([u8; 4], Option<f32>)>)>,
-    radial_geometry: Option<crate::RadialGradientGeometry>,
+    radial_geometry: Option<&crate::RadialGradientGeometry>,
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -12704,7 +14002,12 @@ fn paint_mask(
     };
     let normalized_linear = linear_gradient.map(|(_, stops)| normalized_stops(stops));
     let normalized_conic = conic_gradient.map(|(_, _, stops)| normalized_stops(stops));
-    let normalized_radial = radial_gradient.map(|(_, stops)| normalized_stops(stops));
+    let radial_sample = radial_gradient.map(|(center, stops)| {
+        let x = rect.x + rect.width * center.0;
+        let y = rect.y + rect.height * center.1;
+        let radii = resolve_radial_gradient_radii(rect, Point::from_xy(x, y), radial_geometry, em, root_font_size, viewport);
+        (x, y, radii, normalized_stops(stops))
+    });
     // The recolored box is drawn untransformed, so only its part inside the
     // paint surface can show. Recolor just that window instead of the whole
     // CSS-sized box.
@@ -12756,20 +14059,9 @@ fn paint_mask(
                 (linear_gradient, normalized_linear.as_deref())
             {
                 linear_color_at(rect, *angle, stops, sample_x, sample_y)
-            } else if let (Some((center, _)), Some(stops)) =
-                (radial_gradient, normalized_radial.as_deref())
-            {
-                radial_color_at(
-                    rect,
-                    *center,
-                    stops,
-                    radial_geometry,
-                    em,
-                    root_font_size,
-                    viewport,
-                    sample_x,
-                    sample_y,
-                )
+            } else if let Some((cx, cy, radii, stops)) = &radial_sample {
+                let position = radii.map_or(0., |(rx, ry)| (((sample_x - cx) / rx).powi(2) + ((sample_y - cy) / ry).powi(2)).sqrt());
+                sample_normalized_stops(stops, position)
             } else {
                 fill
             };
@@ -12813,6 +14105,35 @@ mod tests {
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    #[test]
+    fn clipped_text_retains_only_the_background_ink_and_reuses_its_storage() {
+        for (width, height, left) in [(240, 160, 17), (421, 237, -9)] {
+            let tree = parse_html(&format!(r#"<style>
+                body {{margin:0;background:#524}}
+                #label {{position:absolute;left:{left}px;top:11.5px;width:64px;height:32px;
+                    font:20px sans-serif;background:linear-gradient(36deg,white,blue);
+                    background-clip:text;color:transparent}}
+                </style><div id="label">Glyph</div>"#));
+            let label = tree.get_element_by_id("label").unwrap();
+            let owner = crate::inline::TextFillOwner::Element(label);
+            let mut cache = RenderResourceCache::default();
+            let mut prepared = prepare_dom(&tree, (width as f32, height as f32), None, &mut cache).unwrap();
+            let mut previous = None;
+            for _ in 0..3 {
+                let frame = paint_prepared_with_surface_color(&tree, &mut prepared, &mut cache, (0., 0.), [255;4]).unwrap();
+                let pixels = cache.text_fills.live.get(&owner).unwrap().1.pixels();
+                let bytes = std::mem::size_of_val(pixels);
+                assert!(bytes <= 68 * 36 * 4, "{} bytes for a 64 by 32 background", bytes);
+                let pointer = pixels.as_ptr();
+                if let Some((pixels, allocation)) = previous {
+                    assert_eq!(frame, pixels);
+                    assert_eq!(pointer, allocation);
+                }
+                previous = Some((frame, pointer));
+            }
+        }
+    }
 
     #[test]
     fn hit_testing_excludes_bottom_and_right_box_edges() {
@@ -13089,6 +14410,35 @@ mod tests {
     }
 
     #[test]
+    fn compositing_the_occupied_part_of_a_group_matches_the_whole_layer() {
+        let (width, height) = (97u32, 61u32);
+        let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+        for (i, value) in mask.data_mut().iter_mut().enumerate() { *value = (i * 7 % 256) as u8; }
+        for (opacity, masked, offset, quality) in [(1.0, false, (0, 0), tiny_skia::FilterQuality::Nearest),
+            (0.37, false, (-5, 3), tiny_skia::FilterQuality::Nearest), (0.81, true, (4, -2), tiny_skia::FilterQuality::Bilinear)] {
+            let mut backdrop = Pixmap::new(width, height).unwrap();
+            for (i, pixel) in backdrop.pixels_mut().iter_mut().enumerate() {
+                let alpha = (i * 11 % 256) as u8;
+                *pixel = tiny_skia::PremultipliedColorU8::from_rgba(alpha / 3, alpha / 2, alpha, alpha).unwrap();
+            }
+            let mut layer = Pixmap::new(width, height).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(210, 40, 90, 170));
+            layer.fill_path(&PathBuilder::from_circle(41.3, 22.6, 9.4).unwrap(), &paint, FillRule::Winding, Transform::identity(), None);
+            layer.pixels_mut()[40 * width as usize + 60] = tiny_skia::PremultipliedColorU8::from_rgba(5, 6, 7, 9).unwrap();
+            let group = tiny_skia::PixmapPaint { opacity, quality, ..Default::default() };
+            let mask = masked.then_some(&mask);
+            let mut whole = backdrop.clone();
+            layers::draw_group(&mut whole, offset.0, offset.1, layer.as_ref(), &group, mask, None);
+            let (occupied, x, y) = crop_isolated_layer(layer, 0).unwrap();
+            assert!(occupied.width() * occupied.height() < width * height / 2);
+            let mut part = backdrop.clone();
+            layers::draw_group(&mut part, offset.0 + x as i32, offset.1 + y as i32, occupied.as_ref(), &group, mask, None);
+            assert_eq!(whole.data(), part.data(), "opacity={opacity} masked={masked} offset={offset:?}");
+        }
+    }
+
+    #[test]
     fn cropped_filter_blur_matches_full_surface() {
         for sigma in [0.5, 2.0, 8.0, 15.0] {
             let mut layer = Pixmap::new(128, 96).unwrap();
@@ -13250,6 +14600,24 @@ mod tests {
             blurred_edge.red() < 240 && blurred_edge.green() < 240 && blurred_edge.blue() < 240,
             "the issue's 2px 2px 3px shadow must retain ink outside the box: {blurred_edge:?}"
         );
+    }
+
+    #[test]
+    fn local_images_share_the_inline_line_and_use_page_transport_bytes() {
+        let tree = parse_html(r#"<body style="margin:0"><svg width="20" height="20"><image href="tile.svg" width="20" height="20"/></svg><img src="tile.svg" width="20" height="20"></body>"#);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| None);
+        cache.set_document_scoped(true);
+        cache.set_sync_loading_enabled(false);
+        let tile = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>"#;
+        cache.seed("file:///page/tile.svg".into(), tile.to_vec());
+        let frame = paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
+            &tree, (80.0, 60.0), Some("file:///page/index.html"), (0.0, 0.0),
+            crate::AnimationSampleTime::default(), [255; 4], &mut cache,
+        ).unwrap();
+        for x in [10, 30] {
+            let pixel = frame.pixel(x, 10).unwrap();
+            assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (255, 0, 0));
+        }
     }
 
     #[test]
@@ -13977,7 +15345,7 @@ mod tests {
             prepared.layout().styles[&node("#colored")]
                 .placeholder_pseudo
                 .as_deref()
-                .and_then(|style| style.color),
+                .and_then(|style| style.foreground_rgba()),
             Some([255, 0, 0, 255])
         );
         assert_eq!(
@@ -13991,7 +15359,7 @@ mod tests {
             .placeholder_pseudo
             .as_deref()
             .expect("inherited placeholder style");
-        assert_eq!(inherited.color, Some([0, 0, 255, 255]));
+        assert_eq!(inherited.foreground_rgba(), Some([0, 0, 255, 255]));
         assert_eq!(inherited.opacity, Some(0.5));
 
         let pixmap = paint_prepared(&tree, &mut prepared, &mut resources, (0.0, 0.0))
@@ -15362,6 +16730,76 @@ mod tests {
     }
 
     #[test]
+    fn seeded_raster_paints_like_the_equivalent_bmp() {
+        let (width, height) = (7u32, 5u32);
+        let rgb: Vec<u8> = (0..width * height * 3).map(|i| (i * 37 % 251) as u8).collect();
+        let mut raster = Pixmap::new(width, height).unwrap();
+        for (dest, src) in raster.data_mut().chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+            dest.copy_from_slice(&[src[0], src[1], src[2], 255]);
+        }
+        let raster = Arc::new(raster);
+        let mut bmp = bmp_header(width, height).to_vec();
+        let stride = (width as usize * 3).next_multiple_of(4);
+        for row in rgb.chunks_exact(width as usize * 3) {
+            bmp.extend(row.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]));
+            bmp.resize(bmp.len() + stride - row.len(), 0);
+        }
+        let url = "https://example.test/clip.bmp";
+        let profile = ImageRequestProfile::NoCorsInclude;
+        let key = image_resource_key(url, profile);
+        let mut cache = RenderResourceCache::default();
+        cache.seed_image_raster_for_request(url.into(), profile, Arc::clone(&raster), None);
+        let Some(CachedResource::Bytes { bytes, .. }) = cache.entries.get(&key) else { panic!("no entry") };
+        let bytes = Arc::clone(bytes);
+        assert_eq!(image_intrinsic_dimensions(&bytes), Some((width as f32, height as f32)));
+        assert!(Arc::ptr_eq(&cache.raster_paint(&key, Arc::clone(&bytes), width, height).unwrap(), &raster));
+        for (w, h, nearest) in [(3, 2, false), (11, 9, false), (3, 2, true), (11, 9, true)] {
+            let options = RasterOptions { nearest, ..RasterOptions::default() };
+            let painted = cache.raster_paint_with_options(&key, Arc::clone(&bytes), w, h, options).unwrap();
+            assert_eq!(painted.data(), decode_raster(&bmp, w, h, options).unwrap().data(), "{w}x{h} nearest {nearest}");
+        }
+        assert_eq!(raster.data(), decode_raster(&bmp, width, height, RasterOptions::default()).unwrap().data());
+        assert_eq!(cache.retained_byte_len(), 54);
+        assert!(cache.holds_image_raster(url, profile, &raster));
+        assert!(!cache.holds_image_raster(url, profile, &Arc::new((*raster).clone())));
+        assert!(!cache.holds_image_raster(url, ImageRequestProfile::CorsInclude, &raster));
+        cache.seed_image(url.into(), profile, bmp.clone());
+        assert!(!cache.holds_image_raster(url, profile, &raster));
+        assert_eq!(cache.retained_byte_len(), bmp.len());
+        let mut small = RenderResourceCache::with_loader_and_limits(|_: &str| None, 4, raster.data().len() / 2);
+        small.seed_image_raster_for_request(url.into(), profile, Arc::clone(&raster), None);
+        let header = match small.entries.get(&key) { Some(CachedResource::Bytes { bytes, .. }) => Arc::clone(bytes), _ => panic!("raster larger than the byte budget was not retained") };
+        assert!(Arc::ptr_eq(&small.raster_paint(&key, header, width, height).unwrap(), &raster));
+    }
+
+    #[test]
+    fn releasing_a_clip_raster_only_discards_resizes_of_the_matching_request() {
+        let url = "https://example.test/frames.bmp";
+        let mut cache = RenderResourceCache::default();
+        let mut pixels = Pixmap::new(13, 7).unwrap();
+        pixels.fill(tiny_skia::Color::WHITE);
+        let raster = Arc::new(pixels);
+        let other = Arc::new((*raster).clone());
+        let profile = ImageRequestProfile::NoCorsInclude;
+        let cors = ImageRequestProfile::CorsInclude;
+        for (p, source) in [(profile, &raster), (cors, &other)] {
+            cache.seed_image_raster_for_request(url.into(), p, Arc::clone(source), None);
+            let key = image_resource_key(url, p);
+            let CachedResource::Bytes { bytes, .. } = &cache.entries[&key] else { panic!("missing image") };
+            cache.raster_paint(&key, Arc::clone(bytes), 5, 3).unwrap();
+        }
+        assert_eq!(cache.raster_paints.len(), 2);
+        cache.release_image_raster(url, profile, &other);
+        cache.release_image_raster(url, cors, &raster);
+        assert_eq!(cache.raster_paints.len(), 2);
+        cache.release_image_raster(url, profile, &raster);
+        assert!(!cache.has_live_image_outcome(url, profile));
+        assert!(cache.holds_image_raster(url, cors, &other));
+        assert_eq!(cache.raster_paints.len(), 1);
+        assert_eq!(cache.raster_paints[0].resource_key, image_resource_key(url, cors));
+    }
+
+    #[test]
     fn raster_paint_cache_drops_replaced_failed_and_evicted_resources() {
         let mut cache = RenderResourceCache::with_loader_and_limits(HttpResourceLoader, 1, 4096);
         let bytes = raster_cache_fixture();
@@ -16150,6 +17588,19 @@ mod tests {
     }
 
     #[test]
+    fn expanding_overflow_beyond_rounded_ink_preserves_edge_coverage() {
+        let render = |width| {
+            let tree = parse_html(&format!(r#"<html style="background:#19263a"><body style="margin:0">
+                <div style="width:{width}px;height:80px;overflow:hidden;position:relative">
+                    <div style="position:absolute;left:6px;top:8px;width:60px;height:48px;
+                                background:#ed7655;border-radius:16px"></div>
+                </div></body></html>"#));
+            paint_dom(&tree, (80.0, 80.0), None).unwrap()
+        };
+        assert!(render(80).data() == render(78).data());
+    }
+
+    #[test]
     fn rounded_overflow_clips_descendants_at_the_padding_edge() {
         let tree = parse_html(
             r#"<html style="margin:0"><body style="margin:0;background:white">
@@ -16387,6 +17838,46 @@ mod tests {
         assert_eq!((rect.width, rect.height), (40.0, 20.0));
         assert_eq!(prepared.layout.styles[&id].outline.specified_width, 9.0);
         assert_eq!(prepared.computed_style(id).unwrap()["outline-width"], "0px");
+    }
+
+    #[test]
+    fn outline_of_a_box_without_extent_keeps_square_corners() {
+        let green = |pixmap: &Pixmap, x: u32, y: u32| {
+            let p = pixmap.pixel(x, y).expect("pixel");
+            (p.red(), p.green(), p.blue()) == (0, 128, 0)
+        };
+        for (size, radius) in [
+            ("width:0;height:0", ""),
+            ("width:0;height:0", "border-radius:50%"),
+            ("width:0;height:20px", "border-radius:50%"),
+            ("width:30px;height:0", "border-radius:50%"),
+            ("width:0;height:0", "border-radius:8px"),
+        ] {
+            let tree = parse_html(&format!(
+                r#"<html><body style="margin:0;background:white"><div style="position:absolute;left:40px;top:40px;
+                    {size};{radius};outline:solid green 20px"></div></body></html>"#
+            ));
+            let pixmap = paint_dom(&tree, (120.0, 120.0), None).expect("outline paint");
+            let (w, h) = match size {
+                "width:0;height:20px" => (0, 20),
+                "width:30px;height:0" => (30, 0),
+                _ => (0, 0),
+            };
+            let (right, bottom) = (40 + w + 19, 40 + h + 19);
+            for (x, y) in [(21, 21), (right, 21), (21, bottom), (right, bottom), (40, 40)] {
+                assert!(green(&pixmap, x, y), "{size} {radius}: outline corner ({x},{y}) must be painted");
+            }
+            for (x, y) in [(19, 30), (30, 19), (right + 2, 30), (30, bottom + 2)] {
+                assert!(!green(&pixmap, x, y), "{size} {radius}: ({x},{y}) lies outside the outline");
+            }
+        }
+        let tree = parse_html(
+            r#"<html><body style="margin:0;background:white"><div style="position:absolute;left:40px;top:40px;
+                width:40px;height:40px;border-radius:50%;outline:solid green 20px"></div></body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (120.0, 120.0), None).expect("outline paint");
+        assert!(!green(&pixmap, 22, 22), "an elliptical box keeps a curved outline corner");
+        assert!(green(&pixmap, 60, 25), "the outline band of an elliptical box is painted");
     }
 
     #[test]
@@ -16992,7 +18483,6 @@ mod tests {
         let mut cache = RenderResourceCache::default();
         let mut selected = HashMap::new();
         assert!(collect_content_image_intrinsics(
-            &tree,
             &first.styles,
             None,
             &mut cache,
@@ -17050,8 +18540,8 @@ mod tests {
     #[test]
     fn repeated_content_image_prepare_reuses_intrinsic_and_corrects_changes() {
         const SOURCE: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='8'%3E%3C/svg%3E";
-        const CONTENT_A: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='30'%20height='20'%3E%3C/svg%3E";
-        const CONTENT_B: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='50'%20height='10'%3E%3C/svg%3E";
+        const CONTENT_A: &str = "data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%2730%27%20height=%2720%27%3E%3C/svg%3E";
+        const CONTENT_B: &str = "data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%2750%27%20height=%2710%27%3E%3C/svg%3E";
         let make_tree = |content: Option<&str>| {
             let content = content
                 .map(|url| format!("content:url('{url}');"))
@@ -17125,22 +18615,26 @@ mod tests {
             ids[0],
             "a".into(),
             crate::ReplacedIntrinsic::from_dimensions(1.0, 1.0),
+            1.0,
         );
         resources.remember_content_image_intrinsic(
             ids[1],
             "b".into(),
             crate::ReplacedIntrinsic::from_dimensions(2.0, 2.0),
+            1.0,
         );
         // Refreshing id 1 makes id 2 the oldest entry.
         resources.remember_content_image_intrinsic(
             ids[0],
             "a2".into(),
             crate::ReplacedIntrinsic::from_dimensions(3.0, 3.0),
+            1.0,
         );
         resources.remember_content_image_intrinsic(
             ids[2],
             "c".into(),
             crate::ReplacedIntrinsic::from_dimensions(4.0, 4.0),
+            1.0,
         );
 
         assert_eq!(resources.content_image_intrinsics.len(), 2);
@@ -17389,7 +18883,7 @@ mod tests {
         let cta = tree.get_element_by_id("cta").unwrap();
         let rect = laid.rects[&cta];
         let style = &laid.styles[&cta];
-        assert_eq!(style.color, Some([0, 0, 0, 0]));
+        assert_eq!(style.foreground_rgba(), Some([0, 0, 0, 0]));
         let pixmap = paint_dom(&tree, (500.0, 300.0), None).expect("pixmap");
         let rows = (rect.y.floor() as u32..(rect.y + rect.height).ceil() as u32)
             .map(|y| {
@@ -18035,9 +19529,9 @@ mod tests {
         let cssom = tree.get_element_by_id("cssom-transform").unwrap();
         let computed = prepared.computed_style(cssom).unwrap();
         assert_eq!(computed["transform"], "matrix(1, 0, 0, 1, 10, 0)");
-        assert_eq!(computed["translate"], "7px 0px");
+        assert_eq!(computed["translate"], "7px");
         assert_eq!(computed["rotate"], "30deg");
-        assert_eq!(computed["scale"], "2 2");
+        assert_eq!(computed["scale"], "2");
     }
 
     #[test]
@@ -18300,18 +19794,18 @@ mod tests {
     fn native_text_metrics_match_css_em_sizes_and_font_weights() {
         // Chrome at 14 CSS px with the same Liberation/DejaVu faces.
         for (family, bold, text, expected) in [
-            ("Arial", false, "abcdefghij", 63.828125),
-            ("Arial", false, "Create new form", 103.484375),
-            ("Arial", false, "AVATAR Toffee", 93.390625),
-            ("Arial", false, "caf\u{e9} \u{3a9}mega", 75.84375),
-            ("Arial", true, "abcdefghij", 70.015625),
-            ("Times New Roman", false, "abcdefghij", 59.09375),
-            ("Times New Roman", true, "abcdefghij", 63.0),
-            ("Courier New", false, "abcdefghij", 84.015625),
-            ("Courier New", true, "abcdefghij", 84.015625),
-            ("system-ui", false, "abcdefghij", 73.140625),
-            ("system-ui", true, "abcdefghij", 82.96875),
-            ("MissingFont, Arial", false, "abcdefghij", 63.828125),
+            ("Arial", false, "abcdefghij", 65.0),
+            ("Arial", false, "Create new form", 106.0),
+            ("Arial", false, "AVATAR Toffee", 94.0),
+            ("Arial", false, "caf\u{e9} \u{3a9}mega", 77.0),
+            ("Arial", true, "abcdefghij", 73.0),
+            ("Times New Roman", false, "abcdefghij", 59.0),
+            ("Times New Roman", true, "abcdefghij", 64.0),
+            ("Courier New", false, "abcdefghij", 80.0),
+            ("Courier New", true, "abcdefghij", 80.0),
+            ("system-ui", false, "abcdefghij", 75.0),
+            ("system-ui", true, "abcdefghij", 83.0),
+            ("MissingFont, Arial", false, "abcdefghij", 65.0),
         ] {
             let width = measure_text(text, 14.0, bold, Some(family));
             assert!((width - expected).abs() < 0.5,
@@ -18568,7 +20062,7 @@ mod tests {
         let svg = tree.query_selector("svg").unwrap().unwrap();
         let layout = crate::dom::layout_dom(&tree, (160.0, 80.0));
         let markup =
-            serialize_svg_styled(&tree, svg, &layout.styles, &layout.custom_properties, None);
+            serialize_svg_styled(&tree, svg, &layout.styles, &layout.custom_properties, None, &mut Vec::new());
         assert!(
             markup.contains("fill:#00cc55!important"),
             "computed author fill must cross the standalone boundary: {markup}"
@@ -18587,6 +20081,27 @@ mod tests {
             painted_green,
             "author-styled SVG text should rasterize with embedded fonts"
         );
+    }
+
+    #[test]
+    fn svg_web_font_uses_the_declared_family_in_shaped_text() {
+        let font = crate::inline::WebFont {
+            descriptors: None,
+            data: Arc::new(MONO_FONT_BYTES.to_vec()),
+            family: Some("Display Face".into()),
+            ranges: None,
+            weight: None,
+            italic: None,
+        };
+        let database = svg_font_database_with_web_fonts(&[font]);
+        for family in ["Display Face", "display face"] {
+            let query = usvg::fontdb::Query {
+                families: &[usvg::fontdb::Family::Name(family)],
+                ..Default::default()
+            };
+            let id = database.query(&query).expect("declared SVG font face");
+            assert!(database.face(id).unwrap().post_script_name.contains("Mono"));
+        }
     }
 
     #[test]
@@ -18619,7 +20134,7 @@ mod tests {
             <text x="8" y="34" font-size="24" fill="#00cc55">★</text>
             <text x="8" y="4" font-size="24" fill="#00cc55">&#x378;</text>
         </svg>"##;
-        let pixmap = render_svg_with_font_database(svg.as_bytes(), 60, 50, &svg_font_database(), true)
+        let pixmap = render_svg_with_font_database(svg.as_bytes(), 60, 50, &svg_font_database(), true, &HashMap::new())
             .expect("raster");
         assert!(
             pixmap
@@ -18797,7 +20312,14 @@ mod tests {
         );
         let svg = tree.query_selector("#icon").unwrap().unwrap();
         let laid = crate::dom::layout_dom(&tree, (70.0, 10.0));
-        let markup = serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None);
+        let markup = serialize_svg_styled(
+            &tree,
+            svg,
+            &laid.styles,
+            &laid.custom_properties,
+            None,
+            &mut Vec::new(),
+        );
 
         assert!(
             markup.contains(r##"fill="#dc1e28""##)
@@ -19036,6 +20558,61 @@ mod tests {
     }
 
     #[test]
+    fn svg_href_wins_over_xlink_in_either_attribute_order() {
+        let tree = parse_html(r##"<body style="margin:0"><svg width="60" height="20"
+          xmlns:xlink="http://www.w3.org/1999/xlink"><defs>
+          <rect id="blue" width="20" height="20" fill="blue"/>
+          <rect id="red" width="20" height="20" fill="red"/></defs>
+          <use href="#blue" xlink:href="#red"/>
+          <use x="20" xlink:href="#red" href="#blue"/>
+          <use x="40" xlink:href="#red"/></svg></body>"##);
+        let pixmap = paint_dom(&tree, (60., 20.), None).unwrap();
+        for (x, expected) in [(5, [0, 0, 255]), (25, [0, 0, 255]), (45, [255, 0, 0])] {
+            let pixel = pixmap.pixel(x, 5).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], expected);
+        }
+    }
+
+    #[test]
+    fn svg_rect_css_sizes_scale_with_symbol_instances() {
+        let tree = parse_html(r##"<body style="margin:0"><style>rect {width:60px; height:40px}</style>
+          <svg width="100" height="100"><defs><symbol id="tile" viewBox="0 0 100 100">
+          <rect width="10" height="10" fill="blue"/></symbol></defs>
+          <rect fill="red"/><use href="#tile" width="50" height="50"/></svg></body>"##);
+        let pixmap = paint_dom(&tree, (100., 100.), None).unwrap();
+        for ((x, y), expected) in [((26, 16), [0, 0, 255]), ((31, 21), [255, 0, 0]), ((62, 42), [255; 3])] {
+            let pixel = pixmap.pixel(x, y).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], expected);
+        }
+    }
+
+    #[test]
+    fn svg_without_an_intrinsic_ratio_uses_the_default_object_axes() {
+        let tree = parse_html(r#"<style>body { margin:0 } svg {display:block}</style>
+          <svg id="natural"><rect width="100" height="100"/></svg>
+          <svg id="narrow" width="80"><circle r="3"/></svg>
+          <svg id="short" height="90"></svg>"#);
+        let prepared = prepare_dom(&tree, (600., 600.), None, &mut RenderResourceCache::default()).unwrap();
+        for (name, w, h) in [("natural", 300., 150.), ("narrow", 80., 150.), ("short", 300., 90.)] {
+            let id = tree.get_element_by_id(name).unwrap();
+            let rect = prepared.layout.rects[&id];
+            assert_eq!((rect.width, rect.height), (w, h), "{name}");
+        }
+    }
+
+    #[test]
+    fn svg_text_transform_shapes_the_displayed_case_in_nested_spans() {
+        let render = |contents: &str| {
+            let page = format!(r#"<body style="margin:0"><svg width="180" height="60">{contents}</svg></body>"#);
+            paint_dom(&parse_html(&page), (180., 60.), None).unwrap()
+        };
+        let styled = render(r#"<text y="30" style="text-transform:uppercase">Test<tspan> élan</tspan><tspan style="text-transform:lowercase"> HI</tspan></text>"#);
+        let expected = render(r#"<text y="30">TEST<tspan> ÉLAN</tspan><tspan> hi</tspan></text>"#);
+        assert!(expected.pixels().iter().any(|pixel| pixel.red() < 128));
+        assert!(styled.data() == expected.data());
+    }
+
+    #[test]
     fn paints_inline_svg_use_reference() {
         // The icon-sprite pattern: <use href="#id"> resolves against a <defs>
         // element in the same svg only because the whole subtree is serialized
@@ -19182,7 +20759,7 @@ mod tests {
         let laid = crate::dom::layout_dom(&tree, (100.0, 100.0));
         let svg = tree.query_selector("#icon").unwrap().unwrap();
         let mut markup =
-            serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None);
+            serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None, &mut Vec::new());
         let mut cache = RenderResourceCache::default();
         let mut sprite_cache = std::collections::HashMap::new();
         inject_external_sprites(
@@ -19219,7 +20796,7 @@ mod tests {
         let laid = crate::dom::layout_dom(&tree, (100.0, 100.0));
         let svg = tree.query_selector("#icon").unwrap().unwrap();
         let mut markup =
-            serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None);
+            serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None, &mut Vec::new());
         let mut cache = RenderResourceCache::default();
         let mut sprite_cache = std::collections::HashMap::from([(
             "icons.svg#badge".to_string(),
@@ -19303,14 +20880,21 @@ mod tests {
         );
         let laid = crate::dom::layout_dom(&tree, (100.0, 100.0));
         let svg = tree.query_selector("#icon").unwrap().unwrap();
-        let markup = serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None);
+        let markup = serialize_svg_styled(
+            &tree,
+            svg,
+            &laid.styles,
+            &laid.custom_properties,
+            None,
+            &mut Vec::new(),
+        );
         assert!(
             !markup.to_ascii_lowercase().contains("light-dark("),
             "unsupported CSS Color 5 syntax must not reach usvg: {markup}"
         );
         assert!(
-            markup.contains("fill:#51565dff!important")
-                && markup.contains("stroke:#000000ff!important"),
+            markup.contains("fill:#51565d!important")
+                && markup.contains("stroke:#000000!important"),
             "serialized presentation colors must use the dark subtree scheme: {markup}"
         );
         let pixmap = render_svg(markup.as_bytes(), 10, 10).expect("resolved SVG renders");
@@ -19351,7 +20935,7 @@ mod tests {
             observed.lock().unwrap().push(url.to_owned());
             Some(SERIF_FONT_BYTES.to_vec())
         });
-        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[]);
+        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
         assert_eq!(fonts.iter().map(|f| f.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec!["Second", "First", "Shadow"]);
         assert_eq!(fonts[0].weight, Some((700, 700)));
@@ -19365,7 +20949,7 @@ mod tests {
         });
         tree.with_node_mut(preload, |node| node.set_attribute("href", "first.ttf".into()));
         tree.remove(visible);
-        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[]);
+        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
         assert_eq!(fonts.iter().map(|f| f.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec!["Changed", "Second", "Shadow"]);
         assert_eq!(fonts[0].weight, Some((600, 600)));
@@ -19435,8 +21019,8 @@ mod tests {
         "#;
         let faces = font_face_blocks(css);
         assert_eq!(faces.len(), 2);
-        assert!(!font_face_covers_ascii(faces[0]));
-        assert!(font_face_covers_ascii(faces[1]));
+        assert!(!crate::fonts::covers(&font_face_declaration(faces[0], "unicode-range").and_then(crate::fonts::ranges), 'A'));
+        assert!(crate::fonts::covers(&font_face_declaration(faces[1], "unicode-range").and_then(crate::fonts::ranges), 'A'));
         assert_eq!(font_face_family(faces[1]).as_deref(), Some("Example"));
         assert_eq!(font_face_weight(faces[1]), Some((350, 650)));
         assert_eq!(font_face_italic(faces[1]), Some(true));
@@ -19453,7 +21037,7 @@ mod tests {
     fn font_face_without_unicode_range_is_general_purpose() {
         let css = r#"@font-face{font-family:Example;src:url(example.otf)}"#;
         let face = font_face_blocks(css)[0];
-        assert!(font_face_covers_ascii(face));
+        assert!(crate::fonts::covers(&font_face_declaration(face, "unicode-range").and_then(crate::fonts::ranges), 'A'));
         assert_eq!(font_face_urls(face), vec!["example.otf"]);
     }
 
@@ -19490,6 +21074,8 @@ mod tests {
             Some("https://example.test/page.html"),
             &mut resources,
             &[],
+            (100.0, 100.0),
+            crate::CssMediaType::Screen,
         );
 
         assert_eq!(fonts.len(), 1);
@@ -19543,10 +21129,8 @@ mod tests {
             Some("https://example.test/page/index.html"),
             &mut RenderResourceCache::default(),
         )
-        .expect("fallback render")
-        .document_rect(sample)
-        .expect("fallback geometry")
-        .width;
+        .expect("fallback render");
+        assert!(!fallback.layout.text_engine.shaped_with_family(fallback.layout.ifc_items[&sample], "DynamicFixture"));
         let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
         let loader_loads = Arc::clone(&loads);
         let mut resources = RenderResourceCache::with_loader(move |url: &str| {
@@ -19570,14 +21154,7 @@ mod tests {
             }],
         )
         .expect("dynamic font render");
-        let dynamic = prepared
-            .document_rect(sample)
-            .expect("dynamic geometry")
-            .width;
-        assert_ne!(
-            fallback, dynamic,
-            "dynamic face must participate in shaping"
-        );
+        assert!(prepared.layout.text_engine.shaped_with_family(prepared.layout.ifc_items[&sample], "DynamicFixture"));
         assert_eq!(
             *loads.lock().expect("dynamic font loads"),
             vec!["https://example.test/fonts/fixture.ttf".to_string()]
@@ -20619,7 +22196,7 @@ mod tests {
             offset_y: 0.0,
             blur: 8.0,
             spread: 2.0,
-            color: [0, 0, 0, 255],
+            color: crate::color::BLACK,
             inset: false,
         });
         style.outline.style = crate::BorderStyle::Solid;
@@ -20634,9 +22211,9 @@ mod tests {
             },
             &style,
         );
-        assert_eq!(ink.x, 76.0, "outset shadow must widen the cull rect");
+        assert_eq!(ink.x, 72.0, "outset shadow must widen the cull rect");
         assert_eq!(
-            ink.y, 0.0,
+            ink.y, -4.0,
             "shadow blur must widen the cull rect vertically"
         );
         assert_eq!(ink.x + ink.width, 127.0);
@@ -20679,6 +22256,30 @@ mod tests {
                 "offscreen ancestor overflow clip must suppress {label}: {pixel:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_scaled_backdrop_filter_stays_opaque_where_it_crosses_the_surface_edge() {
+        for (scale, width) in [("1.1", 20), ("1.5", 21), ("2", 13)] {
+            let tree = parse_html(&format!(r#"<style>*{{margin:0}}body{{background:white}}
+                main{{position:relative;width:{width}px;height:{width}px;transform:scale({scale})}}
+                b{{display:block;width:100%;height:100%;backdrop-filter:invert(1)}}</style><main><b></b></main>"#));
+            let pixels = paint_dom(&tree, (40., 30.), None).unwrap();
+            for y in [0, 3, 5] {
+                let pixel = pixels.pixel(0, y).unwrap();
+                assert_eq!((pixel.red(), pixel.alpha()), (0, 255), "scale {scale}, row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_a_group_samples_across_nested_edges() {
+        let tree = parse_html(r#"<style>*{margin:0}
+            main{position:absolute;width:12px;height:6px;transform-origin:0 0;transform:scale(1.5);background:black}
+            b{position:absolute;left:3px;width:3px;height:6px;background:white}</style><main><b></b></main>"#);
+        let pixels = paint_dom(&tree, (24., 14.), None).unwrap();
+        assert!((120..=136).contains(&pixels.pixel(4, 4).unwrap().red()));
+        assert_eq!(pixels.pixel(6, 4).unwrap().red(), 255);
     }
 
     #[test]

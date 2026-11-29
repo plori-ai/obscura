@@ -5,6 +5,19 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
+    println!("cargo:rerun-if-changed=js/canvas.js");
+    println!("cargo:rerun-if-changed=js/geometry.js");
+    println!("cargo:rerun-if-changed=js/dom_matrix.js");
+    println!("cargo:rerun-if-changed=js/css_typed_om.js");
+    println!("cargo:rerun-if-changed=js/view_transition.js");
+    println!("cargo:rerun-if-changed=js/scroll_timeline.js");
+    println!("cargo:rerun-if-changed=js/timeline_trigger.js");
+    println!("cargo:rerun-if-changed=js/svg_geometry.js");
+    println!("cargo:rerun-if-changed=js/html_reflection.js");
+    println!("cargo:rerun-if-changed=js/form_validation.js");
+    println!("cargo:rerun-if-changed=js/shadow_events.js");
+    println!("cargo:rerun-if-changed=js/adoption.js");
+    println!("cargo:rerun-if-changed=js/webidl.js");
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -16,7 +29,7 @@ fn main() {
     let is_cross = target != host;
 
     let bootstrap_source = include_str!("js/bootstrap.js")
-        .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"));
+        .replace("/* EMBEDDED_MODULES */", concat!(include_str!("js/indexed_db.js"), "\n", include_str!("js/canvas.js"), "\n", include_str!("js/svg_geometry.js"), "\n", include_str!("js/geometry.js"), "\n", include_str!("js/dom_matrix.js"), "\n", include_str!("js/css_typed_om.js"), "\n", include_str!("js/html_reflection.js"), "\n", include_str!("js/form_validation.js"), "\n", include_str!("js/view_transition.js"), "\n", include_str!("js/scroll_timeline.js"), "\n", include_str!("js/timeline_trigger.js"), "\n", include_str!("js/shadow_events.js"), "\n", include_str!("js/adoption.js"), "\n", include_str!("js/webidl.js")));
     let bootstrap_js = bootstrap_source.as_str();
 
     if is_cross {

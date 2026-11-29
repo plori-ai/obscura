@@ -1,0 +1,27 @@
+<!doctype html>
+<style>
+  @keyframes vanish { to { display:none; opacity:.25 } }
+  .target::after { content:"end"; display:block; animation: vanish 1s both paused }
+  .target.hidden::after, .closed { display:none }
+</style>
+<div id="parent"><div class="target"></div></div>
+<script>
+function observe() {
+  const parent = document.querySelector('#parent');
+  const target = parent.firstElementChild;
+  const animations = () => target.getAnimations({subtree:true});
+  const first = animations()[0];
+  first.finish();
+  const results = [[animations().length, getComputedStyle(target,'::after').display]];
+  target.classList.add('hidden');
+  results.push([animations().length, first.playState]);
+  target.classList.remove('hidden');
+  const second = animations()[0];
+  results.push([animations().length, second !== first, second.playState]);
+  parent.classList.add('closed');
+  results.push([animations().length, second.playState]);
+  parent.classList.remove('closed');
+  results.push([animations().length, animations()[0] !== second]);
+  return results;
+}
+</script>

@@ -29,8 +29,7 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release -p obscura-cli --bi
   `cargo build` can re-link the whole workspace; the V8 compile is the cost, so
   avoid touching it when you don't need to.
 - **Stealth:** `--features render,stealth` retains the complete rendering
-  surface and adds the wreq/BoringSSL transport, fingerprint protections, and
-  tracker blocklist. BoringSSL builds through CMake, so `cmake` must be
+  surface and adds the wreq/BoringSSL transport and the tracker blocklist. BoringSSL builds through CMake, so `cmake` must be
   installed. The rendering build uses rustls and needs neither CMake nor OpenSSL.
 - If the vendored OpenSSL build hits an AVX-512 assembler error on your host,
   build with `OPENSSL_NO_VENDOR=1`.
@@ -168,8 +167,9 @@ One page must never hang or crash a worker:
 
 ## Stealth
 
-The stealth features (the `wreq` client, fingerprint and browser-identity
-adjustments) are privacy-first anti-fingerprinting: they present a normal,
-consistent browser fingerprint (user agent, timezone, navigator properties, and
-similar surfaces) so ordinary automation traffic is not singled out. They
-contain no bot or automation-abuse payload.
+The stealth feature changes the transport (the `wreq` client with a Chrome TLS
+and HTTP/2 profile) and adds tracker blocking. It does not change what the
+engine reports about itself: every build reports the real environment from
+`obscura-net/src/identity.rs` (user agent, platform, CPU count, memory, time
+zone, locale), the same in `navigator`, CDP answers and request headers. It
+contains no bot or automation-abuse payload.

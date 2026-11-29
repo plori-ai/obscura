@@ -8,7 +8,7 @@ use html5ever::{Attribute as HtmlAttribute, LocalName, Namespace, QualName};
 
 use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootMode};
 
-const MAX_PARSER_DEPTH: usize = 512;
+pub(crate) const MAX_PARSER_DEPTH: usize = 512;
 
 impl DomTree {
     fn parser_insertion_parent(&self, parent: NodeId) -> (NodeId, Option<usize>) {
@@ -396,6 +396,15 @@ impl TreeSink for DomTree {
         if self.attach_shadow_root_node(*location, root, mode).is_err() {
             return false;
         }
+        let has = |name: &str| attrs.iter().any(|attr| attr.name.local.as_ref() == name);
+        self.set_shadow_options(root, crate::tree::ShadowRootOptions {
+            declarative: true,
+            delegates_focus: has("shadowrootdelegatesfocus"),
+            clonable: has("shadowrootclonable"),
+            serializable: has("shadowrootserializable"),
+            manual_slots: attrs.iter().any(|attr| attr.name.local.as_ref() == "shadowrootslotassignment"
+                && attr.value.eq_ignore_ascii_case("manual")),
+        });
         // The temporary template was never inserted on the successful path,
         // but create_element registered any `id` before attachment. Use the
         // DOM removal path so that stale template ids cannot escape through
@@ -417,12 +426,18 @@ impl TreeSink for DomTree {
 }
 
 pub fn parse_html(html: &str) -> DomTree {
+    parse_html_with_options(html, true, true)
+}
+
+pub fn parse_html_with_options(html: &str, scripting: bool, declarative: bool) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_document, ParseOpts};
 
     let tree = DomTree::new();
-    tree.set_allow_declarative_shadow_roots(true);
-    parse_document(tree, ParseOpts::default())
+    tree.set_allow_declarative_shadow_roots(declarative);
+    let mut opts = ParseOpts::default();
+    opts.tree_builder.scripting_enabled = scripting;
+    parse_document(tree, opts)
         .from_utf8()
         .one(html.as_bytes())
 }
@@ -450,9 +465,14 @@ pub fn parse_fragment(html: &str) -> DomTree {
 /// top-level `<tr>` and mis-parses select/template fragments. Browsers instead
 /// use the receiver element as the fragment parsing context.
 pub fn parse_fragment_with_context(html: &str, context_name: QualName) -> DomTree {
+    parse_fragment_with_shadow_roots(html, context_name, false)
+}
+
+pub fn parse_fragment_with_shadow_roots(html: &str, context_name: QualName, allow: bool) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_fragment, ParseOpts};
     let tree = DomTree::new();
+    tree.set_allow_declarative_shadow_roots(allow);
     // Obscura's fragment parser backs innerHTML in a scripting-enabled
     // document. html5ever 0.39 makes that context flag explicit; keeping it
     // true preserves browser parsing for context-sensitive content such as

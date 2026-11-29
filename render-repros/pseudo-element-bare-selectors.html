@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Pseudo-element selectors without a compound selector before them</title>
+<style>
+@keyframes shade { from { background-color: rgb(10, 10, 10) } to { background-color: rgb(20, 20, 20) } }
+a, div, ::before { animation-duration: 1000s; animation-delay: -500s; animation-timing-function: steps(2, end) }
+#first::before { content: " "; animation-name: shade }
+::after { content: "a"; width: 7px; display: inline-block }
+section ::after { width: 9px }
+section > ::after { width: 11px }
+</style>
+<div id="first"></div><p id="plain"></p><section id="outer"><p id="child"></p><span><i id="deep"></i></span></section>
+<script>
+function inspect() {
+  const read = (element, pseudo, property) => getComputedStyle(element, pseudo).getPropertyValue(property);
+  return [read(first, '::before', 'background-color'),
+          read(plain, '::after', 'width'), read(child, '::after', 'width'), read(deep, '::after', 'width'),
+          read(outer, '::after', 'width')];
+}
+</script>

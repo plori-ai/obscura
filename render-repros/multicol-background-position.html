@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Layered backgrounds across column breaks</title>
+<style>
+  body { margin: 0; }
+  section { width: 185px; height: 51px; columns: 3; column-fill: auto; column-gap: 13px; }
+  article { height: 138px; border-block: 3px solid #18324a; padding-block: 2px;
+    background: linear-gradient(#238263 38%, #c96c42 38%) no-repeat padding-box, white; }
+  section + section { margin-top: 12px; }
+  section + section article { box-decoration-break: clone; background-blend-mode: multiply; }
+</style>
+<section><article></article></section>
+<section><article></article></section>

@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>View-transition groups take the captured element's writing and compositing properties</title>
+<style>
+#target { width: 40px; height: 20px; view-transition-name: target; mix-blend-mode: multiply; writing-mode: vertical-rl;
+  direction: rtl; text-orientation: upright; backdrop-filter: blur(2px); color-scheme: dark }
+#plain { width: 40px; height: 20px; view-transition-name: plain }
+</style>
+<div id="target"></div><div id="plain"></div>
+<script>
+const keys = ['mixBlendMode', 'writingMode', 'direction', 'backdropFilter'];
+const read = name => { const style = getComputedStyle(document.documentElement, '::view-transition-group(' + name + ')'); return keys.map(key => style[key]); };
+async function inspect() {
+  let during;
+  const transition = document.startViewTransition(() => { during = read('target'); });
+  await transition.ready;
+  const result = [during, read('target'), read('plain')];
+  transition.skipTransition();
+  await transition.finished;
+  return result;
+}
+if (location.hash === '#inspect') inspect().then(values => { window.inspected = values; });
+</script>

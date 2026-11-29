@@ -1,6 +1,7 @@
 //! Implements the track sizing algorithm
 //! <https://www.w3.org/TR/css-grid-1/#layout-algorithm>
-use super::types::{GridItem, GridTrack, TrackCounts};
+use super::types::{GridItem, GridTrack};
+use super::TrackProjection;
 use crate::geometry::{AbstractAxis, Line, Size};
 use crate::style::{AlignContent, AlignContentKeyword, AlignSelf, AvailableSpace};
 use crate::style_helpers::TaffyMinContent;
@@ -19,7 +20,7 @@ struct ItemBatcher {
     /// The starting index of the current batch
     index_offset: usize,
     /// The span of the items in the current batch
-    current_span: u16,
+    current_span: u32,
     /// Whether the current batch of items cross a flexible track
     current_is_flex: bool,
 }
@@ -155,7 +156,7 @@ where
 }
 
 /// To make track sizing efficient we want to order tracks
-/// Here a placement is either a Line<i16> representing a row-start/row-end or a column-start/column-end
+/// Here a placement is either a Line<i32> representing a row-start/row-end or a column-start/column-end
 #[inline(always)]
 pub(super) fn cmp_by_cross_flex_then_span_then_start(
     axis: AbstractAxis,
@@ -231,7 +232,7 @@ pub(super) fn compute_alignment_gutter_adjustment(
             .unwrap_or(0.0);
 
         let weighted_track_count =
-            (((tracks.len() - 3) / 2) * inner_gutter_weight as usize) + (2 * outer_gutter_weight as usize);
+            ((tracks.iter().skip(1).step_by(2).map(|t| t.repetitions as usize).sum::<usize>() - 1) * inner_gutter_weight as usize) + (2 * outer_gutter_weight as usize);
 
         return (free_space / weighted_track_count as f32) * inner_gutter_weight as f32;
     }
@@ -241,10 +242,10 @@ pub(super) fn compute_alignment_gutter_adjustment(
 
 /// Convert origin-zero coordinates track placement in grid track vector indexes
 #[inline(always)]
-pub(super) fn resolve_item_track_indexes(items: &mut [GridItem], column_counts: TrackCounts, row_counts: TrackCounts) {
+pub(super) fn resolve_item_track_indexes(items: &mut [GridItem], columns: &TrackProjection, rows: &TrackProjection) {
     for item in items {
-        item.column_indexes = item.column.map(|line| line.into_track_vec_index(column_counts) as u16);
-        item.row_indexes = item.row.map(|line| line.into_track_vec_index(row_counts) as u16);
+        item.column_indexes = item.column.map(|line| columns.index(line).unwrap() as u32);
+        item.row_indexes = item.row.map(|line| rows.index(line).unwrap() as u32);
     }
 }
 
@@ -295,9 +296,9 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         resolve_item_baselines(tree, axis, items, inner_node_size);
     }
 
-    // If all tracks have base_size = growth_limit, then skip the rest of this function.
-    // Note: this can only happen both track sizing function have the same fixed track sizing function
-    if axis_tracks.iter().all(|track| track.base_size == track.growth_limit) {
+    if axis_tracks.iter().all(|track| track.base_size == track.growth_limit
+        && !track.has_intrinsic_sizing_function() && (percentage_basis.is_some() || !track.uses_percentage()))
+    {
         return;
     }
 
@@ -315,7 +316,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
         let len = other_axis_tracks.len();
         let inner_gutter_tracks = other_axis_tracks[2..len].iter_mut().step_by(2);
         for track in inner_gutter_tracks {
-            track.content_alignment_adjustment = gutter_alignment_adjustment;
+            track.content_alignment_adjustment = gutter_alignment_adjustment * track.repetitions as f32;
         }
     }
 
@@ -425,7 +426,7 @@ fn initialize_track_sizes(
         track.base_size = track
             .min_track_sizing_function
             .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
-            .unwrap_or(0.0);
+            .unwrap_or(0.0) * track.repetitions as f32;
 
         // For each track, if the track’s max track sizing function is:
         // - A fixed sizing function
@@ -437,7 +438,7 @@ fn initialize_track_sizes(
         track.growth_limit = track
             .max_track_sizing_function
             .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
-            .unwrap_or(f32::INFINITY);
+            .unwrap_or(f32::INFINITY) * track.repetitions as f32;
 
         // In all cases, if the growth limit is less than the base size, increase the growth limit to match the base size.
         if track.growth_limit < track.base_size {
@@ -482,41 +483,25 @@ fn resolve_item_baselines(
             row_items
         };
 
-        // Count how many items in *this row* are baseline aligned
-        // If a row has one or zero items participating in baseline alignment then baseline alignment is a no-op
-        // for those items and we skip further computations for that row
-        let row_baseline_item_count = row_items.iter().filter(|item| item.align_self == AlignSelf::BASELINE).count();
-        if row_baseline_item_count <= 1 {
-            continue;
-        }
-
-        // Compute the baselines of all items in the row
-        for item in row_items.iter_mut() {
-            let measured_size_and_baselines = tree.perform_child_layout(
-                item.node,
-                Size::NONE,
-                inner_node_size,
-                Size::MIN_CONTENT,
-                SizingMode::InherentSize,
-                Line::FALSE,
-            );
-
-            let baseline = measured_size_and_baselines.first_baselines.y;
-            let height = measured_size_and_baselines.size.height;
-
-            item.baseline = Some(
-                baseline.unwrap_or(height)
-                    + item.margin.top.resolve_or_zero(inner_node_size.width, |val, basis| tree.calc(val, basis)),
-            );
-        }
-
-        // Compute the max baseline of all items in the row
-        let row_max_baseline =
-            row_items.iter().map(|item| item.baseline.unwrap_or(0.0)).max_by(|a, b| a.total_cmp(b)).unwrap();
-
-        // Compute the baseline shim for each item in the row
-        for item in row_items.iter_mut() {
-            item.baseline_shim = row_max_baseline - item.baseline.unwrap_or(0.0);
+        for alignment in [AlignSelf::BASELINE, AlignSelf::LAST_BASELINE] {
+            if row_items.iter().filter(|item| item.align_self == alignment).count() < 2 { continue; }
+            let mut largest = f32::NEG_INFINITY;
+            for item in row_items.iter_mut().filter(|item| item.align_self == alignment) {
+                let output = tree.perform_child_layout(item.node, Size::NONE, inner_node_size,
+                    Size::MIN_CONTENT, SizingMode::InherentSize, Line::FALSE);
+                let height = output.size.height;
+                let last = alignment == AlignSelf::LAST_BASELINE;
+                let baseline = if last { output.last_baseline } else { output.first_baselines.y }.unwrap_or(height);
+                let margin = if last { item.margin.bottom } else { item.margin.top };
+                let distance = (if last { height-baseline } else { baseline })
+                    + margin.resolve_or_zero(inner_node_size.width, |val,basis| tree.calc(val,basis));
+                item.baseline = Some(baseline);
+                item.baseline_shim = distance;
+                largest = largest.max(distance);
+            }
+            for item in row_items.iter_mut().filter(|item| item.align_self == alignment) {
+                item.baseline_shim = largest - item.baseline_shim;
+            }
         }
     }
 }
@@ -581,7 +566,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                         if axis_inner_node_size.is_none() {
                             f32_max(track.base_size, item_sizer.min_content_contribution(item, axis_tracks))
                         } else {
-                            track.base_size
+                            track.base_size / track.repetitions as f32
                         }
                     }
                     CompactLength::MAX_CONTENT_TAG => {
@@ -621,7 +606,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                         if axis_inner_node_size.is_none() {
                             f32_max(track.base_size, item_sizer.min_content_contribution(item, axis_tracks))
                         } else {
-                            track.base_size
+                            track.base_size / track.repetitions as f32
                         }
                     }
                     _ => unreachable!(),
@@ -970,7 +955,7 @@ fn distribute_item_space_to_base_size(
                 space,
                 tracks,
                 filter,
-                |_| 1.0,
+                |track| track.repetitions as f32,
                 track_limit,
                 intrinsic_contribution_type,
             )
@@ -980,7 +965,7 @@ fn distribute_item_space_to_base_size(
             space,
             tracks,
             track_is_affected,
-            |_| 1.0,
+            |track| track.repetitions as f32,
             track_limit,
             intrinsic_contribution_type,
         )
@@ -1110,13 +1095,13 @@ fn distribute_item_space_to_growth_limit(
         .filter(|track| {
             track.infinitely_growable || track.fit_content_limited_growth_limit(axis_inner_node_size) == f32::INFINITY
         })
-        .count();
+        .map(|track| track.repetitions).sum::<u32>();
     if number_of_growable_tracks > 0 {
         let item_incurred_increase = extra_space / number_of_growable_tracks as f32;
         for track in tracks.iter_mut().filter(|track| track_is_affected(track)).filter(|track| {
             track.infinitely_growable || track.fit_content_limited_growth_limit(axis_inner_node_size) == f32::INFINITY
         }) {
-            track.item_incurred_increase = item_incurred_increase;
+            track.item_incurred_increase = item_incurred_increase * track.repetitions as f32;
         }
     } else {
         // 3. Distribute space beyond limits
@@ -1126,7 +1111,7 @@ fn distribute_item_space_to_growth_limit(
             extra_space,
             tracks,
             track_is_affected,
-            |_| 1.0,
+            |track| track.repetitions as f32,
             |track| if track.growth_limit == f32::INFINITY { track.base_size } else { track.growth_limit },
             move |track| track.fit_content_limit(axis_inner_node_size),
         );
@@ -1161,7 +1146,7 @@ fn maximise_tracks(
             free_space,
             axis_tracks,
             |_| true,
-            |_| 1.0,
+            |track| track.repetitions as f32,
             |track| track.base_size,
             move |track: &GridTrack| track.fit_content_limited_growth_limit(axis_inner_node_size),
         );
@@ -1214,10 +1199,10 @@ fn expand_flexible_tracks(
                     .filter(|track| track.max_track_sizing_function.is_fr())
                     .map(|track| {
                         let flex_factor = track.flex_factor();
-                        if flex_factor > 1.0 {
+                        if flex_factor > track.repetitions as f32 {
                             track.base_size / flex_factor
                         } else {
-                            track.base_size
+                            track.base_size / track.repetitions as f32
                         }
                     })
                     .max_by(|a, b| a.total_cmp(b))
@@ -1246,7 +1231,7 @@ fn expand_flexible_tracks(
                 .iter()
                 .map(|track| {
                     if track.max_track_sizing_function.is_fr() {
-                        let track_flex_factor = track.max_track_sizing_function.0.value();
+                        let track_flex_factor = track.flex_factor();
                         f32_max(track.base_size, track_flex_factor * flex_fraction)
                     } else {
                         track.base_size
@@ -1268,7 +1253,7 @@ fn expand_flexible_tracks(
     // For each flexible track, if the product of the used flex fraction and the track’s flex factor is greater
     // than the track’s base size, set its base size to that product.
     for track in axis_tracks.iter_mut().filter(|track| track.max_track_sizing_function.is_fr()) {
-        let track_flex_factor = track.max_track_sizing_function.0.value();
+        let track_flex_factor = track.flex_factor();
         track.base_size = f32_max(track.base_size, track_flex_factor * flex_fraction);
     }
 }
@@ -1299,9 +1284,9 @@ fn find_size_of_fr(tracks: &[GridTrack], space_to_fill: f32) -> f32 {
         for track in tracks.iter() {
             // Tracks for which flex_factor * hypothetical_fr_size < track.base_size are treated as inflexible
             if track.max_track_sizing_function.is_fr()
-                && track.max_track_sizing_function.0.value() * hypothetical_fr_size >= track.base_size
+                && track.flex_factor() * hypothetical_fr_size >= track.base_size
             {
-                naive_flex_factor_sum += track.max_track_sizing_function.0.value();
+                naive_flex_factor_sum += track.flex_factor();
             } else {
                 used_space += track.base_size;
             };
@@ -1318,7 +1303,7 @@ fn find_size_of_fr(tracks: &[GridTrack], space_to_fill: f32) -> f32 {
         // We keep track of the hypothetical_fr_size
         let hypothetical_fr_size_is_valid = tracks.iter().all(|track| {
             if track.max_track_sizing_function.is_fr() {
-                let flex_factor = track.max_track_sizing_function.0.value();
+                let flex_factor = track.flex_factor();
                 flex_factor * hypothetical_fr_size >= track.base_size
                     || flex_factor * previous_iter_hypothetical_fr_size < track.base_size
             } else {
@@ -1342,7 +1327,7 @@ fn stretch_auto_tracks(
     axis_min_size: Option<f32>,
     axis_available_space_for_expansion: AvailableSpace,
 ) {
-    let num_auto_tracks = axis_tracks.iter().filter(|track| track.max_track_sizing_function.is_auto()).count();
+    let num_auto_tracks = axis_tracks.iter().filter(|track| track.max_track_sizing_function.is_auto()).map(|track| track.repetitions).sum::<u32>();
     if num_auto_tracks > 0 {
         let used_space: f32 = axis_tracks.iter().map(|track| track.base_size).sum();
 
@@ -1361,7 +1346,7 @@ fn stretch_auto_tracks(
             axis_tracks
                 .iter_mut()
                 .filter(|track| track.max_track_sizing_function.is_auto())
-                .for_each(|track| track.base_size += extra_space_per_auto_track);
+                .for_each(|track| track.base_size += extra_space_per_auto_track * track.repetitions as f32);
         }
     }
 }

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  iframe { width: 140px; height: 64px; padding: 15px; border: 3px solid; box-sizing: content-box }
+</style>
+<body>
+<script>
+async function sample() {
+  const frame = document.createElement('iframe');
+  const loaded = new Promise(resolve => frame.addEventListener('load', resolve, {once:true}));
+  frame.srcdoc = '<style>@keyframes wide { to { opacity:.5 } } @media(min-width:180px) { article { animation:wide 5s both paused } }</style><article></article>';
+  document.body.append(frame);
+  await loaded;
+  const doc = frame.contentDocument, article = doc.querySelector('article');
+  const values = [article.getAnimations().length];
+  frame.style.width = '190px';
+  values.push(doc.getAnimations().map(a => a.animationName));
+  frame.style.width = '165px';
+  values.push(doc.getAnimations().length);
+  frame.style.width = '200px';
+  values.push(article.getAnimations().map(a => a.animationName));
+  return values;
+}
+if (location.hash === '#sample') sample().then(values => { window.sampled = values; });
+</script>

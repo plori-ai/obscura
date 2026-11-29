@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stacking levels of filtered and positioned siblings</title>
+<style>
+  body { margin: 0 }
+  div { width: 80px; height: 50px }
+  .blur { position: absolute; background: blue; filter: blur(2px) }
+  .transform { background: green; transform: translateX(20px) }
+  .plain { margin-top: -50px; background: red }
+  .positioned { position: absolute; top: 0; left: 50px; background: gold }
+</style>
+<div class="blur"></div>
+<div class="transform"></div>
+<div class="plain"></div>
+<div class="positioned"></div>

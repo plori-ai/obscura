@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Attribute lengths and custom property colours during a seek</title>
+<style>
+html, body { margin: 0; background: white }
+div { height: 40px; --\69 nk: green; background-color: var(--ink);
+      width: max(12px, attr(data-width type(<length>), 80px)) }
+</style>
+<div data-width="40px"></div>
+<script>
+window.DUR = 2;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = t => document.querySelector("div").setAttribute("data-width", t < 1 ? "40px" : "invalid");
+</script>

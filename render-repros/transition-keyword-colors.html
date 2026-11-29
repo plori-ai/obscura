@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Keyword and colour values of colour properties in transitions and animations</title>
+<style>
+@keyframes caret-from-auto { from { caret-color: auto } to { caret-color: rgb(0, 128, 0) } }
+@keyframes caret-from-initial { from { caret-color: initial } to { caret-color: rgb(0, 128, 0) } }
+</style>
+<div id="host" style="color: rgb(0, 0, 255)"></div>
+<script>
+function element() {
+  const el = document.createElement('div');
+  host.append(el);
+  return el;
+}
+function at(animation, el, property) {
+  if (!animation) return 'none';
+  return [250, 750].map(time => { animation.currentTime = time; return getComputedStyle(el).getPropertyValue(property); });
+}
+function transition(property, from, to, list) {
+  const el = element();
+  el.style.setProperty(property, from);
+  getComputedStyle(el).getPropertyValue(property);
+  el.style.transition = list;
+  getComputedStyle(el).getPropertyValue(property);
+  el.style.setProperty(property, to);
+  getComputedStyle(el).getPropertyValue(property);
+  return at(el.getAnimations().find(a => a.transitionProperty === property), el, property);
+}
+function inspect() {
+  const results = [];
+  for (const [from, to] of [['auto', 'rgb(0, 128, 0)'], ['initial', 'rgb(0, 128, 0)'], ['rgb(0, 128, 0)', 'auto'],
+                            ['rgb(255, 0, 0)', 'rgb(0, 128, 0)'], ['currentcolor', 'rgb(0, 128, 0)']]) {
+    for (const list of ['caret-color 1s linear', 'caret-color 1s linear allow-discrete', 'all 1s linear allow-discrete'])
+      results.push(transition('caret-color', from, to, list));
+  }
+  for (const name of ['caret-from-auto', 'caret-from-initial']) {
+    const el = element();
+    el.style.animation = name + ' 1s linear paused';
+    results.push(at(el.getAnimations()[0], el, 'caret-color'));
+  }
+  const scripted = element();
+  results.push(at(scripted.animate({caretColor: ['auto', 'rgb(0, 128, 0)']}, 1000), scripted, 'caret-color'));
+  results.push(transition('z-index', 'auto', '10', 'z-index 1s linear allow-discrete'));
+  const parent = element();
+  const child = document.createElement('div');
+  parent.append(child);
+  child.style.borderTop = '1px solid';
+  child.style.outline = '1px solid';
+  getComputedStyle(child).borderTopColor;
+  child.style.transition = 'border-top-color 1s, outline-color 1s, caret-color 1s, column-rule-color 1s';
+  getComputedStyle(child).borderTopColor;
+  parent.style.color = 'rgb(255, 0, 0)';
+  results.push([child.getAnimations().length, getComputedStyle(child).borderTopColor]);
+  return results;
+}
+</script>

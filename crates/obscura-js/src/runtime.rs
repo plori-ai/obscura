@@ -29,13 +29,13 @@ use crate::ops::{
 };
 
 #[cfg(feature = "render")]
-struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBackingSurface>);
+pub(crate) struct RuntimeCanvasSurfaceSource<'a>(pub(crate) &'a HashMap<NodeId, crate::ops::CanvasBackingSurface>);
 
 #[cfg(feature = "render")]
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
-        obscura_render::CanvasSurface::from_rgba8(
+        obscura_render::CanvasSurface::from_premultiplied_rgba8(
             surface.width,
             surface.height,
             surface.pixels.as_ref(),
@@ -131,10 +131,10 @@ fn enter_tokio_context() -> Option<tokio::runtime::EnterGuard<'static>> {
 pub const DEFAULT_CDP_AWAIT_TIMEOUT_MS: u64 = 30_000;
 const HEAP_LIMIT_RECOVERY_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(feature = "render")]
-const MAX_PENDING_RENDER_RESOURCES: usize = 128;
+pub(crate) const MAX_PENDING_RENDER_RESOURCES: usize = 128;
 
 #[cfg(feature = "render")]
-fn page_render_resource_url_allowed(document_url: &str, resource_url: &str) -> bool {
+pub(crate) fn page_render_resource_url_allowed(document_url: &str, resource_url: &str) -> bool {
     url::Url::parse(resource_url)
         .map(|resource| match resource.scheme() {
             "http" | "https" => true,
@@ -193,7 +193,7 @@ pub fn is_fatal_event_loop_error(error: &str) -> bool {
 }
 
 #[cfg(feature = "render")]
-fn with_sync_render_loading_disabled<R>(
+pub(crate) fn with_sync_render_loading_disabled<R>(
     state: &mut ObscuraState,
     capture: impl FnOnce(&mut ObscuraState) -> R,
 ) -> R {
@@ -278,7 +278,19 @@ struct CdpObjectRecord {
     frame: Option<(u32, v8::Global<v8::Context>)>,
 }
 
+#[cfg(feature = "render")]
+struct VideoBinding {
+    forward_only: bool,
+    url: String,
+    document: u64,
+    context_id: i64,
+    realm: v8::Global<v8::Context>,
+    seek: v8::Global<v8::Function>,
+}
+
 pub struct ObscuraJsRuntime {
+    #[cfg(feature = "render")]
+    video_binding: Option<VideoBinding>,
     state: Rc<RefCell<ObscuraState>>,
     object_store: HashMap<String, CdpObjectRecord>,
     evaluation_recipes: HashMap<String, String>,
@@ -715,14 +727,12 @@ impl ObscuraJsRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            // ICU falls back to the host OS locale when no default is set,
-            // so Intl.* formats and resolvedOptions().locale leaked the
-            // operator's real locale (an en-AU host showed en-AU) while
-            // navigator.language and Accept-Language say en-US. Pin the one
-            // locale the other surfaces claim (#734). This is process-global.
-            // Set it under the first-creation lock, before parallel restorations.
+            // ICU's own host-locale rules differ from navigator.language's; process-global.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                deno_core::v8::icu::set_default_locale("en-US");
+                let identity = obscura_net::identity::identity();
+                deno_core::v8::icu::set_default_locale(&identity.locale);
+                #[cfg(feature = "render")]
+                obscura_render::set_image_user_agent(&identity.user_agent);
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
@@ -773,6 +783,8 @@ impl ObscuraJsRuntime {
             evaluation_recipes: HashMap::new(),
             object_namespace: (u128::from(std::process::id()) << 64)
                 | u128::from(NEXT_CDP_OBJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            #[cfg(feature = "render")]
+            video_binding: None,
             cdp_context_id: 1,
             import_map,
             module_load_activity,
@@ -1060,10 +1072,10 @@ impl ObscuraJsRuntime {
 
         const IDENTITY_GLOBALS: [&str; 10] = [
             "__obscura_ua",
-            "__obscura_platform",
-            "__obscura_ua_platform",
-            "__obscura_ua_platform_version",
-            "__obscura_stealth",
+            "__obscura_language",
+            "__obscura_ua_override",
+            "__obscura_window_w",
+            "__obscura_window_h",
             "__obscura_screen_w",
             "__obscura_screen_h",
             "__obscura_screen_emulated",
@@ -1259,6 +1271,10 @@ impl ObscuraJsRuntime {
             || self.realm_states().borrow().has_pending_navigation()
     }
 
+    pub fn has_loading_frame_document(&self) -> bool {
+        self.state.borrow().frame_fetches.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     #[doc(hidden)]
     pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String)> {
         self.realm_states().borrow().take_pending_navigations()
@@ -1389,6 +1405,8 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_dom(&self, dom: DomTree) {
+        #[cfg(feature = "render")]
+        self.realm_states().borrow_mut().pending_image_queues.clear();
         let mut gs = self.state.borrow_mut();
         gs.replace_dom(dom);
         gs.document_generation = gs.document_generation.wrapping_add(1);
@@ -1402,7 +1420,11 @@ impl ObscuraJsRuntime {
             gs.style_query_cache = None;
             gs.animation_sample = obscura_render::AnimationSample::default();
             gs.animation_timeline = obscura_render::AnimationTimelineState::default();
+            gs.scroll_effects.clear();
+            gs.view_transitions = Default::default();
             gs.animation_timeline_origin = std::time::Instant::now();
+            gs.frame_clock = None;
+            gs.timeline_read.set(None);
             gs.animation_task_generation = 0;
             gs.animation_sampled_task_generation = 0;
             gs.pending_style_mutations.clear();
@@ -1414,6 +1436,8 @@ impl ObscuraJsRuntime {
             }
             gs.render_resource_in_flight.clear();
             gs.render_resource_backlog.clear();
+            gs.render_resource_notify.notify_waiters();
+            gs.font_sources.clear();
             gs.render_resource_events.clear();
             // A fresh channel: a load of the old document that is still
             // finishing (abort is not a join) delivers into a dropped
@@ -1721,6 +1745,8 @@ impl ObscuraJsRuntime {
         );
     }
 
+    /// Set `navigator.languages`, as a comma-separated list; the first entry is
+    /// `navigator.language`.
     pub fn set_locale(&mut self, locale: &str) {
         let _ = self.execute_runtime_script(
             "<set-locale>",
@@ -1731,22 +1757,26 @@ impl ObscuraJsRuntime {
         );
     }
 
-    pub fn set_platform(&mut self, platform: &str, ua_platform: &str, ua_platform_version: &str) {
+    /// Set or clear a protocol user-agent override's page-visible part:
+    /// `{"metadata": <userAgentMetadata or null>, "platform": <string or null>}`.
+    pub fn set_user_agent_override(&mut self, value: Option<&serde_json::Value>) {
+        let literal = value.map_or_else(|| "undefined".to_string(), serde_json::Value::to_string);
         let _ = self.execute_runtime_script(
-            "<set-platform>",
-            format!(
-                "globalThis.__obscura_platform={};globalThis.__obscura_ua_platform={};globalThis.__obscura_ua_platform_version={};",
-                js_string_literal(platform),
-                js_string_literal(ua_platform),
-                js_string_literal(ua_platform_version),
-            ),
+            "<set-ua-override>",
+            format!("globalThis.__obscura_ua_override={literal};"),
         );
     }
 
-    pub fn set_stealth(&mut self, enabled: bool) {
+    /// Set the size of the browser window the page is shown in: `outerWidth`
+    /// and `outerHeight`, and the screen size when no screen is emulated.
+    /// Applied by `run_page_init`; emulated viewports leave it unchanged.
+    pub fn set_window_size(&mut self, width: f64, height: f64) {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
         let _ = self.execute_runtime_script(
-            "<set-stealth>",
-            format!("globalThis.__obscura_stealth = {};", enabled),
+            "<set-window-size>",
+            format!("globalThis.__obscura_window_w={width};globalThis.__obscura_window_h={height};"),
         );
     }
 
@@ -1913,8 +1943,7 @@ impl ObscuraJsRuntime {
     pub fn live_animation_sample(&self) -> obscura_render::AnimationSample {
         let state = self.state.borrow();
         obscura_render::AnimationSample::document(
-            (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
-                .min(f64::from(f32::MAX)) as f32,
+            crate::ops::waapi_document_time_ms(&state),
         )
     }
 
@@ -1923,6 +1952,7 @@ impl ObscuraJsRuntime {
         let mut state = self.state.borrow_mut();
         state.animation_timeline_origin = std::time::Instant::now();
         state.animation_timeline = obscura_render::AnimationTimelineState::default();
+        state.scroll_effects.clear();
         state.animation_sample = obscura_render::AnimationSample::default();
         state.prepared_render = None;
         state.pending_style_mutations.clear();
@@ -2014,6 +2044,11 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
+        if self.state.borrow().view_transitions.active() {
+            let (x, y) = self.state.borrow().scroll_offset;
+            return self.screenshot_prepared_region_with_surface_color(
+                obscura_render::CaptureRegion::new(x, y, viewport.0, viewport.1, 1.), surface_color).ok();
+        }
         let mut state = self.state.borrow_mut();
         let effective_base = document_base_url(&state);
         if viewport != state.viewport || base_url != effective_base.as_deref() {
@@ -2084,27 +2119,41 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
-    fn paint_prepared_region_with_surface_color(
+    pub fn paint_prepared_region_with_surface_color(
         &self,
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        self.paint_video_region(region, surface_color, None)
+    }
+
+    #[cfg(feature = "render")]
+    pub fn paint_video_region(
+        &self, region: obscura_render::CaptureRegion, surface_color: [u8; 4],
+        mut layers: Option<(&mut obscura_render::VideoLayers, Option<&obscura_render::Pixmap>, &mut obscura_render::damage::FrameBuffers)>,
+    ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
-            ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            {
+                use obscura_render::frame_stats::{stage, FrameStage};
+                let _layout = stage(FrameStage::LayoutAndCascade);
+                ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            }
+            let transitioning = state.view_transitions.active();
+            if transitioning { crate::view_transition::refresh(state); }
             let ObscuraState {
                 dom,
                 prepared_render,
                 render_resources,
                 resolved_scroll,
-                canvas_surfaces,
+                canvas_surfaces, view_transitions,
                 ..
             } = state;
             let (_, scroll) = resolved_scroll
                 .as_ref()
                 .ok_or(obscura_render::CaptureError::PaintFailed)?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
+            let mut pixels = obscura_render::paint_video_region(
                 dom.as_ref()
                     .ok_or(obscura_render::CaptureError::PaintFailed)?,
                 prepared_render
@@ -2115,8 +2164,70 @@ impl ObscuraJsRuntime {
                 region,
                 surface_color,
                 &canvas_surfaces,
-            )
+                layers.as_mut().map(|(cache, previous, buffers)| (&mut **cache, *previous, &mut **buffers)),
+            )?;
+            if transitioning {
+                view_transitions.paint(&mut pixels, region, scroll.root_offset(), surface_color);
+                if let Some((_, _, buffers)) = layers { buffers.forget_replay(); }
+            }
+            Ok(pixels)
         })
+    }
+
+    #[cfg(feature = "render")]
+    pub fn video_frame_key(
+        &self,
+        region: obscura_render::CaptureRegion,
+        background: [u8; 4],
+    ) -> Option<crate::ops::FrameKey> {
+        let mut state = self.state.borrow_mut();
+        with_sync_render_loading_disabled(&mut state, |state| {
+            crate::ops::ensure_resolved_scroll(state)?;
+            crate::ops::prepared_video_frame_key(state, region, background)
+        })
+    }
+
+    #[cfg(feature = "render")]
+    pub fn take_video_paint_nodes(&self) -> Option<Vec<NodeId>> {
+        self.state.borrow_mut().frame_paint_nodes.replace(Vec::new())
+    }
+
+    #[cfg(feature = "render")]
+    pub fn repaint_video_region(
+        &self,
+        region: obscura_render::CaptureRegion,
+        surface_color: [u8; 4],
+    ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        if self.state.borrow().view_transitions.active() {
+            let mut state = self.state.borrow_mut();
+            with_sync_render_loading_disabled(&mut state, |state| {
+                ensure_resolved_scroll(state)?;
+                crate::view_transition::refresh(state)
+            });
+        }
+        let state = self.state.borrow();
+        let error = obscura_render::CaptureError::PaintFailed;
+        let dom = state.dom.as_ref().ok_or(error)?;
+        let mut resources = state.render_resources.repaint_inputs();
+        let mut timeline = state.animation_timeline.clone();
+        timeline.materialize_start_candidates(dom);
+        let retained_base = state.base_url_cache.take();
+        let base = document_base_url(&state);
+        state.base_url_cache.replace(retained_base);
+        let mut prepared = obscura_render::prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animation_state(
+            dom, state.viewport, base.as_deref(), &mut resources,
+            &state.dynamic_fonts, &mut Default::default(), state.render_media,
+            state.animation_sample, &mut timeline,
+        ).ok_or(error)?;
+        let scroll = prepared.resolve_scroll_state(dom, state.scroll_offset, &state.element_scroll_offsets);
+        let mut pixels = obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
+            dom, &mut prepared, &mut resources, &scroll, region, surface_color,
+            &RuntimeCanvasSurfaceSource(&state.canvas_surfaces),
+        )?;
+        if state.view_transitions.active() {
+            state.view_transitions.paint(&mut pixels, region, scroll.root_offset(), surface_color);
+        }
+        Ok(pixels)
     }
 
     /// Capture a document-space rectangle with the PDF print-background
@@ -2281,18 +2392,26 @@ impl ObscuraJsRuntime {
     /// retained layout/scroll.
     #[cfg(feature = "render")]
     pub fn seed_render_resource(&mut self, url: String, bytes: Option<Vec<u8>>) {
-        self.seed_shared_render_resource(url, bytes.map(std::sync::Arc::from));
+        Self::seed_shared_render_resource(&mut self.state.borrow_mut(), url, bytes.map(std::sync::Arc::from), false);
     }
 
     #[cfg(feature = "render")]
-    fn seed_shared_render_resource(&mut self, url: String, bytes: Option<std::sync::Arc<[u8]>>) {
-        let mut state = self.state.borrow_mut();
+    fn seed_shared_render_resource(
+        state: &mut ObscuraState, url: String, bytes: Option<std::sync::Arc<[u8]>>, is_font: bool,
+    ) {
         match bytes {
             Some(bytes) => {
+                if is_font || state.font_sources.contains_key(&url) {
+                    state.font_sources.retain(|_, source| source.strong_count() != 0);
+                    state.font_sources.insert(url.clone(), std::sync::Arc::downgrade(&bytes));
+                }
                 state.render_resources.seed_shared(url, bytes);
-                crate::ops::invalidate_render_resource_geometry(&mut state);
+                crate::ops::invalidate_render_resource_geometry(state);
             }
-            None => state.render_resources.seed_missing(url),
+            None => {
+                state.font_sources.remove(&url);
+                state.render_resources.seed_missing(url);
+            }
         }
     }
 
@@ -2307,39 +2426,73 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
-    fn seed_shared_render_image_resource(
+    pub fn seed_shared_render_image_resource(
         &mut self,
         url: String,
         profile: crate::ops::ImageRequestProfile,
         bytes: Option<std::sync::Arc<[u8]>>,
     ) {
         let generation = self.state.borrow().render_resources.html_image_request_generation(&url, profile);
-        self.seed_shared_render_image_resource_for_request(url, profile, bytes, generation);
+        Self::seed_shared_render_image_resource_for_request(&mut self.state.borrow_mut(), url, profile, bytes, generation);
     }
 
     #[cfg(feature = "render")]
     fn seed_shared_render_image_resource_for_request(
-        &mut self, url: String, profile: crate::ops::ImageRequestProfile,
+        state: &mut ObscuraState, url: String, profile: crate::ops::ImageRequestProfile,
         bytes: Option<std::sync::Arc<[u8]>>, generation: Option<u64>,
     ) {
-        let mut state = self.state.borrow_mut();
+        if profile == crate::ops::ImageRequestProfile::NoCorsInclude { state.font_sources.remove(&url); }
         match bytes {
             Some(bytes) if obscura_render::image_intrinsic_dimensions(&bytes).is_some() => {
-                let needs_geometry = match (&state.prepared_render, &state.dom) {
-                    (Some(prepared), Some(dom)) => {
-                        prepared.image_resource_needs_geometry(dom, &url, profile)
-                    }
-                    _ => true,
-                };
-                state
-                    .render_resources
-                    .seed_image_shared_for_request(url, profile, bytes, generation);
-                state.activity_generation = state.activity_generation.wrapping_add(1);
-                if needs_geometry {
-                    crate::ops::invalidate_render_resource_geometry(&mut state);
-                }
+                Self::note_seeded_render_image(state, url, profile, |resources, url| {
+                    resources.seed_image_shared_for_request(url, profile, bytes, generation)
+                });
             }
             _ => state.render_resources.seed_image_missing_for_request(url, profile, generation),
+        }
+    }
+
+    #[cfg(feature = "render")]
+    pub fn release_render_image_raster(
+        &mut self, url: &str, profile: crate::ops::ImageRequestProfile,
+        raster: &std::sync::Arc<obscura_render::Pixmap>,
+    ) {
+        self.state.borrow_mut().render_resources.release_image_raster(url, profile, raster);
+    }
+
+    #[cfg(feature = "render")]
+    pub fn seed_render_image_raster(
+        &mut self,
+        url: String,
+        profile: crate::ops::ImageRequestProfile,
+        raster: std::sync::Arc<obscura_render::Pixmap>,
+    ) {
+        let state = &mut *self.state.borrow_mut();
+        let generation = state.render_resources.html_image_request_generation(&url, profile);
+        if generation.is_none() && state.render_resources.holds_image_raster(&url, profile, &raster) { return; }
+        if profile == crate::ops::ImageRequestProfile::NoCorsInclude { state.font_sources.remove(&url); }
+        Self::note_seeded_render_image(state, url, profile, |resources, url| {
+            resources.seed_image_raster_for_request(url, profile, raster, generation)
+        });
+    }
+
+    #[cfg(feature = "render")]
+    fn note_seeded_render_image(
+        state: &mut ObscuraState, url: String, profile: crate::ops::ImageRequestProfile,
+        seed: impl FnOnce(&mut obscura_render::RenderResourceCache, String),
+    ) {
+        let needs_geometry = match (&state.prepared_render, &state.dom) {
+            (Some(prepared), Some(dom)) => {
+                prepared.image_resource_needs_geometry(dom, &url, profile)
+            }
+            _ => true,
+        };
+        seed(&mut state.render_resources, url);
+        state.activity_generation = state.activity_generation.wrapping_add(1);
+        if needs_geometry {
+            crate::ops::invalidate_render_resource_geometry(state);
+        } else {
+            state.note_video_paint(None);
         }
     }
 
@@ -2438,6 +2591,8 @@ impl ObscuraJsRuntime {
         }
         state.render_resource_in_flight.clear();
         state.render_resource_backlog.clear();
+        state.render_resource_notify.notify_waiters();
+        state.font_sources.clear();
         state.render_resource_events.clear();
         // A fresh channel fences results that are still on their way (abort
         // is not a join) even when this runtime survives, as after a failed
@@ -2497,10 +2652,18 @@ impl ObscuraJsRuntime {
         &self,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
     ) -> usize {
+        Self::start_resource_loads(&self.state, requests)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn start_resource_loads(
+        shared: &crate::ops::SharedState,
+        requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
+    ) -> usize {
         if requests.is_empty() {
             return 0;
         }
-        let mut state = self.state.borrow_mut();
+        let mut state = shared.borrow_mut();
         if tokio::runtime::Handle::try_current().is_err() {
             state.render_resource_backlog.extend(requests);
             return 0;
@@ -2583,6 +2746,7 @@ impl ObscuraJsRuntime {
                         is_font,
                         network_event: network_event.map(Box::new),
                         response: response.map(|response| crate::ops::RenderResourceResponse {
+                            canvas_origin: crate::ops::canvas_response_origin(Some(&initiator), &parsed, &response),
                             url: response.url.to_string(),
                             status: response.status,
                             headers: response.headers,
@@ -2672,31 +2836,28 @@ impl ObscuraJsRuntime {
     /// number of loads that stored usable bytes.
     #[cfg(feature = "render")]
     pub fn apply_render_resource_results(&mut self) -> usize {
-        let loads = {
-            let mut state = self.state.borrow_mut();
-            let mut loads = Vec::new();
-            while let Ok(load) = state.render_resource_rx.try_recv() {
-                loads.push(load);
-            }
-            loads
-        };
+        Self::apply_resource_loads(&mut self.state.borrow_mut())
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn apply_resource_loads(state: &mut ObscuraState) -> usize {
         let mut loaded = 0;
-        for load in loads {
-            let generation = self.state.borrow().document_generation;
+        while let Ok(mut load) = state.render_resource_rx.try_recv() {
+            let generation = state.document_generation;
             if load.generation != generation {
                 // A previous document's response: no seed, no event, and it
                 // must not clear a same-URL request of the current document.
                 tracing::debug!(url = %load.url, "discarded render resource load of a retired document");
                 continue;
             }
-            self.state.borrow_mut().render_resource_in_flight.remove(&(
+            state.render_resource_in_flight.remove(&(
                 load.url.clone(),
                 load.profile,
                 load.is_font,
             ));
             let intercepted_request_id = load.network_event.as_ref().map(|event| event.request_id.clone());
             if let Some(event) = load.network_event {
-                crate::ops::record_network_completion(&mut self.state.borrow_mut(), *event, |_| {
+                crate::ops::record_network_completion(state, *event, |_| {
                     match &load.response {
                         Some(response) => crate::ops::CachedNetworkResponseBody::raw(&response.body, response.headers.get("content-type").map(String::as_str)),
                         None => crate::ops::CachedNetworkResponseBody::raw(&[], None),
@@ -2713,13 +2874,18 @@ impl ObscuraJsRuntime {
             };
             tracing::debug!(url = %load.url, loaded = bytes.is_some(), "applied render resource load");
             match load.profile {
-                Some(profile) => self.seed_shared_render_image_resource_for_request(load.url, profile, bytes, load.image_request_generation),
-                None => self.seed_shared_render_resource(load.url, bytes),
+                Some(profile) => {
+                    Self::seed_shared_render_image_resource_for_request(state, load.url.clone(), profile, bytes, load.image_request_generation);
+                    if let Some(response) = load.response.as_mut() {
+                        if let Some(origin) = response.canvas_origin.take() {
+                            state.render_resources.mark_canvas_image_origin(&load.url, profile, &response.body, origin);
+                        }
+                    }
+                }
+                None => Self::seed_shared_render_resource(state, load.url, bytes, is_font),
             }
             if let Some(response) = load.response {
-                self.state
-                    .borrow_mut()
-                    .render_resource_events
+                state.render_resource_events
                     .push(crate::ops::RenderResourceEvent { is_font, intercepted_request_id, response });
             }
         }
@@ -2964,6 +3130,218 @@ impl ObscuraJsRuntime {
     ) -> Result<RemoteObjectInfo, String> {
         let evaluation = self.start_cdp_call(function_declaration, object_id, arguments, return_by_value, await_promise)?;
         self.await_cdp_evaluation(evaluation, return_by_value, await_timeout_ms, "Runtime.callFunctionOn").await
+    }
+
+    #[cfg(feature = "render")]
+    pub async fn bind_video_page(&mut self) -> Result<(f64, f64), String> {
+        self.bind_video_page_with_order(false).await
+    }
+
+    #[cfg(feature = "render")]
+    pub async fn bind_video_page_with_order(&mut self, forward_only: bool) -> Result<(f64, f64), String> {
+        self.video_binding = None;
+        let budget = std::time::Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + budget;
+        let watchdog = self.arm_watchdog(budget);
+        let document = self.state.borrow().document_generation;
+        let url = self.state.borrow().url.clone();
+        let result = async {
+            let mut ready = None;
+            self.resolve_promises_until(|rt| {
+                if rt.has_pending_navigation() { return true; }
+                let mut entered = rt.runtime();
+                let realm = entered.main_context();
+                v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+                v8::tc_scope!(let scope, scope);
+                let window = scope.get_current_context().global(scope);
+                let key = v8::String::new(scope, "READY").unwrap();
+                ready = match window.get(scope, key.into()) {
+                    Some(value) if value.is_null_or_undefined() => None,
+                    Some(value) if value.is_object() => {
+                        let value = v8::Global::new(scope, value);
+                        Some(Ok(value))
+                    }
+                    Some(_) => Some(Err("READY must be a promise".to_owned())),
+                    None => Some(Err(exception_text(scope))),
+                };
+                ready.is_some()
+            }, budget.as_millis() as u64).await;
+            let value = ready.ok_or("READY was unavailable")??;
+            self.await_video_value(value, true, deadline).await?;
+            if self.has_pending_navigation() || self.state.borrow().document_generation != document {
+                return Err("document changed while waiting for READY".into());
+            }
+            let context_id = self.cdp_context_id;
+            let (duration, fps, binding) = {
+                let mut entered = self.runtime();
+                let realm = entered.main_context();
+                v8::scope_with_context!(scope, entered.v8_isolate(), realm.clone());
+                v8::tc_scope!(let scope, scope);
+                let window = scope.get_current_context().global(scope);
+                let mut get = |name| {
+                    let key = v8::String::new(scope, name).ok_or("property allocation failed")?;
+                    window.get(scope, key.into()).ok_or_else(|| exception_text(scope))
+                };
+                let duration = v8::Local::<v8::Number>::try_from(get("DUR")?)
+                    .map_err(|_| "DUR must be a number")?.value();
+                let fps = v8::Local::<v8::Number>::try_from(get("FPS")?)
+                    .map_err(|_| "FPS must be a number")?.value();
+                let seek = v8::Local::<v8::Function>::try_from(get("seek")?)
+                    .map_err(|_| "seek must be a function")?;
+                if !duration.is_finite() || duration <= 0.0 || !(24.0..=60.0).contains(&fps) {
+                    return Err("expected positive finite DUR and FPS from 24 through 60".into());
+                }
+                (duration, fps, VideoBinding { url, document, context_id, realm, forward_only, seek: v8::Global::new(scope, seek) })
+            };
+            self.video_binding = Some(binding);
+            self.check_video_document()?;
+            self.set_video_clock(0.0, true)?;
+            Ok((duration, fps))
+        }.await;
+        if self.disarm_watchdog(watchdog) { return Err("READY timed out".into()); }
+        self.finish_heap_checked(result)
+    }
+
+    #[cfg(feature = "render")]
+    fn set_video_clock(&mut self, time: f64, initialize: bool) -> Result<(), String> {
+        let forward_only = self.video_binding.as_ref().is_some_and(|binding| binding.forward_only);
+        if forward_only && !initialize && self.state.borrow().frame_clock.is_some_and(|now| time < now) {
+            return Err("cannot rewind a forward-only video clock".into());
+        }
+        if !self.set_animation_sample(obscura_render::AnimationSample::document(time as f32)) {
+            return Err("frame time exceeds the animation sample range".into());
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.frame_clock = Some(time);
+            if initialize {
+                state.animation_timeline.begin_frame_clock();
+                state.prepared_render = None;
+                state.resolved_scroll = None;
+            }
+        }
+        let mut entered = self.runtime();
+        let context = entered.main_context();
+        v8::scope_with_context!(scope, entered.v8_isolate(), context);
+        v8::tc_scope!(let scope, scope);
+        let window = scope.get_current_context().global(scope);
+        let (_, members) = crate::ops::document_realm(scope, window).ok_or("missing document realm")?;
+        let key = v8::String::new(scope, "sampleFrameClock").ok_or("frame clock allocation failed")?;
+        let value = members.get(scope, key.into()).ok_or_else(|| exception_text(scope))?;
+        let callback = v8::Local::<v8::Function>::try_from(value).map_err(|_| "missing frame clock")?;
+        let ms = v8::Number::new(scope, time);
+        let init = v8::Boolean::new(scope, initialize);
+        let forward_only = v8::Boolean::new(scope, forward_only);
+        callback.call(scope, window.into(), &[ms.into(), init.into(), forward_only.into()]).ok_or_else(|| exception_text(scope))?;
+        Ok(())
+    }
+
+    #[cfg(feature = "render")]
+    fn check_video_document(&self) -> Result<(), String> {
+        let state = self.state.borrow();
+        let binding = self.video_binding.as_ref().ok_or("video execution context is unavailable")?;
+        if binding.document != state.document_generation || binding.context_id != self.cdp_context_id
+            || binding.url != state.url || state.dom.is_none() || state.pending_navigation.is_some() {
+            return Err("video document or execution context changed".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "render")]
+    async fn await_video_value(
+        &mut self,
+        value: v8::Global<v8::Value>,
+        require_promise: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let promise = {
+            let mut entered = self.runtime();
+            let realm = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+            v8::tc_scope!(let scope, scope);
+            let value = v8::Local::new(scope, value);
+            if require_promise && !value.is_promise() {
+                let object = value.to_object(scope).ok_or("READY must be a promise")?;
+                let key = v8::String::new(scope, "then").unwrap();
+                if !object.get(scope, key.into()).ok_or_else(|| exception_text(scope))?.is_function() {
+                    return Err("READY must be a promise".into());
+                }
+            }
+            let resolver = v8::PromiseResolver::new(scope).ok_or("promise allocation failed")?;
+            let promise = resolver.get_promise(scope);
+            promise.mark_as_handled();
+            resolver.resolve(scope, value).ok_or_else(|| exception_text(scope))?;
+            v8::Global::new(scope, promise)
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let settled = self.resolve_promises_until(|rt| {
+            if rt.has_pending_navigation() { return true; }
+            let mut entered = rt.runtime();
+            let realm = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+            v8::Local::new(scope, &promise).state() != v8::PromiseState::Pending
+        }, remaining.as_millis() as u64).await;
+        if self.has_pending_navigation() { return Err("page requested navigation".into()); }
+        if !settled { return Err("promise did not settle before the deadline".into()); }
+        let mut entered = self.runtime();
+        let realm = entered.main_context();
+        v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+        v8::tc_scope!(let scope, scope);
+        let promise = v8::Local::new(scope, promise);
+        if promise.state() == v8::PromiseState::Rejected {
+            return Err(promise.result(scope).to_rust_string_lossy(scope));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "render")]
+    pub async fn settle_video_images(&mut self) -> Result<(), String> {
+        let realms = self.realm_states();
+        if realms.borrow().pending_image_queues.is_empty() { return Ok(()); }
+        let budget = std::time::Duration::from_secs(30);
+        let watchdog = self.arm_watchdog(budget);
+        let settled = self.resolve_promises_until(
+            |rt| rt.has_pending_navigation() || realms.borrow().pending_image_queues.is_empty(), budget.as_millis() as u64,
+        ).await;
+        if self.disarm_watchdog(watchdog) || !settled { return Err("image decoding timed out".into()); }
+        self.check_video_document()
+    }
+
+    #[cfg(feature = "render")]
+    pub async fn seek_video(&mut self, seconds: f64) -> Result<(), String> {
+        self.check_video_document()?;
+        let budget = std::time::Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + budget;
+        let watchdog = self.arm_watchdog(budget);
+        self.begin_javascript_task();
+        let result = async {
+            self.set_video_clock(seconds * 1000.0, false)?;
+            let mut binding = self.video_binding.take().ok_or("video execution context is unavailable")?;
+            let value = (|| -> Result<_, String> {
+                let mut entered = self.runtime();
+                if entered.main_context() != binding.realm { return Err("video execution context changed".into()); }
+                v8::scope_with_context!(scope, entered.v8_isolate(), binding.realm.clone());
+                v8::tc_scope!(let scope, scope);
+                let window = scope.get_current_context().global(scope);
+                let key = v8::String::new(scope, "seek").ok_or("seek key allocation failed")?;
+                let value = window.get(scope, key.into()).ok_or_else(|| exception_text(scope))?;
+                let function = v8::Local::<v8::Function>::try_from(value).map_err(|_| "seek must be a function")?;
+                let pinned = v8::Local::new(scope, &binding.seek);
+                let seek = if function == pinned { pinned } else {
+                    binding.seek = v8::Global::new(scope, function);
+                    function
+                };
+                let t = v8::Number::new(scope, seconds);
+                let result = seek.call(scope, window.into(), &[t.into()]).ok_or_else(|| exception_text(scope))?;
+                Ok(v8::Global::new(scope, result))
+            })();
+            self.video_binding = Some(binding);
+            self.await_video_value(value?, false, deadline).await?;
+            crate::ops::sample_live_document_animations(&mut self.state.borrow_mut());
+            self.check_video_document()
+        }.await;
+        if self.disarm_watchdog(watchdog) { return Err("seek timed out".into()); }
+        self.finish_heap_checked(result)
     }
 
     #[doc(hidden)]
@@ -3929,6 +4307,14 @@ impl ObscuraJsRuntime {
     /// the watchdog terminates it. A well-behaved page returns as soon as the
     /// loop goes idle.
     pub async fn run_event_loop_bounded(&mut self, budget_ms: u64) -> Result<(), String> {
+        self.run_bounded_tasks(budget_ms, false).await
+    }
+
+    pub async fn run_event_loop_until_frame_work(&mut self, budget_ms: u64) -> Result<(), String> {
+        self.run_bounded_tasks(budget_ms, true).await
+    }
+
+    async fn run_bounded_tasks(&mut self, budget_ms: u64, yield_for_frames: bool) -> Result<(), String> {
         #[cfg(feature = "render")]
         self.service_render_resources();
         if budget_ms == 0 {
@@ -3952,7 +4338,7 @@ impl ObscuraJsRuntime {
             synchronous_budget + std::time::Duration::from_millis(WATCHDOG_SCHEDULING_MARGIN_MS),
         );
         let result = loop {
-            if tokio::time::Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline || (yield_for_frames && self.has_pending_frame_tasks()) {
                 break Ok(());
             }
             // Timer-driven page script observes resources that landed during
@@ -3960,7 +4346,7 @@ impl ObscuraJsRuntime {
             #[cfg(feature = "render")]
             self.service_render_resources();
 
-            match tokio::time::timeout_at(deadline, self.run_cooperative_event_loop_tick()).await {
+            match tokio::time::timeout_at(deadline, self.cooperative_tick(yield_for_frames)).await {
                 Ok(Ok(true)) => break Ok(()),
                 Ok(Ok(false)) => {
                     // End-of-task microtasks belong to this turn, but work
@@ -4021,6 +4407,10 @@ impl ObscuraJsRuntime {
     /// ready, it remains parked on deno_core's real I/O/timer waker, so the
     /// adaptive settle loop does not poll at a fixed frequency.
     async fn run_cooperative_event_loop_tick(&mut self) -> Result<bool, String> {
+        self.cooperative_tick(false).await
+    }
+
+    async fn cooperative_tick(&mut self, yield_for_frames: bool) -> Result<bool, String> {
         self.begin_javascript_task();
         self.runtime().v8_isolate().perform_microtask_checkpoint();
         let mut waiting_for_wake = false;
@@ -4034,7 +4424,8 @@ impl ObscuraJsRuntime {
                 std::task::Poll::Ready(Err(error)) => {
                     std::task::Poll::Ready(Err(format!("Event loop error: {error}")))
                 }
-                std::task::Poll::Pending if waiting_for_wake
+                std::task::Poll::Pending if (yield_for_frames && self.has_pending_frame_tasks())
+                    || waiting_for_wake
                     || self.state.borrow().animation_task_generation != task_generation =>
                 {
                     std::task::Poll::Ready(Ok(false))
@@ -4400,6 +4791,8 @@ impl ObscuraJsRuntime {
             }
             state.render_resource_in_flight.clear();
             state.render_resource_backlog.clear();
+            state.render_resource_notify.notify_waiters();
+            state.font_sources.clear();
             state.render_resource_events.clear();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             state.render_resource_tx = tx;
@@ -4482,7 +4875,7 @@ impl ObscuraJsRuntime {
             let receiver = v8::Local::new(scope, &receiver);
             let object = v8::Local::<v8::Object>::try_from(receiver)
                 .map_err(|_| "Remote object is not a DOM node".to_string())?;
-            let (frame_id, members) = crate::ops::document_realm(scope, object)
+            let (_, members) = crate::ops::document_realm(scope, object)
                 .ok_or("Remote node has no owning document")?;
             let key = v8::String::new(scope, "domNodeReference").ok_or("DOM member allocation failed")?;
             let member = members.get(scope, key.into()).ok_or("DOM node member unavailable")?;
@@ -4499,6 +4892,9 @@ impl ObscuraJsRuntime {
                 .ok_or("Remote document URL is unavailable")?.to_rust_string_lossy(scope);
             let base = metadata.get_index(scope, 2).filter(|value| value.is_string())
                 .ok_or("Remote document base URL is unavailable")?.to_rust_string_lossy(scope);
+            let frame_id = metadata.get_index(scope, 3).and_then(|value| value.integer_value(scope))
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or("Remote node document is unavailable")?;
             Ok::<_, String>((frame_id, NodeId::new(node_id), url, base))
         })();
         let fired = self.disarm_watchdog(watchdog);
@@ -4580,6 +4976,8 @@ impl ObscuraJsRuntime {
     /// The CDP layer binds only a context it has validated for this page.
     #[doc(hidden)]
     pub fn set_cdp_context_id(&mut self, context_id: i64) {
+        #[cfg(feature = "render")]
+        if self.cdp_context_id != context_id { self.video_binding = None; }
         self.cdp_context_id = context_id;
     }
 
@@ -6038,7 +6436,7 @@ mod tests {
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
         let source = include_str!("../js/bootstrap.js")
-            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"));
+            .replace("/* EMBEDDED_MODULES */", concat!(include_str!("../js/indexed_db.js"), "\n", include_str!("../js/canvas.js"), "\n", include_str!("../js/svg_geometry.js"), "\n", include_str!("../js/geometry.js"), "\n", include_str!("../js/dom_matrix.js"), "\n", include_str!("../js/css_typed_om.js"), "\n", include_str!("../js/html_reflection.js"), "\n", include_str!("../js/form_validation.js"), "\n", include_str!("../js/view_transition.js"), "\n", include_str!("../js/scroll_timeline.js"), "\n", include_str!("../js/timeline_trigger.js"), "\n", include_str!("../js/shadow_events.js"), "\n", include_str!("../js/adoption.js"), "\n", include_str!("../js/webidl.js")));
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
@@ -6161,6 +6559,18 @@ mod tests {
         rt.set_title("Test Page");
         rt.run_page_init();
         rt
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn video_binding_observes_seek_replacement_and_context_retirement() {
+        let mut rt = setup_runtime("<body></body>");
+        rt.execute_script("contract", "window.READY=Promise.resolve(); window.DUR=2; window.FPS=29.97; window.seek=function(){window.seek=()=>{throw Error('replacement')}}").unwrap();
+        assert_eq!(rt.bind_video_page().await.unwrap(), (2.0, 29.97));
+        rt.seek_video(0.0).await.unwrap();
+        assert!(rt.seek_video(0.1).await.unwrap_err().contains("replacement"));
+        rt.set_cdp_context_id(17);
+        assert!(rt.seek_video(0.2).await.unwrap_err().contains("execution context"));
     }
 
     #[cfg(feature = "render")]
@@ -6443,6 +6853,7 @@ mod tests {
                 is_font: false,
                 network_event: None,
                 response: Some(crate::ops::RenderResourceResponse {
+                    canvas_origin: None,
                     url: url.clone(),
                     status: 200,
                     headers: Default::default(),
@@ -6600,7 +7011,7 @@ mod tests {
         let result = rt.evaluate("(() => {const field=document.getElementById('field'), box=document.getElementById('box');field.value='current';box.checked=true;box.indeterminate=true;const clone=document.getElementById('group').cloneNode(true);return [clone.children[0].value,clone.children[0].getAttribute('value'),clone.children[1].checked,clone.children[1].indeterminate];})()").unwrap();
         assert_eq!(
             result,
-            serde_json::json!(["current", "default", true, false])
+            serde_json::json!(["current", "default", true, true])
         );
     }
 
@@ -6624,8 +7035,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             rt.evaluate("[field.value,field.getAttribute('value'),box.checked,box.indeterminate,box.hasAttribute('checked')]").unwrap(),
-            serde_json::json!(["default", "default", true, false, true])
+            serde_json::json!(["default", "default", true, true, true])
         );
+        rt.evaluate("box.indeterminate=false").unwrap();
         assert_eq!(
             before,
             rt.screenshot_prepared((320.0, 120.0), Some("http://example.com/test"))
@@ -6740,37 +7152,18 @@ mod tests {
         );
     }
 
-    // SEC-301 / SEC-302 / #792 — the profile setters must embed values safely.
-    // set_platform must not allow a backslash-before-quote to break out of the
-    // JS string literal (injection), and set_user_agent must not silently fail
-    // on a control character; both must store the value verbatim.
+    // Caller strings embedded in a setter script stay verbatim and cannot end the literal.
     #[test]
-    fn profile_setters_escape_backslash_and_control_characters() {
+    fn identity_setters_escape_backslash_and_control_characters() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("globalThis.__pwned = 0;").unwrap();
-
-        // SEC-301: `Win\';...` — the trailing backslash used to escape our own
-        // closing quote, letting the rest run as JS.
-        rt.set_platform("Win\\';globalThis.__pwned=1;//", "px", "pv");
-        assert_ne!(
-            rt.evaluate("globalThis.__pwned").unwrap().as_f64(),
-            Some(1.0),
-            "set_platform must not execute JS injected via the platform value"
-        );
-        assert_eq!(
-            rt.evaluate("globalThis.__obscura_platform").unwrap(),
-            serde_json::json!("Win\\';globalThis.__pwned=1;//"),
-            "the platform value must be stored verbatim"
-        );
-
-        // SEC-302: a UA with a literal newline used to SyntaxError into a silent
-        // no-op, leaving the wrong UA.
+        rt.set_locale("de\\';globalThis.__pwned=1;//");
+        assert_ne!(rt.evaluate("globalThis.__pwned").unwrap().as_f64(), Some(1.0));
+        assert_eq!(rt.evaluate("navigator.language").unwrap(),
+            serde_json::json!("de\\';globalThis.__pwned=1;//"));
         rt.set_user_agent("Mozilla/5.0 line1\nline2");
-        assert_eq!(
-            rt.evaluate("globalThis.__obscura_ua").unwrap(),
-            serde_json::json!("Mozilla/5.0 line1\nline2"),
-            "the UA must be stored verbatim, including control characters"
-        );
+        assert_eq!(rt.evaluate("navigator.userAgent").unwrap(),
+            serde_json::json!("Mozilla/5.0 line1\nline2"));
     }
 
     #[test]
@@ -9357,7 +9750,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             v,
-            serde_json::json!("NamespaceError|InvalidCharacterError|NamespaceError|NamespaceError")
+            serde_json::json!("NamespaceError|none|NamespaceError|NamespaceError")
         );
     }
 
@@ -10861,8 +11254,8 @@ mod tests {
             result,
             serde_json::json!([
                 "ctor", "created", "connected", "appended:true",
-                "parsed:false", "ctor", "connected", "inner:true",
-                "disconnected", "disconnected", "ctor", "connected", "set:true",
+                "ctor", "parsed:true", "connected", "inner:true",
+                "ctor", "connected", "disconnected", "disconnected", "set:true",
                 "disconnected"
             ])
         );
@@ -11515,7 +11908,7 @@ mod tests {
             rt.evaluate(
                 "[innerWidth, innerHeight, screen.width === __screenSizeBefore[0],\
                   screen.height === __screenSizeBefore[1],\
-                  screen.availHeight === screen.height - 40,\
+                  screen.availHeight === screen.height,\
                   screen === __screenBefore]"
             )
             .unwrap(),
@@ -11704,7 +12097,7 @@ mod tests {
                      target.element === element]"
             )
             .unwrap(),
-            serde_json::json!(["[object HTMLDivElement]", "[object SVGElement]", false, true])
+            serde_json::json!(["[object HTMLDivElement]", "[object SVGSVGElement]", false, true])
         );
     }
 
@@ -11757,6 +12150,168 @@ mod tests {
             [[true, true, true, true, true], "[object HTMLLIElement]",
                 [false, false, false, false, false]]
         ]));
+    }
+
+    #[test]
+    fn html_numeric_controls_resolve_bounds_and_sanitize_values() {
+        let mut rt = setup_runtime("<meter min=+3 max=+5 value=8></meter><input type=month value=0000-05><button></button>");
+        let result = rt.evaluate(r#"(() => {
+            const meter = document.querySelector('meter'), input = document.querySelector('input');
+            const month = input.value;
+            input.type = 'date';
+            input.value = '0005-02-28';
+            const year = input.valueAsDate.getUTCFullYear();
+            input.type = 'file';
+            let error;
+            try { input.value = 'example.txt'; } catch (e) { error = e.name; }
+            input.value = '';
+            return [meter.min, meter.max, meter.value, meter.optimum, month, year, error,
+                input.files.length, document.querySelector('button').formAction === document.URL];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([3,5,5,4,"",5,"InvalidStateError",0,true]));
+    }
+
+    #[test]
+    fn html_reflection_handles_numeric_limits_blocking_tokens_and_translation() {
+        let mut rt = setup_runtime("<div translate=no><img tabindex=-0></div><link>");
+        let result = rt.evaluate(r#"(() => {
+            const img = document.querySelector('img'), link = document.querySelector('link');
+            img.width = -1;
+            const inherited = img.translate;
+            img.translate = true;
+            const blocking = link.blocking;
+            link.blocking = 'render';
+            return [img.getAttribute('width'), Object.is(img.tabIndex, 0), inherited, img.translate,
+                blocking === link.blocking, blocking.supports('render'), blocking.value];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["0",true,false,true,true,true,"render"]));
+    }
+
+    #[test]
+    fn html_text_setters_preserve_line_breaks_and_merge_adjacent_text() {
+        let mut rt = setup_runtime("<p>a<i></i>b</p><a href='https://example.org/'></a>");
+        let result = rt.evaluate(r#"(() => {
+            const p = document.querySelector('p'), child = p.children[0], first = p.firstChild;
+            child.outerText = '1\r\n2';
+            const outer = [p.innerHTML, first === p.firstChild, p.childNodes.length];
+            p.innerText = '\nA\r\rB';
+            const a = document.querySelector('a');
+            Object.defineProperty(a, 'href', {value: 'hidden'});
+            return [outer, p.innerHTML, String(a)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([["a1<br>2b",true,3],"<br>A<br><br>B","https://example.org/"]));
+    }
+
+    #[test]
+    fn a_submit_listener_can_request_submission_of_another_form() {
+        let mut rt = setup_runtime("<form id=a></form><form id=b></form>");
+        let result = rt.evaluate(r#"(() => {
+            const a = document.getElementById('a'), b = document.getElementById('b');
+            const events = [];
+            b.addEventListener('submit', event => { events.push('b'); event.preventDefault(); });
+            a.addEventListener('submit', event => {
+                events.push('a');
+                event.preventDefault();
+                if (events.length === 1) { a.requestSubmit(); b.requestSubmit(); }
+            });
+            a.requestSubmit();
+            a.requestSubmit();
+            return events;
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["a", "b", "a"]));
+    }
+
+    #[test]
+    fn media_keeps_playback_settings_and_script_created_tracks() {
+        let mut rt = setup_runtime("<video></video>");
+        let result = rt.evaluate(r#"(() => {
+            const media = document.querySelector('video'), list = media.textTracks;
+            const track = media.addTextTrack('captions', 'Captions', 'en');
+            media.currentTime = 1.5;
+            media.volume = 0.25;
+            media.playbackRate = 2;
+            return [list === media.textTracks, track === list[0], 0 in list, Object.keys(list), track.mode,
+                media.currentTime, media.volume, media.playbackRate, media.paused];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true,true,true,["0"],"hidden",1.5,0.25,2,true]));
+    }
+
+    #[test]
+    fn form_validation_uses_live_control_state_and_dispatches_invalid() {
+        let mut rt = setup_runtime("<form><input type=number min=1 step=2 value=3></form>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.querySelector('input'), form = el.form, state = el.validity;
+            const initial = state.valid;
+            el.value = '4';
+            let invalid = 0, submitted = 0;
+            el.addEventListener('invalid', () => invalid++);
+            form.addEventListener('submit', e => { e.preventDefault(); submitted++; });
+            form.requestSubmit();
+            const mismatch = state.stepMismatch;
+            el.disabled = true;
+            form.requestSubmit();
+            el.disabled = false;
+            el.value = '5';
+            el.setCustomValidity('choose another');
+            const custom = [state.customError, el.validationMessage, form.checkValidity()];
+            el.setCustomValidity('');
+            return [initial, mismatch, invalid, submitted, custom, state.valid, form.reportValidity()];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true,true,2,1,[true,"choose another",false],true,true]));
+    }
+
+    #[test]
+    fn reflected_target_tracks_scope_and_attribute_replacement() {
+        let mut rt = setup_runtime("<button></button><div id=target></div>");
+        let result = rt.evaluate(r#"(() => {
+            const button = document.querySelector('button'), target = document.querySelector('#target');
+            button.popoverTargetElement = target;
+            const assigned = button.popoverTargetElement === target && button.getAttribute('popovertarget') === '';
+            target.remove();
+            const detached = button.popoverTargetElement === null;
+            document.body.appendChild(target);
+            const restored = button.popoverTargetElement === target;
+            button.setAttributeNS(null, 'popovertarget', '');
+            const cleared = button.popoverTargetElement === null;
+            button.setAttribute('popovertarget', 'target');
+            const byId = button.popoverTargetElement === target;
+            button.popoverTargetElement = null;
+            return [assigned, detached, restored, cleared, byId, button.hasAttribute('popovertarget')];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true,true,true,true,true,false]));
+    }
+
+    #[test]
+    fn html_reflected_attributes_follow_interface_conversion_rules() {
+        let mut rt = setup_runtime("<base href='https://example.org/assets/'><body></body>");
+        let result = rt.evaluate(r#"(() => {
+            const img = document.createElement('img');
+            img.referrerPolicy = 'ORIGIN';
+            img.border = null;
+            img.isMap = 'false';
+            img.longDesc = 'image description';
+            const media = document.createElement('video');
+            const initial = [media.crossOrigin, media.loading, media.controlsList === media.controlsList];
+            media.crossOrigin = 'unknown';
+            media.defaultMuted = true;
+            const state = [media.crossOrigin, media.getAttribute('muted')];
+            media.crossOrigin = null;
+            media.height = -1;
+            media.setAttribute('width', '  +42px');
+            const pre = document.createElement('pre');
+            pre.width = 4294967295;
+            const progress = document.createElement('progress');
+            progress.max = 3.25;
+            progress.max = -1;
+            const output = document.createElement('output');
+            output.htmlFor = 'left right';
+            return [img.referrerPolicy, img.getAttribute('referrerpolicy'), img.border, img.isMap,
+                img.longDesc, initial, state, media.crossOrigin, media.getAttribute('height'),
+                media.width, pre.width, progress.max, Array.from(output.htmlFor)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["origin","ORIGIN","",true,
+            "https://example.org/assets/image%20description",[null,"eager",true],["anonymous",""],
+            null,"0",42,-1,3.25,["left","right"]]));
     }
 
     #[test]
@@ -12282,6 +12837,48 @@ mod tests {
             document.body.removeAttribute('data-active');
             return [savedStyle.color, savedStyle.width, savedStyle.length > 20];
         })()"#).unwrap(), serde_json::json!(["rgb(0, 0, 255)", "80px", true]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn corner_shape_enumerates_its_four_physical_longhands() {
+        let mut rt = setup_runtime("<div></div>");
+        let values = rt.evaluate(r#"(() => {
+            const el = document.querySelector("div"), s = el.style;
+            s.setProperty("corner-shape", "bevel scoop", "important");
+            const keys = Array.from({length:s.length}, (_, i) => s.item(i));
+            const computed = getComputedStyle(el);
+            const enumerated = Array.from({length:computed.length}, (_, i) => computed.item(i));
+            const result = [keys, s.cssText, s.getPropertyPriority("corner-bottom-right-shape"),
+                s.getPropertyValue("corner-bottom-left-shape"), enumerated.includes("corner-shape"),
+                keys.every(key => enumerated.includes(key))];
+            s.removeProperty("corner-top-left-shape");
+            const partial = [s.length, s.getPropertyValue("corner-shape"), s.cssText];
+            s.setProperty("corner-bottom-shape", "superellipse(2) bevel", "important");
+            return [...result, ...partial, s.getPropertyValue("corner-bottom-left-shape"),
+                computed.getPropertyValue("corner-bottom-shape")];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"],
+            "corner-shape: bevel scoop !important;", "important", "scoop", false, true, 3, "",
+            "corner-right-shape: scoop bevel !important; corner-bottom-left-shape: scoop !important;",
+            "superellipse(2)", "superellipse(2) superellipse(0)"
+        ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalid_border_and_corner_shapes_preserve_the_previous_declaration() {
+        let mut rt = setup_runtime("<div></div>");
+        let values = rt.evaluate(r#"(() => {
+            const s = document.querySelector("div").style;
+            s.setProperty("border-shape", "circle()");
+            s.setProperty("border-shape", "circle() none");
+            s.setProperty("corner-top-left-shape", "bevel");
+            s.setProperty("corner-top-left-shape", "round bevel");
+            return [s.getPropertyValue("border-shape"), s.getPropertyValue("corner-top-left-shape")];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!(["circle()", "bevel"]));
     }
 
     #[cfg(feature = "render")]
@@ -13368,20 +13965,60 @@ mod tests {
                 ],
                 true,
                 2,
-                "loaded",
+                "loading",
                 true
             ])
         );
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalid_font_sources_reject_load_and_settle_set_readiness() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = new FontFace("Broken", "url(data:font/ttf;base64,AAEAAA==)");
+            document.fonts.add(face);
+            const result = face.load().then(() => 'success', error => error.name);
+            const ready = document.fonts.ready;
+            return [await result, face.status, (await ready) === document.fonts, document.fonts.status];
+        })()"#, true, true, 2000).await.unwrap();
+        assert_eq!(result.value, Some(serde_json::json!(["NetworkError", "error", true, "loaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn replacing_font_bytes_changes_the_next_face_load() {
+        let document = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../render-repros/local-font-readiness.html").canonicalize().unwrap();
+        let document = url::Url::from_file_path(document).unwrap();
+        let source = document.join("local-assets/rectangle.ttf").unwrap();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::new());
+        client.set_allow_file_access(true);
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(client);
+        rt.set_url(document.as_str());
+        let probe = "new FontFace('Probe','url(local-assets/rectangle.ttf)').load().then(() => true, () => false)";
+        let first = rt.evaluate_for_cdp_with_timeout(probe, true, true, 2000).await.unwrap();
+        assert_eq!(first.value, Some(serde_json::json!(true)));
+        rt.seed_render_resource(source.to_string(), Some(vec![0; 4]));
+        let second = rt.evaluate_for_cdp_with_timeout(probe, true, true, 2000).await.unwrap();
+        assert_eq!(second.value, Some(serde_json::json!(false)));
+        rt.seed_render_resource(source.to_string(), Some(include_bytes!("../../../render-repros/local-assets/rectangle.ttf").to_vec()));
+        let third = rt.evaluate_for_cdp_with_timeout(probe, true, true, 2000).await.unwrap();
+        assert_eq!(third.value, Some(serde_json::json!(true)));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn font_face_load_updates_status_set_readiness_and_matching() {
         let mut rt = setup_runtime("<html><body></body></html>");
+        use base64::Engine as _;
+        let bytes = include_bytes!("../../../render-repros/local-assets/rectangle.ttf");
+        let source = format!("data:font/ttf;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
         rt.execute_script(
             "font-face-lifecycle",
-            r#"
+            &r#"
                 globalThis.__fontEvents = [];
-                const face = new FontFace("Lifecycle", "url('/lifecycle.woff2')", {
+                const face = new FontFace("Lifecycle", "url(FONT_SOURCE)", {
                     weight: "700"
                 });
                 document.fonts.onloading = event => __fontEvents.push([event.type, event.fontfaces.length]);
@@ -13400,7 +14037,7 @@ mod tests {
                 document.fonts.ready.then(set => {
                     globalThis.__fontReady = set === document.fonts;
                 });
-            "#,
+            "#.replace("FONT_SOURCE", &source),
         )
         .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
@@ -13481,8 +14118,8 @@ mod tests {
                     "microtask-before",
                     "timer",
                     "raf-a",
-                    "raf-b",
                     "microtask-in-raf",
+                    "raf-b",
                     "raf-next"
                 ],
                 3,
@@ -13490,6 +14127,23 @@ mod tests {
                 true
             ])
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn rendering_starts_a_transition_before_its_first_style_read() {
+        let mut rt = setup_runtime("<style>#box{line-height:10px;width:20lh}#box.changed{line-height:20px;transition:line-height 1s linear}</style><div id='box'></div>");
+        rt.execute_script("transition-render-update", r#"
+            const target = document.getElementById('box');
+            target.offsetTop;
+            target.className = 'changed';
+            requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+                globalThis.measured = parseFloat(getComputedStyle(target).width);
+            })));
+        "#).unwrap();
+        rt.run_event_loop_bounded(500).await.unwrap();
+        let width = rt.evaluate("measured").unwrap().as_f64().unwrap();
+        assert!(width > 200. && width < 400., "width was {width}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13657,6 +14311,878 @@ mod tests {
         assert_eq!(count.as_f64().unwrap() as i64, 3);
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn starting_style_obeys_cascade_order_on_first_render() {
+        let mut rt = setup_runtime("<style>div{transition:width 100s steps(2,end) -50s}#a{width:100px;@starting-style{width:20px}}@starting-style{#b{width:20px}}#b{width:100px}</style><div id=a></div><div id=b></div>");
+        let result = rt.evaluate(r#"(() => {
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('@starting-style{p{opacity:0}}');
+            return [getComputedStyle(a).width, getComputedStyle(b).width,
+                sheet.cssRules[0] instanceof CSSStartingStyleRule, sheet.cssRules[0].cssText];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["60px", "100px", true, "@starting-style {\n  p { opacity: 0; }\n}"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn starting_style_requires_a_rendered_box_and_display_exit_keeps_it_until_the_end() {
+        let mut rt = setup_runtime("<style>div{opacity:1;transition:opacity 100s steps(2,end) -50s}@starting-style{div{opacity:0}#hidden{display:none}}</style><div id=hidden></div><div id=visible></div>");
+        let result = rt.evaluate(r#"(() => {
+            const values = [getComputedStyle(hidden).opacity, getComputedStyle(visible).opacity];
+            visible.style.transition = 'display 100s steps(2,end) -50s allow-discrete';
+            visible.style.display = 'none';
+            values.push(getComputedStyle(visible).display);
+            const exit = visible.getAnimations().find(effect => effect.transitionProperty === 'display');
+            if (exit) exit.finish();
+            values.push(getComputedStyle(visible).display);
+            return values;
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["1", "0.5", "block", "none"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn fresh_transition_reads_the_previous_computed_decoration() {
+        let mut rt = setup_runtime("<body><div id=box style='object-position:10px 20%'></div></body>");
+        let result = rt.evaluate(r#"(() => {
+            const box = document.querySelector('#box');
+            const from = getComputedStyle(box).objectPosition;
+            box.style.transition = 'object-position 100s steps(2, end) -50s';
+            box.style.objectPosition = '30px 80%';
+            return [from, getComputedStyle(box).objectPosition];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["10px 20%", "20px 50%"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn rotated_clip_hit_testing_uses_the_ancestor_plane_for_single_and_all_hits() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.evaluate(r#"(() => {
+            const host = document.createElement('section');
+            host.style.cssText = 'position:absolute;left:60px;top:40px;width:80px;height:40px;transform-origin:0 0;transform:rotate(90deg);clip-path:inset(0 50% 0 0)';
+            const child = document.createElement('div');
+            child.style.cssText = 'width:100%;height:100%';
+            host.appendChild(child);
+            document.body.appendChild(host);
+            return [[50,50], [30,100]].map(([x,y]) => [
+                document.elementFromPoint(x,y) === child, document.elementsFromPoint(x,y).includes(child)
+            ]);
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[true, true], [false, false]]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn sampled_image_geometry_and_discrete_masks_share_the_effect_clock() {
+        let mut rt = setup_runtime("<div id=box></div>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            const animation = el.animate([
+                {clipPath:'circle(10px)', objectPosition:'10px 20%', borderTopLeftRadius:'4px 8px',
+                 clip:'rect(0px, 20px, auto, 0px)', maskImage:'linear-gradient(red, red)'},
+                {clipPath:'circle(30px)', objectPosition:'30px 80%', borderTopLeftRadius:'8px 16px',
+                 clip:'rect(0px, 60px, auto, 0px)', maskImage:'none'}
+            ], {duration:1000, fill:'both'});
+            animation.pause();
+            animation.currentTime = 250;
+            const first = getComputedStyle(el).maskImage;
+            animation.currentTime = 500;
+            const cs = getComputedStyle(el);
+            return [cs.clipPath, cs.objectPosition, cs.borderTopLeftRadius, cs.clip,
+                    first.startsWith('linear-gradient('), cs.maskImage];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["circle(20px)", "20px 50%", "6px 12px",
+            "rect(0px, 40px, auto, 0px)", true, "none"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn clip_shapes_keep_percentage_bases_and_switch_side_radii_discretely() {
+        let mut rt = setup_runtime("<div id=box></div>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            const sample = (base, from, to, at) => {
+                el.style.clipPath = base;
+                const effect = el.animate([{clipPath:from, composite:'add'},
+                    {clipPath:to, composite:'replace'}], {duration:1000, fill:'both'});
+                effect.pause();
+                effect.currentTime = at;
+                const result = getComputedStyle(el).clipPath;
+                effect.cancel();
+                return result;
+            };
+            return [sample('circle(20px)', 'circle(10px)', 'circle(60%)', 0),
+                sample('circle(20%)', 'circle(10%)', 'circle(30px)', 1000),
+                sample('circle(farthest-side at 10px 20px)', 'circle(farthest-side at 30px 40px)',
+                    'circle(farthest-side at 50px 60px)', 250)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["circle(calc(0% + 30px))", "circle(calc(0% + 30px))",
+            "circle(farthest-side at 30px 40px)"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn repeated_background_layers_resolve_axis_keywords_and_preserve_cover() {
+        let mut rt = setup_runtime("<div id=box></div>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            el.style.backgroundImage = Array(6).fill('linear-gradient(red, blue)').join(', ');
+            const effect = el.animate([
+                {backgroundPositionX:'left, 10px', backgroundSize:'20px auto, cover'},
+                {backgroundPositionX:'right, 30px, 50%', backgroundSize:'40px auto, cover'}
+            ], {duration:1000, fill:'both'});
+            effect.pause();
+            effect.currentTime = 0;
+            const start = getComputedStyle(el).backgroundPositionX;
+            effect.currentTime = 500;
+            return [start, getComputedStyle(el).backgroundPositionX, getComputedStyle(el).backgroundSize];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["0%, 10px, 0%, calc(0% + 10px), 0%, calc(0% + 10px)",
+            "50%, 20px, 25%, calc(50% + 5px), calc(0% + 15px), calc(25% + 5px)", "30px auto, cover, 30px auto, cover, 30px auto, cover"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn prefixed_radius_sets_both_axes_and_exposes_standard_corner_declarations() {
+        let mut rt = setup_runtime("<div id=box></div>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            el.style.webkitBorderRadius = '1px 2px';
+            return [el.style.cssText, [...el.style], getComputedStyle(el).webkitBorderRadius];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["border-radius: 1px / 2px;", [
+            "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius",
+            "border-bottom-left-radius"
+        ], "1px / 2px"]));
+    }
+
+    #[test]
+    fn wide_image_shorthands_reflect_overridden_components() {
+        let mut rt = setup_runtime("<div id=box></div>");
+        let result = rt.evaluate(r#"(() => {
+            const style = document.getElementById('box').style;
+            style.cssText = 'background: inherit; background-color: red';
+            const mixed = [style.background, style.backgroundImage, style.backgroundColor];
+            style.setProperty('background-color', 'inherit');
+            const whole = style.background;
+            style.cssText = 'background: inherit !important; background-color: red';
+            return [...mixed, whole, style.backgroundColor, style.getPropertyPriority('background-color')];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(["", "inherit", "red", "inherit", "inherit", "important"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn reflected_targets_and_stepped_effects_keep_element_identity_and_timing() {
+        let mut rt = setup_runtime("<div id=owner></div><div id=target></div>");
+        let result = rt.evaluate(r#"(() => {
+            const owner = document.getElementById('owner'), target = document.getElementById('target');
+            owner.target = target;
+            const reflected = ['a', 'area', 'base', 'form'].every(tag => {
+                const el = document.createElement(tag);
+                el.target = 'frame';
+                return el.getAttribute('target') === 'frame';
+            });
+            const a = target.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, easing: 'steps(4, end)'});
+            a.pause();
+            a.currentTime = 490;
+            return [owner.target === target, !owner.hasAttribute('target'), reflected, getComputedStyle(target).opacity];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, true, true, "0.25"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn radius_mutations_serialize_the_longhands_with_their_priority() {
+        let mut rt = setup_runtime("<div id='box'></div>");
+        let result = rt.evaluate(r#"(() => {
+            const s = document.getElementById('box').style;
+            s.setProperty('border-radius','10px / 20px','important');
+            s.setProperty('border-top-left-radius','2px','important');
+            return [s.cssText,s.getPropertyPriority('border-radius'),s.removeProperty('border-radius'),s.cssText];
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                "border-radius: 2px 10px 10px / 2px 20px 20px !important;",
+                "important",
+                "2px 10px 10px / 2px 20px 20px",
+                ""
+            ])
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn declared_style_map_reifies_mutations_and_clamped_lengths() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/declared_style_map.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn invalid_gradient_assignment_preserves_the_valid_declaration() {
+        let mut rt = setup_runtime("<div id='box' style='font-size:20px'></div>");
+        let result = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            el.style.backgroundImage = 'radial-gradient(in lch ellipse 1em 20% at bottom right, red, blue)';
+            el.style.backgroundImage = 'radial-gradient(in srgb longer hue,black,black)';
+            return [el.style.backgroundImage, getComputedStyle(el).backgroundImage];
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                "radial-gradient(1em 20% at right bottom in lch, red, blue)",
+                "radial-gradient(20px 20% at 100% 100% in lch, rgb(255, 0, 0), rgb(0, 0, 255))"
+            ])
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn animation_of_a_registered_union_keeps_the_selected_unit() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_animations.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn animation_rollback_uses_the_previous_cascade_origin_for_each_property() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/animated_rollback.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn view_transition_selectors_obey_the_pseudo_element_tree_grammar() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/view_transition_selectors.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn direction_and_placeholder_selectors_follow_live_element_state() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/selector_states.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn invalid_selectors_throw_in_dom_queries_and_stylesheet_insertion() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/selector_errors.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn math_declarations_share_validation_and_computed_units() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/typed_math.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn calculated_filter_arguments() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/calculated_filter_arguments.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn declaration_block_endings() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/declaration_block_endings.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn constant_length_bounds() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/constant_length_bounds.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn typed_property_dimensions() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/typed_property_dimensions.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn registered_substitution_order() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_substitution_order.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn declaration_variable_syntax() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/declaration_variable_syntax.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn used_length_precision() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/used_length_precision.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cycle_dependency_sets() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/cycle_dependency_sets.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn shared_presentation_longhands() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/shared_presentation_longhands.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn typed_numeric_property_ranges() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/typed_numeric_property_ranges.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn inline_attribute_lifetime() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/inline_attribute_lifetime.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn identifier_serialization() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/identifier_serialization.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn escaped_property_names() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/escaped_property_names.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn registered_keyframe_context() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_keyframe_context.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn stylesheet_end_of_input() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/stylesheet_end_of_input.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn scope_relative_boundaries() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/scope_relative_boundaries.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn nesting_rule_contexts() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/nesting_rule_contexts.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn nested_layer_order() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/nested_layer_order.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn stylesheet_media_and_title() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/stylesheet_media_and_title.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn unsupported_media_features() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/unsupported_media_features.js")).unwrap();
+        assert_eq!(result, serde_json::json!([["", "", "yes"], ["CSSMediaRule", "CSSMediaRule", "CSSMediaRule"], "SyntaxError"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn progress_function() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/progress_function.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn form_pseudo_classes() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/form_pseudo_classes.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn all_shorthand_declarations() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/all_shorthand_declarations.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn interaction_property_values() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/interaction_property_values.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn form_state_styles() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/form_state_styles.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn indeterminate_selectors() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/indeterminate_selectors.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn disabled_controls_in_tree() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/disabled_controls_in_tree.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn selector_document_roots() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/selector_document_roots.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn selector_top_layer() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/selector_top_layer.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn media_query_rules() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/media_query_rules.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn registered_calculation_types() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_calculation_types.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn animation_range_calculations() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/animation_range_calculations.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn implicit_stylesheet_scope() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/implicit_stylesheet_scope.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn rule_block_text() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/rule_block_text.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn open_picker_selectors() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/open_picker_selectors.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn numeric_calculation_tree() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/numeric_calculation_tree.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn animation_easing_grammar() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/animation_easing_grammar.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn point_rect_quad() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.evaluate(include_str!("../tests/point_rect_quad.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn geometry_members_check_the_receiving_interface_before_reading_arguments() {
+        let mut rt = setup_runtime("<body></body>");
+        assert_eq!(rt.evaluate(include_str!("../tests/geometry_receivers.js")).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn quad_default_json_exposes_its_live_point_objects() {
+        let mut rt = setup_runtime("<body></body>");
+        assert_eq!(rt.evaluate(include_str!("../tests/quad_json.js")).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn rectangle_serialization_uses_interface_coordinates_and_edges() {
+        let mut rt = setup_runtime("<body></body>");
+        assert_eq!(rt.evaluate(include_str!("../tests/rect_json.js")).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn geometry_matrices() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.evaluate(include_str!("../tests/geometry_matrices.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn affine_inverse_preserves_the_basis_and_translation() {
+        let mut rt = setup_runtime("<body></body>");
+        assert_eq!(rt.evaluate(include_str!("../tests/affine_inverse.js")).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn matrix_operations() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.evaluate(include_str!("../tests/matrix_operations.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[test]
+    fn geometry_clone() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.evaluate(include_str!("../tests/geometry_clone.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_geometry_exposes_numeric_matrices_and_rejects_css_strings() {
+        let mut rt = setup_runtime("<body></body>");
+        rt.execute_script("worker-geometry", include_str!("../tests/worker_geometry.js")).unwrap();
+        rt.run_event_loop_bounded(250).await.unwrap();
+        assert_eq!(rt.evaluate("window.workerGeometry").unwrap(), serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn matrix_transform_grammar() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/matrix_transform_grammar.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn canvas_font_shorthand() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/canvas_font_shorthand.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn focus_state() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/focus_state.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn selector_language_ranges() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/selector_language_ranges.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn all_declaration_grammar() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/all_declaration_grammar.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn sparse_computed_declarations() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/sparse_computed_declarations.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn contextual_signed_math() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/contextual_signed_math.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn easing_step_context() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/easing_step_context.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn sibling_math_updates_after_a_sibling_is_removed() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/tree_math.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn property_enumeration_and_feature_queries_share_the_registry() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/property_registry.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn custom_states_match_selectors_and_invalidate_connected_styles() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/custom_state_selector.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn pseudo_styles_filter_declarations_and_preserve_highlight_names() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/restricted_pseudos.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn typed_maps_preserve_percentages_and_repeated_values() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/typed_computed_values.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn scoped_rules_use_bounds_and_nearest_scope_in_the_cascade() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/scope_bounds.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn registered_lists_interpolate_each_item() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_list_sampling.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn intrinsic_math_restricts_size_to_the_basis_context() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/intrinsic_math.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn nested_selectors_preserve_source_order_and_parent_specificity() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/nested_selectors.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn unknown_media_features_stay_unknown_under_negation() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/media_preferences.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn registered_values_resolve_forward_references_and_initial_units() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registration_computed.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn compare_typed_values_in_container_style_ranges() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/container_style_range.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn attributes_and_escaped_variables_resolve_on_the_styled_element() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/attribute_variables.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn variables_preserve_strings_and_invalid_winners_use_unset() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/substitution_tokens.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn nested_declarations_retain_live_rule_order_and_relative_selectors() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/nested_cssom.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn absolute_lengths_use_the_same_scale_inside_math() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/absolute_lengths.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn property_rules_round_trip_their_registration_descriptors() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/property_rules.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn cascade_layers_expose_their_order_and_mutable_rule_lists() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/layer_rules.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn computed_style_indices_follow_the_live_computed_declaration() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/computed_style_indices.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn container_rule_exposes_conditions_and_nested_rules() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/container_rules.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn script_registered_properties_affect_the_current_document_cascade() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/registered_properties.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn typed_style_map_reads_live_declarations_and_validates_writes() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(include_str!("../tests/typed_style_map.js")).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
     #[test]
     fn css_supports_matches_capabilities_and_boolean_conditions() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -13697,7 +15223,7 @@ mod tests {
             .unwrap();
         let filter = if cfg!(feature = "render") { "true" } else { "false" };
         assert_eq!(result, serde_json::json!(format!(
-            "[false,false,false,false,false,true,true,true,false,false,false,true,false,true,true,false,false,true,false,true,{filter},true,false,true,true,true,false,false,true]"
+            "[false,false,false,{filter},false,true,true,true,false,false,false,true,false,true,true,false,false,true,false,true,{filter},true,false,true,true,true,false,false,true]"
         )));
     }
 
@@ -15823,7 +17349,7 @@ mod tests {
         let mut rt = parser_image_runtime(
             r#"<html><body style="margin:0">
                 <span id="sample" style="display:inline-block;width:max-content;
-                    font-family:DynamicFixture;font-size:40px;white-space:nowrap">WWWWiiii</span>
+                    font-family:DynamicFixture, monospace;font-size:40px;white-space:nowrap">WWWWiiii</span>
             </body></html>"#,
             move |url: &str| {
                 loader_loads
@@ -16079,7 +17605,7 @@ mod tests {
         ).unwrap();
         assert_eq!(
             rt.evaluate("box.style.opacity").unwrap(),
-            serde_json::json!(".2")
+            serde_json::json!("0.2")
         );
         assert_eq!(
             rt.evaluate("box.getAnimations()[0] === __animation")
@@ -16109,7 +17635,7 @@ mod tests {
         rt.execute_script("cancel", "__animation.cancel()").unwrap();
         assert_eq!(
             rt.evaluate("box.style.opacity").unwrap(),
-            serde_json::json!(".2")
+            serde_json::json!("0.2")
         );
         assert_eq!(
             rt.evaluate("getComputedStyle(box).opacity").unwrap(),
@@ -16442,7 +17968,7 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
-    async fn unsupported_custom_property_animation_does_not_keep_render_damage_active() {
+    async fn unreferenced_custom_property_animation_does_not_keep_render_damage_active() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html(
             r#"<html style="margin:0"><head><style>
@@ -16460,22 +17986,20 @@ mod tests {
         rt.set_viewport(80.0, 60.0);
         rt.run_page_init();
 
+        rt.set_video_clock(0.0, true).unwrap();
         let first = rt
             .screenshot_prepared((80.0, 60.0), Some("http://example.test/page"))
             .expect("initial frame");
         assert!(
             !rt.prepared_has_active_css_animations(),
-            "an unsupported custom-property-only animation has no render damage"
+            "an unreferenced custom property has no render damage"
         );
         let prepared_address = {
             let state = rt.state.borrow();
             state.prepared_render.as_ref().unwrap() as *const _ as usize
         };
-        assert!(
-            rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 5_000.0,
-            })
-        );
+        let first_color = rt.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--brand-cycle')").unwrap();
+        rt.set_video_clock(5_000.0, false).unwrap();
         let later = rt
             .screenshot_prepared((80.0, 60.0), Some("http://example.test/page"))
             .expect("later frame");
@@ -16484,6 +18008,12 @@ mod tests {
             rt.state.borrow().prepared_render.as_ref().unwrap() as *const _ as usize,
             prepared_address
         );
+        let current_color = rt.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--brand-cycle')").unwrap();
+        assert_ne!(first_color, current_color);
+        rt.evaluate("document.querySelector('div').style.backgroundColor = 'var(--brand-cycle)'").unwrap();
+        let referenced = rt.screenshot_prepared((80.0, 60.0), Some("http://example.test/page")).unwrap();
+        assert_ne!(referenced, later);
+        assert!(rt.prepared_has_active_css_animations());
     }
 
     #[cfg(feature = "render")]
@@ -16886,12 +18416,14 @@ mod tests {
             "an identical null-namespace attribute must retain layout"
         );
 
+        assert!(rt.state.borrow().pending_style_mutations.is_empty());
+
         rt.evaluate(
             "document.getElementById('box').setAttributeNS(null, 'style', 'height:70px;width:40px')",
         )
         .unwrap();
         assert!(
-            rt.state.borrow().prepared_render.is_none(),
+            !rt.state.borrow().pending_style_mutations.is_empty(),
             "a connected namespace-aware style mutation must invalidate layout"
         );
         assert_eq!(
@@ -16900,6 +18432,7 @@ mod tests {
                 .as_f64(),
             Some(70.0)
         );
+        assert!(rt.state.borrow().pending_style_mutations.is_empty());
 
         let id_result = rt
             .evaluate(
@@ -17181,18 +18714,11 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
-    async fn fingerprinted_screen_does_not_invent_a_device_scale_factor() {
+    async fn a_large_screen_does_not_invent_a_device_scale_factor() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html("<html><body></body></html>"));
         rt.set_viewport(300.0, 200.0);
-        // Force the fingerprint seed whose screen-pool entry is 2560x1440.
-        // That physical screen must not silently turn a 1x render surface into
-        // a 2x devicePixelContentBoxSize surface.
-        rt.execute_script(
-            "deterministic-high-resolution-screen",
-            "Date.now = () => 0; Math.random = () => 2 / 0xFFFFFFFF;",
-        )
-        .unwrap();
+        rt.set_screen_size_override(Some((2560.0, 1440.0)), true);
         rt.run_page_init();
 
         assert_eq!(
@@ -19412,47 +20938,151 @@ mod tests {
         ]));
     }
 
+    // No adapter or context exists, so WebGPU is absent as in a Chrome without GPU support.
     #[test]
-    fn gpu_preferred_canvas_format_is_available_without_an_adapter() {
+    fn webgpu_is_absent_consistently() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
-            (() => {
-                const gpu = navigator.gpu;
-                const fn = gpu.getPreferredCanvasFormat;
-                let invalid;
-                try { fn.call({}); } catch (error) { invalid = error.name; }
-                navigator.gpu = {};
-                const retained = fn.call(gpu);
-                navigator.gpu = gpu;
-                return [fn.call(gpu), fn.call(gpu, 1), fn.name, fn.length, String(fn), invalid, retained];
-            })()
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            "bgra8unorm", "bgra8unorm", "getPreferredCanvasFormat", 0,
-            "function getPreferredCanvasFormat() { [native code] }", "TypeError", "bgra8unorm",
-        ]));
-        for (platform, expected) in [("Windows", "bgra8unorm"), ("macOS", "bgra8unorm"),
-                                     ("Linux", "rgba8unorm"), ("Android", "rgba8unorm")] {
-            rt.set_platform("", platform, "");
-            assert_eq!(rt.evaluate("navigator.gpu.getPreferredCanvasFormat()").unwrap(), expected);
-        }
+        assert_eq!(rt.evaluate(r#"[
+            'gpu' in navigator, typeof navigator.gpu,
+            document.createElement('canvas').getContext('webgpu'),
+        ]"#).unwrap(), serde_json::json!([false, "undefined", null]));
+    }
+
+    // Each navigator value is the engine's real state or Chrome's fixed string.
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigator_reports_real_state_for_every_capability() {
+        let identity = obscura_net::identity::identity();
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let fixed = rt.evaluate("[navigator.appName, navigator.appCodeName, navigator.vendor, navigator.vendorSub, \
+            navigator.product, navigator.productSub, navigator.platform, navigator.onLine, navigator.webdriver, \
+            typeof navigator.oscpu, Notification.permission]").unwrap();
+        assert_eq!(fixed, serde_json::json!(["Netscape", "Mozilla", "Google Inc.", "", "Gecko", "20030107",
+            identity.navigator_platform, obscura_net::identity::network_online(), false, "undefined", "default"]));
+        let hardware = rt.evaluate("[navigator.hardwareConcurrency, navigator.deviceMemory]").unwrap();
+        assert_eq!((hardware[0].as_f64(), hardware[1].as_f64()),
+            (Some(identity.hardware_concurrency as f64), Some(identity.device_memory)));
+        let answers = rt.call_function_on_for_cdp(r#"async () => {
+            const names = ['notifications', 'geolocation', 'camera', 'clipboard-read', 'clipboard-write', 'persistent-storage', 'background-sync'];
+            const states = await Promise.all(names.map(name => navigator.permissions.query({name}).then(s => s.state)));
+            const unknown = await navigator.permissions.query({name: 'nonexistent'}).then(() => 'resolved', e => e.constructor.name + ': ' + e.message);
+            const gated = await Promise.all([{name: 'push'}, {name: 'push', userVisibleOnly: true}, {name: 'nfc'},
+                {name: 'fullscreen'}, {name: 'fullscreen', allowWithoutGesture: true}, {name: 'top-level-storage-access'}]
+                .map(d => navigator.permissions.query(d).then(s => s.state, e => e.name)));
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const battery = await navigator.getBattery();
+            const denied = await new Promise(resolve => navigator.geolocation.getCurrentPosition(() => resolve('position'), e => resolve(e.code + ' ' + e.message)));
+            return [states, unknown, devices.length, [battery.charging, battery.level, battery.chargingTime, String(battery.dischargingTime)], denied, gated];
+        }"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(answers, serde_json::json!([["prompt", "prompt", "prompt", "prompt", "granted", "prompt", "granted"],
+            "TypeError: Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value 'nonexistent' is not a valid enum value of type PermissionName.",
+            0, [true, 1, 0, "Infinity"], "1 User denied Geolocation",
+            ["NotSupportedError", "prompt", "TypeError", "TypeError", "denied", "TypeError"]]));
+        rt.set_geolocation(40.5, -74.25);
+        let located = rt.call_function_on_for_cdp(r#"async () => await new Promise(resolve => navigator.geolocation.getCurrentPosition(
+            p => resolve([p.coords.latitude, p.coords.longitude, p.coords.accuracy])))"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(located, serde_json::json!([40.5, -74.25, 150]));
+    }
+
+    // Headless Chrome: device-metrics emulation changes the viewport, not the window or the screen.
+    #[test]
+    fn window_and_screen_keep_the_window_size_under_metrics_emulation() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_viewport(1000.0, 600.0);
+        rt.set_window_size(1000.0, 600.0);
+        rt.run_page_init();
+        let read = |rt: &mut ObscuraJsRuntime| rt.evaluate("[screen.width, screen.height, screen.availWidth, screen.availHeight, \
+            outerWidth, outerHeight, innerWidth, innerHeight, visualViewport.width, visualViewport.height, screenX, screenY]").unwrap();
+        assert_eq!(read(&mut rt), serde_json::json!([1000, 600, 1000, 600, 1000, 600, 1000, 600, 1000, 600, 0, 0]));
+        rt.set_viewport(800.0, 500.0);
+        assert_eq!(read(&mut rt), serde_json::json!([1000, 600, 1000, 600, 1000, 600, 800, 500, 800, 500, 0, 0]));
+    }
+
+    // performance.memory reports the isolate's heap, quantized as Chrome does.
+    #[test]
+    fn performance_memory_reports_the_quantized_heap() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let memory = rt.evaluate("[performance.memory.usedJSHeapSize, performance.memory.totalJSHeapSize, performance.memory.jsHeapSizeLimit]").unwrap();
+        let stats = rt.heap_statistics();
+        let values: Vec<f64> = memory.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!(values[0] >= stats.used_heap_size() as f64 * 0.5 && values[0] <= values[1] * 1.5, "{memory} {}", stats.used_heap_size());
+        assert!(values[2] >= stats.heap_size_limit().min(3_760_000_000) as f64, "{memory} {}", stats.heap_size_limit());
+        assert!(values.iter().all(|v| *v >= 10_000_000.0 && *v % 100_000.0 == 0.0), "{memory}");
+    }
+
+    // Chrome 152's window.chrome shape, with values from the document's own timing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_chrome_reports_the_documents_timing_and_app_state() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let shape = rt.evaluate(r#"(() => {
+            const d = (o, k) => { const x = Object.getOwnPropertyDescriptor(o, k); return x.enumerable && x.configurable && x.writable; };
+            const f = fn => [fn.name, fn.length, Function.prototype.toString.call(fn)];
+            return [Object.keys(chrome), 'runtime' in chrome, d(window, 'chrome'), Object.keys(chrome).every(k => d(chrome, k)),
+                f(chrome.loadTimes), f(chrome.csi), f(chrome.app.getDetails), f(chrome.app.installState),
+                Object.keys(chrome.app), chrome.app.isInstalled, chrome.app.getDetails(), chrome.app.getIsInstalled(),
+                chrome.app.runningState(), chrome.app.installState(), chrome.app.InstallState, chrome.app.RunningState,
+                Object.keys(chrome.loadTimes()), Object.keys(chrome.csi())];
+        })()"#).unwrap();
+        assert_eq!(shape, serde_json::json!([["loadTimes", "csi", "app"], false, true, true,
+            ["", 0, "function () { [native code] }"], ["", 0, "function () { [native code] }"],
+            ["getDetails", 0, "function getDetails() { [native code] }"], ["installState", 0, "function installState() { [native code] }"],
+            ["isInstalled", "getDetails", "getIsInstalled", "installState", "runningState", "InstallState", "RunningState"],
+            false, null, false, "cannot_run", null,
+            {"DISABLED": "disabled", "INSTALLED": "installed", "NOT_INSTALLED": "not_installed"},
+            {"CANNOT_RUN": "cannot_run", "READY_TO_RUN": "ready_to_run", "RUNNING": "running"},
+            ["requestTime", "startLoadTime", "commitLoadTime", "finishDocumentLoadTime", "finishLoadTime", "firstPaintTime",
+             "firstPaintAfterLoadTime", "navigationType", "wasFetchedViaSpdy", "wasNpnNegotiated", "npnNegotiatedProtocol",
+             "wasAlternateProtocolAvailable", "connectionInfo"],
+            ["startE", "onloadT", "pageT", "tran"]]));
+        let values = rt.call_function_on_for_cdp(r#"async () => {
+            const t = performance.timing, l = chrome.loadTimes(), c = chrome.csi();
+            const errors = [() => chrome.app.getDetails(1), () => chrome.app.runningState(1), () => chrome.app.installState(1)]
+                .map(call => { try { call(); return 'none'; } catch (e) { return e.constructor.name + ': ' + e.message; } });
+            const state = await new Promise(resolve => chrome.app.installState(resolve));
+            return [l.requestTime === t.navigationStart / 1000, l.startLoadTime === l.requestTime,
+                l.finishDocumentLoadTime === t.domContentLoadedEventEnd / 1000, l.finishLoadTime === t.loadEventEnd / 1000,
+                l.firstPaintTime, l.navigationType, l.connectionInfo, l.npnNegotiatedProtocol,
+                c.startE === t.navigationStart, c.onloadT === t.domContentLoadedEventEnd, c.pageT >= 0, c.tran, errors, state];
+        }"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(values, serde_json::json!([true, true, true, true, 0, "Other", "unknown", "unknown", true, true, true, 15,
+            ["TypeError: Error in invocation of app.getDetails(): ", "TypeError: Error in invocation of app.runningState(): ",
+             "TypeError: Error in invocation of app.installState(optional function callback): "], "not_installed"]));
+    }
+
+    // navigator.connection as Chrome desktop reports it without a network quality measurement.
+    #[test]
+    fn network_information_has_chrome_desktop_members_only() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate("[navigator.connection.effectiveType, navigator.connection.rtt, navigator.connection.downlink, \
+            navigator.connection.saveData, 'type' in navigator.connection, 'downlinkMax' in navigator.connection, \
+            'ontypechange' in navigator.connection]").unwrap(), serde_json::json!(["4g", 0, 10, false, false, false, false]));
+    }
+
+    // One constant decides whether a PDF viewer is reported; both outcomes follow the HTML Standard.
+    #[test]
+    fn pdf_plugin_lists_when_a_viewer_is_reported() {
+        obscura_net::identity::set_pdf_viewer_report(true);
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate(r#"[navigator.pdfViewerEnabled, Array.from(navigator.plugins, p => p.name), navigator.plugins[0].filename,
+            Array.from(navigator.plugins[0], m => [m.type, m.suffixes, m.description, m.enabledPlugin === navigator.plugins[0]]),
+            Array.from(navigator.mimeTypes, m => [m.type, m.enabledPlugin.name]), navigator.plugins === navigator.plugins]"#).unwrap(),
+            serde_json::json!([true, ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer", "Microsoft Edge PDF Viewer", "WebKit built-in PDF"],
+                "internal-pdf-viewer",
+                [["application/pdf", "pdf", "Portable Document Format", true], ["text/pdf", "pdf", "Portable Document Format", true]],
+                [["application/pdf", "PDF Viewer"], ["text/pdf", "PDF Viewer"]], true]));
     }
 
     #[test]
-    fn chrome_app_running_state_matches_chromium_for_web_pages() {
+    fn pdf_plugin_lists_when_no_viewer_is_reported() {
+        obscura_net::identity::set_pdf_viewer_report(false);
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
-            (() => {
-                const fn = chrome.app.runningState;
-                let extra;
-                try { fn(1); } catch (error) { extra = [error.name, error.message]; }
-                return [fn(), fn.name, fn.length, String(fn), extra];
-            })()
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            "cannot_run", "runningState", 0, "function runningState() { [native code] }",
-            ["TypeError", "Error in invocation of app.runningState(): "],
-        ]));
+        assert_eq!(rt.evaluate("[navigator.pdfViewerEnabled, navigator.plugins.length, navigator.mimeTypes.length, \
+            navigator.plugins.namedItem('PDF Viewer')]").unwrap(), serde_json::json!([false, 0, 0, null]));
+    }
+
+    #[cfg(feature = "render")]
+    mod graphics_tests {
+        include!("graphics_tests.rs");
     }
 
     #[test]
@@ -22271,22 +23901,6 @@ mod tests {
     }
 
     #[test]
-    fn navigator_pdf_plugins_expose_their_mime_types() {
-        let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
-            const plugins = navigator.plugins, types = navigator.mimeTypes;
-            return [plugins.length, types.length,
-              Array.from(plugins, p => [p.length, plugins[p.name] === p,
-                Array.from(p, m => [m.type, m.enabledPlugin === p]),
-                p.namedItem('application/pdf').type, p[0] !== p[0]]),
-              Array.from(types, m => [m.type, m.enabledPlugin === plugins[0], types[m.type] === m])];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([5, 2,
-            vec![serde_json::json!([2, true, [["application/pdf", true], ["text/pdf", true]], "application/pdf", true]); 5],
-            [["application/pdf", true, true], ["text/pdf", true, true]]]));
-    }
-
-    #[test]
     fn test_navigator() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let ua = rt.evaluate("navigator.userAgent").unwrap();
@@ -22297,8 +23911,6 @@ mod tests {
         );
         let wd = rt.evaluate("navigator.webdriver").unwrap();
         assert_eq!(wd, serde_json::json!(false));
-        let plugins = rt.evaluate("navigator.plugins.length").unwrap();
-        assert!(plugins.as_f64().unwrap() > 0.0, "Should have plugins");
         let plugin_interfaces = rt
             .evaluate(
                 r#"({
@@ -26581,6 +28193,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn xhr_mime_override_parses_one_response_document_at_the_final_url() {
+        let mut rt = setup_runtime("<body></body>");
+        let result = rt.call_function_on_for_cdp(
+            r#"async () => {
+                const original = __obscura_test_ops.op_fetch_url;
+                __obscura_test_ops.op_fetch_url = url => JSON.stringify({
+                    status: 200, url, headers: { 'content-type': 'text/html' }, body: '<entry/>'
+                });
+                try {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('GET', '/document');
+                    xhr.overrideMimeType('text/xml');
+                    await new Promise((resolve, reject) => {
+                        xhr.onload = resolve;
+                        xhr.onerror = reject;
+                        xhr.send();
+                    });
+                    const doc = xhr.responseXML;
+                    return [doc.documentElement.localName, doc.documentElement.namespaceURI,
+                            doc.URL === xhr.responseURL, doc === xhr.responseXML];
+                } finally { __obscura_test_ops.op_fetch_url = original; }
+            }"#, None, &[], true, true,
+        ).await.unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!(["entry", null, true, true]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn xhr_response_url_reports_the_final_redirect_url() {
         let mut rt = redirect_chain_runtime(2);
         let result = rt
@@ -27179,6 +28818,48 @@ mod tests {
             assert_eq!(row["bubbled"], 0, "{row}");
             assert_eq!(row["handled"], 1, "{row}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn obsolete_stylesheet_responses_do_not_install_rules_or_dispatch_events() {
+        let mut rt = setup_runtime("<html><head></head><body></body></html>");
+        let result = rt.evaluate_for_cdp(r#"
+            (async () => {
+                const requests = new Map();
+                const events = [];
+                const original = __obscura_test_ops.op_fetch_url;
+                __obscura_test_ops.op_fetch_url = url => new Promise(resolve => {
+                    requests.set(new URL(url).pathname, (status, body) => resolve(JSON.stringify({status, body, url})));
+                });
+                try {
+                    const link = document.createElement('link');
+                    link.rel = 'stylesheet';
+                    link.href = '/first.css';
+                    link.onload = () => events.push('load');
+                    link.onerror = () => events.push('error');
+                    const group = document.createElement('div');
+                    group.append(link);
+                    document.body.append(group);
+                    const first = requests.get(link.getAttribute('href'));
+                    group.remove();
+                    link.href = '/second.css';
+                    document.body.append(group);
+                    const second = requests.get(link.getAttribute('href'));
+                    link.href = '/final.css';
+                    const last = requests.get(link.getAttribute('href'));
+                    if (!first || !second || !last) return false;
+                    last(200, '.final { display: block }');
+                    second(200, '.obsolete { display: none }');
+                    first(404, '');
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    return events.join() === 'load' && link.sheet.cssRules.length === 1
+                        && link.sheet.cssRules[0].selectorText === '.final';
+                } finally {
+                    __obscura_test_ops.op_fetch_url = original;
+                }
+            })()
+        "#, true, true).await.unwrap();
+        assert_eq!(result.value, Some(serde_json::json!(true)));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -29986,7 +31667,7 @@ mod tests {
         rt.run_event_loop_bounded(220).await.unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "a"], ["animationstart", "b"],
-            ["animationend", "a"], ["animationend", "b"]
+            ["animationend", "b"], ["animationend", "a"]
         ]));
     }
 
@@ -30199,7 +31880,10 @@ mod tests {
         assert!(rt.state.borrow().prepared_render.is_none());
         assert_eq!(rt.state.borrow().stylesheet_cache.retained_source_bytes(), 0);
         rt.execute_script("match", "document.getElementById('box').className = 'running'").unwrap();
-        rt.run_event_loop_bounded(60).await.unwrap();
+        for _ in 0..200 {
+            if rt.evaluate("events.length > 0").unwrap() == serde_json::json!(true) { break; }
+            rt.run_event_loop_bounded(50).await.unwrap();
+        }
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["fade"]));
     }
 
@@ -30217,7 +31901,10 @@ mod tests {
         rt.run_event_loop_bounded(20).await.unwrap();
         assert!(rt.state.borrow().prepared_render.is_none());
         rt.execute_script("match", "document.getElementById('box').className = 'running'").unwrap();
-        rt.run_event_loop_bounded(60).await.unwrap();
+        for _ in 0..200 {
+            if rt.evaluate("events.length > 0").unwrap() == serde_json::json!(true) { break; }
+            rt.run_event_loop_bounded(50).await.unwrap();
+        }
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["fade"]));
     }
 
@@ -30350,7 +32037,7 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                true, true, true, 1, 1, 3, "Hello", -2, 80, 1, true, "metadata"
+                true, true, true, 1, 1, 3, "Hello", -2, 80, 2, true, "metadata"
             ])
         );
     }
@@ -31169,24 +32856,28 @@ mod tests {
         );
     }
 
-    /// #734: ICU inherits the host OS locale when no default is set, so
-    /// Intl.resolvedOptions() contradicted navigator.language on any host
-    /// whose OS locale is not en-US. The pinned default must win.
     #[test]
-    fn intl_locale_matches_navigator_language_regardless_of_host() {
+    fn host_locale_is_the_default_of_intl_and_navigator_language() {
         // nextest runs each test in its own process, so setting the process
         // locale here cannot race another test's V8 init.
-        std::env::set_var("LC_ALL", "de-DE");
-        std::env::set_var("LANG", "de-DE");
+        std::env::remove_var("LANGUAGE");
+        std::env::set_var("LC_ALL", "de_DE.UTF-8");
+        std::env::set_var("LANG", "fr_FR.UTF-8");
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
-            .evaluate("Intl.DateTimeFormat().resolvedOptions().locale + '|' + navigator.language")
+            .evaluate("[Intl.DateTimeFormat().resolvedOptions().locale, navigator.language, navigator.languages.join(), (1234.5).toLocaleString()].join('|')")
             .unwrap();
-        assert_eq!(
-            result,
-            serde_json::json!("en-US|en-US"),
-            "Intl must not leak the host OS locale while navigator.language says en-US"
-        );
+        assert_eq!(result, serde_json::json!("de-DE|de-DE|de-DE|1.234,5"));
+    }
+
+    #[test]
+    fn host_time_zone_reaches_date_and_intl() {
+        std::env::set_var("TZ", "Asia/Tokyo");
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate("[Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(2024, 0, 1).getTimezoneOffset()].join('|')")
+            .unwrap();
+        assert_eq!(result, serde_json::json!("Asia/Tokyo|-540"));
     }
 
     // Momentic POC / Playwright getByLabel: the label association getters must

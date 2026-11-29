@@ -64,7 +64,7 @@ a different readiness condition.
 --wait 5                    Fixed post-load delay in seconds; omitted uses adaptive settling (5s cap)
 --selector ".main"          Wait for a CSS selector; does not filter output
 --proxy http://host:port    Route through a proxy
---stealth                   Stealth client (TLS fingerprint, tracker blocking)
+--stealth                   Stealth client (Chrome TLS transport, tracker blocking)
 -o, --output file.html      Write output to a file
 -q, --quiet                 Suppress logs
 ```

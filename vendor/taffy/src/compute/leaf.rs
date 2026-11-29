@@ -31,6 +31,8 @@ where
     let padding_border = padding + border;
     let pb_sum = padding_border.sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { pb_sum } else { box_sizing_adjustment };
 
     // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
     // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
@@ -42,25 +44,18 @@ where
             (node_size, node_min_size, node_max_size, None)
         }
         SizingMode::InherentSize => {
-            let resolved_size = style.size().maybe_resolve(parent_size, &resolve_calc_value);
+            let resolved_height = style.size().height.maybe_resolve(parent_size.height, &resolve_calc_value);
             // A preferred ratio only supplies an automatic axis. Once both
             // authored axes resolve, including percentages with definite
             // bases, it must not raise the used height or transfer constraints.
-            let aspect_ratio = if resolved_size.width.is_some() && resolved_size.height.is_some() {
+            let aspect_ratio = if resolved_height.is_some() {
                 None
             } else {
                 style.aspect_ratio()
             };
-            let style_size = resolved_size
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let style_min_size = style
-                .min_size()
-                .maybe_resolve(parent_size, &resolve_calc_value)
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let style_max_size =
-                style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment);
+            let [style_size, style_min_size, style_max_size] = super::resolve_preferred_sizes(
+                style, parent_size, box_sizing_adjustment, aspect_ratio_adjustment, &resolve_calc_value,
+            );
 
             let node_size = known_dimensions.or(style_size);
             (node_size, style_min_size, style_max_size, aspect_ratio)
@@ -106,6 +101,7 @@ where
                 #[cfg(feature = "content_size")]
                 content_size: Size::ZERO,
                 first_baselines: Point::NONE,
+                last_baseline: None,
                 top_margin: CollapsibleMarginSet::ZERO,
                 bottom_margin: CollapsibleMarginSet::ZERO,
                 margins_can_collapse_through: false,
@@ -150,10 +146,14 @@ where
         .or(node_size)
         .unwrap_or(measured_size + content_box_inset.sum_axes())
         .maybe_clamp(node_min_size, node_max_size);
-    let size = Size {
-        width: clamped_size.width,
-        height: f32_max(clamped_size.height, aspect_ratio.map(|ratio| clamped_size.width / ratio).unwrap_or(0.0)),
+    let height = if known_dimensions.height.is_some() {
+        clamped_size.height
+    } else {
+        let derived = Size { width: Some(clamped_size.width), height: None }
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment).height.unwrap_or(0.0);
+        f32_max(clamped_size.height, derived).maybe_clamp(node_min_size.height, node_max_size.height)
     };
+    let size = Size { width: clamped_size.width, height };
     let size = size.maybe_max(padding_border.sum_axes().map(Some));
 
     LayoutOutput {
@@ -161,6 +161,7 @@ where
         #[cfg(feature = "content_size")]
         content_size: measured_size + padding.sum_axes(),
         first_baselines: Point::NONE,
+        last_baseline: None,
         top_margin: CollapsibleMarginSet::ZERO,
         bottom_margin: CollapsibleMarginSet::ZERO,
         margins_can_collapse_through: !has_styles_preventing_being_collapsed_through

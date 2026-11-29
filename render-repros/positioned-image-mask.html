@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Positioned image mask inside a rounded overflow clip</title>
+<style>
+body { margin: 0; background: black }
+main { position: relative; width: 96px; height: 96px; border-radius: 22px; overflow: hidden; color-scheme: dark }
+section { position: absolute; inset: 0; clip: rect(auto, 72px, auto, 0); mask-image: linear-gradient(rgb(0 0 0 / 50%), rgb(0 0 0 / 50%)) }
+i { display: block; height: 96px; background-image: light-dark(image(red), image(white)) }
+</style>
+<main><section><i></i></section></main>

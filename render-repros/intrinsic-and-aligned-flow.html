@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Intrinsic box dimensions and static positions</title>
+<style>
+  body { margin: 0 }
+  .sizing { position: relative; height: 61px }
+  .sizing b { position: absolute; contain: size; contain-intrinsic-size: 352px 224px; aspect-ratio: 2; max-height: 100%; min-height: 0; background: #087f5b }
+  .alignment { position: relative; height: 72px; align-content: center }
+  .alignment i { position: absolute; width: 19px; height: 9px; left: 7px; background: #1971c2 }
+  .alignment div { height: 18px }
+  .alignment .after { background: #a61e4d }
+  .columns { display: flex; writing-mode: vertical-lr }
+  .columns article { writing-mode: horizontal-tb; background: #7048e8 }
+  .scroller { height: 35px; overflow: auto }
+  .content { width: 27px; height: 52px }
+  .nested { position: absolute; left: 11px; top: 190px; display: grid; grid-template: 31px 37px / 26px 42px; width: 82px; height: 76px; border: 2px solid; padding: 4px 7px }
+  .nested article { grid-area: 2 / 2; border: 1px solid; padding: 3px 5px }
+  .nested article > * { position: absolute; grid-area: 1 / 1; width: 11px; height: 6px }
+  .nested i { background: #117a82 }
+  .nested b { left: 2px; top: 3px; background: #b26017 }
+  .reversed { position: absolute; left: 115px; top: 190px; display: flex; flex-flow: row wrap-reverse; width: 42px; height: 28px }
+  .reversed i { position: absolute; align-self: last baseline; width: 13px; height: 9px; background: #a32762 }
+  .fit { position: absolute; left: 180px; top: 190px; display: grid; grid-template: 46px / 87px; place-items: start }
+  .fit article { grid-area: 1 / 1; block-size: 39px; font: 14px/1 monospace; background: #225e79 }
+</style>
+<section class="sizing"><b></b></section>
+<section class="alignment"><i></i><div></div><i class="after"></i></section>
+<section class="columns"><article><div class="scroller"><div class="content"></div></div></article></section>
+<section class="nested"><article><i></i><b></b></article></section>
+<section class="reversed"><i></i></section>
+<section class="fit"><article>rain sun moon snow wind fog</article></section>

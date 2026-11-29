@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Animations started during load sample the same picture in every seek order</title>
+<style>
+html, body { margin: 0; background: white }
+div { width: 16px; height: 8px; background: black }
+@keyframes travel { from { transform: translateX(0) } to { transform: translateX(60px) } }
+@keyframes tint { from { background: rgb(255, 0, 0) } to { background: rgb(0, 0, 255) } }
+#stepped { animation: travel .8s steps(3, jump-none) .5s 1.5 reverse none }
+#tinted { animation: tint 1.2s cubic-bezier(.1, .7, .9, .2) .6s backwards }
+#changed { transition: background-color 1s steps(4) .2s, opacity 1.3s linear }
+</style>
+<div id="pending"></div><div id="replaced"></div><div id="rate"></div><div id="updated"></div>
+<div id="looping"></div><div id="anchored"></div><div id="stepped"></div><div id="tinted"></div><div id="changed"></div>
+<script>
+window.DUR = 3;
+window.FPS = 32;
+const move = (from, to) => ({ transform: [`translateX(${from}px)`, `translateX(${to}px)`] });
+pending.animate(move(0, 60), { duration: 2500 });
+replaced.animate(move(0, 40), { duration: 500, fill: 'forwards' });
+replaced.animate(move(40, 60), { duration: 500, delay: 1500, fill: 'forwards' });
+rate.animate(move(0, 60), { duration: 600, easing: 'steps(4, jump-start)', direction: 'reverse',
+  fill: 'backwards', delay: 400, endDelay: 300, iterations: 2 }).playbackRate = 1.5;
+updated.animate(move(0, 60), { duration: 2000, easing: 'ease-in' }).updatePlaybackRate(0.75);
+looping.animate({ ...move(10, 50), opacity: [1, .3] }, { duration: 900, iterations: Infinity,
+  direction: 'alternate-reverse', easing: 'ease-out' });
+anchored.animate(move(0, 60), { duration: 1000, fill: 'both' }).startTime = 700;
+getComputedStyle(changed).backgroundColor;
+changed.style.backgroundColor = 'rgb(0, 200, 0)';
+changed.style.opacity = '0.2';
+getComputedStyle(changed).backgroundColor;
+window.READY = Promise.resolve();
+window.seek = () => {};
+</script>
