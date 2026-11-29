@@ -343,6 +343,8 @@ pub struct NavigationTiming {
     pub time_origin: f64,
     origin: std::time::Instant,
     values: [u64; 10],
+    /// The protocol the document arrived over; `None` without an HTTP response.
+    pub protocol: Option<obscura_net::identity::DocumentProtocol>,
 }
 
 impl Default for NavigationTiming {
@@ -352,7 +354,7 @@ impl Default for NavigationTiming {
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1_000.0;
         let mut values = [0; 10];
         values[0] = time_origin as u64;
-        Self { time_origin, origin, values }
+        Self { time_origin, origin, values, protocol: None }
     }
 }
 
@@ -3257,6 +3259,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String, de
     if cmd == "performance_time_origin" {
         return shared.borrow().navigation_timing.time_origin.to_string();
     }
+    if cmd == "document_protocol" {
+        return serde_json::to_string(&shared.borrow().navigation_timing.protocol).unwrap_or_else(|_| "null".into());
+    }
     if cmd == "performance_timing" {
         let state = shared.borrow();
         let timing = &state.navigation_timing;
@@ -5260,7 +5265,6 @@ async fn fetch_url_inner(
     body: JsBuffer, origin: String, mode: String, credentials: String,
     destination: String, cancel: Option<Rc<CancelHandle>>,
 ) -> Result<String, deno_error::JsErrorBox> {
-    const DEFAULT_FETCH_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
         "Stylesheet" => (ResourceType::Stylesheet, "Stylesheet"),
@@ -5332,7 +5336,7 @@ async fn fetch_url_inner(
         };
         #[cfg(feature = "stealth")]
         let reported_stealth_ua = if gs.network_reporting_enabled {
-            gs.stealth_client.as_ref().map(|client| client.user_agent().to_string())
+            gs.stealth_client.as_ref().map(|client| client.user_agent())
         } else { None };
         #[cfg(not(feature = "stealth"))]
         let reported_stealth_ua: Option<String> = None;
@@ -5550,9 +5554,15 @@ async fn fetch_url_inner(
         }
     };
 
-    let user_agent = match &http_client {
-        Some(client) => client.user_agent.read().await.clone(),
-        None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
+    let identity = obscura_net::identity::identity();
+    let (user_agent, accept_language, client_hints) = match &http_client {
+        Some(client) => (
+            client.user_agent.read().await.clone(),
+            client.accept_language.read().await.clone(),
+            client.client_hints.read().await.clone(),
+        ),
+        None => (identity.user_agent.clone(), identity.accept_language(),
+            Some(obscura_net::identity::ClientHints::engine())),
     };
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
@@ -5593,7 +5603,7 @@ async fn fetch_url_inner(
                     && value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)))
                 .map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect();
             event.request_headers.entry("user-agent".into()).or_insert_with(||
-                reported_stealth_ua.unwrap_or_else(|| DEFAULT_FETCH_UA.to_string()));
+                reported_stealth_ua.unwrap_or_else(|| user_agent.clone()));
         }
     }
 
@@ -5807,11 +5817,18 @@ async fn fetch_url_inner(
         }
 
         // Keep the context identity unless a request explicitly overrides it.
-        if !current_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("user-agent"))
-        {
+        let supplied = |name: &str| current_headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+        if !supplied("user-agent") {
             req = req.header("User-Agent", &user_agent);
+        }
+        let trustworthy = url::Url::parse(&current_url).is_ok_and(|url| obscura_net::identity::is_potentially_trustworthy(&url));
+        for (name, value) in client_hints.iter().filter(|_| trustworthy).flat_map(|hints| hints.headers()) {
+            if !supplied(name) {
+                req = req.header(name, value);
+            }
+        }
+        if !supplied("accept-language") && !accept_language.is_empty() {
+            req = req.header("Accept-Language", &accept_language);
         }
 
         for (k, v) in &current_headers {
@@ -10040,6 +10057,60 @@ fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     connected
 }
 
+/// The engine identity a page reads (`navigator` and its user-agent data),
+/// with the network state at the time of the call.
+#[op2]
+#[string]
+fn op_identity() -> String {
+    std::panic::catch_unwind(|| {
+        let mut value = obscura_net::identity::identity().page_json();
+        value["onLine"] = serde_json::Value::Bool(obscura_net::identity::network_online());
+        value.to_string()
+    }).unwrap_or_else(|_| {
+        tracing::error!("op_identity panicked; returning an empty identity");
+        "{}".into()
+    })
+}
+
+/// Chromium's `QuantizeMemorySize` (core/timing/memory_info.cc): 100 buckets
+/// growing geometrically from 10 MB towards 4 GB, each kept to three significant
+/// digits; a size reports the first bucket that holds it.
+fn quantize_memory_size(size: f64) -> f64 {
+    const BUCKETS: i32 = 100;
+    let scaling = ((4_000_000_000f32 / 10_000_000f32).ln() / BUCKETS as f32).exp();
+    let mut next = 10_000_000f32;
+    let mut next_power_of_ten = 100_000_000u64;
+    let mut granularity = next_power_of_ten / 1000;
+    let mut bucket = 0u64;
+    for _ in 0..BUCKETS {
+        let current = next as u64;
+        bucket = current - current % granularity;
+        if size <= bucket as f64 {
+            return bucket as f64;
+        }
+        next *= scaling;
+        if next as f64 >= next_power_of_ten as f64 {
+            next_power_of_ten *= 10;
+            granularity *= 10;
+        }
+    }
+    bucket as f64
+}
+
+/// `performance.memory` as Chrome reports it without precise memory info:
+/// used and total heap plus external memory, and the heap limit, quantized.
+#[op2]
+#[string]
+fn op_heap_sizes(scope: &mut v8::PinScope) -> String {
+    let stats = scope.get_heap_statistics();
+    let external = stats.external_memory() as f64;
+    serde_json::json!([
+        quantize_memory_size(stats.used_heap_size() as f64 + external),
+        quantize_memory_size(stats.total_physical_size() as f64 + external),
+        quantize_memory_size(stats.heap_size_limit() as f64),
+    ]).to_string()
+}
+
 #[op2]
 #[string]
 fn op_frame_preload_scripts(state: &OpState) -> String {
@@ -10542,10 +10613,24 @@ pub fn build_extension() -> Extension {
         ops.push(op_unproject_point());
     }
     ops.push(op_frame_preload_scripts());
+    ops.push(op_identity());
+    ops.push(op_heap_sizes());
     Extension {
         name: "obscura_dom",
         ops: std::borrow::Cow::Owned(ops),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod memory_size_tests {
+    #[test]
+    fn memory_sizes_are_quantized_to_chromium_buckets() {
+        assert_eq!(super::quantize_memory_size(0.0), 10_000_000.0);
+        assert_eq!(super::quantize_memory_size(10_000_000.0), 10_000_000.0);
+        assert_eq!(super::quantize_memory_size(10_000_001.0), 10_600_000.0);
+        assert_eq!(super::quantize_memory_size(3_700_000_000.0), 3_760_000_000.0);
+        assert_eq!(super::quantize_memory_size(9e12), 3_760_000_000.0);
     }
 }
 

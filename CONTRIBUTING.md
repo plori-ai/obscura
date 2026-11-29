@@ -53,7 +53,7 @@ cargo build --release -p obscura-cli --bins --features render
   disk. Incremental builds are seconds.
 - Iterating on one crate? Scope it: `cargo build -p obscura-cli`.
 - **Stealth** (`--features render,stealth`) retains rendering and adds the
-  wreq/BoringSSL transport, browser-identity protections, and tracker blocklist.
+  wreq/BoringSSL transport and the tracker blocklist.
   BoringSSL builds through CMake, so `cmake` must be installed. The rendering
   build uses rustls and needs neither CMake nor OpenSSL.
 - If the vendored OpenSSL build hits an AVX-512 assembler error on your host,
@@ -215,8 +215,9 @@ hosted cloud scraping service. The priorities are real-world render success and
 robustness (no crashes or hangs). Conformance and new Web APIs are welcome when
 they do not regress performance or stability.
 
-The stealth features are privacy-first anti-fingerprinting: they present a
-normal, consistent browser identity so ordinary automation is not singled out.
+The stealth feature changes the transport and adds tracker blocking; the
+browser identity is the real environment in every build, so ordinary
+automation is not singled out by contradictions between surfaces.
 Contributions that add detection-evasion for abusive purposes are out of scope.
 
 ## License

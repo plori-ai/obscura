@@ -143,7 +143,7 @@ pub mod damage;
 #[cfg(feature = "paint")]
 mod paint;
 #[cfg(feature = "paint")]
-pub use paint::frame_stats;
+pub use paint::{frame_stats, set_image_user_agent};
 #[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]

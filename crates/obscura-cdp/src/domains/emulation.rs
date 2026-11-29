@@ -158,24 +158,15 @@ pub async fn handle(
                 .get("userAgent")
                 .and_then(Value::as_str)
                 .ok_or("Emulation.setUserAgentOverride requires userAgent")?;
-            let accept_language = params.get("acceptLanguage").and_then(Value::as_str);
-            let http_client = ctx
-                .get_session_page(session_id)
-                .ok_or("No page for session")?
-                .http_client
-                .clone();
-            if !user_agent.is_empty() {
-                http_client.set_user_agent(user_agent).await;
-                if let Some(js) = ctx
-                    .get_session_page_mut(session_id)
-                    .and_then(|page| page.js.as_mut())
-                {
-                    js.set_user_agent(user_agent);
-                }
-            }
-            if let Some(accept_language) = accept_language {
-                http_client.set_accept_language(accept_language).await;
-            }
+            let page = ctx
+                .get_session_page_mut(session_id)
+                .ok_or("No page for session")?;
+            page.set_user_agent_override(
+                user_agent,
+                params.get("acceptLanguage").and_then(Value::as_str),
+                params.get("platform").and_then(Value::as_str),
+                params.get("userAgentMetadata"),
+            ).await;
             Ok(json!({}))
         }
         "setLocaleOverride" => {
@@ -311,7 +302,7 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
 
         crate::domains::page::handle(
@@ -326,8 +317,36 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
+    }
+
+    // As in Chrome: no metadata means no brands and no client hints; an empty user agent clears.
+    #[tokio::test]
+    async fn user_agent_override_metadata_reaches_navigator_and_client_hints() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = Some("ua-session".to_string());
+        ctx.sessions.insert(session_id.clone().unwrap(), page_id);
+        let read = |ctx: &mut CdpContext| ctx.get_session_page_mut(&session_id).unwrap()
+            .evaluate("[navigator.userAgent, navigator.platform, navigator.userAgentData.brands, navigator.userAgentData.platform]");
+        let hints = |ctx: &CdpContext| ctx.get_session_page(&session_id).unwrap().http_client.client_hints.try_read().unwrap().clone();
+
+        handle("setUserAgentOverride", &json!({"userAgent": "Custom/1.0"}), &mut ctx, &session_id).await.unwrap();
+        assert_eq!(read(&mut ctx), json!(["Custom/1.0", obscura_net::identity::identity().navigator_platform, [], ""]));
+        assert_eq!(hints(&ctx), None);
+
+        handle("setUserAgentOverride", &json!({"userAgent": "Custom/2.0", "platform": "MacIntel",
+            "userAgentMetadata": {"brands": [{"brand": "Example", "version": "7"}], "platform": "macOS", "mobile": true,
+            "platformVersion": "14.0.0", "architecture": "arm", "model": ""}}), &mut ctx, &session_id).await.unwrap();
+        assert_eq!(read(&mut ctx), json!(["Custom/2.0", "MacIntel", [{"brand": "Example", "version": "7"}], "macOS"]));
+        assert_eq!(hints(&ctx).unwrap().headers().map(|(_, value)| value),
+            [r#""Example";v="7""#.to_string(), "?1".to_string(), r#""macOS""#.to_string()]);
+
+        handle("setUserAgentOverride", &json!({"userAgent": ""}), &mut ctx, &session_id).await.unwrap();
+        let identity = obscura_net::identity::identity();
+        assert_eq!(read(&mut ctx), json!([identity.user_agent, identity.navigator_platform, identity.brands(), identity.ua_platform]));
+        assert_eq!(hints(&ctx), Some(obscura_net::identity::ClientHints::engine()));
     }
 
     #[tokio::test]

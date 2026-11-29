@@ -727,14 +727,12 @@ impl ObscuraJsRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            // ICU falls back to the host OS locale when no default is set,
-            // so Intl.* formats and resolvedOptions().locale leaked the
-            // operator's real locale (an en-AU host showed en-AU) while
-            // navigator.language and Accept-Language say en-US. Pin the one
-            // locale the other surfaces claim (#734). This is process-global.
-            // Set it under the first-creation lock, before parallel restorations.
+            // ICU's own host-locale rules differ from navigator.language's; process-global.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                deno_core::v8::icu::set_default_locale("en-US");
+                let identity = obscura_net::identity::identity();
+                deno_core::v8::icu::set_default_locale(&identity.locale);
+                #[cfg(feature = "render")]
+                obscura_render::set_image_user_agent(&identity.user_agent);
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
@@ -1074,10 +1072,10 @@ impl ObscuraJsRuntime {
 
         const IDENTITY_GLOBALS: [&str; 10] = [
             "__obscura_ua",
-            "__obscura_platform",
-            "__obscura_ua_platform",
-            "__obscura_ua_platform_version",
-            "__obscura_stealth",
+            "__obscura_language",
+            "__obscura_ua_override",
+            "__obscura_window_w",
+            "__obscura_window_h",
             "__obscura_screen_w",
             "__obscura_screen_h",
             "__obscura_screen_emulated",
@@ -1747,6 +1745,8 @@ impl ObscuraJsRuntime {
         );
     }
 
+    /// Set `navigator.languages`, as a comma-separated list; the first entry is
+    /// `navigator.language`.
     pub fn set_locale(&mut self, locale: &str) {
         let _ = self.execute_runtime_script(
             "<set-locale>",
@@ -1757,22 +1757,26 @@ impl ObscuraJsRuntime {
         );
     }
 
-    pub fn set_platform(&mut self, platform: &str, ua_platform: &str, ua_platform_version: &str) {
+    /// Set or clear a protocol user-agent override's page-visible part:
+    /// `{"metadata": <userAgentMetadata or null>, "platform": <string or null>}`.
+    pub fn set_user_agent_override(&mut self, value: Option<&serde_json::Value>) {
+        let literal = value.map_or_else(|| "undefined".to_string(), serde_json::Value::to_string);
         let _ = self.execute_runtime_script(
-            "<set-platform>",
-            format!(
-                "globalThis.__obscura_platform={};globalThis.__obscura_ua_platform={};globalThis.__obscura_ua_platform_version={};",
-                js_string_literal(platform),
-                js_string_literal(ua_platform),
-                js_string_literal(ua_platform_version),
-            ),
+            "<set-ua-override>",
+            format!("globalThis.__obscura_ua_override={literal};"),
         );
     }
 
-    pub fn set_stealth(&mut self, enabled: bool) {
+    /// Set the size of the browser window the page is shown in: `outerWidth`
+    /// and `outerHeight`, and the screen size when no screen is emulated.
+    /// Applied by `run_page_init`; emulated viewports leave it unchanged.
+    pub fn set_window_size(&mut self, width: f64, height: f64) {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return;
+        }
         let _ = self.execute_runtime_script(
-            "<set-stealth>",
-            format!("globalThis.__obscura_stealth = {};", enabled),
+            "<set-window-size>",
+            format!("globalThis.__obscura_window_w={width};globalThis.__obscura_window_h={height};"),
         );
     }
 
@@ -7148,37 +7152,18 @@ mod tests {
         );
     }
 
-    // SEC-301 / SEC-302 / #792 — the profile setters must embed values safely.
-    // set_platform must not allow a backslash-before-quote to break out of the
-    // JS string literal (injection), and set_user_agent must not silently fail
-    // on a control character; both must store the value verbatim.
+    // Caller strings embedded in a setter script stay verbatim and cannot end the literal.
     #[test]
-    fn profile_setters_escape_backslash_and_control_characters() {
+    fn identity_setters_escape_backslash_and_control_characters() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("globalThis.__pwned = 0;").unwrap();
-
-        // SEC-301: `Win\';...` — the trailing backslash used to escape our own
-        // closing quote, letting the rest run as JS.
-        rt.set_platform("Win\\';globalThis.__pwned=1;//", "px", "pv");
-        assert_ne!(
-            rt.evaluate("globalThis.__pwned").unwrap().as_f64(),
-            Some(1.0),
-            "set_platform must not execute JS injected via the platform value"
-        );
-        assert_eq!(
-            rt.evaluate("globalThis.__obscura_platform").unwrap(),
-            serde_json::json!("Win\\';globalThis.__pwned=1;//"),
-            "the platform value must be stored verbatim"
-        );
-
-        // SEC-302: a UA with a literal newline used to SyntaxError into a silent
-        // no-op, leaving the wrong UA.
+        rt.set_locale("de\\';globalThis.__pwned=1;//");
+        assert_ne!(rt.evaluate("globalThis.__pwned").unwrap().as_f64(), Some(1.0));
+        assert_eq!(rt.evaluate("navigator.language").unwrap(),
+            serde_json::json!("de\\';globalThis.__pwned=1;//"));
         rt.set_user_agent("Mozilla/5.0 line1\nline2");
-        assert_eq!(
-            rt.evaluate("globalThis.__obscura_ua").unwrap(),
-            serde_json::json!("Mozilla/5.0 line1\nline2"),
-            "the UA must be stored verbatim, including control characters"
-        );
+        assert_eq!(rt.evaluate("navigator.userAgent").unwrap(),
+            serde_json::json!("Mozilla/5.0 line1\nline2"));
     }
 
     #[test]
@@ -11923,7 +11908,7 @@ mod tests {
             rt.evaluate(
                 "[innerWidth, innerHeight, screen.width === __screenSizeBefore[0],\
                   screen.height === __screenSizeBefore[1],\
-                  screen.availHeight === screen.height - 40,\
+                  screen.availHeight === screen.height,\
                   screen === __screenBefore]"
             )
             .unwrap(),
@@ -18729,18 +18714,11 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
-    async fn fingerprinted_screen_does_not_invent_a_device_scale_factor() {
+    async fn a_large_screen_does_not_invent_a_device_scale_factor() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html("<html><body></body></html>"));
         rt.set_viewport(300.0, 200.0);
-        // Force the fingerprint seed whose screen-pool entry is 2560x1440.
-        // That physical screen must not silently turn a 1x render surface into
-        // a 2x devicePixelContentBoxSize surface.
-        rt.execute_script(
-            "deterministic-high-resolution-screen",
-            "Date.now = () => 0; Math.random = () => 2 / 0xFFFFFFFF;",
-        )
-        .unwrap();
+        rt.set_screen_size_override(Some((2560.0, 1440.0)), true);
         rt.run_page_init();
 
         assert_eq!(
@@ -20960,47 +20938,146 @@ mod tests {
         ]));
     }
 
+    // No adapter or context exists, so WebGPU is absent as in a Chrome without GPU support.
     #[test]
-    fn gpu_preferred_canvas_format_is_available_without_an_adapter() {
+    fn webgpu_is_absent_consistently() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
-            (() => {
-                const gpu = navigator.gpu;
-                const fn = gpu.getPreferredCanvasFormat;
-                let invalid;
-                try { fn.call({}); } catch (error) { invalid = error.name; }
-                navigator.gpu = {};
-                const retained = fn.call(gpu);
-                navigator.gpu = gpu;
-                return [fn.call(gpu), fn.call(gpu, 1), fn.name, fn.length, String(fn), invalid, retained];
-            })()
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            "bgra8unorm", "bgra8unorm", "getPreferredCanvasFormat", 0,
-            "function getPreferredCanvasFormat() { [native code] }", "TypeError", "bgra8unorm",
-        ]));
-        for (platform, expected) in [("Windows", "bgra8unorm"), ("macOS", "bgra8unorm"),
-                                     ("Linux", "rgba8unorm"), ("Android", "rgba8unorm")] {
-            rt.set_platform("", platform, "");
-            assert_eq!(rt.evaluate("navigator.gpu.getPreferredCanvasFormat()").unwrap(), expected);
-        }
+        assert_eq!(rt.evaluate(r#"[
+            'gpu' in navigator, typeof navigator.gpu,
+            document.createElement('canvas').getContext('webgpu'),
+        ]"#).unwrap(), serde_json::json!([false, "undefined", null]));
+    }
+
+    // Each navigator value is the engine's real state or Chrome's fixed string.
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigator_reports_real_state_for_every_capability() {
+        let identity = obscura_net::identity::identity();
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let fixed = rt.evaluate("[navigator.appName, navigator.appCodeName, navigator.vendor, navigator.vendorSub, \
+            navigator.product, navigator.productSub, navigator.platform, navigator.onLine, navigator.webdriver, \
+            typeof navigator.oscpu, Notification.permission]").unwrap();
+        assert_eq!(fixed, serde_json::json!(["Netscape", "Mozilla", "Google Inc.", "", "Gecko", "20030107",
+            identity.navigator_platform, obscura_net::identity::network_online(), false, "undefined", "default"]));
+        let hardware = rt.evaluate("[navigator.hardwareConcurrency, navigator.deviceMemory]").unwrap();
+        assert_eq!((hardware[0].as_f64(), hardware[1].as_f64()),
+            (Some(identity.hardware_concurrency as f64), Some(identity.device_memory)));
+        let answers = rt.call_function_on_for_cdp(r#"async () => {
+            const names = ['notifications', 'geolocation', 'camera', 'clipboard-read', 'clipboard-write', 'persistent-storage', 'background-sync'];
+            const states = await Promise.all(names.map(name => navigator.permissions.query({name}).then(s => s.state)));
+            const unknown = await navigator.permissions.query({name: 'nonexistent'}).then(() => 'resolved', e => e.constructor.name + ': ' + e.message);
+            const gated = await Promise.all([{name: 'push'}, {name: 'push', userVisibleOnly: true}, {name: 'nfc'},
+                {name: 'fullscreen'}, {name: 'fullscreen', allowWithoutGesture: true}, {name: 'top-level-storage-access'}]
+                .map(d => navigator.permissions.query(d).then(s => s.state, e => e.name)));
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const battery = await navigator.getBattery();
+            const denied = await new Promise(resolve => navigator.geolocation.getCurrentPosition(() => resolve('position'), e => resolve(e.code + ' ' + e.message)));
+            return [states, unknown, devices.length, [battery.charging, battery.level, battery.chargingTime, String(battery.dischargingTime)], denied, gated];
+        }"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(answers, serde_json::json!([["prompt", "prompt", "prompt", "prompt", "granted", "prompt", "granted"],
+            "TypeError: Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value 'nonexistent' is not a valid enum value of type PermissionName.",
+            0, [true, 1, 0, "Infinity"], "1 User denied Geolocation",
+            ["NotSupportedError", "prompt", "TypeError", "TypeError", "denied", "TypeError"]]));
+        rt.set_geolocation(40.5, -74.25);
+        let located = rt.call_function_on_for_cdp(r#"async () => await new Promise(resolve => navigator.geolocation.getCurrentPosition(
+            p => resolve([p.coords.latitude, p.coords.longitude, p.coords.accuracy])))"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(located, serde_json::json!([40.5, -74.25, 150]));
+    }
+
+    // Headless Chrome: device-metrics emulation changes the viewport, not the window or the screen.
+    #[test]
+    fn window_and_screen_keep_the_window_size_under_metrics_emulation() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_viewport(1000.0, 600.0);
+        rt.set_window_size(1000.0, 600.0);
+        rt.run_page_init();
+        let read = |rt: &mut ObscuraJsRuntime| rt.evaluate("[screen.width, screen.height, screen.availWidth, screen.availHeight, \
+            outerWidth, outerHeight, innerWidth, innerHeight, visualViewport.width, visualViewport.height, screenX, screenY]").unwrap();
+        assert_eq!(read(&mut rt), serde_json::json!([1000, 600, 1000, 600, 1000, 600, 1000, 600, 1000, 600, 0, 0]));
+        rt.set_viewport(800.0, 500.0);
+        assert_eq!(read(&mut rt), serde_json::json!([1000, 600, 1000, 600, 1000, 600, 800, 500, 800, 500, 0, 0]));
+    }
+
+    // performance.memory reports the isolate's heap, quantized as Chrome does.
+    #[test]
+    fn performance_memory_reports_the_quantized_heap() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let memory = rt.evaluate("[performance.memory.usedJSHeapSize, performance.memory.totalJSHeapSize, performance.memory.jsHeapSizeLimit]").unwrap();
+        let stats = rt.heap_statistics();
+        let values: Vec<f64> = memory.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!(values[0] >= stats.used_heap_size() as f64 * 0.5 && values[0] <= values[1] * 1.5, "{memory} {}", stats.used_heap_size());
+        assert!(values[2] >= stats.heap_size_limit().min(3_760_000_000) as f64, "{memory} {}", stats.heap_size_limit());
+        assert!(values.iter().all(|v| *v >= 10_000_000.0 && *v % 100_000.0 == 0.0), "{memory}");
+    }
+
+    // Chrome 152's window.chrome shape, with values from the document's own timing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_chrome_reports_the_documents_timing_and_app_state() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let shape = rt.evaluate(r#"(() => {
+            const d = (o, k) => { const x = Object.getOwnPropertyDescriptor(o, k); return x.enumerable && x.configurable && x.writable; };
+            const f = fn => [fn.name, fn.length, Function.prototype.toString.call(fn)];
+            return [Object.keys(chrome), 'runtime' in chrome, d(window, 'chrome'), Object.keys(chrome).every(k => d(chrome, k)),
+                f(chrome.loadTimes), f(chrome.csi), f(chrome.app.getDetails), f(chrome.app.installState),
+                Object.keys(chrome.app), chrome.app.isInstalled, chrome.app.getDetails(), chrome.app.getIsInstalled(),
+                chrome.app.runningState(), chrome.app.installState(), chrome.app.InstallState, chrome.app.RunningState,
+                Object.keys(chrome.loadTimes()), Object.keys(chrome.csi())];
+        })()"#).unwrap();
+        assert_eq!(shape, serde_json::json!([["loadTimes", "csi", "app"], false, true, true,
+            ["", 0, "function () { [native code] }"], ["", 0, "function () { [native code] }"],
+            ["getDetails", 0, "function getDetails() { [native code] }"], ["installState", 0, "function installState() { [native code] }"],
+            ["isInstalled", "getDetails", "getIsInstalled", "installState", "runningState", "InstallState", "RunningState"],
+            false, null, false, "cannot_run", null,
+            {"DISABLED": "disabled", "INSTALLED": "installed", "NOT_INSTALLED": "not_installed"},
+            {"CANNOT_RUN": "cannot_run", "READY_TO_RUN": "ready_to_run", "RUNNING": "running"},
+            ["requestTime", "startLoadTime", "commitLoadTime", "finishDocumentLoadTime", "finishLoadTime", "firstPaintTime",
+             "firstPaintAfterLoadTime", "navigationType", "wasFetchedViaSpdy", "wasNpnNegotiated", "npnNegotiatedProtocol",
+             "wasAlternateProtocolAvailable", "connectionInfo"],
+            ["startE", "onloadT", "pageT", "tran"]]));
+        let values = rt.call_function_on_for_cdp(r#"async () => {
+            const t = performance.timing, l = chrome.loadTimes(), c = chrome.csi();
+            const errors = [() => chrome.app.getDetails(1), () => chrome.app.runningState(1), () => chrome.app.installState(1)]
+                .map(call => { try { call(); return 'none'; } catch (e) { return e.constructor.name + ': ' + e.message; } });
+            const state = await new Promise(resolve => chrome.app.installState(resolve));
+            return [l.requestTime === t.navigationStart / 1000, l.startLoadTime === l.requestTime,
+                l.finishDocumentLoadTime === t.domContentLoadedEventEnd / 1000, l.finishLoadTime === t.loadEventEnd / 1000,
+                l.firstPaintTime, l.navigationType, l.connectionInfo, l.npnNegotiatedProtocol,
+                c.startE === t.navigationStart, c.onloadT === t.domContentLoadedEventEnd, c.pageT >= 0, c.tran, errors, state];
+        }"#, None, &[], true, true).await.unwrap().value.unwrap();
+        assert_eq!(values, serde_json::json!([true, true, true, true, 0, "Other", "unknown", "unknown", true, true, true, 15,
+            ["TypeError: Error in invocation of app.getDetails(): ", "TypeError: Error in invocation of app.runningState(): ",
+             "TypeError: Error in invocation of app.installState(optional function callback): "], "not_installed"]));
+    }
+
+    // navigator.connection as Chrome desktop reports it without a network quality measurement.
+    #[test]
+    fn network_information_has_chrome_desktop_members_only() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate("[navigator.connection.effectiveType, navigator.connection.rtt, navigator.connection.downlink, \
+            navigator.connection.saveData, 'type' in navigator.connection, 'downlinkMax' in navigator.connection, \
+            'ontypechange' in navigator.connection]").unwrap(), serde_json::json!(["4g", 0, 10, false, false, false, false]));
+    }
+
+    // One constant decides whether a PDF viewer is reported; both outcomes follow the HTML Standard.
+    #[test]
+    fn pdf_plugin_lists_when_a_viewer_is_reported() {
+        obscura_net::identity::set_pdf_viewer_report(true);
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate(r#"[navigator.pdfViewerEnabled, Array.from(navigator.plugins, p => p.name), navigator.plugins[0].filename,
+            Array.from(navigator.plugins[0], m => [m.type, m.suffixes, m.description, m.enabledPlugin === navigator.plugins[0]]),
+            Array.from(navigator.mimeTypes, m => [m.type, m.enabledPlugin.name]), navigator.plugins === navigator.plugins]"#).unwrap(),
+            serde_json::json!([true, ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer", "Microsoft Edge PDF Viewer", "WebKit built-in PDF"],
+                "internal-pdf-viewer",
+                [["application/pdf", "pdf", "Portable Document Format", true], ["text/pdf", "pdf", "Portable Document Format", true]],
+                [["application/pdf", "PDF Viewer"], ["text/pdf", "PDF Viewer"]], true]));
     }
 
     #[test]
-    fn chrome_app_running_state_matches_chromium_for_web_pages() {
+    fn pdf_plugin_lists_when_no_viewer_is_reported() {
+        obscura_net::identity::set_pdf_viewer_report(false);
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
-            (() => {
-                const fn = chrome.app.runningState;
-                let extra;
-                try { fn(1); } catch (error) { extra = [error.name, error.message]; }
-                return [fn(), fn.name, fn.length, String(fn), extra];
-            })()
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            "cannot_run", "runningState", 0, "function runningState() { [native code] }",
-            ["TypeError", "Error in invocation of app.runningState(): "],
-        ]));
+        assert_eq!(rt.evaluate("[navigator.pdfViewerEnabled, navigator.plugins.length, navigator.mimeTypes.length, \
+            navigator.plugins.namedItem('PDF Viewer')]").unwrap(), serde_json::json!([false, 0, 0, null]));
     }
 
     #[cfg(feature = "render")]
@@ -23824,22 +23901,6 @@ mod tests {
     }
 
     #[test]
-    fn navigator_pdf_plugins_expose_their_mime_types() {
-        let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
-            const plugins = navigator.plugins, types = navigator.mimeTypes;
-            return [plugins.length, types.length,
-              Array.from(plugins, p => [p.length, plugins[p.name] === p,
-                Array.from(p, m => [m.type, m.enabledPlugin === p]),
-                p.namedItem('application/pdf').type, p[0] !== p[0]]),
-              Array.from(types, m => [m.type, m.enabledPlugin === plugins[0], types[m.type] === m])];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([5, 2,
-            vec![serde_json::json!([2, true, [["application/pdf", true], ["text/pdf", true]], "application/pdf", true]); 5],
-            [["application/pdf", true, true], ["text/pdf", true, true]]]));
-    }
-
-    #[test]
     fn test_navigator() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let ua = rt.evaluate("navigator.userAgent").unwrap();
@@ -23850,8 +23911,6 @@ mod tests {
         );
         let wd = rt.evaluate("navigator.webdriver").unwrap();
         assert_eq!(wd, serde_json::json!(false));
-        let plugins = rt.evaluate("navigator.plugins.length").unwrap();
-        assert!(plugins.as_f64().unwrap() > 0.0, "Should have plugins");
         let plugin_interfaces = rt
             .evaluate(
                 r#"({
@@ -32797,24 +32856,28 @@ mod tests {
         );
     }
 
-    /// #734: ICU inherits the host OS locale when no default is set, so
-    /// Intl.resolvedOptions() contradicted navigator.language on any host
-    /// whose OS locale is not en-US. The pinned default must win.
     #[test]
-    fn intl_locale_matches_navigator_language_regardless_of_host() {
+    fn host_locale_is_the_default_of_intl_and_navigator_language() {
         // nextest runs each test in its own process, so setting the process
         // locale here cannot race another test's V8 init.
-        std::env::set_var("LC_ALL", "de-DE");
-        std::env::set_var("LANG", "de-DE");
+        std::env::remove_var("LANGUAGE");
+        std::env::set_var("LC_ALL", "de_DE.UTF-8");
+        std::env::set_var("LANG", "fr_FR.UTF-8");
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
-            .evaluate("Intl.DateTimeFormat().resolvedOptions().locale + '|' + navigator.language")
+            .evaluate("[Intl.DateTimeFormat().resolvedOptions().locale, navigator.language, navigator.languages.join(), (1234.5).toLocaleString()].join('|')")
             .unwrap();
-        assert_eq!(
-            result,
-            serde_json::json!("en-US|en-US"),
-            "Intl must not leak the host OS locale while navigator.language says en-US"
-        );
+        assert_eq!(result, serde_json::json!("de-DE|de-DE|de-DE|1.234,5"));
+    }
+
+    #[test]
+    fn host_time_zone_reaches_date_and_intl() {
+        std::env::set_var("TZ", "Asia/Tokyo");
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate("[Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(2024, 0, 1).getTimezoneOffset()].join('|')")
+            .unwrap();
+        assert_eq!(result, serde_json::json!("Asia/Tokyo|-540"));
     }
 
     // Momentic POC / Playwright getByLabel: the label association getters must
