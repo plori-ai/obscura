@@ -165,14 +165,14 @@ OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
 
 ## Stealth and identity
 
-These tune the browser identity the engine presents so it stays internally consistent. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.
+These adjust the stealth transport and the host values the engine reports. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.
 
 ### `OBSCURA_BLOCK_TRACKERS`
 
 Controls the tracker blocklist used by the stealth HTTP transport. It is on by
 default so `--stealth` retains its current privacy-first behavior. Set it to
-`0`, `false`, `no`, or `off` to keep the stealth TLS/browser fingerprint while
-allowing tracker requests.
+`0`, `false`, `no`, or `off` to keep the stealth TLS transport while allowing
+tracker requests.
 
 The setting is read when a stealth client is created. Values are case-insensitive
 and surrounding whitespace is ignored; unset, empty, and unrecognized values keep
@@ -184,7 +184,7 @@ OBSCURA_BLOCK_TRACKERS=0 obscura --stealth fetch https://example.com
 
 ### `OBSCURA_TIMEZONE`
 
-Pins the process timezone before V8/ICU reads it, so `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat` report one consistent zone. Default `Europe/Berlin`. Set it to match the exit IP's region.
+Overrides the host time zone for `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat`. Without it the engine uses the host's zone (`TZ`, else the system zone).
 
 ```bash
 OBSCURA_TIMEZONE=America/New_York obscura serve
@@ -192,26 +192,10 @@ OBSCURA_TIMEZONE=America/New_York obscura serve
 
 ### `OBSCURA_GEOLOCATION`
 
-Override the coordinates the `navigator.geolocation` shim reports, as `lat,lon`. Without it the shim reports a fixed default. Keep it consistent with `OBSCURA_TIMEZONE` and the proxy region.
+The position `navigator.geolocation` reports, as `lat,lon`. Without it the engine has no position source and a request fails with a permission error.
 
 ```bash
 OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
-```
-
-### `OBSCURA_PROFILE`
-
-Pin a specific browser profile from the built-in pool by index (`0`-based). Each profile keeps `navigator.platform`, `userAgentData`, and the UA string internally consistent. Without it a single stable profile is used.
-
-```bash
-OBSCURA_PROFILE=2 obscura serve
-```
-
-### `OBSCURA_ROTATE_PROFILE`
-
-Opt into picking a random profile per browser context instead of the stable default. Leave it off when you pin a TLS fingerprint, proxy region, or timezone, since a rotated profile would no longer match those.
-
-```bash
-OBSCURA_ROTATE_PROFILE=1 obscura serve
 ```
 
 ## MCP

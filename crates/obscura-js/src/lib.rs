@@ -20,6 +20,11 @@ mod webcrypto_tests;
 pub use markdown::HTML_TO_MARKDOWN_JS;
 pub use v8_flags::set_v8_flags;
 
+/// The version of the V8 engine the runtime embeds.
+pub fn v8_version() -> &'static str {
+    deno_core::v8::V8::get_version()
+}
+
 // Screenshot rasterization (PNG bytes) from the render layer. Available when the
 // render feature (which enables obscura-render/paint) is compiled in.
 #[cfg(feature = "render")]

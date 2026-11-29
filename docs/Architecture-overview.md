@@ -376,7 +376,7 @@ changes to the original prototype still take effect.
 
 ## Stealth
 
-`--stealth` swaps the default `reqwest` client for `obscura-net/wreq_client.rs`, which presents a real browser's TLS ClientHello, ALPN, and cipher order (a consistent Chrome fingerprint, not a randomized one) so the TLS layer matches the User-Agent and JS surfaces. It also applies the bundled tracker blocklist before any request leaves the process. Scripted `fetch()`/XHR go through the same stealth client, so subresource requests carry the same fingerprint as the navigation. `--stealth` is a global CLI flag that applies to `fetch`, `serve`, `scrape`, and `mcp`.
+`--stealth` swaps the default `reqwest` client for `obscura-net/wreq_client.rs`, which presents a Chrome TLS ClientHello, ALPN, cipher order and HTTP/2 settings (the transport library's Chrome 149 profile, the newest it has). The identity headers (`User-Agent`, `Sec-CH-UA*`, `Accept-Language`) come from `obscura-net/src/identity.rs`, as on the default transport, so both transports send what the page reports. It also applies the bundled tracker blocklist before any request leaves the process. Scripted `fetch()`/XHR go through the same stealth client, so subresource requests carry the same fingerprint as the navigation. `--stealth` is a global CLI flag that applies to `fetch`, `serve`, `scrape`, and `mcp`.
 
 ## Workspace conventions
 

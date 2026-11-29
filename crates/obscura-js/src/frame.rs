@@ -986,7 +986,9 @@ mod tests {
         let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TestAgent/150.0.0.0";
         let mut parent = ObscuraJsRuntime::new();
         parent.set_user_agent(user_agent);
-        parent.set_platform("Win32", "Windows", "19.0.0");
+        parent.set_locale("pt-BR");
+        parent.set_viewport(1000.0, 600.0);
+        parent.set_window_size(1100.0, 700.0);
         parent.set_dom(parse_html("<html><body></body></html>"));
         parent.set_url("https://parent.example/");
         parent.run_page_init();
@@ -1004,6 +1006,10 @@ mod tests {
             "navigator.userAgent",
             "navigator.platform",
             "navigator.userAgentData.platform",
+            "JSON.stringify(navigator.userAgentData.brands)",
+            "navigator.language",
+            "String(navigator.hardwareConcurrency)",
+            "[screen.width, screen.height, outerWidth, outerHeight].join()",
         ] {
             assert_eq!(
                 frame.evaluate(&mut parent, surface).unwrap(),
@@ -1015,6 +1021,8 @@ mod tests {
             frame.evaluate(&mut parent, "navigator.userAgent").unwrap(),
             serde_json::json!(user_agent)
         );
+        assert_eq!(frame.evaluate(&mut parent, "[screen.width, outerHeight, navigator.language].join()").unwrap(),
+            serde_json::json!("1100,700,pt-BR"));
     }
 
     #[test]

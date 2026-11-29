@@ -15,14 +15,11 @@ pub struct BrowserContext {
     /// Device fingerprint shared by all pages and frames in this context.
     pub fingerprint_seed: i32,
     pub http_client: Arc<ObscuraHttpClient>,
+    /// The user agent of this context: the caller's explicit choice, else the
+    /// engine's identity (`obscura_net::identity`).
     pub user_agent: String,
-    /// The UA the caller set explicitly (`--user-agent`), or `None` when the
-    /// profile default was resolved. Stealth mode uses it for the wire UA and
-    /// navigator.userAgent; `None` keeps the stealth defaults.
+    /// The UA the caller set explicitly (`--user-agent`), or `None`.
     pub user_agent_override: Option<String>,
-    pub platform: String,
-    pub ua_platform: String,
-    pub ua_platform_version: String,
     pub proxy_url: Option<String>,
     pub robots_cache: Arc<RobotsCache>,
     pub obey_robots: bool,
@@ -46,15 +43,8 @@ pub struct BrowserContext {
     pub allow_private_network: bool,
 }
 
-fn fingerprint_seed() -> i32 {
-    // The default identity stays stable across contexts and process restarts.
-    // Profile rotation opts into a different device fingerprint per context.
-    if !crate::profiles::rotate_profile_enabled() {
-        return 0x4f62_7363;
-    }
-    use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new().build_hasher().finish() as i32
-}
+// One fixed seed: the engine has one identity, so nothing varies per context.
+const FINGERPRINT_SEED: i32 = 0x4f62_7363;
 
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
 /// file name only has to be unique and stable, not reversible.
@@ -197,24 +187,8 @@ impl BrowserContext {
         if stealth {
             client.block_trackers = true;
         }
-        let profile = crate::profiles::select_profile();
         let user_agent_override = user_agent.clone();
-        let resolved_ua = user_agent.unwrap_or_else(|| {
-            #[cfg(feature = "stealth")]
-            if stealth { return obscura_net::STEALTH_USER_AGENT.to_string(); }
-            profile.user_agent.to_string()
-        });
-        #[cfg(feature = "stealth")]
-        let (platform, ua_platform, ua_platform_version) = if stealth {
-            (obscura_net::STEALTH_NAVIGATOR_PLATFORM.to_string(),
-                obscura_net::STEALTH_UA_PLATFORM.to_string(),
-                obscura_net::STEALTH_UA_PLATFORM_VERSION.to_string())
-        } else {
-            (profile.platform.to_string(), profile.ua_platform.to_string(), profile.ua_platform_version.to_string())
-        };
-        #[cfg(not(feature = "stealth"))]
-        let (platform, ua_platform, ua_platform_version) =
-            (profile.platform.to_string(), profile.ua_platform.to_string(), profile.ua_platform_version.to_string());
+        let resolved_ua = user_agent.unwrap_or_else(|| obscura_net::identity::identity().user_agent.clone());
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so
         // try_write always succeeds; we fall back silently if it ever fails.
@@ -232,13 +206,10 @@ impl BrowserContext {
             cookie_jar,
             local_storage,
             indexed_db: Arc::new(obscura_js::indexed_db::IndexedDbStorage::default()),
-            fingerprint_seed: fingerprint_seed(),
+            fingerprint_seed: FINGERPRINT_SEED,
             http_client,
             user_agent: resolved_ua,
             user_agent_override,
-            platform,
-            ua_platform,
-            ua_platform_version,
             proxy_url,
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: false,
@@ -319,13 +290,10 @@ impl BrowserContext {
             },
             indexed_db: if persistent { self.indexed_db.clone() }
                 else { Arc::new(obscura_js::indexed_db::IndexedDbStorage::default()) },
-            fingerprint_seed: if persistent { self.fingerprint_seed } else { fingerprint_seed() },
+            fingerprint_seed: self.fingerprint_seed,
             http_client: Arc::new(client),
             user_agent: self.user_agent.clone(),
             user_agent_override: self.user_agent_override.clone(),
-            platform: self.platform.clone(),
-            ua_platform: self.ua_platform.clone(),
-            ua_platform_version: self.ua_platform_version.clone(),
             proxy_url: self.proxy_url.clone(),
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: self.obey_robots,
@@ -410,26 +378,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rotated_contexts_choose_independent_fingerprint_seeds() {
-        std::env::set_var("OBSCURA_ROTATE_PROFILE", "1");
-        let source = BrowserContext::new("source".into());
-        let copies: std::collections::HashSet<_> = (0..8)
-            .map(|i| source.isolated_copy(format!("copy-{i}"), false).fingerprint_seed)
-            .collect();
-        assert!(copies.len() > 1);
-        assert_eq!(source.isolated_copy("persistent".into(), true).fingerprint_seed,
-            source.fingerprint_seed);
-    }
-
-    #[cfg(feature = "stealth")]
-    #[test]
-    fn stealth_context_identity_matches_the_transport() {
-        std::env::set_var("OBSCURA_PROFILE", "7");
-        let context = BrowserContext::with_options("stealth".into(), None, true);
-        assert_eq!(context.user_agent, obscura_net::STEALTH_USER_AGENT);
-        assert_eq!(context.platform, obscura_net::STEALTH_NAVIGATOR_PLATFORM);
-        assert_eq!(context.ua_platform, obscura_net::STEALTH_UA_PLATFORM);
-        assert_eq!(context.ua_platform_version, obscura_net::STEALTH_UA_PLATFORM_VERSION);
+    fn every_context_reports_the_engine_identity() {
+        let identity = obscura_net::identity::identity();
+        for stealth in [false, true] {
+            let context = BrowserContext::with_options("identity".into(), None, stealth);
+            assert_eq!(context.user_agent, identity.user_agent);
+            let copy = context.isolated_copy("copy".into(), false);
+            assert_eq!((copy.user_agent.as_str(), copy.fingerprint_seed),
+                (identity.user_agent.as_str(), context.fingerprint_seed));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

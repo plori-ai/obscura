@@ -23,14 +23,13 @@ const _baselineGlobals = new Map(Object.getOwnPropertyNames(globalThis)
   var _names = [
     // runtime-set by Rust (runtime.rs / page.rs)
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
-    '__obscura_objects', '__obscura_oid', '__obscura_ua',
-    '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
-    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_objects', '__obscura_oid', '__obscura_ua', '__obscura_language', '__obscura_ua_override',
+    '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
-    '__obscura_viewport_w', '__obscura_viewport_h',
+    '__obscura_viewport_w', '__obscura_viewport_h', '__obscura_window_w', '__obscura_window_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
@@ -43,7 +42,6 @@ const _baselineGlobals = new Map(Object.getOwnPropertyNames(globalThis)
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
     '__obscura_finishDocumentLoad',
     '__obscura_nextPendingTimeoutDelay',
-    '__obscura_hw', '__obscura_mem',
     '__documentReadyState__', '__currentUrl',
     // internal helpers (var-declared throughout the file)
     '__processDynScriptQueue', '_decodeDataScriptUrl', '_markNative', '_fpRand', '_fpNoise',
@@ -860,7 +858,7 @@ var _fpCache = null;
 // Parenthesized helpers retain compiled bytecode in the startup snapshot.
 const _getFp = (function _getFp() {
   if (_fpCache) return _fpCache;
-  const _uaPlat = globalThis.__obscura_ua_platform || 'Windows';
+  const _uaPlat = _identity().uaPlatform;
   const isMac = _uaPlat === 'macOS';
   const isLinux = _uaPlat === 'Linux';
   const gpuPool = isMac ? [
@@ -908,7 +906,6 @@ const _getFp = (function _getFp() {
     'Google Inc. (Intel)','Google Inc. (AMD)','Google Inc. (NVIDIA)',
   ];
   const idx = Math.floor(_fpRand(42) * gpuPool.length);
-  const screenPool = [[1920,1080],[2560,1440],[1366,768],[1536,864],[1440,900],[1680,1050],[1280,720],[3840,2160]];
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let cfp = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg';
   for (let i = 0; i < 40; i++) cfp += chars[Math.floor(_fpRand(500 + i) * 64)];
@@ -920,9 +917,6 @@ const _getFp = (function _getFp() {
     compThreshold: -24 + (_fpRand(102) - 0.5) * 4,
     compKnee: 30 + (_fpRand(103) - 0.5) * 4,
     compRatio: 12 + (_fpRand(104) - 0.5) * 4,
-    batteryLevel: 0.5 + _fpRand(200) * 0.5,
-    batteryCharging: _fpRand(201) > 0.3,
-    screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
     canvasFingerprint: cfp,
   };
   return _fpCache;
@@ -11114,16 +11108,13 @@ globalThis.MimeTypeArray = MimeTypeArray;
 
 class NetworkInformation {
   constructor() { this._listeners = Object.create(null); }
+  // Chrome desktop's answers without a network quality measurement.
   get downlink() { return 10; }
-  get downlinkMax() { return Infinity; }
   get effectiveType() { return '4g'; }
-  get rtt() { return 50; }
+  get rtt() { return 0; }
   get saveData() { return false; }
-  get type() { return 'wifi'; }
   get onchange() { return this._onchange || null; }
   set onchange(v) { this._onchange = typeof v === "function" ? v : null; }
-  get ontypechange() { return this._ontypechange || null; }
-  set ontypechange(v) { this._ontypechange = typeof v === "function" ? v : null; }
   addEventListener(type, listener) {
     if (typeof listener !== "function") return;
     (this._listeners[type] || (this._listeners[type] = [])).push(listener);
@@ -11150,58 +11141,100 @@ globalThis.NetworkInformation = NetworkInformation;
 
 globalThis.ContentIndex = class ContentIndex {};
 
-function _chromeMajor() {
-  var m = (globalThis.__obscura_ua || '').match(/Chrome\/(\d+)/);
-  return m ? (m[1] | 0) : 145;
+// Read lazily: a value read at snapshot time would describe the build machine.
+var _identityCache = null;
+function _identity() {
+  if (!_identityCache) _identityCache = JSON.parse(__obscuraCore.ops.op_identity());
+  return _identityCache;
 }
-// Chromium derives the sec-ch-ua GREASE brand, version, and brand order
-// deterministically from the Chrome major version
-// (components/embedder_support/user_agent_utils.cc). Replicating it keeps
-// sec-ch-ua and userAgentData exact for every profile version rather than
-// hardcoding one static token.
-var _GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
-var _GREASE_VER = ['8', '99', '24'];
-var _BRAND_PERMS = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
-function _uaBrands() {
-  var seed = _chromeMajor();
-  var grease = {
-    brand: 'Not' + _GREASE_CHARS[seed % 11] + 'A' + _GREASE_CHARS[(seed + 1) % 11] + 'Brand',
-    version: _GREASE_VER[seed % 3],
-  };
-  var ordered = [
-    grease,
-    {brand: 'Chromium', version: String(seed)},
-    {brand: 'Google Chrome', version: String(seed)},
-  ];
-  var p = _BRAND_PERMS[seed % 6];
-  return [ordered[p[0]], ordered[p[1]], ordered[p[2]]];
+// Chrome 152's PermissionName enum (permission_descriptor.idl).
+var _PERMISSION_NAMES = ['geolocation', 'notifications', 'push', 'midi', 'camera', 'microphone',
+  'background-fetch', 'background-sync', 'persistent-storage', 'ambient-light-sensor', 'accelerometer',
+  'gyroscope', 'magnetometer', 'screen-wake-lock', 'nfc', 'display-capture', 'clipboard-read',
+  'clipboard-write', 'payment-handler', 'idle-detection', 'periodic-background-sync', 'system-wake-lock',
+  'storage-access', 'window-management', 'local-fonts', 'top-level-storage-access',
+  'captured-surface-control', 'speaker-selection', 'keyboard-lock', 'pointer-lock', 'fullscreen',
+  'web-app-installation', 'local-network-access', 'local-network', 'loopback-network',
+  'geolocation-approximate'];
+// A fresh Chrome 152 profile's default states where they are not "prompt" (measured).
+var _PERMISSION_DEFAULTS = {'background-fetch': 'granted', 'background-sync': 'granted', 'accelerometer': 'granted',
+  'gyroscope': 'granted', 'magnetometer': 'granted', 'screen-wake-lock': 'granted', 'clipboard-write': 'granted',
+  'payment-handler': 'granted', 'storage-access': 'granted', 'pointer-lock': 'granted',
+  'periodic-background-sync': 'denied', 'fullscreen': 'denied'};
+// Chrome 152's descriptor checks (permission_utils.cc) with its default features.
+function _permissionRefusal(name, params) {
+  switch (name) {
+    case 'ambient-light-sensor': return 'GenericSensorExtraClasses flag is not enabled.';
+    case 'nfc': return 'Web NFC is not enabled.';
+    case 'system-wake-lock': return 'System Wake Lock is not enabled.';
+    case 'speaker-selection': return 'The Speaker Selection API is not enabled.';
+    case 'web-app-installation': return 'The Web App Install API is not enabled.';
+    case 'geolocation-approximate': return 'Permission API support for approximate geolocation is not enabled.';
+    case 'fullscreen': return params.allowWithoutGesture ? null : 'Fullscreen Permission only supports allowWithoutGesture:true.';
+    case 'top-level-storage-access': {
+      try { new URL(String(params.requestedOrigin)); return null; } catch (e) { return 'The requested origin is invalid.'; }
+    }
+  }
+  return null;
+}
+// 150 m: Location.DEFAULT_ACCURACY of DevTools' location override (EmulationModel.ts).
+function _geolocationAnswer(success, error) {
+  var lat = globalThis.__obscura_geo_lat, lon = globalThis.__obscura_geo_lon;
+  setTimeout(function() {
+    if (typeof lat === 'number' && typeof lon === 'number') {
+      if (typeof success === 'function') success({ coords: { latitude: lat, longitude: lon, accuracy: 150,
+        altitude: null, altitudeAccuracy: null, heading: null, speed: null }, timestamp: Date.now() });
+    } else if (typeof error === 'function') {
+      error({ code: 1, message: 'User denied Geolocation', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+    }
+  }, 0);
+}
+// A protocol override without userAgentMetadata reports none, as in Chrome.
+function _uaMetadata() {
+  var o = globalThis.__obscura_ua_override;
+  if (!o) {
+    var id = _identity();
+    return {brands: id.brands, fullVersionList: id.fullVersionList, platform: id.uaPlatform,
+      platformVersion: id.uaPlatformVersion, architecture: id.architecture, bitness: id.bitness,
+      model: '', mobile: false, wow64: false, formFactors: ['Desktop'], uaFullVersion: id.uaFullVersion};
+  }
+  var m = o.metadata || {};
+  return {brands: m.brands || [], fullVersionList: m.fullVersionList || [], platform: m.platform || '',
+    platformVersion: m.platformVersion || '', architecture: m.architecture || '', bitness: m.bitness || '',
+    model: m.model || '', mobile: !!m.mobile, wow64: !!m.wow64,
+    formFactors: m.formFactors || (o.metadata ? [m.mobile ? 'Mobile' : 'Desktop'] : []),
+    uaFullVersion: m.fullVersion || (o.metadata ? _identity().uaFullVersion : '')};
+}
+function _copyBrands(list) {
+  return list.map(function(b) { return {brand: b.brand, version: b.version}; });
 }
 
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
 globalThis.navigator = {
-  onLine: true, cookieEnabled: true,
+  onLine: false, cookieEnabled: true,
   maxTouchPoints: 0,
   vendor: "Google Inc.", product: "Gecko", productSub: "20030107",
   doNotTrack: null,
   connection: new NetworkInformation(),
-  pdfViewerEnabled: true,
+  pdfViewerEnabled: false,
   userAgentData: {
-    mobile: false,
-    get brands() { return _uaBrands(); },
-    get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
+    get mobile() { return _uaMetadata().mobile; },
+    get brands() { return _copyBrands(_uaMetadata().brands); },
+    get platform() { return _uaMetadata().platform; },
     getHighEntropyValues(hints) {
-      var brands = _uaBrands();
+      var m = _uaMetadata();
       var highEntropy = {
-        architecture: "x86",
-        bitness: "64",
-        fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        model: "",
-        platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
-        uaFullVersion: _chromeMajor() + ".0.0.0",
-        wow64: false,
+        architecture: m.architecture,
+        bitness: m.bitness,
+        formFactors: m.formFactors.slice(),
+        fullVersionList: _copyBrands(m.fullVersionList),
+        model: m.model,
+        platformVersion: m.platformVersion,
+        uaFullVersion: m.uaFullVersion,
+        wow64: m.wow64,
       };
-      var result = {brands: brands, mobile: false, platform: this.platform};
+      var result = {brands: this.brands, mobile: m.mobile, platform: this.platform};
       for (var hint of hints) {
         if (Object.prototype.hasOwnProperty.call(highEntropy, hint)) result[hint] = highEntropy[hint];
       }
@@ -11211,14 +11244,7 @@ globalThis.navigator = {
   },
   serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
-    enumerateDevices() {
-      return Promise.resolve([
-        {deviceId:"default",kind:"audioinput",label:"",groupId:"default"},
-        {deviceId:"comms",kind:"audioinput",label:"",groupId:"comms"},
-        {deviceId:"default",kind:"audiooutput",label:"",groupId:"default"},
-        {deviceId:"",kind:"videoinput",label:"",groupId:""},
-      ]);
-    },
+    enumerateDevices() { return Promise.resolve([]); },
     getUserMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
     getDisplayMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
     addEventListener(){}, removeEventListener(){},
@@ -11226,49 +11252,28 @@ globalThis.navigator = {
   clipboard: { writeText(){return Promise.resolve();}, readText(){return Promise.resolve("");} },
   permissions: { query(params){
     var n = params && params.name;
-    // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
-    // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
+    var prefix = "Failed to execute 'query' on 'Permissions': ";
+    if (_PERMISSION_NAMES.indexOf(n) < 0) {
+      return Promise.reject(new TypeError(prefix + "Failed to read the 'name' property from 'PermissionDescriptor': The provided value '" + String(n) + "' is not a valid enum value of type PermissionName."));
+    }
+    if (n === 'push' && !params.userVisibleOnly) {
+      return Promise.reject(new DOMException(prefix + "Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
+    }
+    var refusal = _permissionRefusal(n, params);
+    if (refusal) return Promise.reject(new TypeError(prefix + refusal));
+    return Promise.resolve({name: n, state: _PERMISSION_DEFAULTS[n] || 'prompt', onchange: null});
   } },
-  getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
+  getBattery() { return Promise.resolve({ charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1, addEventListener(){} }); },
   getGamepads() { return []; },
   sendBeacon() { return true; },
   javaEnabled() { return false; },
   geolocation: {
-    getCurrentPosition(success, error) {
-      const coords = {
-        latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(500) - 0.5) * 0.1,
-        longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(501) - 0.5) * 0.1,
-        accuracy: 10 + _fpRand(502) * 40,
-        altitude: null,
-        altitudeAccuracy: null,
-        heading: null,
-        speed: null,
-      };
-      const pos = { coords, timestamp: Date.now() };
-      if (typeof success === 'function') success(pos);
-    },
-    watchPosition(success, error) {
-      if (typeof success === 'function') {
-        const coords = {
-          latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(503) - 0.5) * 0.1,
-          longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(504) - 0.5) * 0.1,
-          accuracy: 10 + _fpRand(505) * 40,
-          altitude: null,
-          altitudeAccuracy: null,
-          heading: null,
-          speed: null,
-        };
-        success({ coords, timestamp: Date.now() });
-      }
-      return 0;
-    },
+    getCurrentPosition(success, error) { _geolocationAnswer(success, error); },
+    watchPosition(success, error) { _geolocationAnswer(success, error); return 0; },
     clearWatch() {},
   },
   storage: {
-    estimate() { return Promise.resolve({ quota: 5000000000, usage: Math.floor(_fpRand(640) * 100000000) }); },
+    estimate() { return Promise.resolve({ quota: 5000000000, usage: 0 }); },
     persist() { return Promise.resolve(false); },
     persisted() { return Promise.resolve(false); },
   },
@@ -11288,59 +11293,59 @@ globalThis.navigator = {
   }
 
   defGetter('webdriver', function() { return false; });
-  defGetter('userAgent', function() {
-    return globalThis.__obscura_ua ||
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
-  });
+  defGetter('userAgent', function() { return globalThis.__obscura_ua || _identity().userAgent; });
   defGetter('appVersion', function() {
-    return (globalThis.__obscura_ua ||
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").replace('Mozilla/', '');
+    var ua = globalThis.__obscura_ua || _identity().userAgent;
+    return ua.startsWith('Mozilla/') ? ua.slice(8) : ua;
   });
+  defGetter('appName', function() { return 'Netscape'; });
+  defGetter('appCodeName', function() { return 'Mozilla'; });
+  defGetter('vendorSub', function() { return ''; });
   defGetter('platform', function() {
-    return globalThis.__obscura_platform || "Win32";
+    var o = globalThis.__obscura_ua_override;
+    return o && o.platform ? o.platform : _identity().platform;
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
+  // An override is the comma-separated language list.
+  defGetter('language', function() {
+    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',')[0] : _identity().languages[0];
+  });
   defGetter('languages', function() {
-    const language = globalThis.__obscura_language || "en-US";
-    const base = language.split('-')[0];
-    return base !== language ? [language, base] : [language];
+    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',') : _identity().languages.slice();
   });
 
-  // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
-  var _plugins = new PluginArray([
-    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", []),
-  ]);
-  // Chrome exposes the PDF MIME types on each plugin, with each type pointing
-  // back to the plugin that supplied it. A plugin lookup creates a fresh
-  // MimeType wrapper; the navigator-wide array below keeps its own objects.
-  for (const plugin of _plugins) {
-    for (const [index, type] of ['application/pdf', 'text/pdf'].entries()) {
-      const get = () => new MimeType(type, 'Portable Document Format', 'pdf', plugin);
-      Object.defineProperty(plugin, index, { get, enumerable: true, configurable: true });
-      Object.defineProperty(plugin, type, { get, enumerable: false, configurable: true });
+  // The HTML Standard's fixed PDF lists when a viewer is reported, else empty.
+  var _pluginLists = null;
+  function pluginLists() {
+    if (_pluginLists) return _pluginLists;
+    var names = _identity().pdfViewer ? ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+      'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'] : [];
+    var plugins = new PluginArray(names.map(function(name) {
+      return new Plugin(name, 'internal-pdf-viewer', 'Portable Document Format', []);
+    }));
+    for (const plugin of plugins) {
+      for (const [index, type] of ['application/pdf', 'text/pdf'].entries()) {
+        const get = () => new MimeType(type, 'Portable Document Format', 'pdf', plugin);
+        Object.defineProperty(plugin, index, { get, enumerable: true, configurable: true });
+        Object.defineProperty(plugin, type, { get, enumerable: false, configurable: true });
+      }
+      plugin.length = 2;
+      Object.defineProperty(plugins, plugin.name, { value: plugin, configurable: true });
     }
-    plugin.length = 2;
-    Object.defineProperty(_plugins, plugin.name, { value: plugin, configurable: true });
+    var mimeTypes = new MimeTypeArray(names.length ? [
+      new MimeType('application/pdf', 'Portable Document Format', 'pdf', plugins[0]),
+      new MimeType('text/pdf', 'Portable Document Format', 'pdf', plugins[0]),
+    ] : []);
+    for (const mime of mimeTypes) {
+      Object.defineProperty(mimeTypes, mime.type, { value: mime, configurable: true });
+    }
+    _pluginLists = { plugins: plugins, mimeTypes: mimeTypes };
+    return _pluginLists;
   }
-  var _mimeTypes = new MimeTypeArray([
-    new MimeType("application/pdf", "Portable Document Format", "pdf", _plugins[0]),
-    new MimeType("text/pdf", "Portable Document Format", "pdf", _plugins[0]),
-  ]);
-  for (const mime of _mimeTypes) {
-    Object.defineProperty(_mimeTypes, mime.type, { value: mime, configurable: true });
-  }
-  defGetter('plugins', function() { return _plugins; });
-  defGetter('mimeTypes', function() { return _mimeTypes; });
+  defGetter('plugins', function() { return pluginLists().plugins; });
+  defGetter('mimeTypes', function() { return pluginLists().mimeTypes; });
 
-  // Values set per-page by __obscura_init (avoids own data props on navigator).
-  defGetter('hardwareConcurrency', function() { return globalThis.__obscura_hw || 8; });
-  defGetter('deviceMemory', function() { return globalThis.__obscura_mem || 8; });
+  defGetter('hardwareConcurrency', function() { return _identity().hardwareConcurrency; });
+  defGetter('deviceMemory', function() { return _identity().deviceMemory; });
 
   _navProto.share = _markNative(function share(data) {
     return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
@@ -11350,41 +11355,47 @@ globalThis.navigator = {
   Object.setPrototypeOf(globalThis.navigator, _navProto);
 })();
 
-globalThis.chrome = {
-  app: {
-    isInstalled: false,
-    runningState: _markNative(function runningState() {
-      if (arguments.length) throw new TypeError('Error in invocation of app.runningState(): ');
-      return 'cannot_run';
-    }),
-    InstallState: { DISABLED: "disabled", INSTALLED: "installed", NOT_INSTALLED: "not_installed" },
-    RunningState: { CANNOT_RUN: "cannot_run", READY_TO_RUN: "ready_to_run", RUNNING: "running" },
-  },
-  runtime: { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformNaclArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {}, connect() { throw new Error("Could not establish connection. Receiving end does not exist."); }, sendMessage() { throw new Error("Could not establish connection. Receiving end does not exist."); } },
-  csi() {
-    const t = Date.now();
-    return { onloadT: t, startE: t - Math.floor(100 + _fpRand(610) * 200), pageT: 0, tran: 5, flashVersion: "" };
-  },
-  loadTimes() {
-    const t = Date.now() / 1000;
-    const request = t - 0.5 - _fpRand(611) * 0.5;
-    const startLoad = request + 0.05 + _fpRand(612) * 0.02;
-    const commit = request + 0.3 + _fpRand(613) * 0.4;
-    const finishDoc = commit + 0.1 + _fpRand(614) * 0.2;
-    const finish = finishDoc + 0.05 + _fpRand(615) * 0.1;
-    const firstPaint = commit + 0.03 + _fpRand(616) * 0.1;
-    const navTypes = ["BackForward","Reload","Link","Other"];
+// Chrome 152's window.chrome on an ordinary page; values from this document's own timing.
+globalThis.chrome = (function() {
+  var timing = function(name) { return +_dom('performance_timing', name) || 0; };
+  var protocol = function() { return JSON.parse(_dom('document_protocol')); };
+  var loadTimes = function() {
+    var p = protocol();
+    var info = p ? p.connection_info : 'unknown';
     return {
-      requestTime: request, startLoadTime: startLoad * 1000, commitLoadTime: commit * 1000,
-      finishDocumentLoadTime: finishDoc * 1000, finishLoadTime: finish * 1000,
-      firstPaintTime: firstPaint * 1000, firstPaintAfterLoadTime: 0,
-      navigationType: navTypes[Math.floor(_fpRand(617) * 4)],
-      wasFetchedViaSpdy: false, wasNpnNegotiated: false,
-      npnNegotiatedProtocol: "http/1.1",
-      wasAlternateProtocolAvailable: false, connectionInfo: "http/1.1",
+      requestTime: timing('navigationStart') / 1000, startLoadTime: timing('navigationStart') / 1000,
+      commitLoadTime: timing('responseEnd') / 1000, finishDocumentLoadTime: timing('domContentLoadedEventEnd') / 1000,
+      finishLoadTime: timing('loadEventEnd') / 1000, firstPaintTime: 0, firstPaintAfterLoadTime: 0,
+      navigationType: 'Other', wasFetchedViaSpdy: info === 'h2' || info === 'h3',
+      wasNpnNegotiated: !!(p && p.alpn_negotiated), npnNegotiatedProtocol: p && p.alpn_negotiated ? info : 'unknown',
+      wasAlternateProtocolAvailable: false, connectionInfo: info,
     };
-  },
-};
+  };
+  var csi = function() {
+    var start = timing('navigationStart');
+    return { startE: start, onloadT: timing('domContentLoadedEventEnd'), pageT: performance.timeOrigin + performance.now() - start, tran: 15 };
+  };
+  Object.defineProperty(loadTimes, 'name', { value: '' });
+  Object.defineProperty(csi, 'name', { value: '' });
+  _markNative(loadTimes);
+  _markNative(csi);
+  var invocationError = function(signature) { return new TypeError('Error in invocation of app.' + signature + ': '); };
+  var app = {
+    isInstalled: false,
+    getDetails() { if (arguments.length) throw invocationError('getDetails()'); return null; },
+    getIsInstalled() { if (arguments.length) throw invocationError('getIsInstalled()'); return false; },
+    installState() {
+      var callback = arguments[0];
+      if (callback !== undefined && typeof callback !== 'function') throw invocationError('installState(optional function callback)');
+      if (callback) setTimeout(function() { callback('not_installed'); }, 0);
+    },
+    runningState() { if (arguments.length) throw invocationError('runningState()'); return 'cannot_run'; },
+    InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+    RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+  };
+  ['getDetails', 'getIsInstalled', 'installState', 'runningState'].forEach(function(name) { _markNative(app[name]); });
+  return { loadTimes: loadTimes, csi: csi, app: app };
+})();
 
 globalThis.Notification = class Notification {
   static permission = "default";
@@ -11414,14 +11425,14 @@ class Screen {
 });
 globalThis.Screen = Screen;
 globalThis.screen = new Screen(1920, 1080);
-function _applyScreenSize(w, h, emulated) {
+function _applyScreenSize(w, h) {
   if (globalThis.screen instanceof Screen) {
     globalThis.screen._w = w;
     globalThis.screen._h = h;
     globalThis.screen._availW = w;
-    globalThis.screen._availH = emulated ? h : h - 40;
+    globalThis.screen._availH = h;
   } else {
-    globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
+    globalThis.screen = new Screen(w, h, w, h);
   }
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
@@ -11429,15 +11440,14 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
     globalThis.__obscura_screen_w = w;
     globalThis.__obscura_screen_h = h;
-    _applyScreenSize(w, h, !!emulated);
+    _applyScreenSize(w, h);
     return;
   }
   // Keep the snapshot's writable, hidden slots when clearing an override.
   // Deleting them makes page initialization recreate read-only properties.
   globalThis.__obscura_screen_w = undefined;
   globalThis.__obscura_screen_h = undefined;
-  const fallback = _fp('screen');
-  _applyScreenSize(fallback[0], fallback[1], !!emulated);
+  _applyScreenSize(globalThis.outerWidth, globalThis.outerHeight);
 };
 globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
 globalThis.devicePixelRatio = 1;
@@ -20673,8 +20683,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__obscura_core_handoff;
     delete child.Deno;
     delete child.__bootstrap;
-    for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
-                       '__obscura_ua_platform_version', '__obscura_stealth',
+    for (const name of ['__obscura_ua', '__obscura_language', '__obscura_ua_override', '__obscura_window_w', '__obscura_window_h',
                        '__obscura_screen_w', '__obscura_screen_h', '__obscura_screen_emulated',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
@@ -22151,15 +22160,6 @@ navigator.keyboard = {
   lock() { return Promise.resolve(); },
   unlock() {},
 };
-const _gpu = {
-  requestAdapter() { return Promise.resolve(null); },
-  getPreferredCanvasFormat: _markNative(function getPreferredCanvasFormat() {
-    if (this !== _gpu) throw new TypeError('Illegal invocation');
-    const platform = globalThis.__obscura_ua_platform || 'Windows';
-    return platform === 'Linux' || platform === 'Android' ? 'rgba8unorm' : 'bgra8unorm';
-  }),
-};
-navigator.gpu = _gpu;
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
 
 globalThis.opener = null;
@@ -24588,32 +24588,24 @@ globalThis.__obscura_init = (function(skipFrames) {
   // Materialize only parser images whose HTML handlers observe completion.
   document.querySelectorAll('img[onload],img[onerror]');
 
-  const scr = _fp('screen');
-  const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
-    ? globalThis.__obscura_screen_w : scr[0];
-  const sh = Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0
-    ? globalThis.__obscura_screen_h : scr[1];
-  // The OS screen and the page viewport are different browser concepts.
-  // Keep the fingerprinted screen, but let the embedding browser provide the
-  // actual CSS viewport so responsive JavaScript, layout, and screenshots all
-  // observe the same dimensions.
-  const vw = Number.isFinite(globalThis.__obscura_viewport_w) && globalThis.__obscura_viewport_w > 0
-    ? globalThis.__obscura_viewport_w : sw;
-  const vh = Number.isFinite(globalThis.__obscura_viewport_h) && globalThis.__obscura_viewport_h > 0
-    ? globalThis.__obscura_viewport_h : sh - 80;
-  _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
+  // Headless Chrome: screen and outer size are the window; metrics emulation changes only the viewport.
+  const positive = v => Number.isFinite(v) && v > 0;
+  const vw = positive(globalThis.__obscura_viewport_w) ? globalThis.__obscura_viewport_w : 1280;
+  const vh = positive(globalThis.__obscura_viewport_h) ? globalThis.__obscura_viewport_h : 720;
+  const ww = positive(globalThis.__obscura_window_w) ? globalThis.__obscura_window_w : vw;
+  const wh = positive(globalThis.__obscura_window_h) ? globalThis.__obscura_window_h : vh;
+  const sw = positive(globalThis.__obscura_screen_w) ? globalThis.__obscura_screen_w : ww;
+  const sh = positive(globalThis.__obscura_screen_h) ? globalThis.__obscura_screen_h : wh;
+  _applyScreenSize(sw, sh);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
   // Screen dimensions do not determine the output device scale. The embedding
   // browser applies an explicit device metric after page initialization; the
   // standalone runtime has the same 1x default as Obscura's render surface.
   globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = sw; globalThis.outerHeight = sh - 40;
-
-  var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
-  globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
-  var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
-  globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  globalThis.outerWidth = ww; globalThis.outerHeight = wh;
+  globalThis.navigator.onLine = _identity().onLine;
+  globalThis.navigator.pdfViewerEnabled = _identity().pdfViewer;
 
   const timing = {};
   for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {
@@ -24627,11 +24619,11 @@ globalThis.__obscura_init = (function(skipFrames) {
   Object.defineProperty(globalThis.performance, 'timing', {
     configurable: true, value: timing, writable: false,
   });
-  var _totalHeap = 15000000 + Math.floor(_fpRand(620) * 85000000);
+  const heap = JSON.parse(__obscuraCore.ops.op_heap_sizes());
   globalThis.performance.memory = {
-    jsHeapSizeLimit: 4294705152,
-    totalJSHeapSize: _totalHeap,
-    usedJSHeapSize: Math.floor(_totalHeap * (0.3 + _fpRand(621) * 0.5)),
+    jsHeapSizeLimit: heap[2],
+    totalJSHeapSize: heap[1],
+    usedJSHeapSize: heap[0],
   };
   globalThis.Notification.permission = "default";
 

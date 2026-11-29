@@ -14,7 +14,7 @@ subcommand.
 -v, --verbose                Enable debug logging
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking
+    --stealth                Tracker blocking + Chrome TLS transport
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
@@ -53,7 +53,7 @@ Load a URL and print its content or an evaluated expression.
                              (default load)
     --user-agent <UA>        Override the User-Agent
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
 -e, --eval <JS>              Evaluate JS, print the result as JSON
 -o, --output <FILE>          Write to a file instead of stdout
 -s, --screenshot <FILE>      Capture the settled page as PNG (single URL)
@@ -95,7 +95,7 @@ Run the CDP server. Puppeteer and Playwright connect over WebSocket.
     --host <HOST>            Bind host (default 127.0.0.1)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --user-agent <UA>        Override the User-Agent
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --workers <N>            Worker processes (default 1)
     --max-connections <N>    Live CDP connections per worker (default 128; 0 refuses connections)
     --ready-file <PATH>      Publish the bound address after startup (--workers 1)
@@ -127,7 +127,7 @@ Run a JS expression across many URLs in parallel.
     --format <FORMAT>        json or tab-separated text (default json)
     --timeout <SECONDS>      Per-URL timeout (default 60)
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
 -q, --quiet                  Suppress logs unless overridden by --verbose or RUST_LOG
 -v, --verbose                Enable debug logging
@@ -154,7 +154,7 @@ Run obscura as an MCP server.
     --port <PORT>            HTTP port (default 3000)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --user-agent <UA>        Override the User-Agent
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
 -v, --verbose                Enable debug logging
 ```

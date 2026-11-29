@@ -59,19 +59,42 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
 }
 
 #[cfg(feature = "stealth")]
-pub const STEALTH_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+fn emulation_platform() -> wreq_util::Platform {
+    if cfg!(target_os = "macos") {
+        wreq_util::Platform::MacOS
+    } else if cfg!(target_os = "windows") {
+        wreq_util::Platform::Windows
+    } else {
+        wreq_util::Platform::Linux
+    }
+}
 
-// The wreq emulation (Profile::Chrome149, Platform::Windows) sends this exact
-// UA and sec-ch-ua-platform "Windows" on the wire. navigator has to report the
-// same identity, otherwise the TLS/HTTP layer and the JS layer disagree and a
-// site cross-checks the mismatch as a bot signal.
+/// Adds the identity headers a request does not set itself: `User-Agent`,
+/// the client hints and `Accept-Language`.
 #[cfg(feature = "stealth")]
-pub const STEALTH_NAVIGATOR_PLATFORM: &str = "Win32";
-#[cfg(feature = "stealth")]
-pub const STEALTH_UA_PLATFORM: &str = "Windows";
-#[cfg(feature = "stealth")]
-pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
+fn with_identity_headers(
+    mut req: wreq::RequestBuilder,
+    supplied: &HashMap<String, String>,
+    user_agent: &str,
+    hints: Option<&crate::identity::ClientHints>,
+    accept_language: &str,
+) -> wreq::RequestBuilder {
+    let has = |name: &str| supplied.keys().any(|key| key.eq_ignore_ascii_case(name));
+    if !has("user-agent") {
+        req = req.header("user-agent", user_agent);
+    }
+    if let Some(hints) = hints {
+        for (name, value) in hints.headers() {
+            if !has(name) {
+                req = req.header(name, value);
+            }
+        }
+    }
+    if !has("accept-language") && !accept_language.is_empty() {
+        req = req.header("accept-language", accept_language);
+    }
+    req
+}
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -209,7 +232,10 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
-    user_agent: Option<String>,
+    user_agent: std::sync::RwLock<Option<String>>,
+    pub accept_language: RwLock<String>,
+    pub client_hints: RwLock<Option<crate::identity::ClientHints>>,
+    navigation_protocol: std::sync::Mutex<Option<crate::identity::DocumentProtocol>>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -233,7 +259,7 @@ impl StealthHttpClient {
     ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome149)
-            .platform(wreq_util::Platform::Windows)
+            .platform(emulation_platform())
             .build();
 
         let mut builder = wreq::Client::builder()
@@ -306,19 +332,33 @@ impl StealthHttpClient {
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            user_agent: None,
+            user_agent: std::sync::RwLock::new(None),
+            accept_language: RwLock::new(crate::identity::identity().accept_language()),
+            client_hints: RwLock::new(Some(crate::identity::ClientHints::engine())),
+            navigation_protocol: std::sync::Mutex::new(None),
         }
     }
 
-    /// Overrides the emulation's User-Agent for every request (`--user-agent`).
-    /// `None` keeps the Chrome149/Windows emulation UA untouched.
-    pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
-        self.user_agent = user_agent;
+    /// Sets an explicit User-Agent for every request (`--user-agent`).
+    /// `None` reports the engine's identity.
+    pub fn with_user_agent(self, user_agent: Option<String>) -> Self {
+        self.set_user_agent(user_agent);
         self
     }
 
-    pub fn user_agent(&self) -> &str {
-        self.user_agent.as_deref().unwrap_or(STEALTH_USER_AGENT)
+    /// The protocol of the last navigation response, cleared by the read.
+    pub fn take_navigation_protocol(&self) -> Option<crate::identity::DocumentProtocol> {
+        self.navigation_protocol.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// Replaces the explicit User-Agent; `None` restores the engine's.
+    pub fn set_user_agent(&self, user_agent: Option<String>) {
+        *self.user_agent.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = user_agent;
+    }
+
+    pub fn user_agent(&self) -> String {
+        self.user_agent.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+            .unwrap_or_else(|| crate::identity::identity().user_agent.clone())
     }
 
     /// Browser-generated requests use the same identity as navigation.
@@ -326,8 +366,8 @@ impl StealthHttpClient {
         self.extra_headers.read().await.iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .map(|(_, value)| value.as_str())
-            .or(self.user_agent.as_deref())
-            .unwrap_or(STEALTH_USER_AGENT).to_string()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.user_agent())
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -493,11 +533,10 @@ impl StealthHttpClient {
             let extra_headers = self.extra_headers.read().await;
             let supplied = request_headers.as_ref();
             let effective_headers = supplied.unwrap_or(&extra_headers);
-            if let Some(ua) = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-                .or(self.user_agent.as_ref()) {
-                req = req.header("user-agent", ua.as_str());
-            }
-            for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+            req = with_identity_headers(req, effective_headers, &self.user_agent(),
+                self.client_hints.read().await.as_ref().filter(|_| crate::identity::is_potentially_trustworthy(&current_url)),
+                &self.accept_language.read().await);
+            for (k, v) in effective_headers.iter() {
                 if k.eq_ignore_ascii_case("origin") {
                     continue;
                 }
@@ -539,6 +578,10 @@ impl StealthHttpClient {
                 .map_err(|e| {
                     request_error(&current_url, &e)
                 })?;
+            if request.mode == RequestMode::Navigate {
+                *self.navigation_protocol.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                    crate::identity::DocumentProtocol::from_version(&format!("{:?}", resp.version()), current_url.scheme() == "https"));
+            }
 
             let mut status = resp.status();
             validate_wreq_cors_response(
@@ -758,18 +801,18 @@ impl StealthHttpClient {
                 req = req.header("cookie", &cookie_header);
             }
         }
-        let extra_headers = self.extra_headers.read().await;
-        if let Some(ua) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-            .or_else(|| (!replace_extra_headers).then(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)).flatten())
-            .or(self.user_agent.as_ref()) {
-            req = req.header("user-agent", ua.as_str());
+        let mut supplied = headers.clone();
+        if !replace_extra_headers {
+            for (k, v) in self.extra_headers.read().await.iter() {
+                if !supplied.keys().any(|name| name.eq_ignore_ascii_case(k)) {
+                    supplied.insert(k.clone(), v.clone());
+                }
+            }
         }
-        for (k, v) in extra_headers.iter().filter(|(k, _)| !replace_extra_headers && !k.eq_ignore_ascii_case("user-agent")
-            && !headers.keys().any(|name| name.eq_ignore_ascii_case(k))) {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        drop(extra_headers);
-        for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+        req = with_identity_headers(req, &supplied, &self.user_agent(),
+            self.client_hints.read().await.as_ref().filter(|_| crate::identity::is_potentially_trustworthy(url)),
+            &self.accept_language.read().await);
+        for (k, v) in supplied.iter() {
             req = req.header(k.as_str(), v.as_str());
         }
         if !body.is_empty() {
@@ -1116,7 +1159,10 @@ mod tests {
             cookie_jar: Arc::new(CookieJar::new()),
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            user_agent: None,
+            user_agent: std::sync::RwLock::new(None),
+            accept_language: tokio::sync::RwLock::new(String::new()),
+            client_hints: tokio::sync::RwLock::new(None),
+            navigation_protocol: std::sync::Mutex::new(None),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client

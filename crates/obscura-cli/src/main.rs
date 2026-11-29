@@ -46,8 +46,9 @@ struct Args {
     #[arg(long, global = true)]
     proxy: Option<String>,
 
-    /// Enable stealth mode (consistent browser fingerprint, and with the
-    /// `stealth` build feature, TLS impersonation plus tracker blocking).
+    /// Enable stealth mode: tracker blocking, and with the `stealth` build
+    /// feature a Chrome TLS and HTTP/2 transport. The reported browser
+    /// identity is the same with and without it.
     /// Global: applies to fetch, serve, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
@@ -57,7 +58,9 @@ struct Args {
     #[arg(long, global = true)]
     obey_robots: bool,
 
-    /// Override the User-Agent sent with every request.
+    /// Override the User-Agent sent with every request and reported by
+    /// navigator.userAgent and Browser.getVersion; the client hints keep
+    /// describing the engine, as with Chrome's --user-agent switch.
     /// Global: applies to fetch, serve, scrape, and mcp. A subcommand-level
     /// --user-agent still wins where one exists.
     #[arg(long, global = true)]
@@ -449,12 +452,7 @@ async fn run_cli() -> anyhow::Result<()> {
         e.exit()
     });
 
-    // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
-    // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
-    // unset it defaults to UTC for Date while the page layer advertised a different
-    // zone, a cross-surface mismatch fingerprinting scripts flag. Default to
-    // Europe/Berlin; set OBSCURA_TIMEZONE to match the exit IP's region. An existing
-    // TZ from the host is respected.
+    // An explicit zone wins over the host's; V8 reads TZ when it starts.
     // SAFETY: runs before any V8 isolate or worker thread starts, so the env is
     // effectively single threaded here.
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
@@ -463,10 +461,6 @@ async fn run_cli() -> anyhow::Result<()> {
     {
         unsafe {
             std::env::set_var("TZ", tz);
-        }
-    } else if std::env::var_os("TZ").is_none() {
-        unsafe {
-            std::env::set_var("TZ", "Europe/Berlin");
         }
     }
 
@@ -531,6 +525,9 @@ async fn run_cli() -> anyhow::Result<()> {
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            if let Some(user_agent) = &user_agent {
+                obscura_net::identity::set_browser_user_agent(user_agent);
+            }
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -572,7 +569,7 @@ async fn run_cli() -> anyhow::Result<()> {
             if stealth {
                 #[cfg(feature = "stealth")]
                 tracing::info!(
-                    "Stealth mode enabled (TLS fingerprint impersonation + tracker blocking)"
+                    "Stealth mode enabled (Chrome TLS transport + tracker blocking)"
                 );
                 #[cfg(not(feature = "stealth"))]
                 tracing::info!("Stealth mode enabled (tracker blocking)");

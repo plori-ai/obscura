@@ -373,7 +373,10 @@ pub struct Page {
     /// viewport and survives navigation, matching device-metrics emulation.
     screen_size_override: Option<(f32, f32)>,
     screen_metrics_emulated: bool,
+    /// `navigator.languages` while overridden, comma-separated.
     locale_override: Option<String>,
+    /// The page-visible part of a protocol user-agent override.
+    user_agent_override: Option<serde_json::Value>,
     /// Metrics captured when CDP device emulation is first enabled. Chromium
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
@@ -1247,6 +1250,7 @@ impl Page {
             screen_size_override: None,
             screen_metrics_emulated: false,
             locale_override: None,
+            user_agent_override: None,
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
@@ -1839,10 +1843,72 @@ impl Page {
         }
     }
 
-    pub fn set_locale_override(&mut self, locale: Option<String>) {
-        self.locale_override = locale.filter(|locale| !locale.is_empty());
+    /// Applies a protocol user-agent override (`Emulation.setUserAgentOverride`,
+    /// `Network.setUserAgentOverride`) as Chrome does: the user agent, the
+    /// language list and the platform reach requests and `navigator`; without
+    /// `userAgentMetadata` the page reports no brands and requests carry no
+    /// client hints. An empty user agent clears the override.
+    pub async fn set_user_agent_override(
+        &mut self,
+        user_agent: &str,
+        accept_language: Option<&str>,
+        platform: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) {
+        use obscura_net::identity::ClientHints;
+        let clear = user_agent.is_empty();
+        let effective = if clear { self.context.user_agent.clone() } else { user_agent.to_string() };
+        let hints = if clear { Some(ClientHints::engine()) } else { metadata.map(ClientHints::from_metadata) };
+        self.http_client.set_user_agent(&effective).await;
+        *self.http_client.client_hints.write().await = hints.clone();
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            stealth.set_user_agent(if clear { self.context.user_agent_override.clone() } else { Some(effective.clone()) });
+            *stealth.client_hints.write().await = hints;
+        }
+        self.user_agent_override = (!clear).then(|| serde_json::json!({
+            "metadata": metadata.cloned().unwrap_or(serde_json::Value::Null),
+            "platform": platform.filter(|platform| !platform.is_empty()),
+        }));
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            js.set_user_agent(&effective);
+            js.set_user_agent_override(self.user_agent_override.as_ref());
+        }
+        if let Some(header) = accept_language.filter(|header| !header.trim().is_empty()) {
+            let languages: Vec<String> = header.split(',')
+                .map(|entry| entry.split(';').next().unwrap_or("").trim().to_string())
+                .filter(|language| !language.is_empty())
+                .collect();
+            let header = obscura_net::identity::accept_language_for(&languages);
+            self.http_client.set_accept_language(&header).await;
+            #[cfg(feature = "stealth")]
+            if let Some(stealth) = &self.stealth_client {
+                *stealth.accept_language.write().await = header.clone();
+            }
+            self.set_language_list(Some(languages.join(",")));
+        }
+    }
+
+    fn record_document_protocol(&mut self) {
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            self.navigation_timing.protocol = stealth.take_navigation_protocol();
+            return;
+        }
+        self.navigation_timing.protocol = self.http_client.take_navigation_protocol();
+    }
+
+    /// `Emulation.setLocaleOverride`: the locale becomes `navigator.languages`;
+    /// `None` restores the host's.
+    pub fn set_locale_override(&mut self, locale: Option<String>) {
+        self.set_language_list(locale.filter(|locale| !locale.is_empty()));
+    }
+
+    fn set_language_list(&mut self, languages: Option<String>) {
+        self.locale_override = languages;
+        let identity = obscura_net::identity::identity();
+        if let Some(js) = &mut self.js {
+            js.set_locale(self.locale_override.as_deref().unwrap_or(&identity.languages().join(",")));
         }
     }
 
@@ -2151,36 +2217,10 @@ impl Page {
         let (session_history, session_index) = self.predicted_session_history();
         rt.set_session_history(session_history, session_index, session_index);
 
-        #[cfg(feature = "stealth")]
-        if self.stealth_client.is_some() {
-            rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
-            rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
-            );
-        } else {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
+        if let Ok(ua) = self.http_client.user_agent.try_read() {
+            rt.set_user_agent(&ua);
         }
-        #[cfg(not(feature = "stealth"))]
-        {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
+        rt.set_user_agent_override(self.user_agent_override.as_ref());
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
         }
@@ -2188,6 +2228,8 @@ impl Page {
             rt.set_geolocation(lat, lon);
         }
         rt.set_viewport(self.viewport.0 as f64, self.viewport.1 as f64);
+        let window = self.device_metrics_baseline.map_or(self.viewport, |baseline| baseline.viewport);
+        rt.set_window_size(window.0 as f64, window.1 as f64);
         rt.set_screen_size_override(
             self.screen_size_override
                 .map(|(width, height)| (width as f64, height as f64)),
@@ -3533,6 +3575,7 @@ impl Page {
         }
         if body_complete {
             self.navigation_timing.record("responseEnd");
+            self.record_document_protocol();
             self.store_response_body_with(request_id, response.body.len(), || {
                 CachedNetworkResponseBody::raw(&response.body, response.content_type())
             });
@@ -4052,6 +4095,7 @@ impl Page {
             obscura_js::ops::matches_cdp_request_patterns(Some(patterns), response.url.as_str(), "Document"));
         let response = if response_paused { response } else { progress.scope(self.authenticate_navigation(response, method, body, initiator)).await? };
         self.navigation_timing.record("responseEnd");
+        self.record_document_protocol();
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
         let request_id = self.record_network_event_inner(
@@ -5255,9 +5299,9 @@ impl Page {
             #[cfg(feature = "stealth")]
             let stealth_ua = (resource_type != "Script").then(|| self.stealth_client.as_ref().map(|client| client.user_agent())).flatten();
             #[cfg(not(feature = "stealth"))]
-            let stealth_ua: Option<&str> = None;
+            let stealth_ua: Option<String> = None;
             if let Some(ua) = stealth_ua {
-                headers.insert("User-Agent".into(), ua.to_string());
+                headers.insert("User-Agent".into(), ua);
             } else if let Ok(ua) = self.http_client.user_agent.try_read() {
                 headers.insert("User-Agent".into(), ua.clone());
             }
@@ -5753,22 +5797,23 @@ mod tests {
         assert_eq!(other.evaluate_script(probe).unwrap(), expected.unwrap());
     }
 
-    #[cfg(feature = "stealth")]
+    // The stealth transport changes how requests are made, not what the browser reports.
     #[tokio::test(flavor = "current_thread")]
-    async fn stealth_client_hints_match_wire_chrome_version() {
-        let context = Arc::new(BrowserContext::with_options("stealth-hints".into(), None, true));
-        let mut page = Page::new("stealth-hints".into(), context);
-        page.url = Some(url::Url::parse("https://example.test/").unwrap());
-        page.dom = Some(parse_html("<html><body></body></html>"));
-        page.init_js();
-        page.evaluate_script(r#"navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']).then(v => globalThis.hints = v)"#).unwrap();
-        page.js.as_mut().unwrap().run_event_loop_bounded(50).await.unwrap();
-        assert_eq!(page.evaluate_script(r#"[navigator.userAgent, navigator.userAgentData.brands, hints.uaFullVersion, hints.fullVersionList]"#).unwrap(), serde_json::json!([
-            obscura_net::STEALTH_USER_AGENT,
-            [{"brand":"Google Chrome","version":"149"},{"brand":"Chromium","version":"149"},{"brand":"Not)A;Brand","version":"24"}],
-            "149.0.0.0",
-            [{"brand":"Google Chrome","version":"149.0.0.0"},{"brand":"Chromium","version":"149.0.0.0"},{"brand":"Not)A;Brand","version":"24.0.0.0"}]
-        ]));
+    async fn page_reports_the_engine_identity_on_every_transport() {
+        let identity = obscura_net::identity::identity();
+        for stealth in [false, cfg!(feature = "stealth")] {
+            let context = Arc::new(BrowserContext::with_options("identity".into(), None, stealth));
+            let mut page = Page::new("identity".into(), context);
+            page.url = Some(url::Url::parse("https://example.test/").unwrap());
+            page.dom = Some(parse_html("<html><body></body></html>"));
+            page.init_js();
+            page.evaluate_script(r#"navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']).then(v => globalThis.hints = v)"#).unwrap();
+            page.js.as_mut().unwrap().run_event_loop_bounded(50).await.unwrap();
+            assert_eq!(page.evaluate_script(r#"[navigator.userAgent, navigator.platform, navigator.userAgentData.brands, hints.uaFullVersion, hints.fullVersionList]"#).unwrap(), serde_json::json!([
+                identity.user_agent, identity.navigator_platform, identity.brands(),
+                identity.ua_full_version(), identity.full_version_list(),
+            ]));
+        }
     }
 
     #[cfg(feature = "stealth")]

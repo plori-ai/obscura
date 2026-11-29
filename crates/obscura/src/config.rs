@@ -4,7 +4,8 @@ use std::path::PathBuf;
 pub struct BrowserConfig {
     /// Proxy URL (e.g., "socks5://127.0.0.1:1080")
     pub proxy: Option<String>,
-    /// Enable stealth mode (fingerprint spoofing)
+    /// Enable stealth mode: tracker blocking and, with the `stealth` feature,
+    /// a Chrome TLS and HTTP/2 transport.
     pub stealth: bool,
     /// Custom User-Agent string
     pub user_agent: Option<String>,

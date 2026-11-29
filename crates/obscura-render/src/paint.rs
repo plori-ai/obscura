@@ -10130,6 +10130,14 @@ fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
     None
 }
 
+static IMAGE_USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sets the User-Agent of the standalone image loader. The engine sets its own
+/// identity here so image requests describe the same browser as the document.
+pub fn set_image_user_agent(user_agent: &str) {
+    let _ = IMAGE_USER_AGENT.set(user_agent.to_string());
+}
+
 /// One shared HTTP agent for all image fetches in the process, with a browser
 /// User-Agent and keep-alive connection pooling. A CDN's bot rate-limiter keys
 /// on connection churn as much as on rate: a fresh TLS handshake per image (the
@@ -10139,14 +10147,12 @@ fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
 fn image_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(10))
-            // Present the same normal browser identity the engine uses for the
-            // document. A bot-identifying UA got image requests filtered by CDNs
-            // that gate on User-Agent (Akamai/Cloudflare image endpoints on
-            // cnbc, techcrunch, arstechnica), so the images Chrome loads came
-            // back blank; a real browser UA loads the same bytes Chrome does.
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(user_agent) = IMAGE_USER_AGENT.get() {
+            builder = builder.user_agent(user_agent);
+        }
+        builder
             .resolver(SsrfGuardResolver)
             .build()
     })
