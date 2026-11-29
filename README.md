@@ -12,7 +12,7 @@ Changes in this fork, compared with upstream v0.2.6 (see the git history for eve
 - CDP: `Fetch` interception covers every request type at request and response stage (`getResponseBody`, `continueResponse`, resource-type and glob patterns) and routes pauses to the enabling session; HTTP Basic auth challenges; `Network.getResponseBody`, `setCacheDisabled`, offline emulation; `Network` events carry request headers and response extra info.
 - Keyboard input follows Chromium: trusted keydown/keypress/keyup, Enter submits forms (implicit submission) and activates buttons and links, Space activates buttons and checkboxes; `form[0]` indexed access.
 - CSSOM keeps `!important`; `data:` and `blob:` JavaScript modules load; `SVGPathElement.getTotalLength()`/`getPointAtLength()`.
-- Browser identity: the engine reports the real host (a Chrome 152 user agent for the host OS, Chromium's brand list, the host's CPUs, memory, time zone and locale) the same in `navigator`, CDP answers and request headers, `window.chrome` with the document's own timing, and no capability it lacks (PDF viewer, media devices, WebGPU); `--stealth` selects a transport whose TLS and HTTP/2 follow Chrome 149, plus tracker blocking.
+- Browser identity: the engine reports the real host (a Chrome 152 user agent for the host OS, Chromium's brand list, the host's CPUs, memory, time zone and locale) the same in `navigator`, CDP answers and request headers, `window.chrome` with the document's own timing, the HTML Standard's PDF viewer lists as desktop Chrome reports them, and no other capability it lacks (media devices, WebGPU); `--stealth` selects a transport whose TLS and HTTP/2 follow Chrome 149, plus tracker blocking.
 - Worker `MessageEvent`s, `about:blank` frame origins, `document.lastModified`, WebRTC offer SDP.
 - MCP: a request longer than 8 KiB is no longer lost when a page with timers runs between two reads of it; snapshots report the live document title.
 
@@ -326,7 +326,8 @@ MCP functionality.
 ### Browser identity
 - Reports the real environment, the same in `navigator`, CDP answers and request headers: a Chrome 152 user agent for the host operating system, Chromium's brand list, the host's CPU count, memory, time zone and locale
 - `window.chrome` as Chrome gives an ordinary page, with the document's own timing
-- No invented capabilities: no PDF viewer, media devices or WebGPU
+- PDF viewer lists (`navigator.plugins`, `mimeTypes`, `pdfViewerEnabled`) as desktop Chrome reports them
+- No other invented capabilities: no media devices or WebGPU
 - `event.isTrusted = true` for dispatched events
 - Hidden internal properties (`Object.keys(window)` safe)
 - Native function masking (`Function.prototype.toString()` → `[native code]`)

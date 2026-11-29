@@ -108,8 +108,10 @@ page (`navigator`, `Intl`, `Date`, `screen`), the CDP answers
   parameter override it per page.
 - `window.chrome` has the members Chrome gives an ordinary page;
   `chrome.loadTimes()` and `chrome.csi()` report the document's own timing.
-- Capabilities the engine does not have are not reported: no PDF viewer
-  (empty plugin lists), no media devices, no WebGPU. Permissions report a new
+- `navigator.plugins`, `navigator.mimeTypes` and `pdfViewerEnabled` report
+  the HTML Standard's PDF viewer lists, as desktop Chrome does. Other
+  capabilities the engine does not have are not reported: no media devices,
+  no WebGPU. Permissions report a new
   Chrome profile's default states; `navigator.onLine` follows the host's
   network links.
 

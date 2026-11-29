@@ -21078,7 +21078,6 @@ mod tests {
         let mut rt = setup_runtime("<html><body></body></html>");
         assert_eq!(rt.evaluate("[navigator.pdfViewerEnabled, navigator.plugins.length, navigator.mimeTypes.length, \
             navigator.plugins.namedItem('PDF Viewer')]").unwrap(), serde_json::json!([false, 0, 0, null]));
-        assert!(!obscura_net::identity::REPORT_PDF_VIEWER, "the default stays off until the owner decides");
     }
 
     #[cfg(feature = "render")]

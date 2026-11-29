@@ -194,7 +194,7 @@ async fn page_protocol_and_requests_report_the_same_host_identity() {
     assert_eq!(page["screen"][2], page["screen"][0]);
     assert_eq!(page["screen"][3], page["screen"][1]);
     assert_eq!(page["outer"], page["inner"]);
-    assert_eq!((page["plugins"].clone(), page["pdf"].clone(), page["webdriver"].clone()), (json!(0), json!(false), json!(false)));
+    assert_eq!((page["plugins"].clone(), page["pdf"].clone(), page["webdriver"].clone()), (json!(5), json!(true), json!(false)));
 }
 
 struct Cdp {

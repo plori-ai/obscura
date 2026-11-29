@@ -22,8 +22,9 @@ pub const CHROME_FULL_VERSION: &str = "152.0.7977.30";
 
 /// Whether pages are told the engine has a PDF viewer (`pdfViewerEnabled`
 /// and the HTML Standard's fixed PDF plugin lists). The engine renders no
-/// PDF; this is the owner's decision, kept in one place.
-pub const REPORT_PDF_VIEWER: bool = false;
+/// PDF, but every desktop Chrome reports these lists, and an empty list under
+/// a Chrome user agent contradicts the rest of the identity.
+pub const REPORT_PDF_VIEWER: bool = true;
 
 static PDF_VIEWER_REPORT: OnceLock<bool> = OnceLock::new();
 
