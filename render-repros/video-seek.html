@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Awaited video seeking</title>
+<style>
+html, body { margin: 0; background: #183452 }
+#tile { position: absolute; width: 32px; height: 24px; background: coral }
+</style>
+<div id="tile"></div>
+<script>
+window.DUR = 1;
+window.FPS = 30;
+window.READY = document.fonts.ready.then(() => {});
+window.seek = async function (seconds) {
+    await Promise.resolve();
+    document.getElementById("tile").style.left = Math.round(100 * seconds) + "px";
+};
+</script>

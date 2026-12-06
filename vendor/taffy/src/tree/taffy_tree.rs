@@ -7,7 +7,7 @@ use slotmap::{DefaultKey, SlotMap};
 
 #[cfg(feature = "block_layout")]
 use crate::block::BlockContext;
-use crate::geometry::Size;
+use crate::geometry::{Point, Size, StaticEdge};
 use crate::style::{AvailableSpace, Display, Style};
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
@@ -121,6 +121,7 @@ struct NodeData {
 
     /// Float-dependent measurements must be refreshed when exclusions disappear.
     float_context_dependent: bool,
+    publishes_inline_exclusion: bool,
 
     /// The cached results of the layout computation
     pub(crate) cache: Cache,
@@ -141,6 +142,7 @@ impl NodeData {
             final_layout: Layout::new(),
             has_context: false,
             float_context_dependent: false,
+            publishes_inline_exclusion: false,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -166,6 +168,8 @@ pub struct TaffyTree<NodeContext = ()> {
 
     /// Functions/closures that compute the intrinsic size of leaf nodes
     node_context_data: SecondaryMap<DefaultKey, NodeContext>,
+    contained_inner_sizes: SecondaryMap<DefaultKey, Size<f32>>,
+    static_margin_positions: SecondaryMap<DefaultKey, Point<Option<StaticEdge>>>,
 
     /// The children of each node
     ///
@@ -280,6 +284,15 @@ pub trait LeafMeasure<NodeContext> {
     /// Measurements affected by floats must not reuse cache entries that omit those exclusions.
     const USES_FLOAT_CONTEXT: bool = false;
 
+    /// Subtrees that publish exclusions must replay their effect on later siblings when layout is reused.
+    fn publishes_inline_exclusion(&self, _context: &NodeContext) -> bool { false }
+
+    /// Vertical distance from the content top to the first alphabetic baseline.
+    fn first_baseline(&self, _context: &NodeContext) -> Option<f32> { None }
+
+    /// Vertical distance from the content top to the last alphabetic baseline.
+    fn last_baseline(&self, context: &NodeContext) -> Option<f32> { self.first_baseline(context) }
+
     /// Measure intrinsic content without shared float exclusions.
     fn measure(
         &mut self,
@@ -334,6 +347,7 @@ where
     pub(crate) taffy: &'t mut TaffyTree<NodeContext>,
     /// The context provided for passing to measure functions if layout is run over this struct
     pub(crate) measure_function: MeasureFunction,
+    viewport: Size<Option<f32>>,
 }
 
 impl<NodeContext, MeasureFunction> TaffyView<'_, NodeContext, MeasureFunction>
@@ -363,17 +377,51 @@ where
         //
         // If there was no cache match and a new result needs to be computed then that result will be added to the cache
         #[cfg(all(feature = "block_layout", feature = "float_layout"))]
-        let has_float_context = MeasureFunction::USES_FLOAT_CONTEXT
-            && block_ctx.as_ref().is_some_and(|context| context.has_floats());
+        let has_float_context = MeasureFunction::USES_FLOAT_CONTEXT && block_ctx.as_ref()
+            .is_some_and(|context| context.has_floats() || context.inline_exclusion(node_id).is_some());
+        #[cfg(all(feature = "block_layout", feature = "float_layout"))]
+        if MeasureFunction::USES_FLOAT_CONTEXT {
+            let key = node_id.into();
+            if !self.taffy.nodes[key].publishes_inline_exclusion &&
+                self.taffy.node_context_data.get(key).is_some_and(|c| self.measure_function.publishes_inline_exclusion(c))
+            {
+                self.taffy.nodes[key].publishes_inline_exclusion = true;
+            }
+            if self.taffy.nodes[key].publishes_inline_exclusion {
+                let mut child = node_id;
+                while let Some(parent) = self.taffy.parent(child) {
+                    let data = &mut self.taffy.nodes[parent.into()];
+                    if data.publishes_inline_exclusion { break; }
+                    data.publishes_inline_exclusion = true;
+                    child = parent;
+                }
+            }
+        }
         #[cfg(not(all(feature = "block_layout", feature = "float_layout")))]
         let has_float_context = false;
         let context_dependent = MeasureFunction::USES_FLOAT_CONTEXT
-            && (has_float_context || self.taffy.nodes[node_id.into()].float_context_dependent);
+            && (has_float_context || self.taffy.nodes[node_id.into()].float_context_dependent
+                || self.taffy.nodes[node_id.into()].publishes_inline_exclusion);
         if has_float_context {
             self.taffy.nodes[node_id.into()].float_context_dependent = true;
         }
         let compute = |tree: &mut Self, node_id: NodeId, inputs: LayoutInput| {
-            let display_mode = tree.taffy.nodes[node_id.into()].style.display;
+            let style = &tree.taffy.nodes[node_id.into()].style;
+            let display_mode = style.display;
+            let contained = style.intrinsic_size_containment;
+            let mut inputs = inputs;
+            if display_mode != Display::None && (contained.width && inputs.known_dimensions.width.is_none()
+                || contained.height && inputs.known_dimensions.height.is_none())
+            {
+                let intrinsic = crate::compute::contained_dimensions(style, inputs.known_dimensions,
+                    inputs.parent_size, tree.contained_inner_size(node_id), |ptr, basis| tree.resolve_calc_value(ptr, basis));
+                if contained.width && inputs.known_dimensions.width.is_none() {
+                    inputs.known_dimensions.width = Some(intrinsic.width);
+                }
+                if contained.height && inputs.known_dimensions.height.is_none() {
+                    inputs.known_dimensions.height = Some(intrinsic.height);
+                }
+            }
             let has_children = tree.child_count(node_id) > 0;
 
             debug_log!(display_mode);
@@ -410,7 +458,24 @@ where
                     let measure_function = |known_dimensions, available_space| {
                         tree.measure_function.measure(known_dimensions, available_space, node_id, node_context, style)
                     };
-                    compute_leaf_layout(inputs, style, |_, _| 0.0, measure_function)
+                    let mut output = compute_leaf_layout(inputs, style, |_, _| 0.0, measure_function);
+                    if has_context && output.margins_can_collapse_through
+                        && tree.taffy.node_context_data.get(node_key).and_then(|ctx| tree.measure_function.first_baseline(ctx)).is_some() {
+                        output.margins_can_collapse_through = false;
+                    }
+                    if has_context && inputs.run_mode == RunMode::PerformLayout {
+                        if let Some(baseline) = tree.taffy.node_context_data.get(node_key)
+                            .and_then(|ctx| tree.measure_function.first_baseline(ctx))
+                        {
+                            use crate::util::ResolveOrZero;
+                            let top = |value: crate::LengthPercentage| value.resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
+                            let inset = top(style.border.top) + top(style.padding.top);
+                            output.first_baselines.y = Some(inset + baseline);
+                            output.last_baseline = tree.taffy.node_context_data.get(node_key)
+                                .and_then(|ctx| tree.measure_function.last_baseline(ctx)).map(|y| inset + y);
+                        }
+                    }
+                    output
                 }
             }
         };
@@ -472,6 +537,47 @@ where
         Self: 'a;
 
     type CustomIdent = DefaultCheapStr;
+
+    #[inline(always)]
+    fn orthogonal_inline_fallback(&self, parent: NodeId, vertical: bool, inline_basis: Option<f32>) -> Option<f32> {
+        use crate::{BoxSizing, MaybeMath, MaybeResolve, ResolveOrZero};
+        let mut limit = if vertical { self.viewport.height } else { self.viewport.width };
+        let mut ancestor = Some(parent);
+        while let Some(id) = ancestor {
+            let style = &self.taffy.nodes[id.into()].style;
+            let scrollport = style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
+            if id == parent || scrollport {
+                let calc = |ptr, basis| self.resolve_calc_value(ptr, basis);
+                let basis = if id == parent { inline_basis } else { None };
+                let edges = if style.box_sizing == BoxSizing::BorderBox {
+                    (style.border.resolve_or_zero(basis, calc) + style.padding.resolve_or_zero(basis, calc)).sum_axes()
+                } else { Size::ZERO };
+                let inner = |size: Size<crate::Dimension>| {
+                    let (length, edge) = if vertical { (size.height, edges.height) } else { (size.width, edges.width) };
+                    length.maybe_resolve(None, calc).map(|v| (v - edge).max(0.0))
+                };
+                let minimum = inner(style.min_size);
+                let maximum = inner(style.max_size);
+                let bound = if scrollport {
+                    inner(style.size).maybe_min(maximum).or(maximum)
+                } else { maximum };
+                let bound = bound.maybe_max(minimum);
+                limit = limit.maybe_min(bound).or(bound);
+                if scrollport { break; }
+            }
+            ancestor = self.taffy.parent(id);
+        }
+        limit
+    }
+
+    #[inline(always)]
+    fn contained_inner_size(&self, node: NodeId) -> Size<f32> {
+        self.taffy.contained_inner_sizes.get(node.into()).copied().unwrap_or(Size::ZERO)
+    }
+
+    fn static_margin_position(&self, node: NodeId) -> Option<Point<Option<StaticEdge>>> {
+        self.taffy.static_margin_positions.get(node.into()).copied()
+    }
 
     #[inline(always)]
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
@@ -648,6 +754,8 @@ impl<NodeContext> TaffyTree<NodeContext> {
             children: SlotMap::with_capacity(capacity),
             parents: SlotMap::with_capacity(capacity),
             node_context_data: SecondaryMap::with_capacity(capacity),
+            contained_inner_sizes: SecondaryMap::new(),
+            static_margin_positions: SecondaryMap::new(),
             config: TaffyConfig::default(),
         }
     }
@@ -714,6 +822,8 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Drops all nodes in the tree
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.contained_inner_sizes.clear();
+        self.static_margin_positions.clear();
         self.children.clear();
         self.parents.clear();
     }
@@ -739,8 +849,36 @@ impl<NodeContext> TaffyTree<NodeContext> {
         let _ = self.children.remove(key);
         let _ = self.parents.remove(key);
         let _ = self.nodes.remove(key);
+        self.contained_inner_sizes.remove(key);
+        self.static_margin_positions.remove(key);
 
         Ok(node)
+    }
+
+    /// An out-of-flow box can derive its static position from a different formatting context.
+    pub fn set_static_margin_position(&mut self, node: NodeId, point: Point<Option<StaticEdge>>) -> TaffyResult<()> {
+        let key = node.into();
+        if !self.nodes.contains_key(key) { return Err(TaffyError::InvalidInputNode(node)); }
+        if self.static_margin_positions.get(key) == Some(&point) { return Ok(()); }
+        if point.x.is_none() && point.y.is_none() { self.static_margin_positions.remove(key); }
+        else { self.static_margin_positions.insert(key, point); }
+        self.mark_dirty(node)
+    }
+
+    /// Contained intrinsic sizes describe the content box, independent of preferred sizes.
+    pub fn set_contained_inner_size(&mut self, node: NodeId, axes: Size<bool>, size: Size<f32>) -> TaffyResult<()> {
+        let key = node.into();
+        let style = &mut self.nodes.get_mut(key).ok_or(TaffyError::InvalidInputNode(node))?.style;
+        let size = Size {
+            width: if axes.width { size.width } else { 0.0 },
+            height: if axes.height { size.height } else { 0.0 },
+        };
+        let old = self.contained_inner_sizes.get(key).copied().unwrap_or(Size::ZERO);
+        if style.intrinsic_size_containment == axes && old == size { return Ok(()); }
+        style.intrinsic_size_containment = axes;
+        if size == Size::ZERO { self.contained_inner_sizes.remove(key); }
+        else { self.contained_inner_sizes.insert(key, size); }
+        self.mark_dirty(node)
     }
 
     /// Sets the context data associated with the node
@@ -1029,7 +1167,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         measure_function: MeasureFunction,
     ) -> Result<(), TaffyError> {
         let use_rounding = self.config.use_rounding;
-        let mut taffy_view = TaffyView { taffy: self, measure_function };
+        let mut taffy_view = TaffyView { taffy: self, measure_function, viewport: available_space.into_options() };
         compute_root_layout(&mut taffy_view, node_id, available_space);
         if use_rounding {
             round_layout(&mut taffy_view, node_id);
@@ -1051,7 +1189,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Returns an instance of LayoutTree representing the TaffyTree
     #[cfg(test)]
     pub(crate) fn as_layout_tree(&mut self) -> impl LayoutPartialTree + CacheTree + '_ {
-        TaffyView { taffy: self, measure_function: |_: Size<Option<f32>>, _: Size<AvailableSpace>, _: NodeId, _: Option<&mut NodeContext>, _: &Style| Size::ZERO }
+        TaffyView { taffy: self, viewport: Size::NONE, measure_function: |_: Size<Option<f32>>, _: Size<AvailableSpace>, _: NodeId, _: Option<&mut NodeContext>, _: &Style| Size::ZERO }
     }
 }
 
@@ -1071,6 +1209,24 @@ mod tests {
         _style: &Style,
     ) -> Size<f32> {
         known_dimensions.unwrap_or(node_context.cloned().unwrap_or(Size::ZERO))
+    }
+
+    #[test]
+    fn changing_and_removing_a_contained_size_invalidates_the_cached_measurement() {
+        let mut tree = TaffyTree::new();
+        let natural = Size { width: 19.0, height: 13.0 };
+        let node = tree.new_leaf_with_context(Style::default(), natural).unwrap();
+        let both = Size { width: true, height: true };
+        for (axes, content, expected) in [
+            (both, Size { width: 61.0, height: 37.0 }, Size { width: 61.0, height: 37.0 }),
+            (both, Size { width: 28.0, height: 42.0 }, Size { width: 28.0, height: 42.0 }),
+            (Size { width: true, height: false }, Size { width: 74.0, height: 50.0 }, Size { width: 74.0, height: 13.0 }),
+            (Size { width: false, height: false }, Size::ZERO, natural),
+        ] {
+            tree.set_contained_inner_size(node, axes, content).unwrap();
+            tree.compute_layout_with_measure(node, Size::MAX_CONTENT, size_measure_function).unwrap();
+            assert_eq!(tree.layout(node).unwrap().size, expected);
+        }
     }
 
     #[test]

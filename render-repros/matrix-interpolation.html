@@ -1,0 +1,10 @@
+<!doctype html>
+<style>
+body { margin: 0; background: white }
+article { width: 80px; height: 40px; background: navy; animation: turn 1s linear -.5s paused }
+@keyframes turn {
+  from { transform: matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1) }
+  to { transform: matrix3d(0,1,0,0,-1,0,0,0,0,0,1,0,80,0,0,1) }
+}
+</style>
+<article></article>

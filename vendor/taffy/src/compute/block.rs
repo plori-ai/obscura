@@ -1,10 +1,13 @@
 //! Computes the CSS block layout algorithm in the case that the block container being laid out contains only block-level boxes
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
+use crate::style::{AlignItemsKeyword, AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
 use crate::style_helpers::TaffyMaxContent;
 use crate::tree::{CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId};
 use crate::util::debug::debug_log;
+
+#[path = "block_vertical.rs"]
+mod vertical;
 use crate::util::sys::f32_max;
 use crate::util::sys::Vec;
 use crate::util::MaybeMath;
@@ -24,6 +27,8 @@ pub struct BlockFormattingContext {
     /// The float positioning context that handles positioning floats within this Block Formatting Context
     #[cfg(feature = "float_layout")]
     float_context: FloatContext,
+    #[cfg(feature = "float_layout")]
+    inline_exclusion: Option<(NodeId, FloatDirection, Point<f32>)>,
 }
 
 impl Default for BlockFormattingContext {
@@ -31,6 +36,8 @@ impl Default for BlockFormattingContext {
         Self {
             #[cfg(feature = "float_layout")]
             float_context: FloatContext::new(),
+            #[cfg(feature = "float_layout")]
+            inline_exclusion: None,
         }
     }
 }
@@ -123,6 +130,17 @@ impl BlockContext<'_> {
         self.bfc.float_context.has_active_floats(min_y + self.y_offset)
     }
 
+    /// The inner edge and bottom of a preceding inline exclusion use this block’s border-box coordinates.
+    pub fn inline_exclusion(&self, node: NodeId) -> Option<(FloatDirection, Point<f32>)> {
+        self.bfc.inline_exclusion.filter(|&(owner, _, corner)| owner != node && corner.y > self.y_offset)
+            .map(|(_, side, corner)| (side, Point { x: corner.x - self.insets[0], y: corner.y - self.y_offset }))
+    }
+
+    /// Each new initial clears the preceding initial in the same block formatting context.
+    pub fn set_inline_exclusion(&mut self, node: NodeId, side: FloatDirection, corner: Point<f32>) {
+        self.bfc.inline_exclusion = Some((node, side, Point { x: self.insets[0] + corner.x, y: self.y_offset + corner.y }));
+    }
+
     /// Position a floated box with the context
     pub fn place_floated_box(
         &mut self,
@@ -196,6 +214,17 @@ struct BlockItem {
 
     /// Items that are tables don't have stretch sizing applied to them
     is_table: bool,
+    orthogonal: bool,
+    vertical: bool,
+    inline_limit: Option<f32>,
+
+    /// Items that supply no last baseline are skipped when the container takes its last baseline
+    has_no_last_baseline: bool,
+    /// `justify-self`, which positions the box in the container's inline axis (CSS Box Alignment 3 section 6.1);
+    /// a `stretch` or `fit-content` width is sized by its keyword instead
+    justify_self: AlignItemsKeyword,
+    /// `justify-self` carries `safe`: an overflowing box aligns to the start edge instead
+    justify_safe: bool,
 
     /// Whether the child is a non-independent block or inline node
     is_in_same_bfc: bool,
@@ -243,6 +272,7 @@ struct BlockItem {
     /// Pending layout for in-flow non-floated items. Held back from `set_unrounded_layout` so the
     /// post-loop `align-content` pass in `compute_inner` can shift `location.y` before commit.
     final_layout: Option<Layout>,
+    last_baseline: Option<f32>,
 }
 
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
@@ -254,34 +284,27 @@ pub fn compute_block_layout(
 ) -> LayoutOutput {
     let LayoutInput { known_dimensions, parent_size, run_mode, .. } = inputs;
     let style = tree.get_block_container_style(node_id);
+    if style.vertical_block_flow() {
+        drop(style);
+        return vertical::compute_vertical_block_layout(tree, node_id, inputs);
+    }
 
     // Pull these out earlier to avoid borrowing issues
     let overflow = style.overflow();
     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
-    let aspect_ratio = style.aspect_ratio();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border_size = (padding + border).sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
 
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let [size, min_size, max_size] = super::resolve_preferred_sizes(
+        &style, parent_size, box_sizing_adjustment, aspect_ratio_adjustment, |val, basis| tree.calc(val, basis),
+    );
     let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        style
-            .size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment)
-            .maybe_clamp(min_size, max_size)
+        size.maybe_clamp(min_size, max_size)
     } else {
         Size::NONE
     };
@@ -349,7 +372,7 @@ fn compute_inner(
     let raw_padding = style.padding();
     let raw_border = style.border();
     let raw_margin = style.margin();
-    let aspect_ratio = style.aspect_ratio();
+    let aspect_ratio = style.layout_aspect_ratio();
     let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let direction = style.direction();
@@ -377,21 +400,11 @@ fn compute_inner(
 
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-    let size = style
-        .size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
+    let [size, min_size, max_size] = super::resolve_preferred_sizes(
+        &style, parent_size, box_sizing_adjustment, aspect_ratio_adjustment, |val, basis| tree.calc(val, basis),
+    );
 
     // css-sizing-4: a definite size in one axis transfers through `aspect-ratio`
     // to make the other definite. Deriving it from `known_dimensions` self-gates
@@ -401,7 +414,7 @@ fn compute_inner(
     // newly-filled axis is adopted (and clamped); an incoming known size is left
     // as the parent resolved it (re-clamping would undo padding/border overrides).
     let known_dimensions = {
-        let derived = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+        let derived = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
     };
     let container_content_box_size = known_dimensions.maybe_sub(content_box_inset.sum_axes());
@@ -502,33 +515,32 @@ fn compute_inner(
     // `space-evenly`, `stretch`) must invoke the single-subject fallback unconditionally —
     // which is what passing `num_items = 1` to `apply_alignment_fallback` does. The whole
     // group then shifts by one offset, with zero inter-item gap.
-    if let Some(align_content) = align_content {
+    if let Some(align_content) = align_content.filter(|_| run_mode == RunMode::PerformLayout) {
         let container_inner_height = container_outer_height - resolved_content_box_inset.vertical_axis_sum();
         let inflow_content_height = intrinsic_outer_height - resolved_content_box_inset.vertical_axis_sum();
         let free_space = container_inner_height - inflow_content_height;
-        let any_in_flow = items.iter().any(|item| item.final_layout.is_some());
-        if any_in_flow {
-            let keyword = apply_alignment_fallback(free_space, 1, align_content);
-            let group_offset = compute_alignment_offset(free_space, 1, 0.0, keyword, false, true);
-            for item in items.iter_mut() {
-                if let Some(layout) = item.final_layout.as_mut() {
-                    layout.location.y += group_offset;
-                }
+        let keyword = apply_alignment_fallback(free_space, 1, align_content);
+        let group_offset = compute_alignment_offset(free_space, 1, 0.0, keyword, false, true);
+        for item in &mut items {
+            if let Some(layout) = item.final_layout.as_mut() {
+                layout.location.y += group_offset;
+            } else if item.position == Position::Absolute {
+                item.static_position.y += group_offset;
             }
+        }
 
-            #[cfg(feature = "content_size")]
-            {
-                inflow_content_size = Size::ZERO;
-                for item in items.iter() {
-                    if let Some(layout) = item.final_layout.as_ref() {
-                        inflow_content_size = inflow_content_size.f32_max(compute_content_size_contribution(
-                            layout.location
-                                + Point { x: -resolved_content_box_inset.left, y: -resolved_content_box_inset.top },
-                            layout.size,
-                            layout.content_size,
-                            item.overflow,
-                        ));
-                    }
+        #[cfg(feature = "content_size")]
+        if items.iter().any(|item| item.final_layout.is_some()) {
+            inflow_content_size = Size::ZERO;
+            for item in items.iter() {
+                if let Some(layout) = item.final_layout.as_ref() {
+                    inflow_content_size = inflow_content_size.f32_max(compute_content_size_contribution(
+                        layout.location
+                            + Point { x: -resolved_content_box_inset.left, y: -resolved_content_box_inset.top },
+                        layout.size,
+                        layout.content_size,
+                        item.overflow,
+                    ));
                 }
             }
         }
@@ -582,6 +594,7 @@ fn compute_inner(
         absolute_position_area,
         absolute_position_offset,
         direction,
+        false,
     );
 
     // 5. Perform hidden layout on hidden children
@@ -611,6 +624,9 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         content_size,
         first_baselines: Point::NONE,
+        last_baseline: items.iter().rev().filter(|item| !item.has_no_last_baseline)
+            .find_map(|item| Some(item.final_layout.as_ref()?.location.y + item.last_baseline?))
+            .map(|y| if is_scroll_container { y.clamp(0., final_outer_size.height) } else { y }),
         top_margin,
         bottom_margin,
         margins_can_collapse_through: can_be_collapsed_through,
@@ -624,17 +640,19 @@ fn generate_item_list(
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
 ) -> Vec<BlockItem> {
+    let parent_vertical = tree.get_block_container_style(node).vertical_writing_mode();
     tree.child_ids(node)
         .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
         .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
         .enumerate()
         .map(|(order, (child_node_id, child_style))| {
-            let aspect_ratio = child_style.aspect_ratio();
             let padding = child_style.padding().resolve_or_zero(node_inner_size, |val, basis| tree.calc(val, basis));
             let border = child_style.border().resolve_or_zero(node_inner_size, |val, basis| tree.calc(val, basis));
             let pb_sum = (padding + border).sum_axes();
             let box_sizing_adjustment =
                 if child_style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+            let aspect_ratio_adjustment =
+                if child_style.aspect_ratio_uses_content_box() { pb_sum } else { box_sizing_adjustment };
 
             let position = child_style.position();
             let overflow = child_style.overflow();
@@ -649,35 +667,40 @@ fn generate_item_list(
 
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
+            let vertical = child_style.vertical_writing_mode();
+            let orthogonal = vertical != parent_vertical;
+            let inline_limit = if orthogonal {
+                let available = if vertical { node_inner_size.height } else { node_inner_size.width };
+                available.or_else(|| tree.orthogonal_inline_fallback(node, vertical, node_inner_size.width))
+            } else { None };
             let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
 
             let is_in_same_bfc: bool =
-                is_block && !is_table && position != Position::Absolute && is_not_floated && !is_scroll_container;
+                is_block && !is_table && !orthogonal && position != Position::Absolute && is_not_floated && !is_scroll_container;
 
+            let [size, min_size, max_size] = super::resolve_preferred_sizes(
+                &child_style, node_inner_size, box_sizing_adjustment, aspect_ratio_adjustment, |val, basis| tree.calc(val, basis),
+            );
             BlockItem {
                 node_id: child_node_id,
                 order: order as u32,
                 is_table,
+                has_no_last_baseline: child_style.has_no_last_baseline(),
+                justify_self: if child_style.contextual_size().width.is_some() { AlignItemsKeyword::Normal } else {
+                    child_style.justify_self().map_or(AlignItemsKeyword::Normal, |value| value.keyword)
+                },
+                justify_safe: child_style.justify_self().is_some_and(|value| value.is_safe()),
+                orthogonal,
+                vertical,
+                inline_limit,
                 is_in_same_bfc,
                 #[cfg(feature = "float_layout")]
                 float,
                 #[cfg(feature = "float_layout")]
                 clear: child_style.clear(),
-                size: child_style
-                    .size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
-                min_size: child_style
-                    .min_size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
-                max_size: child_style
-                    .max_size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
+                size,
+                min_size,
+                max_size,
                 overflow,
                 scrollbar_width: child_style.scrollbar_width(),
                 position,
@@ -692,6 +715,7 @@ fn generate_item_list(
                 static_position: Point::zero(),
                 can_be_collapsed_through: false,
                 final_layout: None,
+                last_baseline: None,
             }
         })
         .collect()
@@ -902,6 +926,8 @@ fn perform_final_layout_on_in_flow_children(
                             active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
                     };
                     let min_y = committed_y_offset + y_margin_offset;
+                    #[cfg(feature = "float_layout")]
+                    let min_y = block_ctx.inline_exclusion(item.node_id).map_or(min_y, |(_, corner)| min_y.max(corner.y));
 
                     #[cfg(feature = "float_layout")]
                     if has_active_floats {
@@ -924,8 +950,24 @@ fn perform_final_layout_on_in_flow_children(
                 }
             };
 
-            let known_dimensions = if item.is_table {
+            // A box with an auto inline size and a non-stretch `justify-self` is fit-content sized
+            // in the available space; `stretch` fills it, and `normal` behaves as stretch except for
+            // tables and orthogonal boxes.
+            let self_aligned = item.size.width.is_none() && !item.is_table && !matches!(
+                item.justify_self, AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch);
+            let known_dimensions = if self_aligned {
+                let mut fit = |space| tree.measure_child_size(
+                    item.node_id, Size { width: None, height: item.size.height }, parent_size,
+                    Size { width: space, height: AvailableSpace::MaxContent },
+                    SizingMode::InherentSize, crate::AbsoluteAxis::Horizontal, Line::FALSE,
+                );
+                let maximum = fit(AvailableSpace::MaxContent);
+                let width = if maximum <= stretch_width { maximum } else { f32_max(fit(AvailableSpace::MinContent), stretch_width) };
+                Size { width: Some(width.maybe_clamp(item.min_size.width, item.max_size.width)), height: item.size.height }.maybe_clamp(item.min_size, item.max_size)
+            } else if item.is_table {
                 Size::NONE
+            } else if item.orthogonal && item.justify_self != AlignItemsKeyword::Stretch {
+                item.size.maybe_clamp(item.min_size, item.max_size)
             } else {
                 item.size
                     .map_width(|width| {
@@ -936,7 +978,15 @@ fn perform_final_layout_on_in_flow_children(
                     .maybe_clamp(item.min_size, item.max_size)
             };
 
-            //
+            let mut child_space = available_space.map_width(|_| AvailableSpace::Definite(stretch_width));
+            if item.orthogonal {
+                let inline = item.inline_limit.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
+                child_space = if item.vertical {
+                    Size { width: AvailableSpace::MaxContent, height: inline }
+                } else {
+                    Size { width: inline, height: AvailableSpace::MaxContent }
+                };
+            }
 
             let inputs = LayoutInput {
                 run_mode,
@@ -944,7 +994,7 @@ fn perform_final_layout_on_in_flow_children(
                 axis: RequestedAxis::Both,
                 known_dimensions,
                 parent_size,
-                available_space: available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
+                available_space: child_space,
                 vertical_margins_are_collapsible: if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
             };
 
@@ -1004,7 +1054,7 @@ fn perform_final_layout_on_in_flow_children(
             };
 
             // Resolve item inset
-            let inset = item.inset.zip_size(Size { width: container_inner_width, height: 0.0 }, |p, s| {
+            let inset = item.inset.zip_size(parent_size, |p, s| {
                 p.maybe_resolve(s, |val, basis| tree.calc(val, basis))
             });
             let inset_offset = Point {
@@ -1077,9 +1127,22 @@ fn perform_final_layout_on_in_flow_children(
                 }
             };
 
+            let auto_margins = item_margin.left.is_none() || item_margin.right.is_none();
+            let aligned = !item.is_table && !matches!(item.justify_self, AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch);
+            if aligned && !auto_margins {
+                let free = stretch_width - final_size.width;
+                let free = if item.justify_safe { f32_max(0.0, free) } else { free };
+                let offset = match item.justify_self {
+                    AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd | AlignItemsKeyword::LastBaseline => free,
+                    AlignItemsKeyword::Center => free / 2.0,
+                    _ => 0.0,
+                };
+                location.x += if direction.is_rtl() { -offset } else { offset };
+            }
+
             // Apply alignment
             let item_outer_width = item_layout.size.width + resolved_margin.horizontal_axis_sum();
-            if item_outer_width < container_inner_width {
+            if !aligned && item_outer_width < container_inner_width {
                 let free_x_space = container_inner_width - item_outer_width;
                 match (text_align, direction) {
                     (TextAlign::Auto, _) => {
@@ -1100,6 +1163,7 @@ fn perform_final_layout_on_in_flow_children(
 
             // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
             // `align-content` can shift `location.y` before the layout is committed to the tree.
+            item.last_baseline = item_layout.last_baseline;
             item.final_layout = Some(Layout {
                 order: item.order,
                 size: item_layout.size,
@@ -1173,6 +1237,7 @@ fn perform_absolute_layout_on_absolute_children(
     area_size: Size<f32>,
     area_offset: Point<f32>,
     direction: Direction,
+    static_bottom: bool,
 ) -> Size<f32> {
     let area_width = area_size.width;
     let area_height = area_size.height;
@@ -1189,7 +1254,7 @@ fn perform_absolute_layout_on_absolute_children(
             continue;
         }
 
-        let aspect_ratio = child_style.aspect_ratio();
+        let aspect_ratio = child_style.layout_aspect_ratio();
         let margin =
             child_style.margin().map(|margin| margin.resolve_to_option(area_width, |val, basis| tree.calc(val, basis)));
         let padding = child_style.padding().resolve_or_zero(Some(area_width), |val, basis| tree.calc(val, basis));
@@ -1197,51 +1262,42 @@ fn perform_absolute_layout_on_absolute_children(
         let padding_border_sum = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if child_style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
+        let aspect_ratio_adjustment =
+            if child_style.aspect_ratio_uses_content_box() { padding_border_sum } else { box_sizing_adjustment };
 
         // Resolve inset
-        let left = child_style.inset().left.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
-        let right = child_style.inset().right.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
-        let top = child_style.inset().top.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
-        let bottom = child_style.inset().bottom.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
+        let inset = super::absolute_insets(tree, item.node_id, child_style.inset(), area_offset, area_size);
+        let left = inset.left.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
+        let right = inset.right.maybe_resolve(area_width, |val, basis| tree.calc(val, basis));
+        let top = inset.top.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
+        let bottom = inset.bottom.maybe_resolve(area_height, |val, basis| tree.calc(val, basis));
 
         // Compute known dimensions from min/max/inherent size styles
-        let style_size = child_style
-            .size()
-            .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
-        let min_size = child_style
-            .min_size()
-            .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment)
-            .or(padding_border_sum.map(Some))
-            .maybe_max(padding_border_sum);
-        let max_size = child_style
-            .max_size()
-            .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+        let [style_size, min_size, max_size] = super::resolve_preferred_sizes(
+            &child_style, area_size.map(Some), box_sizing_adjustment, aspect_ratio_adjustment, |val, basis| tree.calc(val, basis),
+        );
+        let min_size = min_size.or(padding_border_sum.map(Some)).maybe_max(padding_border_sum);
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
 
+        let alignment = child_style.absolute_alignment();
         drop(child_style);
 
         // Fill in width from left/right and reapply aspect ratio if:
         //   - Width is not already known
         //   - Item has both left and right inset properties set
-        if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
+        if let (None, None, Some(left), Some(right)) = (alignment.width, known_dimensions.width, left, right) {
             let new_width_raw = area_width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
             known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            known_dimensions = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
         }
 
         // Fill in height from top/bottom and reapply aspect ratio if:
         //   - Height is not already known
         //   - Item has both top and bottom inset properties set
-        if let (None, Some(top), Some(bottom)) = (known_dimensions.height, top, bottom) {
+        if let (None, None, Some(top), Some(bottom)) = (alignment.height, known_dimensions.height, top, bottom) {
             let new_height_raw = area_height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
             known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
-            known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+            known_dimensions = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
         }
 
         let measured_size = tree.measure_child_size_both(
@@ -1360,16 +1416,28 @@ fn perform_absolute_layout_on_absolute_children(
                 }
             }
         };
-        let location = Point {
+        let mut location = Point {
             x: x_offset + area_offset.x,
             y: top
                 .map(|top| top + resolved_margin.top)
                 .or(bottom.map(|bottom| area_size.height - final_size.height - bottom - resolved_margin.bottom))
                 .maybe_add(area_offset.y)
-                .unwrap_or(item.static_position.y + resolved_margin.top),
+                .unwrap_or(if static_bottom {
+                    item.static_position.y - final_size.height - resolved_margin.bottom
+                } else {
+                    item.static_position.y + resolved_margin.top
+                }),
         };
         // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
         // to the axis in which scrolling is enabled.
+        if let (Some(align), Some(start), Some(end)) = (alignment.width, left, right) {
+            let outer = final_size.width + resolved_margin.left + resolved_margin.right;
+            location.x = area_offset.x + resolved_margin.left + align.inset_offset(area_size.width, start, end, outer);
+        }
+        if let (Some(align), Some(start), Some(end)) = (alignment.height, top, bottom) {
+            let outer = final_size.height + resolved_margin.top + resolved_margin.bottom;
+            location.y = area_offset.y + resolved_margin.top + align.inset_offset(area_size.height, start, end, outer);
+        }
         let scrollbar_size = Size {
             width: if item.overflow.y == Overflow::Scroll { item.scrollbar_width } else { 0.0 },
             height: if item.overflow.x == Overflow::Scroll { item.scrollbar_width } else { 0.0 },

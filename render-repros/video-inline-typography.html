@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Initial letters, ruby alignment and discretionary hyphens</title>
+<style>
+  body { margin: 16px; font: 20px/24px monospace; color: #12222e }
+  section { width: 24ch; margin-bottom: 24px }
+  .initial::first-letter { initial-letter: 3 drop; color: #087f5b }
+  .initial::first-line { font-weight: bold }
+  .prefix::before { content: "D" }
+  rt { color: #1864ab; font-size: 14px }
+  .word { width: 5.1ch; hyphens: manual; hyphenate-character: "-" }
+</style>
+<section class="initial"><span class="prefix"></span>rop<br>second line<br>third line<br>fourth line</section>
+<section><ruby>long base text<rt>a b c</rt></ruby></section>
+<section class="word">12 45&shy;xx</section>
+<script>
+  window.seek = function (time) {
+    const styles = ['start', 'center', 'space-between', 'space-around'];
+    const phase = Math.max(0, Math.floor(time)) % styles.length;
+    document.querySelector('rt').style.rubyAlign = styles[phase];
+  };
+  window.seek(0);
+</script>

@@ -1,0 +1,9 @@
+@media print {
+  @font-face { font-family: PrintRectangle; src: url("rectangle.ttf"); }
+}
+@media screen {
+  @font-face {
+    font-family: LinkedRectangle;
+    src: url("rectangle.ttf");
+  }
+}

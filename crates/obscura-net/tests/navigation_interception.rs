@@ -89,8 +89,11 @@ async fn stealth_navigation_preserves_chrome_header_order() {
         .fetch_navigation_request(&url, "GET", None,
             Some([("referer".into(), "https://example.com/".into())].into()), None).await.unwrap();
     let head = fixture.await.unwrap();
-    assert!(head.contains("Chrome/149.0.0.0 Safari/537.36"), "unexpected UA: {head}");
-    assert!(head.contains("\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\""), "unexpected client hints: {head}");
+    let identity = obscura_net::identity::identity();
+    assert!(head.contains(&format!("User-Agent: {}\r\n", identity.user_agent)), "unexpected UA: {head}");
+    assert!(head.contains(&format!("sec-ch-ua: {}\r\n", identity.sec_ch_ua())), "unexpected client hints: {head}");
+    assert!(head.contains(&format!("sec-ch-ua-platform: {}\r\n", identity.sec_ch_ua_platform())), "unexpected platform: {head}");
+    assert!(head.contains(&format!("Accept-Language: {}\r\n", identity.accept_language())), "unexpected language: {head}");
     let names: Vec<_> = head.lines().skip(1).filter_map(|line| line.split_once(':').map(|(name, _)| name)).collect();
     for pair in [
         ("sec-ch-ua-platform", "Upgrade-Insecure-Requests"),

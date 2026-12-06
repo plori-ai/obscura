@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" style="margin:0">
+<head>
+  <meta charset="utf-8">
+  <title>SVG text font weight and spacing from the cascade</title>
+  <style>
+    body { margin: 0; padding: 20px; background: #fff; }
+    svg { display: block; }
+    text { font: 30px sans-serif; fill: #183442; }
+    .w550 { font-weight: 550; } .w650 { font-weight: 650.5; } .w801 { font-weight: 801; } .w250 { font-weight: 250; }
+    .g700 { font-weight: 700; } .lighter { font-weight: lighter; } .bolder { font-weight: bolder; }
+    .tight { letter-spacing: -1.5px; } .wide { letter-spacing: 0.15em; } .words { word-spacing: 14px; }
+    .tracked { letter-spacing: 3px; }
+  </style>
+</head>
+<body>
+  <svg width="860" height="560">
+    <text x="0" y="40" class="w250">Weight 250 draws the regular face</text>
+    <text x="0" y="90" class="w550">Weight 550 draws the bold face</text>
+    <text x="0" y="140" class="w650">Weight 650.5 draws the bold face</text>
+    <text x="0" y="190" class="w801">Weight 801 draws the bold face</text>
+    <g class="g700"><text x="0" y="240">Group 700, <tspan class="lighter">lighter tspan</tspan></text></g>
+    <text x="0" y="290" style="font-weight:300">Base 300, <tspan class="bolder">bolder tspan</tspan></text>
+    <text x="0" y="340" class="tight">Letter spacing -1.5px from a class rule</text>
+    <text x="0" y="390" class="wide">Letter spacing 0.15em</text>
+    <text x="0" y="440" class="words">Word spacing fourteen pixels wide</text>
+    <g class="tracked"><text x="860" y="490" text-anchor="end">Inherited 3px, anchored at the end</text></g>
+    <text x="0" y="540" class="w650 tracked">Bold 650.5 with 3px tracking</text>
+  </svg>
+</body>
+</html>

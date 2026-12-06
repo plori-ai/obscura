@@ -1,4 +1,5 @@
 pub mod client;
+pub mod identity;
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
@@ -24,10 +25,7 @@ pub use encoding::{
 pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
 #[cfg(feature = "stealth")]
-pub use wreq_client::{
-    StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
-    STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT,
-};
+pub use wreq_client::StealthHttpClient;
 
 mod operator_hint;
 pub use operator_hint::private_network_error_hint;

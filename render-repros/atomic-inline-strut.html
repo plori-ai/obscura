@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Root line metrics around atomic inline content</title>
+<style>
+  body { margin: 12px; font: 20px/48px serif; color: #18364a }
+  section { width: 10ch; margin-bottom: 8px; border: 1px solid #789 }
+  .atom { display: inline-block; line-height: 0 }
+  ruby { line-height: 0 }
+  rt { color: #963b2e }
+</style>
+<section><span class="atom">Elm</span></section>
+<section><span class="atom">Elm</span><br><span class="atom">Oak</span></section>
+<section><ruby>Elm<rt>tree</rt></ruby> birch <ruby>Oak<rt>tree</rt></ruby></section>
+<script>
+  window.seek = function (time) {
+    document.body.style.lineHeight = Math.floor(time) % 2 ? '29px' : '48px';
+  };
+  window.seek(0);
+</script>

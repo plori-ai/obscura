@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Typed math against the containing block</title>
+<style>
+html, body { margin: 0; background: white }
+main { width: 200px; font-size: 10px }
+div { width: calc(20px * pow(2, 2)); height: abs(-40px); background: navy }
+</style>
+<main><div></div></main>
+<script>
+window.DUR = 2;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = t => {
+  document.querySelector('div').style.marginLeft = t < 1
+    ? 'calc(hypot(3em, 4em) + 5%)'
+    : 'round(67px, 10px)';
+};
+</script>

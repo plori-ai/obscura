@@ -149,3 +149,50 @@ page.goto("https://example.com").await?;
 - Driving from Node/Python with existing Puppeteer/Playwright code: the [CDP server](Connect-Puppeteer-or-Playwright.md).
 - Giving an AI agent browser tools: the [MCP server](Use-the-MCP-server.md).
 - One-off fetches and scraping from the shell: the [CLI](CLI-reference.md).
+
+## Capture a sequence of raw frames
+
+With the `render` feature, `obscura_browser::RenderSession` takes ownership of a loaded
+`obscura_browser::Page`. Set its viewport and network policy before navigation. The
+page supplies a positive finite duration in `window.DUR`, a rate from 24 through 60 in
+`window.FPS`, and a `window.READY` promise for its visual resources. The session waits
+for readiness once. At each absolute frame index it calls the current `window.seek`
+with the window receiver and the timestamp in seconds, then awaits completion.
+The document timeline starts at zero when the session binds. Before each seek the session
+sets the timeline to `1000 * i / FPS` milliseconds and runs the pending animation-frame
+callbacks once with that timestamp. A callback registered by another callback waits for
+the next capture. CSS effects and Web Animations sample the frame time. Pages should
+produce the same picture for a timestamp in any call order, including after a backward seek.
+The session takes over after readiness, so initialization has already run on wall time.
+
+Use `RenderSession::new_sequential(page, options)` when the caller requests frames in
+nondecreasing order. This lets the renderer release completed view-transition snapshots
+during export. A request for an earlier frame returns an error. For editing or scrubbing,
+`RenderSession::new(page, options)` supports seeking in either direction.
+
+The animation fixture combines a CSS width animation, a margin transition and a Web Animations transform. Capture the same frame before and after a backward seek with the release binary.
+
+```sh
+obscura video-frames render-repros/video-animation-clock.html --width 128 --height 64 --frames 0,15,30,15,0,30 --oracle > frames.rgba
+```
+
+```rust
+use obscura_browser::{Page, RenderOptions, RenderSession};
+use std::io::Write;
+
+async fn write_frames(page: Page, output: &mut impl Write) -> anyhow::Result<()> {
+    let mut session = RenderSession::new(page, RenderOptions::default()).await?;
+    for i in 0..session.frame_count() {
+        let frame = session.frame(i).await?;
+        output.write_all(frame.premultiplied_rgba())?;
+    }
+    Ok(())
+}
+```
+
+Each `VideoFrame` owns its surface. Its byte slice borrows the frame and remains valid
+across subsequent seeks. Rows run top to bottom with `stride()` bytes per row, four
+bytes per pixel in red, green, blue, alpha order, with premultiplied color channels.
+The dimensions are output pixels. `duration()` returns seconds and `fps()` returns
+frames per second. A failed seek, navigation, missing picture or repaint mismatch
+ends the session and reports the absolute frame index and timestamp.

@@ -4,10 +4,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 use swash::scale::{image::Content, ScaleContext};
-use swash::scale::{Render, Source, StrikeWith};
-use swash::zeno::{Format, Vector};
 
-use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
+use crate::{glyph_raster::OutlineCommands, CacheKey, Color, FontSystem, GlyphRasterizer, GlyphRendering, HashMap, Hinter};
 
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
@@ -15,6 +13,7 @@ pub use swash::zeno::{Angle, Command, Placement, Transform};
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
+    rasterizer: &mut GlyphRasterizer,
     cache_key: CacheKey,
 ) -> Option<SwashImage> {
     let font = match font_system.get_font(cache_key.font_id) {
@@ -29,41 +28,16 @@ fn swash_image(
     let mut scaler = context
         .builder(font.as_swash())
         .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(true)
+        .hint(false)
         .build();
 
-    // Compute the fractional offset-- you'll likely want to quantize this
-    // in a real renderer
-    let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
-
-    // Select our source order
-    Render::new(&[
-        // Color outline with the first palette
-        Source::ColorOutline(0),
-        // Color bitmap with best fit selection mode
-        Source::ColorBitmap(StrikeWith::BestFit),
-        // Standard scalable outline
-        Source::Outline,
-    ])
-    // Select a subpixel format
-    .format(Format::Alpha)
-    // Apply the fractional offset
-    .offset(offset)
-    .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
-        Some(Transform::skew(
-            Angle::from_degrees(14.0),
-            Angle::from_degrees(0.0),
-        ))
-    } else {
-        None
-    })
-    // Render the image
-    .render(&mut scaler, cache_key.glyph_id)
+    rasterizer.render(&font, &mut scaler, &[], cache_key)
 }
 
 fn swash_outline_commands(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
+    hinter: &mut Hinter,
     cache_key: CacheKey,
 ) -> Option<Box<[swash::zeno::Command]>> {
     use swash::zeno::PathData as _;
@@ -80,13 +54,19 @@ fn swash_outline_commands(
     let mut scaler = context
         .builder(font.as_swash())
         .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(true)
+        .hint(false)
         .build();
 
-    // Scale the outline
-    let outline = scaler
-        .scale_outline(cache_key.glyph_id)
-        .or_else(|| scaler.scale_color_outline(cache_key.glyph_id))?;
+    let rendering = GlyphRendering::from_cache_key_flags(cache_key.flags);
+    let mut commands = OutlineCommands::default();
+    if hinter
+        .draw(&font, f32::from_bits(cache_key.font_size_bits), &[], rendering, cache_key.glyph_id, &mut commands)
+        .is_some()
+        && !commands.commands.is_empty()
+    {
+        return Some(commands.commands.into_boxed_slice());
+    }
+    let outline = scaler.scale_color_outline(cache_key.glyph_id)?;
 
     // Get the path information of the outline
     let path = outline.path();
@@ -98,6 +78,8 @@ fn swash_outline_commands(
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
+    rasterizer: GlyphRasterizer,
+    hinter: Hinter,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
 }
@@ -113,6 +95,8 @@ impl SwashCache {
     pub fn new() -> Self {
         Self {
             context: ScaleContext::new(),
+            rasterizer: GlyphRasterizer::default(),
+            hinter: Hinter::default(),
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
         }
@@ -124,7 +108,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, cache_key)
+        swash_image(font_system, &mut self.context, &mut self.rasterizer, cache_key)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -135,7 +119,7 @@ impl SwashCache {
     ) -> &Option<SwashImage> {
         self.image_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| swash_image(font_system, &mut self.context, &mut self.rasterizer, cache_key))
     }
 
     /// Creates outline commands
@@ -146,7 +130,7 @@ impl SwashCache {
     ) -> Option<&[swash::zeno::Command]> {
         self.outline_command_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_outline_commands(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| swash_outline_commands(font_system, &mut self.context, &mut self.hinter, cache_key))
             .as_deref()
     }
 
@@ -156,7 +140,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<Box<[swash::zeno::Command]>> {
-        swash_outline_commands(font_system, &mut self.context, cache_key)
+        swash_outline_commands(font_system, &mut self.context, &mut self.hinter, cache_key)
     }
 
     /// Enumerate pixels in an Image, use `with_image` for better performance

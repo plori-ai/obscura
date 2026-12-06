@@ -40,13 +40,37 @@ struct FontMonospaceFallback {
 pub struct Font {
     #[cfg(feature = "swash")]
     swash: (u32, swash::CacheKey),
+    index: u32,
+    integer_ppem: bool,
     rustybuzz: OwnedFace,
+    #[cfg(feature = "std")]
+    ligatures_include_space: std::sync::OnceLock<bool>,
     #[cfg(not(feature = "peniko"))]
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
     #[cfg(feature = "peniko")]
     data: peniko::Font,
     id: fontdb::ID,
     monospace_fallback: Option<FontMonospaceFallback>,
+}
+
+fn integer_ppem(face: &OwnedFace) -> bool {
+    let face = face.borrow_dependent();
+    face.raw_face().table(ttf_parser::Tag::from_bytes(b"glyf")).is_some()
+        && face.raw_face().table(ttf_parser::Tag::from_bytes(b"head"))
+            .and_then(|head| head.get(17))
+            .is_some_and(|flags| flags & 8 != 0)
+}
+
+fn has_space_ligature(face: &RustybuzzFace<'_>) -> bool {
+    let Some(space) = face.glyph_index(' ') else { return false; };
+    let Some(table) = face.tables().gsub else { return false; };
+    table.lookups.into_iter().any(|lookup| {
+        lookup.subtables.into_iter::<ttf_parser::gsub::SubstitutionSubtable>().any(|subtable| {
+            let ttf_parser::gsub::SubstitutionSubtable::Ligature(ligatures) = subtable else { return false; };
+            ligatures.coverage.contains(space) || ligatures.ligature_sets.into_iter().any(|set|
+                set.into_iter().any(|ligature| ligature.components.into_iter().any(|component| component == space)))
+        })
+    })
 }
 
 impl fmt::Debug for Font {
@@ -89,6 +113,13 @@ impl Font {
         }
     }
 
+    pub(crate) fn ligatures_include_space(&self) -> bool {
+        #[cfg(feature = "std")]
+        { *self.ligatures_include_space.get_or_init(|| has_space_ligature(self.rustybuzz())) }
+        #[cfg(not(feature = "std"))]
+        { has_space_ligature(self.rustybuzz()) }
+    }
+
     pub fn rustybuzz(&self) -> &RustybuzzFace<'_> {
         self.rustybuzz.borrow_dependent()
     }
@@ -106,6 +137,15 @@ impl Font {
             offset: swash.0,
             key: swash.1,
         }
+    }
+
+    pub fn as_skrifa(&self) -> Option<skrifa::FontRef<'_>> {
+        skrifa::FontRef::from_index(self.data(), self.index).ok()
+    }
+
+    /// OpenType `head.flags` bit 3 asks a TrueType scaler for whole pixels per em.
+    pub fn scaler_ppem(&self, size: f32) -> f32 {
+        if self.integer_ppem { crate::math::roundf(size) } else { size }
     }
 }
 
@@ -177,6 +217,10 @@ impl Font {
             fontdb::Source::SharedFile(_path, data) => Arc::clone(data),
         };
 
+        let rustybuzz = OwnedFace::try_new(Arc::clone(&data), |data| {
+            RustybuzzFace::from_slice((**data).as_ref(), info.index).ok_or(())
+        })
+            .ok()?;
         Some(Self {
             id: info.id,
             monospace_fallback,
@@ -185,10 +229,11 @@ impl Font {
                 let swash = swash::FontRef::from_index((*data).as_ref(), info.index as usize)?;
                 (swash.offset, swash.key)
             },
-            rustybuzz: OwnedFace::try_new(Arc::clone(&data), |data| {
-                RustybuzzFace::from_slice((**data).as_ref(), info.index).ok_or(())
-            })
-            .ok()?,
+            index: info.index,
+            integer_ppem: integer_ppem(&rustybuzz),
+            rustybuzz,
+            #[cfg(feature = "std")]
+            ligatures_include_space: Default::default(),
             #[cfg(not(feature = "peniko"))]
             data,
             #[cfg(feature = "peniko")]

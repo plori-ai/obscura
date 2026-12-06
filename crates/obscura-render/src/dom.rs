@@ -6,6 +6,15 @@
 //! height. Block and flex structure, plus explicit sizes and box model, are
 //! correct.
 
+mod column_blocks;
+mod columns;
+mod scroll_snap;
+mod inline_position;
+mod intrinsic_box;
+use inline_position::InlineContainingBlock;
+mod table_position;
+use table_position::PositionedTable;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -98,7 +107,8 @@ fn native_button_intrinsic_content(
         match dimension {
             crate::Dimension::Px(px) => Some(px),
             crate::Dimension::Em(value) | crate::Dimension::Rem(value) => Some(value * font_size),
-            crate::Dimension::Ex(value) => Some(value * font_size * 0.528_320_3),
+            crate::Dimension::Ch(value) => Some(value * font_size * 0.5),
+            crate::Dimension::Ex(value) => Some(value * font_size * 0.5),
             _ => None,
         }
         .map(|value| value.max(0.0))
@@ -178,6 +188,8 @@ pub(crate) struct RoundedOverflowClip {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoundedOverflowClipChain {
     pub clip: RoundedOverflowClip,
+    #[cfg(feature = "paint")]
+    pub shape: Option<Arc<crate::paint::border_shape::OverflowShape>>,
     pub parent: Option<Arc<RoundedOverflowClipChain>>,
 }
 
@@ -190,38 +202,57 @@ pub struct OverflowClip {
 }
 
 impl OverflowClip {
+    pub(crate) fn with_legacy_rect(
+        inherited: Option<Self>, rect: &Rect, style: &crate::LayoutStyle, tx: f32, ty: f32,
+    ) -> Option<Self> {
+        let Some([t, r, b, l]) = style.legacy_clip else { return inherited };
+        if !style.position_fixed && style.position != Some(taffy::Position::Absolute) { return inherited }
+        let (x, y) = (rect.x + tx, rect.y + ty);
+        let (left, top) = (x + l.unwrap_or(0.0), y + t.unwrap_or(0.0));
+        let own = Self {
+            x: Some((left, (x + r.unwrap_or(rect.width)).max(left))),
+            y: Some((top, (y + b.unwrap_or(rect.height)).max(top))),
+            ..Self::default()
+        };
+        Some(match inherited { Some(clip) => clip.intersect(own), None => own })
+    }
+
     pub(crate) fn for_box(rect: &Rect, style: &crate::LayoutStyle, tx: f32, ty: f32) -> Self {
-        let left = rect.x + tx + style.border.left;
-        let top = rect.y + ty + style.border.top;
-        let right = (rect.x + tx + rect.width - style.border.right).max(left);
-        let bottom = (rect.y + ty + rect.height - style.border.bottom).max(top);
-        let clips_x = style.clips_overflow_x();
-        let clips_y = style.clips_overflow_y();
+        let insets = crate::style::overflow_clip_margin::insets(style);
+        let left = rect.x + tx + insets.left;
+        let top = rect.y + ty + insets.top;
+        let right = (rect.x + tx + rect.width - insets.right).max(left);
+        let bottom = (rect.y + ty + rect.height - insets.bottom).max(top);
+        let contained = style.has_paint_containment();
+        let clips_x = contained || style.clips_overflow_x();
+        let clips_y = contained || style.clips_overflow_y();
         let padding_rect = Rect {
             x: left,
             y: top,
             width: (right - left).max(0.0),
             height: (bottom - top).max(0.0),
         };
-        let radii = style
-            .border_model
-            .radii
-            .resolve(rect.width, rect.height)
-            .inset(crate::Sides {
-                top: style.border.top,
-                right: style.border.right,
-                bottom: style.border.bottom,
-                left: style.border.left,
-            });
+        let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height);
+        let radii = if insets.as_array().iter().any(|&n| n < 0.) {
+            radii.outset(insets.map(|n| (-n).max(0.))).inset(insets.map(|n| n.max(0.)))
+        } else {
+            radii.inset(insets)
+        };
         // A rounded corner constrains both axes. Keep the existing independent
         // rectangular representation for one-axis overflow clips; applying a
         // closed rounded path there would incorrectly bound the visible axis.
-        let rounded = (clips_x && clips_y && !radii.is_zero()).then(|| {
+        #[cfg(feature = "paint")]
+        let custom = style.overflow_shape.is_some();
+        #[cfg(not(feature = "paint"))]
+        let custom = false;
+        let rounded = (clips_x && clips_y && (custom || !radii.is_zero())).then(|| {
             Arc::new(RoundedOverflowClipChain {
                 clip: RoundedOverflowClip {
                     rect: padding_rect,
                     radii,
                 },
+                #[cfg(feature = "paint")]
+                shape: style.overflow_shape.clone(),
                 parent: None,
             })
         });
@@ -249,12 +280,14 @@ impl OverflowClip {
             let mut clip = node.clip;
             clip.rect.x += other.rounded_offset.0 - self.rounded_offset.0;
             clip.rect.y += other.rounded_offset.1 - self.rounded_offset.1;
-            other_clips.push(clip);
+            other_clips.push((clip, node));
             current = node.parent.as_deref();
         }
-        for clip in other_clips.into_iter().rev() {
+        for (clip, _source) in other_clips.into_iter().rev() {
             rounded = Some(Arc::new(RoundedOverflowClipChain {
                 clip,
+                #[cfg(feature = "paint")]
+                shape: _source.shape.clone(),
                 parent: rounded,
             }));
         }
@@ -316,17 +349,25 @@ impl OverflowClip {
     }
 }
 
+mod foreign_object;
+
 /// Per-element border boxes after layout, in viewport coordinates.
 pub struct DomLayout {
+    pub(crate) foreign_objects: HashMap<NodeId, Box<DomLayout>>,
+    pub(crate) foreign_nodes: Vec<NodeId>,
     pub rects: HashMap<NodeId, Rect>,
     /// Native grid track extents beyond the content box, including unoccupied
     /// tracks. Only element scroll containers expose these through CSSOM.
     grid_overflow: HashMap<NodeId, Rect>,
+    /// Used column and row tracks of each grid container, in physical axes.
+    pub(crate) grid_tracks: HashMap<NodeId, Box<[taffy::DetailedGridTracksInfo; 2]>>,
+    inline_scroll_bounds: HashMap<NodeId, Rect>,
     /// Per-line border-box fragments for ordinary non-replaced inline
     /// elements. `rects` retains their union for `getBoundingClientRect()`;
     /// this list is the source for background/border painting and
     /// `getClientRects()` as wrapping support is extended.
     pub inline_fragments: HashMap<NodeId, Vec<Rect>>,
+    pub(crate) column_rules: HashMap<NodeId, Vec<Rect>>,
     pub styles: HashMap<NodeId, crate::LayoutStyle>,
     /// Computed custom properties in force for each element. Values are
     /// reference-counted because the overwhelmingly common case is inheritance
@@ -347,7 +388,9 @@ pub struct DomLayout {
     /// Accumulated authored transforms in immutable document coordinates.
     /// Entries exist only inside a non-identity transformed subtree, keeping
     /// ordinary documents on the allocation-free identity path.
-    pub transforms: HashMap<NodeId, crate::Affine2>,
+    pub transforms: HashMap<NodeId, crate::Matrix4>,
+    pub(crate) local_transforms: HashMap<NodeId, crate::Matrix4>,
+    pub(crate) generated_transforms: GeneratedTransforms,
     /// Per-word geometry for text nodes: a text DOM node lays out as one
     /// taffy leaf per word (see `build_text_words`), each wrapping
     /// independently within its container, so its rendered content is a list
@@ -425,12 +468,16 @@ pub fn retained_attribute_mutation_kind(
     if name == "style" {
         return Subtree;
     }
-    let Some(local) = tree.borrow_node(node).and_then(|node| {
-        node.as_element()
-            .map(|element| element.local.as_ref().to_ascii_lowercase())
+    let Some((local, svg)) = tree.borrow_node(node).and_then(|node| {
+        node.as_element().map(|element| (element.local.as_ref().to_ascii_lowercase(),
+            element.ns.as_ref() == "http://www.w3.org/2000/svg"))
     }) else {
         return Full;
     };
+
+    if svg && (name == "transform" || crate::style::svg_css_presentation_attribute(&name) || (local == "path" && name == "d")) {
+        return Subtree;
+    }
 
     // These nodes feed document-global stylesheet, URL, metadata, or script
     // state. A selector dirty set cannot describe the external side effect.
@@ -516,6 +563,16 @@ pub fn retained_attribute_mutation_kind(
         name.as_str(),
         "align"
             | "bgcolor"
+            | "border"
+            | "bordercolor"
+            | "face"
+            | "noshade"
+            | "hspace"
+            | "vspace"
+            | "marginwidth"
+            | "marginheight"
+            | "leftmargin"
+            | "topmargin"
             | "cellpadding"
             | "cellspacing"
             | "color"
@@ -526,13 +583,17 @@ pub fn retained_attribute_mutation_kind(
             | "width"
     ) || (local == "dialog" && name == "open")
         || (local == "input" && matches!(name.as_str(), "size" | "type" | "value"))
-        || (matches!(local.as_str(), "select" | "font") && name == "size")
+        || (matches!(local.as_str(), "select" | "font" | "hr") && name == "size")
         || (local == "textarea" && matches!(name.as_str(), "cols" | "rows" | "wrap"))
         || matches!(name.as_str(), "dir" | "lang" | "xml:lang")
     {
         return Subtree;
     }
 
+    if tree.with_node(node, |element| element.get_attribute("style").is_some_and(|value|
+        crate::css::declaration_value_reads_attribute(value, &name))).unwrap_or(false) {
+        return Subtree;
+    }
     Selector
 }
 
@@ -550,17 +611,45 @@ pub enum TreeStyleMutation {
     Remove {
         node: NodeId,
         old_parent: NodeId,
+        removed_ids: Vec<String>,
     },
     Text {
         node: NodeId,
         parent: Option<NodeId>,
     },
+    Replace {
+        parent: NodeId,
+        removed_ids: Vec<String>,
+    },
+}
+
+impl TreeStyleMutation {
+    pub fn parents(&self) -> impl Iterator<Item = NodeId> {
+        match *self {
+            Self::Insert { old_parent, new_parent, .. } => [old_parent, Some(new_parent)],
+            Self::Remove { old_parent, .. } => [Some(old_parent), None],
+            Self::Text { parent, .. } => [parent, None],
+            Self::Replace { parent, .. } => [Some(parent), None],
+        }.into_iter().flatten()
+    }
+
+    #[cfg(feature = "paint")]
+    pub fn text_parents(&self, tree: &DomTree) -> Option<[Option<NodeId>; 2]> {
+        let (node, parents) = match *self {
+            Self::Insert { node, old_parent, new_parent } => (node, [old_parent, Some(new_parent)]),
+            Self::Remove { node, old_parent, .. } => (node, [Some(old_parent), None]),
+            Self::Text { node, parent: Some(parent) } => (node, [Some(parent), None]),
+            Self::Text { parent: None, .. } | Self::Replace { .. } => return None,
+        };
+        tree.borrow_node(node)?.is_text().then_some(parents)
+    }
 }
 
 /// Damage input for a retained-style rebuild. Attribute invalidation uses
 /// selector-key dependencies; tree invalidation uses parent/sibling scopes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetainedStyleMutation {
+    Cascade,
     Attribute(AttributeStyleMutation),
     Tree(TreeStyleMutation),
     /// A document-timeline sample changed while the DOM and stylesheet stayed
@@ -626,6 +715,7 @@ pub(crate) struct ScrollContainer {
     pub client_size: (f32, f32),
     pub content_size: (f32, f32),
     pub max_offset: (f32, f32),
+    pub physical_origin: (f32, f32),
 }
 
 /// Immutable scrolling topology derived from one final layout. Hot paint and
@@ -633,6 +723,7 @@ pub(crate) struct ScrollContainer {
 /// walk ancestors or hash a node to discover which scrolling area moves it.
 #[derive(Debug, Clone)]
 pub(crate) struct ScrollTree {
+    snap_ports: HashMap<ScrollId, scroll_snap::Port>,
     pub containers: Vec<ScrollContainer>,
     /// Scrolling area established by this node, if any.
     pub node_container: Vec<Option<ScrollId>>,
@@ -698,6 +789,8 @@ struct StickyFrame {
 }
 
 impl StickyLayout {
+    pub fn affects(&self, id: NodeId) -> bool { self.owners.contains_key(&id) }
+
     fn frame_offsets(
         &self,
         viewport: (f32, f32),
@@ -1086,6 +1179,7 @@ impl DomLayout {
         self.clip_rects.clear();
         self.translates.clear();
         self.transforms.clear();
+        self.local_transforms.clear();
 
         let root = rendered_descendants(tree, tree.document())
             .into_iter()
@@ -1106,11 +1200,14 @@ impl DomLayout {
                 &self.styles,
                 &mut self.clip_rects,
                 &mut self.translates,
-                crate::Affine2::IDENTITY,
+                crate::Matrix4::IDENTITY,
                 &mut self.transforms,
+                &mut self.local_transforms,
                 root_font_size,
                 viewport,
             );
+            self.generated_transforms = generated_transforms(tree, &self.generated_boxes, &self.rects,
+                &self.styles, &self.transforms, root_font_size, viewport);
         }
 
         #[cfg(feature = "paint")]
@@ -1181,7 +1278,7 @@ impl DomLayout {
             }
 
             let establishes_fixed_cb =
-                style.is_some_and(|style| style.containing_block_triggers != 0);
+                style.is_some_and(|style| style.establishes_positioning_containing_block());
             has_fixed_cb.insert(id, ancestor_has_fixed_cb || establishes_fixed_cb);
         }
 
@@ -1216,6 +1313,7 @@ impl DomLayout {
             parent: None,
             client_size: viewport,
             content_size: root_content_size,
+            physical_origin: (0., 0.),
             max_offset: (
                 crate::quantized_scroll_range(root_content_size.0, viewport.0, 1.0),
                 crate::quantized_scroll_range(root_content_size.1, viewport.1, 1.0),
@@ -1293,6 +1391,7 @@ impl DomLayout {
                     parent: owner,
                     client_size: client,
                     content_size: client,
+                    physical_origin: (0., 0.),
                     max_offset: (0.0, 0.0),
                 });
                 if let Some(slot) = node_container.get_mut(id.index()) {
@@ -1335,6 +1434,7 @@ impl DomLayout {
         // A clipping/scrolling child contributes only its own border box to an
         // ancestor, while still exposing its complete local overflow through
         // CSSOM. Visible descendants propagate their union upward.
+        let rem = root.and_then(|id| self.styles.get(&id)).and_then(|style| style.font_size).unwrap_or(16.);
         let mut overflow_bounds = vec![None; node_capacity];
         for &id in nodes.iter().rev() {
             let rect = self.rects.get(&id).copied();
@@ -1344,27 +1444,28 @@ impl DomLayout {
             }) {
                 continue;
             }
-            let visual = |rect: Rect| {
-                self.transforms
-                    .get(&id)
-                    .copied()
-                    .map(|transform| transform.map_rect(rect))
-                    .unwrap_or(rect)
-            };
             let padding_rect = rect.map(|rect| style.map_or(rect, |style| Rect {
                 x: rect.x + style.border.left,
                 y: rect.y + style.border.top,
                 width: (rect.width - style.border.left - style.border.right).max(0.0),
                 height: (rect.height - style.border.top - style.border.bottom).max(0.0),
             }));
-            let visual_padding = padding_rect.map(visual);
-            let mut local = visual_padding;
+            let projection = style.zip(rect).filter(|(s,_)| s.perspective.is_some())
+                .map(|(s,r)| perspective_matrix(s, &r, rem, viewport)).unwrap_or_default();
+            let mut local = self.inline_scroll_bounds.get(&id).copied().or(padding_rect);
             if style.is_some_and(|style| {
                 style.overflow_scroll_container && !style.overflow_propagated_to_viewport
             }) {
                 if let Some(grid) = self.grid_overflow.get(&id).copied() {
-                    let grid = visual(grid);
                     local = Some(local.map_or(grid, |local| local.union(&grid)));
+                }
+            }
+            if let Some(indices) = self.generated_transforms.by_host.get(&id) {
+                for &index in indices.iter().flatten() {
+                    let rect = self.generated_boxes[index].rect;
+                    let matrix = projection.then(self.generated_transforms.by_index[&index].local);
+                    let contribution = rect.union(&matrix.visible_bounds(rect));
+                    local = Some(local.map_or(contribution, |area| area.union(&contribution)));
                 }
             }
             for child in rendered_children(tree, id) {
@@ -1374,37 +1475,26 @@ impl DomLayout {
                 };
                 let contribution =
                     if let Some(style) = self.styles.get(&child).filter(|style| {
-                        style.overflow_hidden && !style.overflow_propagated_to_viewport
-                            && !style.display_contents
+                        style.clips_descendant_paint() && !style.display_contents
                     }) {
-                        let border_box = self
-                            .rects
-                            .get(&child)
-                            .copied()
-                            .map(|rect| {
-                                self.transforms
-                                    .get(&child)
-                                    .copied()
-                                    .map(|transform| transform.map_rect(rect))
-                                    .unwrap_or(rect)
-                            })
-                            .unwrap_or(child_overflow);
-                        let x0 = if style.clips_overflow_x() {
+                        let border_box = self.rects.get(&child).copied().unwrap_or(child_overflow);
+                        let contained = style.has_paint_containment();
+                        let x0 = if contained || style.clips_overflow_x() {
                             border_box.x
                         } else {
                             child_overflow.x
                         };
-                        let x1 = if style.clips_overflow_x() {
+                        let x1 = if contained || style.clips_overflow_x() {
                             border_box.x + border_box.width
                         } else {
                             child_overflow.x + child_overflow.width
                         };
-                        let y0 = if style.clips_overflow_y() {
+                        let y0 = if contained || style.clips_overflow_y() {
                             border_box.y
                         } else {
                             child_overflow.y
                         };
-                        let y1 = if style.clips_overflow_y() {
+                        let y1 = if contained || style.clips_overflow_y() {
                             border_box.y + border_box.height
                         } else {
                             child_overflow.y + child_overflow.height
@@ -1418,6 +1508,13 @@ impl DomLayout {
                     } else {
                         child_overflow
                     };
+                let relative = self.local_transforms.get(&child).map_or(projection, |m| projection.then(*m));
+                let contribution = if relative == crate::Matrix4::IDENTITY {
+                    contribution
+                } else {
+                    let projected = relative.visible_bounds(contribution);
+                    self.rects.get(&child).map_or(projected, |border| border.union(&projected))
+                };
                 local = Some(local.map_or(contribution, |local| local.union(&contribution)));
             }
             // Contents wrappers have no CSSOM box, but their boxed descendants
@@ -1425,21 +1522,35 @@ impl DomLayout {
             if let Some(slot) = overflow_bounds.get_mut(id.index()) {
                 *slot = local;
             }
-            let (Some(local), Some(visual_padding)) = (local, visual_padding) else {
+            let (Some(local), Some(padding_rect)) = (local, padding_rect) else {
                 continue;
             };
             let mut content = (
-                (local.x + local.width - visual_padding.x).max(visual_padding.width),
-                (local.y + local.height - visual_padding.y).max(visual_padding.height),
+                (local.x + local.width - padding_rect.x).max(padding_rect.width),
+                (local.y + local.height - padding_rect.y).max(padding_rect.height),
             );
+            if let Some(sid) = node_container[id.index()] {
+                if let Some(style) = style {
+                    let (rx, ry) = style.writing_mode.unwrap_or_default().reversed_axes(style.direction == Some(taffy::Direction::Rtl));
+                    let container = &mut containers[sid.index()];
+                    if rx {
+                        container.physical_origin.0 = content.0 - padding_rect.width;
+                        content.0 = local.width;
+                    }
+                    if ry {
+                        container.physical_origin.1 = content.1 - padding_rect.height;
+                        content.1 = local.height;
+                    }
+                }
+            }
             // Scroll containers include trailing end padding in their
             // scrolling area. Visible/clip boxes expose descendant overflow
             // but, matching Chromium, do not append that trailing padding.
             if let Some(style) = style.filter(|style| style.overflow_scroll_container) {
-                if content.0 > visual_padding.width {
+                if content.0 > padding_rect.width {
                     content.0 += style.padding.right;
                 }
-                if content.1 > visual_padding.height {
+                if content.1 > padding_rect.height {
                     content.1 += style.padding.bottom;
                 }
             }
@@ -1470,9 +1581,16 @@ impl DomLayout {
                     1.0,
                 ),
             );
+            if let Some(style) = container.node.and_then(|id| self.styles.get(&id)) {
+                let (rx, ry) = style.writing_mode.unwrap_or_default().reversed_axes(style.direction == Some(taffy::Direction::Rtl));
+                if rx { container.max_offset.0 *= -1.; }
+                if ry { container.max_offset.1 *= -1.; }
+            }
         }
 
+        let snap_ports = scroll_snap::collect(self, root, &nodes, &movement_owner, &containers, viewport);
         ScrollTree {
+            snap_ports,
             containers,
             node_container,
             node_content_size,
@@ -1516,7 +1634,7 @@ impl DomLayout {
             );
         }
 
-        (right.ceil(), bottom.ceil())
+        (crate::quantize_scroll_value(right, 1.0), crate::quantize_scroll_value(bottom, 1.0))
     }
 
     /// Capture sticky constraints from the normal-flow result. The historical
@@ -1591,7 +1709,7 @@ impl DomLayout {
                 .flatten();
             let inherited_clip = parent.and_then(|parent| {
                 let parent_style = self.styles.get(&parent);
-                if parent_style.is_some_and(|style| style.overflow_hidden) {
+                if parent_style.is_some_and(|style| style.clips_descendant_paint()) {
                     nearest_sticky.get(&parent).copied().flatten()
                 } else {
                     inherited_clip_sticky.get(&parent).copied().flatten()
@@ -1651,7 +1769,8 @@ impl DomLayout {
             // position, before its own transform is painted. `translates`
             // carries the accumulated transform chain, so remove exactly this
             // frame's resolved translate while retaining every ancestor's.
-            let (own_tx, own_ty) = resolved_own_translate(style, &rect, 16.0, viewport);
+            let own = resolved_element_transform(tree, id, style, &rect, &self.rects, &self.styles, root_font_size, viewport);
+            let (own_tx, own_ty) = own.planar_affine().filter(|m| m.is_translation()).map_or((0., 0.), |m| (m.e, m.f));
             let normal = Rect {
                 x: rect.x + tx - own_tx,
                 y: rect.y + ty - own_ty,
@@ -1764,7 +1883,7 @@ fn accumulate_scrolling_overflow(
     rects: &HashMap<NodeId, Rect>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     translates: &HashMap<NodeId, (f32, f32)>,
-    transforms: &HashMap<NodeId, crate::Affine2>,
+    transforms: &HashMap<NodeId, crate::Matrix4>,
     right: &mut f32,
     bottom: &mut f32,
 ) {
@@ -1797,7 +1916,7 @@ fn accumulate_scrolling_overflow(
     // their subtree's contribution.
     let child_clip = match (styles.get(&id), rects.get(&id)) {
         (Some(style), Some(rect))
-            if style.overflow_hidden && !is_viewport_overflow_source(id, styles) =>
+            if style.clips_descendant_paint() =>
         {
             let (tx, ty) = translates.get(&id).copied().unwrap_or((0.0, 0.0));
             let own = OverflowClip::for_box(rect, style, tx, ty);
@@ -1842,13 +1961,10 @@ fn mark_viewport_overflow_source(
     if !root_is_html {
         return;
     }
-    let root_owns_overflow = styles.get(&root).is_some_and(|style| style.overflow_hidden);
-    if let Some(style) = styles.get_mut(&root) {
-        style.overflow_propagated_to_viewport = true;
-    }
-    if root_owns_overflow {
-        return;
-    }
+    let Some(root_style) = styles.get_mut(&root) else { return };
+    root_style.overflow_propagated_to_viewport = root_style.display != crate::Display::None;
+    let use_body = root_style.overflow_propagated_to_viewport
+        && !root_style.overflow_hidden && root_style.permits_body_propagation();
     if let Some(body) = tree.children(root).into_iter().find(|child| {
         tree.borrow_node(*child).is_some_and(|node| {
             node.as_element()
@@ -1856,7 +1972,7 @@ fn mark_viewport_overflow_source(
         })
     }) {
         if let Some(style) = styles.get_mut(&body) {
-            style.overflow_propagated_to_viewport = true;
+            style.overflow_propagated_to_viewport = use_body && style.permits_body_propagation();
         }
     }
 }
@@ -1872,6 +1988,46 @@ pub(crate) struct GeneratedBox {
     pub host: NodeId,
     pub kind: GeneratedBoxKind,
     pub rect: Rect,
+    pub text_start: usize,
+    pub text_end: usize,
+}
+
+impl GeneratedBox {
+    pub(crate) fn style<'a>(&self, host: &'a crate::LayoutStyle) -> Option<&'a crate::LayoutStyle> {
+        match self.kind {
+            GeneratedBoxKind::Before => host.before_pseudo.as_deref(),
+            GeneratedBoxKind::After => host.after_pseudo.as_deref(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GeneratedTransform {
+    pub local: crate::Matrix4,
+    pub world: crate::Matrix4,
+}
+
+#[derive(Default)]
+pub(crate) struct GeneratedTransforms {
+    pub by_index: HashMap<usize, GeneratedTransform>,
+    pub by_host: HashMap<NodeId, [Option<usize>; 2]>,
+}
+
+fn generated_transforms(
+    tree: &DomTree, boxes: &[GeneratedBox], rects: &HashMap<NodeId, Rect>, styles: &HashMap<NodeId, crate::LayoutStyle>,
+    transforms: &HashMap<NodeId, crate::Matrix4>, rem: f32, viewport: (f32, f32),
+) -> GeneratedTransforms {
+    let mut result = GeneratedTransforms::default();
+    for (index, generated) in boxes.iter().enumerate() {
+        let Some(host) = styles.get(&generated.host) else { continue };
+        let Some(style) = generated.style(host).filter(|s| s.has_authored_transform()) else { continue };
+        let local = resolved_element_transform(tree, generated.host, style, &generated.rect, rects, styles, rem, viewport);
+        let host_transform = transforms.get(&generated.host).copied().unwrap_or_default();
+        let parent = descendant_transform(host_transform, Some(host), rects.get(&generated.host), rem, viewport);
+        result.by_index.insert(index, GeneratedTransform {local, world: parent.then(local)});
+        result.by_host.entry(generated.host).or_default()[usize::from(generated.kind == GeneratedBoxKind::After)] = Some(index);
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -1879,6 +2035,8 @@ struct GeneratedBoxBuild {
     host: NodeId,
     kind: GeneratedBoxKind,
     node: taffy::NodeId,
+    text_start: usize,
+    text_end: usize,
 }
 
 fn sync_resolved_percentage_padding(
@@ -1890,7 +2048,7 @@ fn sync_resolved_percentage_padding(
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
 ) {
     let has_percentage_padding = styles.values().any(|style| {
-        style.padding_percent.iter().any(Option::is_some)
+        style.margin_percent.iter().any(Option::is_some) || style.padding_percent.iter().any(Option::is_some)
             || style
                 .before_pseudo
                 .as_deref()
@@ -1904,18 +2062,27 @@ fn sync_resolved_percentage_padding(
         return;
     }
 
-    fn sync(style: &mut crate::LayoutStyle, containing_block_width: f32) {
-        if let Some(percent) = style.padding_percent[0] {
-            style.padding.top = percent * containing_block_width;
+    fn sync(style: &mut crate::LayoutStyle, layout: &taffy::Layout, containing_width: f32, grid_item: bool) {
+        let padding = layout.padding;
+        for (side, percent, used) in [
+            (&mut style.padding.top, style.padding_percent[0], padding.top),
+            (&mut style.padding.right, style.padding_percent[1], padding.right),
+            (&mut style.padding.bottom, style.padding_percent[2], padding.bottom),
+            (&mut style.padding.left, style.padding_percent[3], padding.left),
+        ] {
+            if let Some(percent) = percent {
+                *side = if grid_item { used } else { percent * containing_width };
+            }
         }
-        if let Some(percent) = style.padding_percent[1] {
-            style.padding.right = percent * containing_block_width;
-        }
-        if let Some(percent) = style.padding_percent[2] {
-            style.padding.bottom = percent * containing_block_width;
-        }
-        if let Some(percent) = style.padding_percent[3] {
-            style.padding.left = percent * containing_block_width;
+        if grid_item {
+            for (side, percent, used) in [
+                (&mut style.margin.top, style.margin_percent[0], layout.margin.top),
+                (&mut style.margin.right, style.margin_percent[1], layout.margin.right),
+                (&mut style.margin.bottom, style.margin_percent[2], layout.margin.bottom),
+                (&mut style.margin.left, style.margin_percent[3], layout.margin.left),
+            ] {
+                if percent.is_some() { *side = used; }
+            }
         }
     }
 
@@ -1923,6 +2090,7 @@ fn sync_resolved_percentage_padding(
         taffy_tree: &TaffyTree<usize>,
         node: taffy::NodeId,
         containing_block_width: f32,
+        grid_item: bool,
         id_map: &HashMap<taffy::NodeId, NodeId>,
         generated: &HashMap<taffy::NodeId, (NodeId, GeneratedBoxKind)>,
         styles: &mut HashMap<NodeId, crate::LayoutStyle>,
@@ -1932,7 +2100,7 @@ fn sync_resolved_percentage_padding(
         };
         if let Some(dom_id) = id_map.get(&node) {
             if let Some(style) = styles.get_mut(dom_id) {
-                sync(style, containing_block_width);
+                sync(style, layout, containing_block_width, grid_item);
             }
         } else if let Some((host, kind)) = generated.get(&node) {
             if let Some(host_style) = styles.get_mut(host) {
@@ -1941,18 +2109,20 @@ fn sync_resolved_percentage_padding(
                     GeneratedBoxKind::After => host_style.after_pseudo.as_deref_mut(),
                 };
                 if let Some(pseudo) = pseudo {
-                    sync(pseudo, containing_block_width);
+                    sync(pseudo, layout, containing_block_width, grid_item);
                 }
             }
         }
 
         let child_containing_block_width = layout.content_box_width().max(0.0);
+        let is_grid = taffy_tree.style(node).is_ok_and(|s| s.display == taffy::Display::Grid);
         if let Ok(children) = taffy_tree.children(node) {
             for child in children {
                 visit(
                     taffy_tree,
                     child,
                     child_containing_block_width,
+                    is_grid,
                     id_map,
                     generated,
                     styles,
@@ -1969,6 +2139,7 @@ fn sync_resolved_percentage_padding(
         taffy_tree,
         taffy_root,
         initial_containing_block_width,
+        false,
         id_map,
         &generated,
         styles,
@@ -2026,7 +2197,7 @@ fn resolve_inline_percentage_heights(
             let parent_is_definite = styles.get(&parent_id).is_some_and(|style| {
                 (style.float.is_some() || style.is_inline_block
                     || (style.display == crate::Display::Block
-                        && style.column_count.is_none()
+                        && !columns::is_multicol(style)
                         && taffy_tree.parent(node).is_some_and(|parent| !id_map.contains_key(&parent))))
                     && definite_height_nodes.contains(&parent_id)
                     && style.size_expressions[1].is_none()
@@ -2140,15 +2311,26 @@ fn sync_positioned_pseudo_percentage_padding(
 /// container's own DOM id, `runs` holds anonymous inline-run leaves keyed by
 /// the parent block's DOM id (those leaves have no DOM node, so their final
 /// rects are captured separately; see `compute_absolute_rects`).
+#[cfg(feature = "paint")]
+mod float_shapes;
+
 #[derive(Default)]
 struct IfcRegistry {
+    /// Whether each vertical block container lays its children out on the horizontal block axis.
+    vertical_block_flow: HashMap<NodeId, bool>,
+    #[cfg(feature = "paint")]
+    shape_groups: Vec<float_shapes::Group>,
     whole: HashMap<NodeId, usize>,
     runs: HashMap<NodeId, Vec<usize>>,
     word_items: HashMap<NodeId, Vec<usize>>,
     /// Zero-sized inline placeholders retain out-of-flow source positions
     /// without changing the real box's percentage containing block.
-    static_positions: HashMap<NodeId, taffy::NodeId>,
+    static_positions: HashMap<NodeId, StaticMarker>,
     generated: Vec<GeneratedBoxBuild>,
+    fragmented_blocks: HashSet<NodeId>,
+    column_rule_rows: Vec<(NodeId, taffy::NodeId)>,
+    forced_content: Vec<NodeId>,
+    inline_continuations: HashMap<NodeId, InlineContainingBlock>,
     /// Specified column widths per table grid node, from `<col>` elements and
     /// colspan-1 cells: `(px, percent)` per column index. Consumed by the
     /// table column-balancing pass in `layout_dom_with_images`, which pins
@@ -2162,6 +2344,7 @@ struct IfcRegistry {
     /// The post-width row-sizing pass combines these with each cell's final
     /// content height and pins the tracks before vertical alignment.
     table_rows: HashMap<taffy::NodeId, Vec<Option<f32>>>,
+    positioned_tables: Vec<PositionedTable>,
     /// Floats whose direct block parent does not establish a block formatting
     /// context and whose exclusion can therefore continue through later
     /// descendant blocks of the same BFC. The first layout pass gives these
@@ -2180,6 +2363,8 @@ struct IfcRegistry {
     /// post-pass then balances those already-built boxes without rebuilding
     /// or reshaping their subtrees.
     multicol: Vec<MulticolBuild>,
+    spanned_sets: Vec<column_blocks::SpannedSet>,
+    column_widths: Vec<columns::PendingWidth>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2190,6 +2375,8 @@ struct FixedTableColumn {
 }
 
 struct MulticolBuild {
+    forced: Vec<bool>,
+    fill_height: Option<f32>,
     columns: Vec<taffy::NodeId>,
     children: Vec<taffy::NodeId>,
 }
@@ -2200,6 +2387,29 @@ struct FloatContinuation {
     float: taffy::NodeId,
     flow: taffy::NodeId,
     side: crate::Float,
+}
+
+pub(crate) fn descendant_transform(
+    transform: crate::Matrix4, style: Option<&crate::LayoutStyle>, rect: Option<&Rect>,
+    root_font_size: f32, viewport: (f32, f32),
+) -> crate::Matrix4 {
+    let matrix = if style.is_some_and(|s| s.display_contents || s.used_preserve_3d()) {
+        transform
+    } else {
+        transform.flattened()
+    };
+    match style.zip(rect).filter(|(style, _)| style.perspective.is_some()) {
+        Some((style, rect)) => matrix.then(perspective_matrix(style, rect, root_font_size, viewport)),
+        None => matrix,
+    }
+}
+
+pub(crate) fn transform_parent(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>) -> Option<NodeId> {
+    let mut parent = rendered_parent(tree, id)?;
+    while styles.get(&parent).is_some_and(|style| style.display_contents) {
+        parent = rendered_parent(tree, parent)?;
+    }
+    Some(parent)
 }
 
 /// Walk the tree top-down accumulating the clip rect imposed by ancestor
@@ -2227,38 +2437,40 @@ fn resolve_clip_rects(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     clip_rects: &mut HashMap<NodeId, Option<OverflowClip>>,
     translates: &mut HashMap<NodeId, (f32, f32)>,
-    parent_transform: crate::Affine2,
-    transforms: &mut HashMap<NodeId, crate::Affine2>,
+    parent_transform: crate::Matrix4,
+    transforms: &mut HashMap<NodeId, crate::Matrix4>,
+    local_transforms: &mut HashMap<NodeId, crate::Matrix4>,
     root_font_size: f32,
     viewport: (f32, f32),
 ) {
-    clip_rects.insert(id, inherited.clone());
     // This node's own translate joins the accumulation for its box and its
     // whole subtree (percentages resolve against its own border box).
-    let (own_tx, own_ty) = styles.get(&id).map_or((0.0, 0.0), |style| {
-        if style.ignores_used_box_sizes() {
-            (0.0, 0.0)
-        } else {
-            let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_own_translate(style, &rect, root_font_size, viewport)
-        }
-    });
-    let (tx, ty) = (tx + own_tx, ty + own_ty);
-    if tx != 0.0 || ty != 0.0 {
-        translates.insert(id, (tx, ty));
+    let own = styles.get(&id).filter(|s| s.accepts_box_transforms()).and_then(|style| {
+        Some(resolved_element_transform(tree, id, style, rects.get(&id)?, rects, styles, root_font_size, viewport))
+    }).unwrap_or_default();
+    if own != crate::Matrix4::IDENTITY {
+        local_transforms.insert(id, own);
     }
-    let own_transform = styles.get(&id).map_or(crate::Affine2::IDENTITY, |style| {
-        if style.ignores_used_box_sizes() {
-            crate::Affine2::IDENTITY
-        } else {
-            let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_transform_matrix(style, &rect, root_font_size, viewport)
-        }
-    });
-    let transform = parent_transform.then(own_transform);
-    if !transform.is_identity() {
+    let transform = parent_transform.then(own);
+    if transform != crate::Matrix4::IDENTITY {
         transforms.insert(id, transform);
     }
+    let baked = own != crate::Matrix4::IDENTITY && own == own.flattened()
+        && !styles.get(&id).is_some_and(|s| s.used_preserve_3d())
+        && !transform_parent(tree,id,styles).and_then(|parent| styles.get(&parent)).is_some_and(|s| s.used_preserve_3d());
+    let (own_tx, own_ty) = if baked {
+        own.planar_affine().filter(|m| m.is_translation()).map_or((0.,0.), |m| (m.e,m.f))
+    } else { (0.,0.) };
+    let (tx, ty) = (tx + own_tx, ty + own_ty);
+    let inherited = match (styles.get(&id), rects.get(&id)) {
+        (Some(style), Some(rect)) => OverflowClip::with_legacy_rect(inherited, rect, style, tx, ty),
+        _ => inherited,
+    };
+    clip_rects.insert(id, inherited.clone());
+    if tx != 0. || ty != 0. {
+        translates.insert(id, (tx, ty));
+    }
+    let child_transform = descendant_transform(transform, styles.get(&id), rects.get(&id), root_font_size, viewport);
     // Overflow propagated from html/body establishes the root scrolling
     // viewport. It is anchored to the capture surface, not to document
     // coordinates, and the pixmap already supplies that viewport clip.
@@ -2266,7 +2478,7 @@ fn resolve_clip_rects(
     // scrolling translate the viewport itself offscreen.
     let next = match (styles.get(&id), rects.get(&id)) {
         (Some(style), Some(rect))
-            if style.overflow_hidden && !is_viewport_overflow_source(id, styles) =>
+            if style.clips_descendant_paint() =>
         {
             let own = OverflowClip::for_box(rect, style, tx, ty);
             Some(match inherited {
@@ -2287,29 +2499,16 @@ fn resolve_clip_rects(
             styles,
             clip_rects,
             translates,
-            transform,
+            child_transform,
             transforms,
+            local_transforms,
             root_font_size,
             viewport,
         );
     }
 }
 
-fn resolved_own_translate(
-    style: &crate::LayoutStyle,
-    rect: &Rect,
-    root_font_size: f32,
-    viewport: (f32, f32),
-) -> (f32, f32) {
-    let transform = resolved_transform_matrix(style, rect, root_font_size, viewport);
-    if transform.is_translation() {
-        (transform.e, transform.f)
-    } else {
-        (0.0, 0.0)
-    }
-}
-
-fn resolve_transform_length(
+pub(crate) fn resolve_transform_length(
     length: &crate::TransformLength,
     axis: usize,
     style: &crate::LayoutStyle,
@@ -2332,7 +2531,48 @@ fn resolve_transform_length(
                 basis,
             )
         })
-        .unwrap_or_else(|| resolve_translate(length.value, basis))
+        .unwrap_or_else(|| resolve_translate(length.value.resolve(em, root_font_size, viewport.0/100., viewport.1/100.), basis))
+}
+
+pub(crate) fn resolved_origin(style: &crate::LayoutStyle, rect: &Rect, root_font_size: f32,
+    viewport: (f32,f32), perspective: bool) -> [f32;2] {
+    if perspective {
+        return style.perspective_origin.as_ref().map_or([rect.width*0.5,rect.height*0.5], |axes|
+            std::array::from_fn(|i| resolve_transform_length(&axes[i],i,style,rect,root_font_size,viewport)));
+    }
+    let reference = crate::style::transform_box::reference(style, rect);
+    let basis = [reference.width, reference.height];
+    // CSS Transforms 1: SVG elements without a CSS layout box start at 0 0.
+    let initial = if style.svg_transform_reference.is_some() {
+        (crate::Dimension::Px(0.), crate::Dimension::Px(0.))
+    } else {
+        (crate::Dimension::Percent(0.5), crate::Dimension::Percent(0.5))
+    };
+    let (x,y) = style.transform_origin.unwrap_or(initial);
+    std::array::from_fn(|i| {
+        let em = style.font_size.unwrap_or(16.);
+        let (vw,vh) = (viewport.0/100.,viewport.1/100.);
+        style.transform_origin_expressions.as_ref().and_then(|e| e[i].as_deref())
+            .and_then(|e| crate::style::resolve_contextual_length(e,em,root_font_size,vw,vh,basis[i]))
+            .unwrap_or_else(|| resolve_translate([x,y][i].resolve(em,root_font_size,vw,vh),basis[i]))
+    })
+}
+
+pub(crate) fn perspective_matrix(
+    style: &crate::LayoutStyle, rect: &Rect, root_font_size: f32, viewport: (f32, f32),
+) -> crate::Matrix4 {
+    let Some(distance) = style.perspective.as_ref().filter(|_| style.accepts_box_transforms()) else { return crate::Matrix4::IDENTITY };
+    let distance = resolve_transform_length(distance, 0, style, rect, root_font_size, viewport);
+    let [x,y] = resolved_origin(style,rect,root_font_size,viewport,true);
+    crate::Matrix4::perspective(distance).around(rect.x+x, rect.y+y, 0.)
+
+}
+
+pub(crate) fn resolved_element_transform(tree: &DomTree, id: NodeId, style: &crate::LayoutStyle, rect: &Rect,
+    rects: &HashMap<NodeId, Rect>, styles: &HashMap<NodeId, crate::LayoutStyle>, root_font_size: f32,
+    viewport: (f32, f32)) -> crate::Matrix4 {
+    let motion = crate::style::motion::matrix(tree, id, style, rect, rects, styles, root_font_size, viewport);
+    resolved_transform_matrix(style, rect, root_font_size, viewport, motion)
 }
 
 pub(crate) fn resolved_transform_matrix(
@@ -2340,8 +2580,29 @@ pub(crate) fn resolved_transform_matrix(
     rect: &Rect,
     root_font_size: f32,
     viewport: (f32, f32),
-) -> crate::Affine2 {
-    let mut matrix = crate::Affine2::IDENTITY;
+    motion: Option<crate::Matrix4>,
+) -> crate::Matrix4 {
+    let property = resolved_transform_property_matrix(style, rect, root_font_size, viewport);
+    let reference = crate::style::transform_box::reference(style, rect);
+    let mut matrix = individual_transform_matrix(style, &reference, root_font_size, viewport);
+    if let Some(motion) = motion { matrix = matrix.then(motion); }
+    matrix = matrix.then(property);
+    if matrix == crate::Matrix4::IDENTITY {
+        return matrix;
+    }
+    let [x,y] = resolved_origin(style,rect,root_font_size,viewport,false);
+    matrix.around(reference.x + x, reference.y + y,
+        style.transform_origin_z.as_ref().map_or(0., |z| resolve_transform_length(z, 0, style, &reference, root_font_size, viewport)),
+    )
+}
+
+fn individual_transform_matrix(
+    style: &crate::LayoutStyle,
+    reference: &Rect,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> crate::Matrix4 {
+    let mut matrix = crate::Matrix4::IDENTITY;
     if let Some((x, y)) = style.individual_translate {
         let lengths = [
             crate::TransformLength {
@@ -2353,34 +2614,20 @@ pub(crate) fn resolved_transform_matrix(
                 expression: style.individual_translate_expressions[1].clone(),
             },
         ];
-        matrix = matrix.then(crate::Affine2::translate(
-            resolve_transform_length(&lengths[0], 0, style, rect, root_font_size, viewport),
-            resolve_transform_length(&lengths[1], 1, style, rect, root_font_size, viewport),
+        matrix = matrix.then(crate::Matrix4::translate(
+            resolve_transform_length(&lengths[0], 0, style, reference, root_font_size, viewport),
+            resolve_transform_length(&lengths[1], 1, style, reference, root_font_size, viewport),
+            style.individual_translate_z.as_deref().map_or(0., |z| resolve_transform_length(z, 0, style, reference, root_font_size, viewport)),
         ));
     }
     if let Some(angle) = style.individual_rotate {
-        matrix = matrix.then(crate::Affine2::rotate(angle));
+        matrix = matrix.then(style.individual_rotate_axis.map_or_else(|| crate::Affine2::rotate(angle).into(),
+            |axis| crate::Matrix4::rotate(axis, angle)));
     }
     if let Some((x, y)) = style.individual_scale {
-        matrix = matrix.then(crate::Affine2::scale(x, y));
+        matrix = matrix.then(crate::Matrix4::scale(x, y, style.individual_scale_z.unwrap_or(1.)));
     }
-    matrix = matrix.then(resolved_transform_property_matrix(
-        style,
-        rect,
-        root_font_size,
-        viewport,
-    ));
-    if matrix.is_identity() {
-        return matrix;
-    }
-    let (origin_x, origin_y) = style.transform_origin.unwrap_or((
-        crate::Dimension::Percent(0.5),
-        crate::Dimension::Percent(0.5),
-    ));
-    matrix.around((
-        rect.x + resolve_translate(origin_x, rect.width),
-        rect.y + resolve_translate(origin_y, rect.height),
-    ))
+    matrix
 }
 
 /// Resolved value of the `transform` property alone. Individual transform
@@ -2391,22 +2638,11 @@ pub(crate) fn resolved_transform_property_matrix(
     rect: &Rect,
     root_font_size: f32,
     viewport: (f32, f32),
-) -> crate::Affine2 {
-    let mut matrix = crate::Affine2::IDENTITY;
-    for operation in &style.transform_ops {
-        let operation = match operation {
-            crate::TransformOp::Translate(x, y) => crate::Affine2::translate(
-                resolve_transform_length(x, 0, style, rect, root_font_size, viewport),
-                resolve_transform_length(y, 1, style, rect, root_font_size, viewport),
-            ),
-            crate::TransformOp::Scale(x, y) => crate::Affine2::scale(*x, *y),
-            crate::TransformOp::Rotate(angle) => crate::Affine2::rotate(*angle),
-            crate::TransformOp::Skew(x, y) => crate::Affine2::skew(*x, *y),
-            crate::TransformOp::Matrix(matrix) => *matrix,
-        };
-        matrix = matrix.then(operation);
-    }
-    matrix
+) -> crate::Matrix4 {
+    let reference = crate::style::transform_box::reference(style, rect);
+    crate::css::transform_interpolation::matrix(&style.transform_ops, &|v, axis|
+        Some(resolve_transform_length(v, axis, style, &reference, root_font_size, viewport))
+    ).unwrap_or(crate::Matrix4::IDENTITY)
 }
 
 /// The CSS overflow clip is the padding box, not the outer border box. This is
@@ -2422,7 +2658,8 @@ pub(crate) fn resolve_translate(d: crate::Dimension, basis: f32) -> f32 {
         crate::Dimension::Px(px) => px,
         crate::Dimension::Percent(p) => p * basis,
         crate::Dimension::Em(v) | crate::Dimension::Rem(v) => v * 16.0,
-        crate::Dimension::Ex(v) => v * 16.0 * 0.528_320_3,
+        crate::Dimension::Ch(v) => v * 8.,
+        crate::Dimension::Ex(v) => v * 16.0 * 0.5,
         crate::Dimension::Vw(v)
         | crate::Dimension::Vh(v)
         | crate::Dimension::Vmin(v)
@@ -2455,7 +2692,31 @@ fn legacy_font_size_hint(value: &str) -> Option<&'static str> {
 
 /// Apply HTML presentational attributes at their cascade origin: above the UA
 /// defaults, but below every author stylesheet and style attribute.
-fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate::LayoutStyle) {
+fn apply_presentational_hints(tree: &DomTree, id: NodeId, node: &obscura_dom::tree::Node, style: &mut crate::LayoutStyle) {
+    if node.as_element().is_some_and(|name| name.ns.as_ref() == "http://www.w3.org/2000/svg") {
+        if let Some(ops) = node.get_attribute_ns("", "transform").and_then(crate::style::svg_transform_ops) {
+            crate::style::apply_svg_transform_ops(style, ops);
+        }
+        if node.as_element().is_some_and(|name| name.local.as_ref() == "path") {
+            if let Some(path) = node.get_attribute_ns("", "d").and_then(crate::svg_style::path_attribute) {
+                style.svg_paint.get_or_insert_with(Default::default).insert("d", path);
+            }
+        }
+        for attr in node.attrs().into_iter().flatten() {
+            let name = attr.name.local.as_ref();
+            if attr.name.ns.as_ref().is_empty() && crate::style::svg_css_presentation_attribute(name)
+                && !matches!(name, "width" | "height") && !attr.value.contains("var(")
+            {
+                let value = attr.value.as_str();
+                if matches!(name, "font-size" | "word-spacing" | "letter-spacing")
+                    && value.trim().parse::<f32>().is_ok_and(f32::is_finite) {
+                    crate::style::apply_value(style, name, &format!("{}px", value.trim()));
+                } else {
+                    crate::style::apply_value(style, name, value);
+                }
+            }
+        }
+    }
     if node.as_element().is_some_and(|name| {
         name.local.as_ref() == "font" && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
     }) {
@@ -2463,45 +2724,40 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             crate::style::apply_inline(style, hint);
         }
     }
-    if let Some(direction) = node.get_attribute("dir") {
-        style.direction = match direction.trim().to_ascii_lowercase().as_str() {
-            "ltr" => Some(taffy::Direction::Ltr),
-            "rtl" => Some(taffy::Direction::Rtl),
-            _ => style.direction,
+    let html = node.as_element().filter(|name| name.ns.as_ref() == "http://www.w3.org/1999/xhtml");
+    if let Some(name) = html {
+        let direction = node.get_attribute("dir");
+        let valid = direction.filter(|dir| ["ltr", "rtl", "auto"].iter().any(|v| dir.eq_ignore_ascii_case(v)));
+        let tag = name.local.as_ref();
+        if valid.is_some() || tag == "bdi" || (tag == "input" && node.get_attribute("type").is_some_and(|v| v.eq_ignore_ascii_case("tel"))) {
+            style.direction = Some(if tree.direction_is_rtl(id) { taffy::Direction::Rtl } else { taffy::Direction::Ltr });
+        } else if direction.is_some() && tag == "body" {
+            style.direction = Some(taffy::Direction::Ltr);
+        }
+        let auto = valid.is_some_and(|dir| dir.eq_ignore_ascii_case("auto"));
+        let bidi = match tag {
+            "textarea" | "pre" if auto => Some("plaintext"),
+            // Chromium isolates the Text state, where the HTML rendering section asks for plaintext.
+            "input" if auto && matches!(node.input_type().as_str(), "search" | "tel" | "url" | "email") => Some("plaintext"),
+            "bdo" => Some("isolate-override"),
+            "bdi" => Some("isolate"),
+            _ if valid.is_some() => Some("isolate"),
+            _ => None,
         };
-    }
-    if let Some(color) = node.get_attribute("color") {
-        crate::style::apply_inline(style, &format!("color: {}", color));
-    }
-    if let Some(bgcolor) = node.get_attribute("bgcolor") {
-        crate::style::apply_inline(style, &format!("background-color: {}", bgcolor));
-    }
-    if let Some(width) = node.get_attribute("width") {
-        if width.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("width: {}px", width));
-        } else {
-            crate::style::apply_inline(style, &format!("width: {}", width));
+        if let Some(bidi) = bidi { crate::style::apply_value(style, "unicode-bidi", bidi); }
+        crate::style::html_hints::apply_box_attributes(node, name.local.as_ref(), style);
+    } else {
+        for property in ["width", "height"] {
+            if let Some(value) = node.get_attribute(property) {
+                if value.bytes().all(|c| c.is_ascii_digit()) {
+                    crate::style::apply_value(style, property, &format!("{value}px"));
+                } else {
+                    crate::style::apply_value(style, property, value);
+                }
+            }
         }
     }
-    if let Some(align) = node.get_attribute("align") {
-        crate::style::apply_inline(style, &format!("text-align: {}", align));
-    }
-    if let Some(valign) = node.get_attribute("valign") {
-        crate::style::apply_inline(style, &format!("vertical-align: {}", valign));
-    }
-    if let Some(cellspacing) = node.get_attribute("cellspacing") {
-        if cellspacing.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("border-spacing: {}px", cellspacing));
-        }
-    }
-    if let Some(height) = node.get_attribute("height") {
-        if height.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("height: {}px", height));
-        } else {
-            crate::style::apply_inline(style, &format!("height: {}", height));
-        }
-    }
-    if style.aspect_ratio.is_none() {
+    if style.aspect_ratio.is_none() && html.is_none() {
         let aw = node
             .get_attribute("width")
             .and_then(|w| w.parse::<f32>().ok());
@@ -2510,6 +2766,7 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             .and_then(|h| h.parse::<f32>().ok());
         if let (Some(w), Some(h)) = (aw, ah) {
             if w > 0.0 && h > 0.0 {
+                style.preferred_ratio = crate::style::aspect_ratio::AspectRatio::mapped(w, h);
                 style.aspect_ratio = Some(w / h);
                 style.aspect_ratio_is_mapped = true;
                 style.aspect_ratio_is_intrinsic = true;
@@ -2608,12 +2865,7 @@ fn apply_picture_source_hints(
         break;
     }
     let Some(source) = selected else { return };
-    let parse_dimension = |name| {
-        source
-            .get_attribute(name)
-            .and_then(|value| value.trim().parse::<f32>().ok())
-            .filter(|value| value.is_finite() && *value > 0.0)
-    };
+    let parse_dimension = |name| source.get_attribute(name).and_then(crate::style::html_hints::dimension);
     let width = parse_dimension("width");
     let height = parse_dimension("height");
     if width.is_none() && height.is_none() {
@@ -2622,16 +2874,29 @@ fn apply_picture_source_hints(
 
     // A missing source dimension explicitly maps to auto so it replaces the
     // corresponding fallback <img> presentation hint.
-    style.width = width.map_or(crate::Dimension::Auto, crate::Dimension::Px);
-    style.height = height.map_or(crate::Dimension::Auto, crate::Dimension::Px);
+    style.width = width.unwrap_or(crate::Dimension::Auto);
+    style.height = height.unwrap_or(crate::Dimension::Auto);
     style.width_set = true;
     style.height_set = true;
-    style.aspect_ratio = match (width, height) {
-        (Some(width), Some(height)) => Some(width / height),
-        _ => None,
+    style.preferred_ratio = match (width, height) {
+        (Some(crate::Dimension::Px(w)), Some(crate::Dimension::Px(h))) => crate::style::aspect_ratio::AspectRatio::mapped(w, h),
+        _ => Default::default(),
     };
+    style.aspect_ratio = style.preferred_ratio.used();
     style.aspect_ratio_is_mapped = style.aspect_ratio.is_some();
     style.aspect_ratio_is_intrinsic = style.aspect_ratio.is_some();
+}
+
+#[derive(Clone, Copy, Default)]
+struct CascadeControls {
+    dark: bool,
+    sizing: crate::style::flow_size::Inherited,
+}
+
+impl CascadeControls {
+    fn from_style(style: &crate::LayoutStyle) -> Self {
+        Self { dark: style.color_scheme_dark, sizing: crate::style::flow_size::Inherited::from_style(style) }
+    }
 }
 
 /// Compute the UA + author style for every element in preorder, maintaining
@@ -2655,16 +2920,17 @@ fn cascade_node_style(
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
+    image_device_scale: crate::style::image_values::Resolution,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     inherited_cell_padding: Option<f32>,
-    inherited_color_scheme_dark: bool,
+    controls: CascadeControls,
     fresh_styles: Option<&HashSet<NodeId>>,
     ancestor_display_none: bool,
 ) -> Option<(
     std::rc::Rc<HashMap<String, String>>,
     Option<f32>,
-    bool,
+    CascadeControls,
     bool,
 )> {
     // Text/comment payloads never participate in the cascade, and retained
@@ -2675,7 +2941,7 @@ fn cascade_node_style(
     // unless this element declares its own `--x` (then a richer map).
     let mut this_props = parent_props.clone();
     let mut descendant_cell_padding = inherited_cell_padding;
-    let mut descendant_color_scheme_dark = inherited_color_scheme_dark;
+    let mut descendant_controls = controls;
     let reuse_style = is_element
         && fresh_styles.is_some_and(|fresh| !fresh.contains(&id))
         && styles.contains_key(&id)
@@ -2685,7 +2951,7 @@ fn cascade_node_style(
             .get(&id)
             .cloned()
             .unwrap_or_else(|| parent_props.clone());
-        descendant_color_scheme_dark = styles.get(&id).is_some_and(|style| style.color_scheme_dark);
+        descendant_controls = CascadeControls::from_style(&styles[&id]);
         if let Some(evaluator) = container_evaluator.as_deref_mut() {
             evaluator.push_style_container(id, &styles[&id], &this_props);
         }
@@ -2693,8 +2959,7 @@ fn cascade_node_style(
             if node.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
                 descendant_cell_padding = node
                     .get_attribute("cellpadding")
-                    .and_then(|value| value.trim().parse::<f32>().ok())
-                    .filter(|value| value.is_finite() && *value >= 0.0);
+                    .and_then(crate::style::html_hints::pixel_length);
             }
         });
     } else if is_element {
@@ -2706,17 +2971,31 @@ fn cascade_node_style(
             // the outer table's value before reading the nested attribute.
             descendant_cell_padding = node
                 .get_attribute("cellpadding")
-                .and_then(|value| value.trim().parse::<f32>().ok())
-                .filter(|value| value.is_finite() && *value >= 0.0);
+                .and_then(crate::style::html_hints::pixel_length);
         }
         let mut style = crate::style::ua_style(elem.local.as_ref());
+        if elem.local.as_ref() == "rt" && rendered_parent(tree, id).is_some_and(|parent| {
+            tree.borrow_node(parent).and_then(|n| n.as_element().map(|e| e.local.as_ref() == "ruby")).unwrap_or(false)
+        }) {
+            style.ruby_display = crate::RubyDisplay::Annotation;
+            style.font_size_raw = Some(crate::Dimension::Percent(0.5));
+        }
+        if elem.ns.as_ref() == "http://www.w3.org/2000/svg" {
+            style.display = crate::Display::Inline;
+            // SVG 2's UA sheet clips non-root SVG viewports by default.
+            if elem.local.as_ref() == "svg" && node.parent != Some(tree.document()) {
+                crate::style::apply_value(&mut style, "overflow", "hidden");
+            }
+        }
         style.is_replaced_box = crate::inline::is_replaced(elem.local.as_ref());
         style.has_replaced_sizing = crate::inline::has_replaced_sizing(elem.local.as_ref())
             || (elem.local.as_ref() == "input"
                 && node
                     .get_attribute("type")
                     .is_some_and(|value| value.eq_ignore_ascii_case("image")));
-        style.color_scheme_dark = inherited_color_scheme_dark;
+        style.color_scheme_dark = controls.dark;
+        style.inherited_sizing = controls.sizing;
+        style.image_device_scale = image_device_scale;
         if matches!(elem.local.as_ref(), "dir" | "dl" | "menu" | "ol" | "ul") {
             let mut list_ancestor_count = 0usize;
             let mut has_list_or_definition_ancestor = false;
@@ -2765,6 +3044,31 @@ fn cascade_node_style(
             // mode does not; Hacker News and many old document templates omit
             // a doctype and rely on this spacing.
             style.margin_relative[2] = Some(crate::Dimension::Em(1.0));
+        }
+        if elem.local.as_ref() == "summary" && elem.ns.as_ref() == "http://www.w3.org/1999/xhtml" {
+            // HTML rendering, the details and summary elements: `details > summary:first-of-type` is a
+            // list item with an inside disclosure-closed marker that counts nothing, and
+            // `details[open] > summary:first-of-type` shows disclosure-open.
+            let html = |node: NodeId, name: &str| tree.with_node(node, |n| n.as_element()
+                .is_some_and(|e| e.ns.as_ref() == "http://www.w3.org/1999/xhtml" && e.local.as_ref() == name)).unwrap_or(false);
+            if let Some(details) = tree.with_node(id, |n| n.parent).flatten().filter(|&parent| html(parent, "details")) {
+                if tree.children(details).into_iter().find(|&child| html(child, "summary")) == Some(id) {
+                    let open = tree.with_node(details, |n| n.get_attribute("open").is_some()).unwrap_or(false);
+                    crate::style::apply_value(&mut style, "display", "list-item");
+                    crate::style::apply_value(&mut style, "counter-increment", "list-item 0");
+                    crate::style::apply_value(&mut style, "list-style-position", "inside");
+                    crate::style::apply_value(&mut style, "list-style-type", if open { "disclosure-open" } else { "disclosure-closed" });
+                }
+            }
+        }
+        if quirks_mode && matches!(elem.local.as_ref(), "li" | "dir" | "menu" | "ol" | "ul") {
+            let ancestor_is = |names: &[&str]| tree.ancestors(id).into_iter().any(|ancestor|
+                tree.with_node(ancestor, |node| node.as_element().is_some_and(|e| names.contains(&e.local.as_ref()))).unwrap_or(false));
+            let position = if ancestor_is(&["dir", "menu", "ol", "ul"]) { None }
+                else if elem.local.as_ref() == "li" { Some("inside") }
+                else if ancestor_is(&["li"]) { Some("outside") }
+                else { None };
+            if let Some(position) = position { crate::style::apply_value(&mut style, "list-style-position", position); }
         }
         if elem.local.as_ref() == "input" {
             let input_type = node
@@ -2816,7 +3120,7 @@ fn cascade_node_style(
                 style.display = crate::Display::None;
             }
         }
-        apply_presentational_hints(&node, &mut style);
+        apply_presentational_hints(tree, id, &node, &mut style);
         apply_picture_source_hints(tree, id, viewport, &mut style);
         let node_id = node.get_attribute("id");
         let classes: Vec<String> = node
@@ -2847,6 +3151,8 @@ fn cascade_node_style(
             }
             assigned_slot = tree.assigned_slot(slot);
         }
+        let active_svg = elem.ns.as_ref() == "http://www.w3.org/2000/svg" && (node.first_child.is_some() || tree.has_linked_svg_animation(id))
+            && animation_timeline.svg.sample_style(tree, id, f64::from(animation_sample.time.milliseconds) / 1000., &mut style);
         let effective_props = sheet.apply_with_shadow_scopes_at_animation_time(
             shadow_host_sheet.map(|sheet| &**sheet),
             &slotted_scopes,
@@ -2863,15 +3169,35 @@ fn cascade_node_style(
             animation_sample,
             animation_timeline,
             ancestor_display_none,
+            Some(styles),
         );
+        if active_svg {
+            style.css_animation_active = true;
+            style.animation_effect_impact = crate::AnimationEffectImpact::Geometry;
+        }
         if let Some(m) = effective_props {
             this_props = std::rc::Rc::new(m);
         }
         custom_properties.insert(id, this_props.clone());
+        if style.inherited_layout_properties != 0 || style.transitions.as_ref().is_some_and(|t| t.needs_inheritance())
+            || style.inherit_mix_blend_mode || style.inherit_isolation || style.inherit_filter || style.inherit_backdrop_filter {
+            let parent = rendered_parent(tree, id).and_then(|id| styles.get(&id));
+            crate::style::inherit_layout_properties(&mut style, parent);
+            crate::style::inherit_filters(&mut style, parent);
+            if style.inherit_mix_blend_mode {
+                style.mix_blend_mode = parent.and_then(|p| p.mix_blend_mode);
+            }
+            if style.inherit_isolation {
+                style.isolation_isolate = parent.is_some_and(|p| p.isolation_isolate);
+            }
+        }
         style.is_replaced_box |= style.content_image.is_some();
         style.has_replaced_sizing |= style.content_image.is_some();
         if let Some(evaluator) = container_evaluator.as_deref_mut() {
             evaluator.push_style_container(id, &style, &this_props);
+        }
+        if let Some(parent) = rendered_parent(tree, id).and_then(|node| styles.get(&node)) {
+            crate::style::image_values::inherit(&mut style, parent);
         }
         let (mut before_pseudo, mut after_pseudo, placeholder_pseudo) = sheet.all_pseudo_styles(
             tree,
@@ -2881,10 +3207,47 @@ fn cascade_node_style(
             &style,
             container_evaluator.as_deref_mut(),
         );
+        if style.is_list_item {
+            if let Some(pseudo) = sheet.marker_style(tree,matcher,id,&this_props,&style) {
+                style.marker = Some(Box::new(crate::ListMarker { pseudo: Some(Box::new(pseudo)), ..Default::default() }));
+            }
+        }
+        for (before, pseudo) in [(true,&mut before_pseudo),(false,&mut after_pseudo)] {
+            if let Some(target) = pseudo {
+                crate::style::image_values::inherit(target, &style);
+                if target.inherited_image_sources != 0 {
+                    crate::style::image_values::inherit_sources(target, Some(&style));
+                }
+            }
+            sheet.sample_css_pseudo(id,before,pseudo.as_mut(),&this_props,&style,animation_sample,animation_timeline);
+            let previous = styles.get(&id).filter(|old| !old.ancestor_display_none && old.display != crate::Display::None)
+                .and_then(|old| if before { old.before_pseudo.as_deref() } else { old.after_pseudo.as_deref() });
+            sheet.sample_pseudo_transitions(tree,matcher,id,before,pseudo.as_mut(),previous,&this_props,&style,
+                animation_sample,animation_timeline,container_evaluator.as_deref_mut());
+            if let Some(target) = pseudo {
+                style.animation_effect_impact = style.animation_effect_impact.max(target.animation_effect_impact);
+            }
+        }
+        if style.waapi_sample_state.is_some() {
+            for (name, pseudo) in [("::before", &mut before_pseudo), ("::after", &mut after_pseudo)] {
+                if let Some(target) = pseudo {
+                    crate::css::sample_waapi_properties(animation_timeline, id, target, animation_sample,
+                        Some(&this_props), Some(name), Some(&style));
+                }
+            }
+        }
         for pseudo in [&mut before_pseudo, &mut after_pseudo]
             .into_iter()
             .flatten()
         {
+            crate::style::inherit_layout_properties(pseudo, Some(&style));
+            crate::style::inherit_filters(pseudo, Some(&style));
+            if pseudo.inherit_mix_blend_mode {
+                pseudo.mix_blend_mode = style.mix_blend_mode;
+            }
+            if pseudo.inherit_isolation {
+                pseudo.isolation_isolate = style.isolation_isolate;
+            }
             pseudo.is_replaced_box = pseudo.content_image.is_some();
             pseudo.has_replaced_sizing = pseudo.content_image.is_some();
         }
@@ -2896,17 +3259,23 @@ fn cascade_node_style(
             .as_ref()
             .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
             .and_then(|pseudo| pseudo.before_content.clone());
+        if style.display == crate::Display::Block {
+            style.first_line_style = sheet.pseudo_styles_internal(tree, matcher, id, &this_props,
+                &style, container_evaluator.as_deref_mut(), Some(crate::css::pseudo_style::Query::Typographic("first-line"))).0.map(Box::new);
+            style.first_letter_style = sheet.pseudo_styles_internal(tree, matcher, id, &this_props,
+                &style, container_evaluator.as_deref_mut(), Some(crate::css::pseudo_style::Query::Typographic("first-letter"))).0.map(Box::new);
+        }
         style.before_pseudo = before_pseudo.map(Box::new);
         style.after_pseudo = after_pseudo.map(Box::new);
         style.placeholder_pseudo = placeholder_pseudo.map(Box::new);
-        descendant_color_scheme_dark = style.color_scheme_dark;
+        descendant_controls = CascadeControls::from_style(&style);
         styles.insert(id, style);
     }
 
     Some((
         this_props,
         descendant_cell_padding,
-        descendant_color_scheme_dark,
+        descendant_controls,
         is_element,
     ))
 }
@@ -2934,10 +3303,11 @@ fn cascade_walk(
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
+    image_device_scale: crate::style::image_values::Resolution,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     inherited_cell_padding: Option<f32>,
-    inherited_color_scheme_dark: bool,
+    controls: CascadeControls,
     fresh_styles: Option<&HashSet<NodeId>>,
 ) {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2958,7 +3328,7 @@ fn cascade_walk(
         sheet: &'a crate::css::Stylesheet,
         props: std::rc::Rc<HashMap<String, String>>,
         cell_padding: Option<f32>,
-        color_scheme_dark: bool,
+        controls: CascadeControls,
         display_none: bool,
         matcher_base: MatcherBase,
         use_container_evaluator: bool,
@@ -2976,7 +3346,7 @@ fn cascade_walk(
         sheet,
         props: parent_props.clone(),
         cell_padding: inherited_cell_padding,
-        color_scheme_dark: inherited_color_scheme_dark,
+        controls,
         display_none: false,
         matcher_base: MatcherBase::Incremental,
         use_container_evaluator: true,
@@ -3025,7 +3395,7 @@ fn cascade_walk(
                 let Some((
                     this_props,
                     descendant_cell_padding,
-                    descendant_color_scheme_dark,
+                    descendant_controls,
                     is_element,
                 )) = cascade_node_style(
                     tree,
@@ -3040,10 +3410,11 @@ fn cascade_walk(
                     evaluator,
                     quirks_mode,
                     viewport,
+                    image_device_scale,
                     animation_sample,
                     animation_timeline,
                     visit.cell_padding,
-                    visit.color_scheme_dark,
+                    visit.controls,
                     fresh_styles,
                     visit.display_none,
                 )
@@ -3068,7 +3439,7 @@ fn cascade_walk(
                                 sheet: shadow_sheet,
                                 props: this_props.clone(),
                                 cell_padding: None,
-                                color_scheme_dark: descendant_color_scheme_dark,
+                                controls: descendant_controls,
                                 display_none: descendant_display_none,
                                 matcher_base: MatcherBase::FreshEmpty,
                                 use_container_evaluator: false,
@@ -3087,7 +3458,7 @@ fn cascade_walk(
                             sheet: assigned_sheet,
                             props: this_props.clone(),
                             cell_padding: descendant_cell_padding,
-                            color_scheme_dark: descendant_color_scheme_dark,
+                            controls: descendant_controls,
                             display_none: descendant_display_none,
                             matcher_base: MatcherBase::FreshFromAncestors,
                             use_container_evaluator: true,
@@ -3107,7 +3478,7 @@ fn cascade_walk(
                         sheet: visit.sheet,
                         props: this_props.clone(),
                         cell_padding: descendant_cell_padding,
-                        color_scheme_dark: descendant_color_scheme_dark,
+                        controls: descendant_controls,
                         display_none: descendant_display_none,
                         matcher_base: MatcherBase::Incremental,
                         use_container_evaluator: visit.use_container_evaluator,
@@ -3119,46 +3490,54 @@ fn cascade_walk(
 }
 
 #[derive(Default)]
-struct CssCounterState {
-    values: HashMap<String, Vec<i32>>,
+struct CssCounterState<'a> {
+    rules: Option<&'a HashMap<String,crate::css::counter_style::Rule>>,
+    quote_depth: usize,
+    depth: usize,
+    containment_depth: usize,
+    values: HashMap<String, Vec<(usize, i32)>>,
 }
 
-impl CssCounterState {
-    fn apply(
-        &mut self,
-        reset: &[crate::CounterDirective],
-        increment: &[crate::CounterDirective],
-        set: &[crate::CounterDirective],
-    ) -> Vec<String> {
-        let mut created = Vec::new();
-        for directive in reset {
-            self.values
-                .entry(directive.name.clone())
-                .or_default()
-                .push(directive.value);
-            created.push(directive.name.clone());
+impl CssCounterState<'_> {
+    fn text(&self, value: i32, style: &crate::GeneratedCounterStyle) -> String {
+        if let (Some(rules),crate::GeneratedCounterStyle::Named(name)) = (self.rules,style) {
+            return crate::css::counter_style::format(rules,name,value);
         }
-        for directive in increment {
-            let stack = self.values.entry(directive.name.clone()).or_default();
-            if stack.is_empty() {
-                stack.push(0);
-                created.push(directive.name.clone());
-            }
-            if let Some(value) = stack.last_mut() {
-                *value = value.saturating_add(directive.value);
+        crate::css::format_counter_value(value,style.clone())
+    }
+
+    fn counter(&mut self, name: &str, initial: Option<i32>, created: &mut Vec<String>) -> &mut i32 {
+        let stack = self.values.entry(name.to_owned()).or_default();
+        if stack.last().is_none_or(|(depth, _)| *depth < self.containment_depth || initial.is_some() && *depth != self.depth) {
+            stack.push((self.depth, initial.unwrap_or(0)));
+            created.push(name.to_owned());
+        }
+        let (_, value) = stack.last_mut().unwrap();
+        if let Some(initial) = initial { *value = initial; }
+        value
+    }
+
+    fn apply(&mut self, style: &crate::LayoutStyle, created: &mut Vec<String>) {
+        for directive in &style.counter_reset {
+            self.counter(&directive.name, Some(directive.value), created);
+        }
+        for directive in &style.counter_increment {
+            let value = self.counter(&directive.name, None, created);
+            if let Some(next) = value.checked_add(directive.value) { *value = next; }
+        }
+        for directive in &style.counter_set {
+            *self.counter(&directive.name, None, created) = directive.value;
+        }
+    }
+
+    fn finish_sibling(&mut self, created: Vec<String>, siblings: &mut Vec<String>) {
+        for name in created {
+            if self.values.get(&name).is_some_and(|stack| stack.iter().rev().nth(1).is_some_and(|(depth, _)| *depth >= self.containment_depth)) {
+                self.values.get_mut(&name).unwrap().pop();
+            } else {
+                siblings.push(name);
             }
         }
-        for directive in set {
-            let stack = self.values.entry(directive.name.clone()).or_default();
-            if stack.is_empty() {
-                stack.push(0);
-                created.push(directive.name.clone());
-            }
-            if let Some(value) = stack.last_mut() {
-                *value = directive.value;
-            }
-        }
-        created
     }
 
     fn pop_created(&mut self, created: &[String]) {
@@ -3172,19 +3551,26 @@ impl CssCounterState {
         }
     }
 
-    fn render(&self, items: &[crate::GeneratedContentItem]) -> String {
+    fn render(&mut self, items: &[crate::GeneratedContentItem], tree: &DomTree, id: NodeId,
+        styles: &HashMap<NodeId, crate::LayoutStyle>, pseudo: &crate::LayoutStyle) -> String {
         let mut result = String::new();
         for item in items {
             match item {
+                crate::GeneratedContentItem::Quote { opening, visible } => {
+                    if !opening && self.quote_depth == 0 { continue; }
+                    if !opening { self.quote_depth -= 1; }
+                    if *visible { crate::style::quotes::append(&mut result, tree, id, styles, pseudo, self.quote_depth, *opening); }
+                    if *opening { self.quote_depth = self.quote_depth.saturating_add(1); }
+                }
                 crate::GeneratedContentItem::Text(text) => result.push_str(text),
                 crate::GeneratedContentItem::Counter { name, style } => {
                     let value = self
                         .values
                         .get(name)
                         .and_then(|stack| stack.last())
-                        .copied()
+                        .map(|(_, value)| *value)
                         .unwrap_or(0);
-                    result.push_str(&crate::css::format_counter_value(value, *style));
+                    result.push_str(&self.text(value,style));
                 }
                 crate::GeneratedContentItem::Counters {
                     name,
@@ -3192,14 +3578,14 @@ impl CssCounterState {
                     style,
                 } => {
                     if let Some(stack) = self.values.get(name).filter(|stack| !stack.is_empty()) {
-                        for (index, value) in stack.iter().enumerate() {
+                        for (index, (_, value)) in stack.iter().enumerate() {
                             if index != 0 {
                                 result.push_str(separator);
                             }
-                            result.push_str(&crate::css::format_counter_value(*value, *style));
+                            result.push_str(&self.text(*value,style));
                         }
                     } else {
-                        result.push_str(&crate::css::format_counter_value(0, *style));
+                        result.push_str(&self.text(0,style));
                     }
                 }
             }
@@ -3208,41 +3594,104 @@ impl CssCounterState {
     }
 }
 
+fn decorating_box(id: NodeId, style: &crate::LayoutStyle) -> Option<NodeId> {
+    if !style.display_contents && [style.underline, style.overline, style.line_through].contains(&Some(true)) {
+        Some(id)
+    } else { style.decoration_parent }
+}
+
 /// Resolve generated CSS counter text in tree order after the complete author
 /// cascade is known. Counter scopes created by an element remain visible to
 /// its descendants and following siblings, and expire with their shared
 /// parent. That is the scope shape used by browser counter managers and covers
 /// nested chapter numbering as well as line counters reset on a `<code>`.
-fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
+fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>, sheet: &crate::css::Stylesheet) {
     fn walk(
         tree: &DomTree,
         id: NodeId,
         styles: &mut HashMap<NodeId, crate::LayoutStyle>,
         counters: &mut CssCounterState,
+        marker_name: &str, inside: bool, step: i32,
     ) -> Vec<String> {
-        if tree.with_node(id, |_| ()).is_none() {
-            return Vec::new();
+        let Some(node) = tree.borrow_node(id) else { return Vec::new() };
+        if styles.get(&id).is_some_and(|s| s.display == crate::Display::None) { return Vec::new(); }
+        let tag = node.as_element().map(|e| e.local.as_ref()).unwrap_or("");
+        let reversed = tag == "ol" && node.get_attribute("reversed").is_some();
+        let step = if tag == "ol" { if reversed {-1} else {1} } else {step};
+        let mut created = Vec::new();
+        let contents = styles.get(&id).is_some_and(|s| s.display_contents);
+        if !contents && matches!(tag,"ol"|"ul") && !styles.get(&id).is_some_and(|s| s.counter_reset.iter().any(|d| d.name == "list-item")) {
+            let start = node.get_attribute("start").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or_else(||
+                if reversed { rendered_children(tree,id).into_iter().filter(|c| styles.get(c).is_some_and(|s| s.is_list_item)).count() as i32 } else {1});
+            counters.counter("list-item", Some(start.saturating_sub(step)), &mut created);
         }
-        if styles
-            .get(&id)
-            .is_some_and(|style| style.display == crate::Display::None)
-        {
-            return Vec::new();
-        }
-
-        let created = styles.get(&id).map_or_else(Vec::new, |style| {
-            counters.apply(
-                &style.counter_reset,
-                &style.counter_increment,
-                &style.counter_set,
-            )
-        });
-
-        if let Some(style) = styles.get_mut(&id) {
-            if let Some(pseudo) = style.before_pseudo.as_mut() {
-                if let Some(items) = pseudo.generated_content.as_deref() {
-                    pseudo.before_content = Some(counters.render(items));
+        if let Some(style) = styles.get(&id).filter(|s| !s.display_contents) { counters.apply(style, &mut created); }
+        let mut inherited_name = None;
+        let mut inside = inside;
+        if let Some(style) = styles.get(&id) {
+            if let Some(map) = &style.longhands {
+                if let Some(value) = map.get("list-style-position") {
+                    if value != "inherit" { inside = value == "inside"; }
                 }
+                inherited_name = map.get("list-style-type").cloned();
+            }
+            if inherited_name.is_none() {
+                inherited_name = style.list_style.map(|kind| match kind {
+                    crate::ListStyle::None => "none", crate::ListStyle::Disc => "disc",
+                    crate::ListStyle::Circle => "circle", crate::ListStyle::Square => "square", crate::ListStyle::Decimal => "decimal",
+                }.to_owned());
+            }
+        }
+        let marker_name = inherited_name.as_deref().unwrap_or(marker_name);
+        if styles.get(&id).is_some_and(|s| s.is_list_item) {
+            let style = &styles[&id];
+            let explicit = style.counter_increment.iter().chain(&style.counter_set).any(|d| d.name=="list-item");
+            let number = counters.counter("list-item", None, &mut created);
+            if !explicit { *number = number.saturating_add(step); }
+            if let Some(value) = node.get_attribute("value").and_then(|v| v.parse().ok()) { *number = value; }
+            let number = *number;
+            let authored = style.marker.as_ref().and_then(|m| m.pseudo.as_deref()).and_then(|p|
+                Some(counters.render(p.generated_content.as_deref()?,tree,id,styles,p)));
+            // Chrome draws the predefined symbol markers as shapes, so text decorations skip them; the
+            // other counter styles and authored content are text and take them.
+            let symbol = authored.is_none() && matches!(marker_name, "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed");
+            // `direction` is inherited and not yet propagated here: take the nearest specified value.
+            let rtl = std::iter::successors(Some(id), |&node| rendered_parent(tree, node))
+                .find_map(|node| styles.get(&node)?.direction) == Some(taffy::Direction::Rtl);
+            let text = authored.unwrap_or_else(|| match marker_name {
+                "none" => String::new(), "disc" => "• ".into(), "circle" => "◦ ".into(), "square" => "▪ ".into(),
+                // CSS Counter Styles 3 section 6.4: a closed disclosure points in the inline direction.
+                "disclosure-closed" if rtl => "◂ ".into(),
+                name => crate::css::counter_style::marker(counters.rules.unwrap(),name,number),
+            });
+            // The marker's own `text-transform` applies to its text; without an authored ::marker style
+            // it is the UA value `none`. Every marker path then draws this text untransformed.
+            let transform = style.marker.as_ref().and_then(|m| m.pseudo.as_ref()?.text_transform).unwrap_or(crate::TextTransform::None);
+            let text = transform_word_leaf_text(&text, transform);
+            let marker = styles.get_mut(&id).unwrap().marker.get_or_insert_with(Default::default);
+            marker.text = text;
+            marker.inside = inside;
+            marker.symbol = symbol;
+        }
+        let box_depth = usize::from(!contents);
+        counters.depth += box_depth;
+        let isolated = styles.get(&id).is_some_and(|s| s.containment & crate::CONTAIN_STYLE != 0 ||
+            s.containing_block_triggers & crate::CB_TRIGGER_CONTENT_VISIBILITY != 0);
+        let outer = (counters.containment_depth, counters.quote_depth);
+        if isolated { counters.containment_depth = counters.depth; }
+        let mut child_scopes = Vec::new();
+        let mut before_created = Vec::new();
+        let text = styles.get(&id).and_then(|s| s.before_pseudo.as_deref())
+            .filter(|p| p.display != crate::Display::None)
+            .and_then(|p| {
+                let content = p.generated_content.as_deref()?;
+                counters.apply(p, &mut before_created);
+                Some(counters.render(content,tree,id,styles,p))
+            });
+        counters.finish_sibling(before_created, &mut child_scopes);
+        if let Some(style) = styles.get_mut(&id) {
+            if let (Some(pseudo),Some(text)) = (style.before_pseudo.as_mut(),text) {
+                pseudo.before_content = Some(text);
             }
             style.before_content = style
                 .before_pseudo
@@ -3251,17 +3700,23 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
                 .and_then(|pseudo| pseudo.before_content.clone());
         }
 
-        let mut child_scopes = Vec::new();
         for child in rendered_children(tree, id) {
-            child_scopes.extend(walk(tree, child, styles, counters));
+            let added = walk(tree, child, styles, counters, marker_name, inside, step);
+            counters.finish_sibling(added, &mut child_scopes);
         }
-        counters.pop_created(&child_scopes);
-
+        let text = styles.get(&id).and_then(|s| s.after_pseudo.as_deref())
+            .filter(|p| p.display != crate::Display::None)
+            .and_then(|p| {
+                let content = p.generated_content.as_deref()?;
+                counters.apply(p, &mut child_scopes);
+                Some(counters.render(content,tree,id,styles,p))
+            });
+        if contents { created.extend(child_scopes); } else { counters.pop_created(&child_scopes); }
+        if isolated { (counters.containment_depth, counters.quote_depth) = outer; }
+        counters.depth -= box_depth;
         if let Some(style) = styles.get_mut(&id) {
-            if let Some(pseudo) = style.after_pseudo.as_mut() {
-                if let Some(items) = pseudo.generated_content.as_deref() {
-                    pseudo.before_content = Some(counters.render(items));
-                }
+            if let (Some(pseudo),Some(text)) = (style.after_pseudo.as_mut(),text) {
+                pseudo.before_content = Some(text);
             }
             style.after_content = style
                 .after_pseudo
@@ -3275,8 +3730,8 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
         created
     }
 
-    let mut counters = CssCounterState::default();
-    let root_scopes = walk(tree, tree.document(), styles, &mut counters);
+    let mut counters = CssCounterState { rules: Some(&sheet.counter_styles), ..Default::default() };
+    let root_scopes = walk(tree, tree.document(), styles, &mut counters,"disc",false,1);
     counters.pop_created(&root_scopes);
 }
 
@@ -3309,6 +3764,9 @@ pub fn layout_dom_with_resources(
     let fonts: Vec<_> = fonts
         .iter()
         .map(|data| crate::inline::WebFont {
+            #[cfg(feature = "paint")]
+            descriptors: None,
+            ranges: None,
             data: std::sync::Arc::new(data.clone()),
             family: None,
             weight: None,
@@ -3375,6 +3833,41 @@ enum RetainedStylePlan {
         has_animation_damage: bool,
     },
     Full,
+}
+
+#[cfg(feature = "paint")]
+pub(crate) fn video_style_scope(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    cache: &mut crate::css::StylesheetCache,
+    mutations: &[RetainedStyleMutation],
+) -> Option<HashSet<NodeId>> {
+    let refused = |reason| { crate::frame_stats::probe_declined(reason); None };
+    if mutations.is_empty() { return refused("no mutation"); }
+    if tree.has_shadow_roots() { return refused("shadow root"); }
+    for mutation in mutations {
+        let reason = match mutation {
+            RetainedStyleMutation::Tree(_) | RetainedStyleMutation::Attribute(_) => continue,
+            RetainedStyleMutation::Cascade => "mutation kind: Cascade",
+            RetainedStyleMutation::Animation { .. } => "mutation kind: Animation",
+            RetainedStyleMutation::WaapiAnimation { .. } => "mutation kind: WaapiAnimation",
+            RetainedStyleMutation::Resource => "mutation kind: Resource",
+        };
+        return refused(reason);
+    }
+    let sources = document_stylesheet_sources(tree, viewport, crate::CssMediaType::Screen);
+    let (sheet, hit) = cache.get_or_parse(tree, &sources, viewport, crate::CssMediaType::Screen);
+    let map = sheet.invalidation_map();
+    if !hit { return refused("stylesheet cache miss"); }
+    if sheet.has_container_queries() { return refused("container query"); }
+    if map.has_dynamic_attribute_reads() { return refused("attr() read"); }
+    if !map.attribute_dependencies("style").is_empty() { return refused("[style] selector"); }
+    if !map.relational_invalidations().is_empty() { return refused("relational selector"); }
+    match retained_style_plan(tree, &sheet, mutations) {
+        RetainedStylePlan::Reuse { has_animation_damage: true, .. } => refused("animation damage"),
+        RetainedStylePlan::Reuse { dirty, .. } => Some(dirty),
+        RetainedStylePlan::Full => refused("plan not reusable"),
+    }
 }
 
 fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) {
@@ -3596,11 +4089,17 @@ fn add_relational_tree_invalidation(
                 candidates.insert(parent);
             }
         }
+        TreeStyleMutation::Replace { parent, .. } => {
+            add_removed_relational_anchor_candidates(tree, parent, &mut candidates);
+            for child in tree.children(parent) {
+                add_inserted_relational_anchor_candidates(tree, child, &mut candidates);
+            }
+        }
     }
 
     for invalidation in map.relational_invalidations() {
         let triggered = match mutation {
-                TreeStyleMutation::Remove { .. } => true,
+                TreeStyleMutation::Remove { .. } | TreeStyleMutation::Replace { .. } => true,
                 TreeStyleMutation::Insert { node, .. } => {
                     subtree_may_match_relational_path(tree, invalidation, *node)
                         || invalidation.unkeyed_subject
@@ -3895,6 +4394,11 @@ fn empty_state_may_have_changed(
     parent: NodeId,
     mutations: &[RetainedStyleMutation],
 ) -> bool {
+    if mutations.iter().any(|mutation| matches!(mutation,
+        RetainedStyleMutation::Tree(TreeStyleMutation::Replace { parent: target, .. }) if *target == parent
+    )) {
+        return true;
+    }
     let relevant_children = tree
         .children(parent)
         .into_iter()
@@ -3908,24 +4412,8 @@ fn empty_state_may_have_changed(
         .count();
     let boundary_mutations = mutations
         .iter()
-        .filter(|mutation| match mutation {
-            RetainedStyleMutation::Attribute(_) => false,
-            RetainedStyleMutation::Animation { .. } => false,
-            RetainedStyleMutation::WaapiAnimation { .. } => false,
-            RetainedStyleMutation::Resource => false,
-            RetainedStyleMutation::Tree(TreeStyleMutation::Insert {
-                old_parent,
-                new_parent,
-                ..
-            }) => *new_parent == parent || *old_parent == Some(parent),
-            RetainedStyleMutation::Tree(TreeStyleMutation::Remove { old_parent, .. }) => {
-                *old_parent == parent
-            }
-            RetainedStyleMutation::Tree(TreeStyleMutation::Text {
-                parent: text_parent,
-                ..
-            }) => *text_parent == Some(parent),
-        })
+        .filter(|mutation| matches!(mutation, RetainedStyleMutation::Tree(tree)
+            if tree.parents().any(|target| target == parent)))
         .count();
     // At least one relevant child untouched by this mutation batch proves the
     // parent was non-empty before and after every queued boundary operation.
@@ -3975,15 +4463,40 @@ fn retained_style_plan(
     sheet: &crate::css::Stylesheet,
     mutations: &[RetainedStyleMutation],
 ) -> RetainedStylePlan {
+    if mutations.contains(&RetainedStyleMutation::Cascade) { return RetainedStylePlan::Full; }
     let mut dirty = HashSet::new();
     let mut batched_insert_parents = HashSet::new();
     let mut checked_empty_parents = HashSet::new();
     let mut insertion_counts = HashMap::new();
+    let mut direction_roots = HashSet::new();
     for mutation in mutations {
-        if let RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node, new_parent, .. }) = mutation {
-            if tree.with_node(*node, |node| node.is_element()).unwrap_or(false) {
-                *insertion_counts.entry(*new_parent).or_insert(0) += 1;
+        let parents = match mutation {
+            RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node, old_parent, new_parent }) => {
+                if tree.with_node(*node, |node| node.is_element()).unwrap_or(false) {
+                    *insertion_counts.entry(*new_parent).or_insert(0) += 1;
+                }
+                [*old_parent, Some(*new_parent)]
             }
+            RetainedStyleMutation::Tree(TreeStyleMutation::Remove { old_parent, .. }) => [Some(*old_parent), None],
+            RetainedStyleMutation::Tree(TreeStyleMutation::Text { parent, .. }) => [*parent, None],
+            RetainedStyleMutation::Tree(TreeStyleMutation::Replace { parent, .. }) => [Some(*parent), None],
+            RetainedStyleMutation::Attribute(change) if change.name.eq_ignore_ascii_case("dir") =>
+                [tree.with_node(change.node, |node| node.parent).flatten(), None],
+            _ => continue,
+        };
+        direction_roots.extend(parents.into_iter().flatten().filter_map(|parent| tree.auto_direction_text_root(parent)));
+    }
+    if !direction_roots.is_empty() {
+        let map = sheet.invalidation_map();
+        let dependencies = map.state_dependencies("dir");
+        if dependencies.iter().any(|d| map.is_relational_rule(d.rule_order)
+            || d.reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE)) {
+            return RetainedStylePlan::Full;
+        }
+        let siblings = dependencies.iter().any(|d| d.reaches.contains(crate::css::InvalidationReaches::SIBLINGS));
+        for root in direction_roots {
+            add_style_subtree(tree, root, &mut dirty);
+            if siblings { add_following_sibling_subtrees(tree, root, &mut dirty); }
         }
     }
     let mut has_animation_damage = false;
@@ -4056,7 +4569,7 @@ fn retained_style_plan(
                         tree, map, new_parent, mutations, &mut dirty, &mut checked_empty_parents,
                     );
                 }
-                TreeStyleMutation::Remove { node, old_parent } => {
+                TreeStyleMutation::Remove { node, old_parent, .. } => {
                     if subtree_contains_style_element(tree, node)
                         || node_is_style_text(tree, node, Some(old_parent))
                     {
@@ -4102,6 +4615,22 @@ fn retained_style_plan(
                         dirty.insert(node);
                     }
                 }
+                TreeStyleMutation::Replace { parent, .. } => {
+                    let affects_stylesheet = std::iter::once(parent)
+                        .chain(tree.descendants(parent))
+                        .any(|id| tree.borrow_node(id).is_some_and(|node| {
+                            node.as_element().is_some_and(|element| {
+                                matches!(element.local.as_ref(), "style" | "link")
+                            })
+                        }));
+                    if affects_stylesheet || !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                        return RetainedStylePlan::Full;
+                    }
+                    add_style_subtree(tree, parent, &mut dirty);
+                    add_empty_parent_scope(
+                        tree, map, parent, mutations, &mut dirty, &mut checked_empty_parents,
+                    );
+                }
             }
             continue;
         };
@@ -4115,6 +4644,24 @@ fn retained_style_plan(
             continue;
         }
         let name = mutation.name.to_ascii_lowercase();
+        if tree.with_node(mutation.node, crate::svg_animation::is_animation_element).unwrap_or(false) {
+            let element = tree.borrow_node(mutation.node).unwrap();
+            if name == "href" {
+                for reference in [&mutation.old_value, &mutation.new_value] {
+                    let target = match reference {
+                        Some(url) => url.strip_prefix('#').and_then(|id| tree.get_element_by_id(id)),
+                        None => element.parent,
+                    };
+                    if let Some(target) = target { add_style_subtree(tree, target, &mut dirty); }
+                }
+            } else {
+                let target = match element.svg_animation_href() {
+                    Some(url) => url.strip_prefix('#').and_then(|id| tree.get_element_by_id(id)),
+                    None => element.parent,
+                };
+                if let Some(target) = target { add_style_subtree(tree, target, &mut dirty); }
+            }
+        }
         match retained_attribute_mutation_kind(tree, mutation.node, &name) {
             RetainedAttributeMutationKind::Full => return RetainedStylePlan::Full,
             RetainedAttributeMutationKind::Subtree => {
@@ -4154,14 +4701,27 @@ fn retained_style_plan(
         // states. Include both sides of paired states so removing an attribute
         // invalidates rules such as `:enabled` and `:optional`, not only the
         // positive state.
+        if matches!(name.as_str(), "checked" | "type" | "name" | "form" | "id")
+            && !map.state_dependencies("indeterminate").is_empty()
+            && tree.with_node(mutation.node, |node| node.as_element().is_some_and(|tag|
+                tag.local.as_ref() == "form" || tag.local.as_ref() == "input" &&
+                (name == "type" || node.get_attribute("type").is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))))).unwrap_or(false) {
+            return RetainedStylePlan::Full;
+        }
+        if (name == "contenteditable" && !map.state_dependencies("read-write").is_empty())
+            || (matches!(name.as_str(), "type" | "form") && !map.state_dependencies("default").is_empty()) {
+            return RetainedStylePlan::Full;
+        }
         let states: &[&str] = match name.as_str() {
-            "checked" | "selected" => &["checked"],
-            "disabled" => &["disabled", "enabled"],
+            "checked" | "selected" => &["checked", "default"],
+            "disabled" => &["disabled", "enabled", "read-only", "read-write"],
             "dir" => &["dir"],
             "href" => &["any-link", "link", "visited"],
             "lang" | "xml:lang" => &["lang"],
             "open" => &["open"],
-            "placeholder" | "value" => &["placeholder-shown"],
+            "placeholder" => &["placeholder-shown"],
+            "value" => &["placeholder-shown", "dir", "indeterminate"],
+            "type" => &["placeholder-shown", "dir", "indeterminate", "required", "optional", "read-only", "read-write"],
             "readonly" => &["read-only", "read-write"],
             "required" => &["required", "optional"],
             _ => &[],
@@ -4248,7 +4808,7 @@ fn shadow_stylesheets_ignore_attributes<'a>(
         .values()
         .flatten()
         .all(|source| {
-            let bytes = source.as_bytes();
+            let bytes = source.text.as_bytes();
             // shortcut: uncertain source spellings use full layout; avoid parsing
             // shadow CSS twice when a dependency already requires that fallback.
             !bytes.contains(&b'\\')
@@ -4531,7 +5091,7 @@ fn collect_shadow_stylesheets(
     collect_shadow_stylesheet_sources(tree, viewport, media_type)
         .into_iter()
         .map(|(root, sources)| {
-            let sheet = crate::css::Stylesheet::parse_for_viewport_and_media(
+            let sheet = crate::css::Stylesheet::from_sources(
                 tree, &sources, viewport, media_type,
             );
             (root, std::sync::Arc::new(sheet))
@@ -4543,11 +5103,10 @@ fn collect_shadow_stylesheet_sources(
     tree: &DomTree,
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
-) -> HashMap<NodeId, Vec<String>> {
+) -> HashMap<NodeId, Vec<crate::css::StylesheetSource>> {
     if !tree.has_shadow_roots() {
         return HashMap::new();
     }
-    let external = tree.external_stylesheets();
     let mut roots = Vec::new();
     let mut stack = vec![tree.document()];
     let mut visited = HashSet::new();
@@ -4562,43 +5121,11 @@ fn collect_shadow_stylesheet_sources(
         stack.extend(tree.children(node).into_iter().rev());
     }
 
+    let external = tree.external_stylesheets();
     roots
         .into_iter()
         .map(|root| {
-            let mut sources = Vec::new();
-            for node_id in tree.descendants(root) {
-                let Some(node) = tree.borrow_node(node_id) else {
-                    continue;
-                };
-                let Some(element) = node.as_element() else {
-                    continue;
-                };
-                let media_applies = node.get_attribute("media").is_none_or(|media| {
-                    media.trim().is_empty()
-                        || crate::css::media_query_applies_for_viewport_and_type(
-                            media, viewport, media_type,
-                        )
-                });
-                let linked = element.local.as_ref() == "link"
-                    && node.get_attribute("disabled").is_none()
-                    && node.get_attribute("rel").is_some_and(|rel| {
-                        rel.split_ascii_whitespace()
-                            .any(|part| part.eq_ignore_ascii_case("stylesheet"))
-                    });
-                if media_applies && (linked || element.local.as_ref() == "style") {
-                    if let Some(sheet) = external.get(&node_id) {
-                        if let Some(rules) = &sheet.cssom_rules {
-                            if !linked { sources.extend(sheet.sources.iter().map(ToString::to_string)); }
-                            sources.push(rules.iter().map(|rule| rule.as_ref()).collect::<Vec<_>>().join("\n"));
-                            continue;
-                        }
-                        sources.extend(sheet.sources.iter().map(ToString::to_string));
-                    }
-                }
-                if media_applies && element.local.as_ref() == "style" {
-                    sources.push(tree.text_content(node_id));
-                }
-            }
+            let sources = stylesheet_sources(tree, root, viewport, media_type, &external);
             (root, sources)
         })
         .collect()
@@ -4630,12 +5157,19 @@ pub struct NonGeometricStyleCache {
     has_container_queries: bool,
     styles: HashMap<NodeId, crate::LayoutStyle>,
     custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
+    ancestors: HashMap<NodeId, (Option<f32>, CascadeControls, bool, bool)>,
+    saved_before: HashSet<NodeId>,
     path: Vec<NodeId>,
 }
 
 #[cfg(feature = "paint")]
 impl NonGeometricStyleCache {
+    pub fn remember_before_change(&mut self, node: NodeId, timeline: &mut crate::AnimationTimelineState) {
+        if self.saved_before.insert(node) {
+            if let Some(style) = self.styles.get(&node) { timeline.queried_before.insert(node,style.clone()); }
+        }
+    }
+
     pub fn supports(property: &str) -> bool {
         matches!(property, "display" | "float" | "clear" | "position" | "z-index"
             | "visibility" | "pointer-events" | "opacity" | "background-color"
@@ -4649,7 +5183,7 @@ impl NonGeometricStyleCache {
         cache: &crate::css::StylesheetCache,
     ) -> Option<Self> {
         let sources = document_stylesheet_sources(tree, viewport, media_type);
-        let sheet = cache.get(&sources, viewport, media_type)?;
+        let sheet = cache.get(tree, &sources, viewport, media_type)?;
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
@@ -4662,7 +5196,7 @@ impl NonGeometricStyleCache {
         Self {
             has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
             styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
-            path: Vec::new(),
+            path: Vec::new(), saved_before: HashSet::new(),
         }
     }
 
@@ -4697,14 +5231,18 @@ impl NonGeometricStyleCache {
         let mut matcher = tree.matcher();
         let mut props = std::rc::Rc::new(HashMap::new());
         let mut cell_padding = None;
-        let mut dark = false;
+        let mut controls = CascadeControls::default();
         let mut color = None;
+        let mut background = crate::color::BackgroundCascade::default();
+        let mut opacity = None;
         let mut pointer_events = false;
+        let mut svg_pointer_events = None;
         let mut visibility_hidden = false;
         let shadow_sheets = HashMap::new();
         let mut timeline = crate::AnimationTimelineState::default();
         let mut ancestor_display_none = false;
         let mut parent_is_item_container = false;
+        let mut parent_inlinifies = false;
         let mut root = true;
         for &node in &path {
             if let Some(&(padding, scheme, hidden, item_container)) = self.ancestors.get(&node)
@@ -4712,54 +5250,69 @@ impl NonGeometricStyleCache {
             {
                 props = self.custom_properties.get(&node)?.clone();
                 cell_padding = padding;
-                dark = scheme;
+                controls = scheme;
                 ancestor_display_none = hidden;
                 parent_is_item_container = item_container;
                 let style = self.styles.get(&node)?;
+                parent_inlinifies = style.inlinify_children;
                 color = style.color;
+                background.remember(style, Default::default());
+                opacity = style.opacity;
                 pointer_events = style.pointer_events_none.unwrap_or(false);
+                svg_pointer_events = style.svg_pointer_events;
                 visibility_hidden = style.computed_visibility_hidden;
                 root = false;
                 matcher.push_ancestor(tree, node);
                 continue;
             }
-            let (next_props, next_padding, next_dark, element) = cascade_node_style(
+            let (next_props, next_padding, next_controls, element) = cascade_node_style(
                 tree, node, &self.sheet, &self.sheet, &shadow_sheets, &mut matcher,
                 &mut self.styles, &mut self.custom_properties, &props, &mut None, self.quirks,
-                self.viewport, crate::AnimationSample::default(), &mut timeline,
-                cell_padding, dark, None, ancestor_display_none,
+                self.viewport, Default::default(), crate::AnimationSample::default(), &mut timeline,
+                cell_padding, controls, None, ancestor_display_none,
             )?;
             props = next_props;
             cell_padding = next_padding;
-            dark = next_dark;
+            controls = next_controls;
             if !element { continue; }
             matcher.push_ancestor(tree, node);
             let style = self.styles.get_mut(&node)?;
             // Native-control normalization hides this input even against
             // author display declarations; no intrinsic geometry is needed.
-            if tree.with_node(node, |node| {
-                node.as_element().is_some_and(|element| element.local.as_ref() == "input")
-                    && node.get_attribute("type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("hidden"))
-            }).unwrap_or(false) {
+            let (hidden_input, svg_container) = tree.with_node(node, |node| {
+                let element = node.as_element()?;
+                Some((
+                    element.local.as_ref() == "input"
+                        && node.get_attribute("type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("hidden")),
+                    node.first_child.is_some() && element.ns.as_ref() == "http://www.w3.org/2000/svg",
+                ))
+            }).flatten().unwrap_or_default();
+            if hidden_input {
                 style.display = crate::Display::None;
             }
             ancestor_display_none |= style.display == crate::Display::None;
             // Display inheritance and live effects retain the complete normalization
             // path. A query cannot become active without a query container on this
             // ancestor path, including named normal/style containers.
-            if style.display_inherit || style.animation_name.as_deref().is_some_and(|name| {
-                self.sheet.animation_affects_non_geometric_style(name)
-            })
+            let animated = style.animation_name.iter().chain(style.animation_lists.iter().flat_map(|list| list.names.iter().flatten())).any(|name| self.sheet.animation_affects_non_geometric_style(name));
+            if (svg_container && tree.find_child(node, crate::svg_animation::is_animation_element).is_some()) || tree.has_linked_svg_animation(node)
+                || style.display_inherit || style.transitions.is_some() || animated
                 || (self.has_container_queries
                     && (style.container_type != crate::ContainerType::Normal
                         || !style.container_names.is_empty()))
             {
                 return None;
             }
-            color = style.color.or(color);
-            style.color = color;
+            if [style.foreground_source.as_deref(), style.background_ink_source.as_deref()].into_iter().flatten().any(crate::color::context_dependent) { return None; }
+            if style.pending_math.is_some() { return None; }
+            if style.inherit_opacity { style.opacity = opacity; }
+            opacity = style.opacity;
+            color = crate::color::resolve_foreground(style, color, Default::default());
+            background.resolve(style, Default::default());
             pointer_events = style.pointer_events_none.unwrap_or(pointer_events);
             style.pointer_events_none = Some(pointer_events);
+            svg_pointer_events = style.svg_pointer_events.or(svg_pointer_events);
+            style.svg_pointer_events = svg_pointer_events;
             visibility_hidden = style.visibility_hidden.unwrap_or(visibility_hidden);
             style.computed_visibility_hidden = visibility_hidden;
             // Normalize before retaining an ancestor for its next descendant.
@@ -4768,12 +5321,14 @@ impl NonGeometricStyleCache {
             {
                 crate::blockify_outer_display(style);
             }
+            ruby::inlinify(style, parent_inlinifies);
+            parent_inlinifies = style.inlinify_children;
             root = false;
             if !style.display_contents {
                 parent_is_item_container = style.display == crate::Display::Grid
                     || (style.display == crate::Display::Flex && !style.internal_flex_container);
             }
-            self.ancestors.insert(node, (cell_padding, dark, ancestor_display_none, parent_is_item_container));
+            self.ancestors.insert(node, (cell_padding, controls, ancestor_display_none, parent_is_item_container));
         }
         self.styles.get(&id)
     }
@@ -4791,8 +5346,8 @@ pub fn accessibility_styles_without_layout(
     let sources = document_stylesheet_sources(tree, viewport, media_type);
     // This document-wide read checks every animation owner before returning.
     // Keep ordinary CSSOM cold-read behavior and retained-layout keys unchanged.
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
-        crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+        crate::css::Stylesheet::from_sources(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
     let mut result = HashMap::new();
@@ -4840,6 +5395,13 @@ fn document_contains_animation_text(tree: &DomTree, needles: &[&[u8]], inline_st
         }
     }
     false
+}
+
+pub(crate) fn document_may_consume_custom_animation(tree: &DomTree) -> bool {
+    tree.has_shadow_roots() || document_contains_animation_text(tree, &[b"var(", b"style(", b"\\"], true)
+        || tree.descendants(tree.document()).into_iter().any(|id| tree.with_node(id, |node| {
+            node.as_element().is_some_and(|element| element.ns.as_ref() == "http://www.w3.org/2000/svg")
+        }).unwrap_or(false))
 }
 
 pub fn document_may_have_keyframes(
@@ -4939,7 +5501,7 @@ pub fn document_may_start_css_animation(
     // Shadow sheets have separate scopes and selectors. Only defer to the
     // complete cascade when their sources or inline styles could animate.
     for (root, sources) in collect_shadow_stylesheet_sources(tree, viewport, media_type) {
-        if sources.iter().any(|source| source.to_ascii_lowercase().contains("animation"))
+        if sources.iter().any(|source| source.text.to_ascii_lowercase().contains("animation"))
             || tree.descendants(root).into_iter().any(|node| {
                 tree.with_node(node, |node| node.get_attribute("style").is_some_and(|style| {
                     style.to_ascii_lowercase().contains("animation")
@@ -4954,16 +5516,20 @@ pub fn document_may_start_css_animation(
     sheet.may_animate_elements(tree)
 }
 
-fn document_stylesheet_sources(
+pub(crate) fn document_stylesheet_sources(
     tree: &DomTree,
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
-) -> Vec<String> {
+) -> Vec<crate::css::StylesheetSource> {
+    stylesheet_sources(tree, tree.document(), viewport, media_type, &tree.external_stylesheets())
+}
+
+fn stylesheet_sources(tree: &DomTree, root: NodeId, viewport: (f32, f32), media_type: crate::CssMediaType,
+    external: &HashMap<NodeId, obscura_dom::tree::ExternalStylesheet>) -> Vec<crate::css::StylesheetSource> {
     // Collect inline and host-fetched author sheets in document order. Loaded
     // cross-origin bytes remain outside the page-visible DOM.
-    let external = tree.external_stylesheets();
     let mut css_sources = Vec::new();
-    for nid in tree.descendants(tree.document()) {
+    for nid in tree.descendants(root) {
         if let Some(node) = tree.borrow_node(nid) {
             if let Some(elem) = node.as_element() {
                 let media_applies = node.get_attribute("media").is_none_or(|media| {
@@ -4978,21 +5544,30 @@ fn document_stylesheet_sources(
                         rel.split_ascii_whitespace()
                             .any(|part| part.eq_ignore_ascii_case("stylesheet"))
                     });
+                let source = |text| crate::css::StylesheetSource {
+                    text, scope_root: node.parent.and_then(|parent| {
+                        if parent == tree.document() { None }
+                        else { Some(tree.shadow_root_info(parent).map_or(parent, |shadow| shadow.host)) }
+                    }),
+                };
                 if media_applies && (linked || elem.local.as_ref() == "style") {
                     if let Some(sheet) = external.get(&nid) {
                         if let Some(rules) = &sheet.cssom_rules {
-                            if !linked { css_sources.extend(sheet.sources.iter().map(ToString::to_string)); }
-                            css_sources.push(rules.iter().map(|rule| rule.as_ref()).collect::<Vec<_>>().join("\n"));
+                            if !linked { css_sources.extend(sheet.sources.iter().map(|s| source(s.to_string()))); }
+                            css_sources.push(source(rules.iter().map(|rule| rule.as_ref()).collect::<Vec<_>>().join("\n")));
                             continue;
                         }
-                        css_sources.extend(sheet.sources.iter().map(ToString::to_string));
+                        css_sources.extend(sheet.sources.iter().map(|s| source(s.to_string())));
                     }
                 }
                 if media_applies && elem.local.as_ref() == "style" {
-                    css_sources.push(tree.text_content(nid));
+                    css_sources.push(source(tree.text_content(nid)));
                 }
             }
         }
+    }
+    if let Some(registered) = external.get(&root) {
+        css_sources.extend(registered.sources.iter().map(|s| crate::css::StylesheetSource { text: s.to_string(), scope_root: tree.shadow_root_info(root).map(|s| s.host) }));
     }
     css_sources
 }
@@ -5012,8 +5587,14 @@ fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
         tree, viewport, intrinsic, fonts, pass_limit, stylesheet_cache, retained,
-        mutations, media_type, animation_sample, animation_timeline, None,
+        mutations, media_type, animation_sample, animation_timeline, None, None, None,
     )
+}
+
+pub(crate) struct ShapeImages<'a> {
+    pub base: Option<&'a str>,
+    #[cfg(feature = "paint")]
+    pub cache: &'a mut crate::paint::RenderResourceCache,
 }
 
 pub(crate) fn layout_dom_with_query_seed(
@@ -5028,10 +5609,12 @@ pub(crate) fn layout_dom_with_query_seed(
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     query_seed: &mut Option<RetainedStyleMaps>,
+    shape_images: Option<&mut ShapeImages>,
+    forced: Option<NodeId>,
 ) -> DomLayout {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
         tree, viewport, intrinsic, fonts, None, Some(stylesheet_cache), retained,
-        mutations, media_type, animation_sample, animation_timeline, Some(query_seed),
+        mutations, media_type, animation_sample, animation_timeline, Some(query_seed), shape_images, forced,
     ).0
 }
 
@@ -5048,6 +5631,8 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     mut query_seed: Option<&mut Option<RetainedStyleMaps>>,
+    mut shape_images: Option<&mut ShapeImages>,
+    forced: Option<NodeId>,
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     let timing = std::env::var("OBSCURA_RENDER_TIMING").is_ok();
 
@@ -5057,7 +5642,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     let (sheet, stylesheet_cache_hit) = match stylesheet_cache {
         Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
         None => (
-            std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
+            std::sync::Arc::new(crate::css::Stylesheet::from_sources(
                 tree,
                 &css_sources,
                 viewport,
@@ -5078,7 +5663,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     let retained_requested = retained
         .as_ref()
         .map_or(0, |retained| retained.styles.len());
-    let retained = retained.and_then(|mut retained| {
+    let retained = retained.map(|mut retained| {
         // The document cache key intentionally contains only document-scope
         // sources. Until shadow sheets have their own retained cache keys and
         // invalidation maps, reusing computed styles after DOM/style damage in
@@ -5089,19 +5674,6 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             && mutations
                 .iter()
                 .all(|mutation| matches!(mutation, RetainedStyleMutation::Resource));
-        if !shadow_sheets.is_empty() && !resource_only {
-            return None;
-        }
-        if !stylesheet_cache_hit {
-            return None;
-        }
-        let active_containers = retained
-            .styles
-            .iter()
-            .filter_map(|(node, style)| {
-                (style.container_type != crate::ContainerType::Normal).then_some(*node)
-            })
-            .collect::<HashSet<_>>();
         let connected = std::iter::once(tree.document())
             .chain(rendered_descendants(tree, tree.document()))
             .collect::<HashSet<_>>();
@@ -5109,11 +5681,32 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         retained
             .custom_properties
             .retain(|node, _| connected.contains(node));
+        if !stylesheet_cache_hit || (!shadow_sheets.is_empty() && !resource_only) {
+            return (retained, None);
+        }
+        let mut active_containers = HashSet::new();
+        let mut changed_parents = HashSet::new();
+        for mutation in mutations {
+            match mutation {
+                RetainedStyleMutation::Tree(change) if !matches!(change, TreeStyleMutation::Text { .. }) => {
+                    changed_parents.extend(change.parents());
+                }
+                _ => {}
+            }
+        }
+        let mut sibling_dependents = Vec::new();
+        for (&node, style) in &retained.styles {
+            if style.container_type != crate::ContainerType::Normal { active_containers.insert(node); }
+            if style.uses_sibling_math && tree.with_node(node, |n| n.parent).flatten().is_some_and(|p| changed_parents.contains(&p)) {
+                sibling_dependents.push(node);
+            }
+        }
         match retained_style_plan(tree, &sheet, mutations) {
             RetainedStylePlan::Reuse {
                 mut dirty,
                 has_animation_damage,
             } => {
+                for node in sibling_dependents { add_style_subtree(tree, node, &mut dirty); }
                 if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
                     let mut matcher = tree.matcher();
                     add_container_query_reset_scopes(
@@ -5141,24 +5734,18 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                             retained.styles.len(),
                         );
                     }
-                    return None;
+                    return (retained, None);
                 }
-                Some((retained, dirty))
+                (retained, Some(dirty))
             }
-            RetainedStylePlan::Full => None,
+            RetainedStylePlan::Full => (retained, None),
         }
     });
-    let retained_fresh = retained.as_ref().map_or(0, |(retained, fresh)| {
-        retained
-            .styles
-            .keys()
-            .filter(|node| fresh.contains(node))
-            .count()
-    });
-    let retained_reused = retained
-        .as_ref()
-        .map_or(0, |(retained, _)| retained.styles.len() - retained_fresh);
-    let retained_fallback = usize::from(retained_requested != 0 && retained.is_none());
+    let retained_fresh = retained.as_ref().and_then(|(maps, dirty)| dirty.as_ref().map(|dirty|
+        maps.styles.keys().filter(|node| dirty.contains(node)).count())).unwrap_or(0);
+    let retained_reused = retained.as_ref().filter(|(_, dirty)| dirty.is_some())
+        .map_or(0, |(maps, _)| maps.styles.len() - retained_fresh);
+    let retained_fallback = usize::from(retained_requested != 0 && retained.as_ref().is_some_and(|(_, dirty)| dirty.is_none()));
     // Query passes are speculative. Only the chosen layout may commit CSS
     // animation start/stop history; provisional display:none must not restart
     // an animation that is visible in the final container-query cascade.
@@ -5174,6 +5761,8 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             retained,
             animation_sample,
             animation_timeline,
+                shape_images.as_deref_mut(),
+            forced,
         );
     let style_only = sheet.has_style_container_queries() && !sheet.has_geometry_container_queries();
     if !sheet.has_container_queries() || style_only {
@@ -5304,6 +5893,8 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 None,
                 animation_sample,
                 animation_timeline,
+                shape_images.as_deref_mut(),
+                forced,
             );
         passes = pass;
         query.evaluations += pass_query.evaluations;
@@ -5378,6 +5969,8 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 None,
                 animation_sample,
                 animation_timeline,
+                shape_images.as_deref_mut(),
+                forced,
             );
         laid = fallback;
         passes += 1;
@@ -5423,6 +6016,74 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     )
 }
 
+#[derive(Default)]
+struct FontRelativeUnits {
+    ch: bool,
+    ex: bool,
+    lh: bool,
+    rlh: bool,
+}
+
+fn font_size_units<'a>(styles: impl IntoIterator<Item = &'a crate::LayoutStyle>) -> FontRelativeUnits {
+    let mut units = FontRelativeUnits::default();
+    for style in styles {
+        units.ch |= matches!(style.font_size_raw, Some(crate::Dimension::Ch(_)));
+        units.ex |= matches!(style.font_size_raw, Some(crate::Dimension::Ex(_)));
+        if let Some(expression) = &style.font_size_expression {
+            for unit in expression.split(|c: char| !c.is_ascii_alphabetic()) {
+                units.ch |= unit.eq_ignore_ascii_case("ch");
+                units.ex |= unit.eq_ignore_ascii_case("ex");
+                units.lh |= unit.eq_ignore_ascii_case("lh");
+                units.rlh |= unit.eq_ignore_ascii_case("rlh");
+            }
+        }
+    }
+    units
+}
+
+fn relative_font_size(style: &crate::LayoutStyle, em: f32, rem: f32, [ch, ex]: [f32; 2],
+    viewport: (f32, f32), line: (f32, f32)) -> Option<f32> {
+    let result = if let Some(expression) = style.font_size_expression.as_deref() {
+        crate::style::math::line_relative_length(expression, [em, rem, ch], viewport, em, line)?
+    } else {
+        match style.font_size_raw? {
+            crate::Dimension::Ch(factor) => factor * ch,
+            crate::Dimension::Ex(factor) => factor * ex,
+            crate::Dimension::Percent(fraction) => fraction * em,
+            raw => match raw.resolve(em, rem, viewport.0 / 100., viewport.1 / 100.) {
+                crate::Dimension::Px(px) => px,
+                _ => return None,
+            },
+        }
+    };
+    Some(result.max(0.))
+}
+
+fn glyph_unit_needs(style: &crate::LayoutStyle) -> (bool, bool) {
+    let mut ch = false;
+    let mut ex = false;
+    let dimensions = [style.width, style.height, style.min_width, style.min_height, style.max_width, style.max_height, style.flex_basis,
+        style.word_spacing_raw.unwrap_or_default(), style.letter_spacing_raw.unwrap_or_default(), style.text_indent.unwrap_or_default()];
+    for d in dimensions.into_iter().chain(style.margin_relative.iter().chain(&style.padding_relative).chain(&style.inset).flatten().copied())
+        .chain(match style.line_height { Some(crate::LineHeight::Relative(d)) => Some(d), _ => None })
+        .chain(style.text_shadow.iter().flat_map(|shadows| shadows.iter().flat_map(|s| [s.offset_x, s.offset_y, s.blur]))) {
+        ch |= matches!(d, crate::Dimension::Ch(_));
+        ex |= matches!(d, crate::Dimension::Ex(_));
+    }
+    for css in style.margin_expressions.iter().chain(&style.padding_expressions).chain(&style.inset_expressions)
+        .chain(&style.size_expressions).filter_map(Option::as_deref)
+        .chain([style.line_height_expression.as_deref(), style.letter_spacing_expression.as_deref(),
+            style.word_spacing_expression.as_deref(), style.row_gap_expression.as_deref(),
+            style.column_gap_expression.as_deref()].into_iter().flatten())
+        .chain(crate::style::decoration::radius_lengths(style)) {
+        for unit in css.split(|c: char| !c.is_ascii_alphabetic()) {
+            ch |= unit.eq_ignore_ascii_case("ch");
+            ex |= unit.eq_ignore_ascii_case("ex");
+        }
+    }
+    (ch, ex)
+}
+
 fn layout_dom_once(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -5431,9 +6092,11 @@ fn layout_dom_once(
     sheet: &crate::css::Stylesheet,
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     snapshot: Option<&crate::css::ContainerSnapshot>,
-    retained: Option<(RetainedStyleMaps, HashSet<NodeId>)>,
+    retained: Option<(RetainedStyleMaps, Option<HashSet<NodeId>>)>,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
+    shape_images: Option<&mut ShapeImages>,
+    forced: Option<NodeId>,
 ) -> (
     DomLayout,
     Option<crate::css::ContainerDecisionSignature>,
@@ -5443,7 +6106,7 @@ fn layout_dom_once(
     let t1 = std::time::Instant::now();
     let mut matcher = tree.matcher();
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
-        Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
+        Some((retained, fresh)) => (retained.styles, retained.custom_properties, fresh),
         None => (HashMap::new(), HashMap::new(), None),
     };
     let root_props = std::rc::Rc::new(HashMap::new());
@@ -5467,6 +6130,10 @@ fn layout_dom_once(
             matches!(node.data, obscura_dom::tree::NodeData::Doctype { .. })
         }).unwrap_or(false)
     });
+    #[cfg(feature = "paint")]
+    let image_device_scale = shape_images.as_ref().map(|images| images.cache.image_device_scale).unwrap_or_default();
+    #[cfg(not(feature = "paint"))]
+    let image_device_scale = Default::default();
     cascade_walk(
         tree,
         tree.document(),
@@ -5480,13 +6147,14 @@ fn layout_dom_once(
         &mut evaluator_ref,
         quirks_mode,
         viewport,
+        image_device_scale,
         animation_sample,
         animation_timeline,
         None,
-        false,
+        CascadeControls::default(),
         fresh_styles.as_ref(),
     );
-    resolve_css_counters(tree, &mut styles);
+    resolve_css_counters(tree, &mut styles, &sheet);
     let cascade_time = t1.elapsed();
     let (signature, query_stats) = evaluator.map_or_else(
         || (None, crate::css::ContainerQueryStats::default()),
@@ -5497,7 +6165,25 @@ fn layout_dom_once(
     );
     grow_trailing_auto_cells(tree, &mut styles);
 
-    let descendants = tree.descendants(tree.document());
+    let layout = layout_cascaded(tree, viewport, intrinsic, fonts, styles, custom_properties, fresh_styles, None, Some(sheet), shape_images, forced);
+    (layout, signature, query_stats, cascade_time)
+}
+
+fn layout_cascaded(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    intrinsic: &ReplacedIntrinsicMap,
+    fonts: &[crate::inline::WebFont],
+    mut styles: HashMap<NodeId, crate::LayoutStyle>,
+    custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    fresh_styles: Option<HashSet<NodeId>>,
+    formatting_root: Option<NodeId>,
+    sheet: Option<&crate::css::Stylesheet>,
+    _shape_images: Option<&mut ShapeImages>,
+    forced: Option<NodeId>,
+) -> DomLayout {
+    let mut descendants = tree.descendants(formatting_root.unwrap_or(tree.document()));
+    if let Some(root) = formatting_root { descendants.insert(0, root); }
     let needs_emoji_font = descendants.iter().any(|id| {
         tree.with_node(*id, |node| match &node.data {
             obscura_dom::tree::NodeData::Text { contents } => {
@@ -5525,10 +6211,16 @@ fn layout_dom_once(
         crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, needs_emoji_font);
     #[cfg(feature = "paint")]
     {
+        engine.ensure_named_families(styles.values().flat_map(|style| {
+            [Some(style), style.before_pseudo.as_deref(), style.after_pseudo.as_deref(),
+                style.marker.as_deref().and_then(|marker| marker.pseudo.as_deref()),
+                style.first_line_style.as_deref(), style.first_letter_style.as_deref()]
+                .into_iter().flatten().filter_map(|style| style.font_family.as_deref())
+        }));
         let mut fallback_candidates = HashSet::new();
         // Text in a shadow root is absent from DOM descendants but does
         // contribute to the flattened tree that layout and painting use.
-        let rendered = tree.has_shadow_roots().then(|| rendered_descendants(tree, tree.document()));
+        let rendered = tree.has_shadow_roots().then(|| rendered_descendants(tree, formatting_root.unwrap_or(tree.document())));
         for id in rendered.as_ref().unwrap_or(&descendants) {
             tree.with_node(*id, |node| {
                 let obscura_dom::tree::NodeData::Text { contents } = &node.data else { return };
@@ -5545,10 +6237,21 @@ fn layout_dom_once(
             for content in [style.before_content.as_deref(), style.after_content.as_deref()].into_iter().flatten() {
                 crate::inline::collect_fallback_candidates(content, &mut fallback_candidates);
             }
+            let marker = style.marker.as_deref().and_then(|marker| marker.pseudo.as_deref());
+            for origin in [Some(style), style.before_pseudo.as_deref(), style.after_pseudo.as_deref(), marker].into_iter().flatten() {
+                if let Some(mark) = crate::style::text_decoration::emphasis_mark(origin) {
+                    crate::inline::collect_fallback_candidates(&mark, &mut fallback_candidates);
+                }
+            }
         }
         engine.ensure_system_fallback(fallback_candidates);
     }
     let mut ifc_items = IfcRegistry::default();
+    let mut ancestor = forced;
+    while let Some(id) = ancestor {
+        if styles.get(&id).is_some_and(|style| style.content_hidden) { ifc_items.forced_content.push(id); }
+        ancestor = rendered_parent(tree, id);
+    }
 
     // The document node itself is not an element; lay out from the first
     // element descendant (the <html> root).
@@ -5557,8 +6260,17 @@ fn layout_dom_once(
         .find(|id| tree.with_node(*id, |node| node.is_element()).unwrap_or(false));
 
     let mut rects = HashMap::new();
+    #[cfg(feature = "paint")]
+    let mut overflow_shape_nodes = Vec::new();
+    let mut filter_math_nodes = Vec::new();
+    #[cfg(feature = "paint")]
+    let mut image_length_nodes = Vec::new();
+    let mut foreign_nodes = Vec::new();
     let mut grid_overflow = HashMap::new();
+    let mut grid_tracks = HashMap::new();
     let mut inline_fragments = HashMap::new();
+    let mut column_rules = HashMap::<NodeId, Vec<Rect>>::new();
+    let inline_scroll_bounds;
     let mut text_runs = HashMap::new();
     // Final absolute rects of anonymous inline-run leaves, keyed by the
     // engine item index (they have no DOM id to key `rects` by).
@@ -5572,43 +6284,58 @@ fn layout_dom_once(
         // Top-down inheritance of the properties CSS inherits by default.
         #[derive(Clone)]
         struct Inherited {
+            decoration_parent: Option<NodeId>,
+            border_widths: crate::Sides<f32>,
             display: crate::Display,
             direction: taffy::Direction,
+            writing_mode: crate::WritingMode,
             display_contents: bool,
             is_inline_block: bool,
             flow_root: bool,
             is_table_box: bool,
+            table_resolves_cell_percentages: bool,
             is_table_cell_box: bool,
             table_row_display: Option<crate::TableRowDisplay>,
-            color: Option<[u8; 4]>,
+            color: Option<crate::color::CssColor>,
+            background: crate::color::BackgroundCascade,
+            line_inks: crate::color::LineInks,
             font_size: Option<f32>,
-            font_weight: u16,
+            font_weight: f32,
             font_family: Option<String>,
             font_optical_sizing: crate::FontOpticalSizing,
             font_variation_settings: Vec<crate::FontVariationSetting>,
-            letter_spacing: f32,
-            word_spacing: f32,
+            letter_spacing: [f32; 2],
+            word_spacing: [f32; 2],
             letter_spacing_non_normal: bool,
+            geometric_text_rendering: bool,
             container_type: crate::ContainerType,
             containment: u8,
             container_names: Vec<String>,
             text_align: Option<taffy::AlignItems>,
+            text_align_last: Option<crate::LastLineAlign>,
+            language: crate::TextLanguage,
             text_indent: crate::Dimension,
             legacy_center: bool,
             visibility_hidden: bool,
             pointer_events_none: bool,
+            svg_pointer_events: Option<u8>,
             has_zero_opacity: bool,
+            opacity: Option<f32>,
             list_style: crate::ListStyle,
             line_height: crate::LineHeight,
             white_space: crate::WhiteSpace,
             overflow_wrap: crate::OverflowWrap,
             word_break: crate::WordBreak,
+            line_break: crate::LineBreak,
             text_wrap_style: crate::TextWrapStyle,
             text_transform: crate::TextTransform,
             text_shadow: Option<Arc<[crate::TextShadow]>>,
             italic: bool,
+            font_properties: crate::fonts::Properties,
+            longhands: crate::style::longhands::Values,
             box_sizing: crate::BoxSizing,
             border_collapse: bool,
+            containing_table_collapsed: Option<bool>,
             table_vertical_align: Option<crate::VerticalAlign>,
             overflow_x: u8,
             overflow_y: u8,
@@ -5618,6 +6345,7 @@ fn layout_dom_once(
             /// taffy layout. Not a CSS-inherited property; it is recomputed to
             /// the element's own content width for its children.
             cb_width: f32,
+            color_container: [f32; 2],
             /// Definite content-box height of the current element's
             /// containing block. Functional percentage block sizes need the
             /// same basis as plain percentage heights rather than the visual
@@ -5631,6 +6359,8 @@ fn layout_dom_once(
             /// A definite post-flexing height whose numeric basis is only
             /// available during layout. Keep descendant percentages intact.
             cb_height_deferred: bool,
+            /// CSS Grid §6.2 supplies a stretched block size during layout of the item.
+            cb_grid_height_deferred: bool,
         }
         impl Default for Inherited {
             fn default() -> Self {
@@ -5639,49 +6369,66 @@ fn layout_dom_once(
                     // The root is blockified after computed values settle.
                     display: crate::Display::Inline,
                     direction: taffy::Direction::Ltr,
+                    writing_mode: crate::WritingMode::HorizontalTb,
                     display_contents: false,
+                    decoration_parent: None,
                     is_inline_block: false,
                     flow_root: false,
                     is_table_box: false,
+                    table_resolves_cell_percentages: false,
                     is_table_cell_box: false,
+                    border_widths: crate::Sides::all(crate::border::MEDIUM_BORDER_WIDTH),
                     table_row_display: None,
                     color: None,
+                    background: Default::default(),
+                    line_inks: None,
                     font_size: None,
-                    font_weight: 400,
+                    font_weight: 400.,
                     font_family: None,
                     font_optical_sizing: crate::FontOpticalSizing::Auto,
                     font_variation_settings: Vec::new(),
-                    letter_spacing: 0.0,
-                    word_spacing: 0.0,
+                    letter_spacing: [0.; 2],
+                    word_spacing: [0.; 2],
                     letter_spacing_non_normal: false,
+                    geometric_text_rendering: false,
                     container_type: crate::ContainerType::Normal,
                     containment: 0,
                     container_names: Vec::new(),
                     text_align: None,
+                    text_align_last: None,
+                    language: Default::default(),
                     text_indent: crate::Dimension::Px(0.0),
                     legacy_center: false,
                     visibility_hidden: false,
                     pointer_events_none: false,
+                    svg_pointer_events: None,
                     has_zero_opacity: false,
+                    opacity: None,
                     // CSS initial value of list-style-type.
                     list_style: crate::ListStyle::Disc,
                     line_height: crate::LineHeight::Normal,
                     white_space: crate::WhiteSpace::Normal,
                     overflow_wrap: crate::OverflowWrap::Normal,
                     word_break: crate::WordBreak::Normal,
+                    line_break: crate::LineBreak::Auto,
                     text_wrap_style: crate::TextWrapStyle::Auto,
                     text_transform: crate::TextTransform::None,
                     text_shadow: None,
                     italic: false,
+                    font_properties: None,
+                    longhands: None,
                     box_sizing: crate::BoxSizing::ContentBox,
                     border_collapse: false,
+                    containing_table_collapsed: None,
                     table_vertical_align: None,
                     overflow_x: 0,
                     overflow_y: 0,
                     cb_width: 0.0,
+                    color_container: [0.; 2],
                     cb_height: 0.0,
                     cb_height_definite: false,
                     cb_height_deferred: false,
+                    cb_grid_height_deferred: false,
                 }
             }
         }
@@ -5691,31 +6438,22 @@ fn layout_dom_once(
         // where the computed font-size is available.
         let vw = viewport.0 / 100.0;
         let vh = viewport.1 / 100.0;
-        let root_fs = {
-            let s = styles.get(&root_id);
-            match (
-                s.and_then(|s| s.font_size),
-                s.and_then(|s| s.font_size_raw),
-                s.and_then(|s| s.font_size_expression.as_deref()),
-            ) {
-                (Some(px), _, _) => px,
-                (None, _, Some(expression)) => {
-                    crate::style::resolve_contextual_length(expression, 16.0, 16.0, vw, vh, 16.0)
-                        .unwrap_or(16.0)
-                }
-                (None, Some(d), _) => match d.resolve(16.0, 16.0, vw, vh) {
-                    crate::Dimension::Px(p) => p,
-                    crate::Dimension::Percent(p) => 16.0 * p,
-                    _ => 16.0,
-                },
-                _ => 16.0,
-            }
-        };
+        let root_fs = styles.get(&root_id).and_then(|root| {
+            root.font_size.or_else(|| {
+                let units = font_size_units([root]);
+                let initial = crate::LayoutStyle::default();
+                let ch = if units.ch { engine.zero_advance(&initial) } else { 8. };
+                let ex = if units.ex { engine.x_height(&initial) } else { 8. };
+                let line = if units.lh || units.rlh { engine.selected_line_height(&initial) } else { 0. };
+                relative_font_size(root, 16., 16., [ch, ex], viewport, (line, line))
+            })
+        }).unwrap_or(16.);
 
         // The root element's containing block is the initial containing block,
         // i.e. the viewport width.
         let mut root_inh = Inherited::default();
         root_inh.cb_width = initial_cb_width;
+        root_inh.color_container = [viewport.0, viewport.1];
         root_inh.cb_height = viewport.1;
         root_inh.cb_height_definite = true;
         // This set records computed definiteness after walking the real
@@ -5723,6 +6461,8 @@ fn layout_dom_once(
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
         let mut definite_height_nodes = HashSet::new();
+        let root_line = std::cell::OnceCell::new();
+        let mut sibling_positions = HashMap::new();
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -5752,9 +6492,50 @@ fn layout_dom_once(
                                         ))
                                 })
                     });
+            let mut child_cb_grid_height_deferred = (inh.display == crate::Display::Grid || inh.display_contents)
+                && styles.get(&id).is_some_and(|style| style.height == crate::Dimension::Auto
+                    && !style.display_contents && is_in_flow_grid_item(tree, id, style, &styles));
+            if let Some(style) = styles.get(&id) {
+                if style.is_table_box {
+                    inh.table_resolves_cell_percentages = style.height != crate::Dimension::Auto
+                        || style.size_expressions[1].is_some() || style.indefinite_height_percentage.is_some();
+                } else if style.is_table_cell_box && style.height == crate::Dimension::Auto {
+                    child_cb_height_deferred |= inh.table_resolves_cell_percentages;
+                }
+            }
+            if styles.get(&id).is_some_and(|s| s.late_transform_inheritance != 0) {
+                if let Some(parent) = rendered_parent(tree, id) {
+                    if let [Some(child), Some(parent)] = styles.get_disjoint_mut([&id, &parent]) {
+                        crate::style::transform_inheritance::finish(child, parent, root_fs, viewport);
+                    }
+                }
+            }
+            let root_transform_units = styles.get_mut(&id).map(crate::style::transform_metrics::root_needs).unwrap_or_default();
+            let root_transform_metrics = (id != root_id && root_transform_units.contains(&true))
+                .then(|| styles.get(&root_id).map(|root| crate::style::transform_metrics::measure(&engine, root, root_transform_units))).flatten();
+            let ink_needs = styles.get(&id).map(crate::color::ColorDependencies::for_style).unwrap_or_default();
+            let size = font_size_units(styles.get(&id));
+            if id != root_id && root_line.get().is_none() && (ink_needs.rlh || size.rlh ||
+                styles.get(&id).is_some_and(|s| s.size_expressions.iter().flatten().any(|v| v.contains("rlh")) ||
+                    crate::style::image_values::needs_line_height(s) ||
+                    [s.first_line_style.as_deref(), s.first_letter_style.as_deref(), s.before_pseudo.as_deref(), s.after_pseudo.as_deref()]
+                        .into_iter().flatten().any(|pseudo| font_size_units([pseudo]).rlh))) {
+                if let Some(root) = styles.get(&root_id) { root_line.get_or_init(|| engine.selected_line_height(root)); }
+            }
             let reused_computed_style = fresh_styles
                 .as_ref()
                 .is_some_and(|fresh| !fresh.contains(&id));
+            let indefinite_relative_inset = !reused_computed_style && !inh.cb_height_definite && !inh.cb_height_deferred
+                && styles.get(&id).is_some_and(|s| s.position == Some(taffy::Position::Relative)
+                    && !s.position_sticky && !s.ignores_used_box_sizes() && [0, 2].iter().any(|&i| matches!(s.inset[i], Some(crate::Dimension::Percent(_)))
+                        || s.inset_expressions[i].as_ref().is_some_and(|v| v.contains('%'))))
+                && rendered_parent(tree, id).is_some_and(|parent| {
+                    let stretched_absolute = styles.get(&parent).is_some_and(|s| s.position == Some(taffy::Position::Absolute)
+                        && s.inset[0].is_some() && s.inset[2].is_some());
+                    let assigned_by_layout = rendered_parent(tree, parent).and_then(|n| styles.get(&n))
+                        .is_some_and(|s| matches!(s.display, crate::Display::Grid | crate::Display::Flex) && !s.internal_flex_container);
+                    !stretched_absolute && !assigned_by_layout
+                });
             if reused_computed_style {
                 // Retained styles have already passed through this destructive
                 // normalization once. Do not resolve their em/rem/percent or
@@ -5771,6 +6552,8 @@ fn layout_dom_once(
                     );
                     inh.display = style.display;
                     inh.direction = style.direction.unwrap_or(inh.direction);
+                    inh.writing_mode = style.writing_mode.unwrap_or(inh.writing_mode);
+                    inh.decoration_parent = decorating_box(id, style);
                     inh.display_contents = style.display_contents;
                     inh.is_inline_block = style.is_inline_block;
                     inh.flow_root = style.flow_root;
@@ -5778,8 +6561,17 @@ fn layout_dom_once(
                     inh.is_table_cell_box = style.is_table_cell_box;
                     inh.table_row_display = style.table_row_display;
                     inh.color = style.color.or(inh.color);
+                    let em = style.font_size.or(inh.font_size).unwrap_or(16.);
+                    let ch = if ink_needs.ch { engine.zero_advance(style) } else { em * 0.5 };
+                    let line = if ink_needs.lh || ink_needs.rlh { engine.selected_line_height(style) } else { 0. };
+                    let siblings = if ink_needs.siblings { element_sibling_position(tree, id) } else { [1; 2] };
+                    inh.background.remember(style, crate::color::ColorLengths { em, rem: root_fs, ch, line: (line, root_line.get().copied().unwrap_or(line)),
+                        container: inh.color_container, viewport: [viewport.0, viewport.1], siblings });
+                    inh.line_inks = style.line_inks.clone();
+                    inh.opacity = style.opacity;
                     inh.font_size = style.font_size.or(inh.font_size);
-                    inh.font_weight = crate::style::used_font_weight(style);
+                    inh.geometric_text_rendering = style.geometric_text_rendering.unwrap_or(inh.geometric_text_rendering);
+                    inh.font_weight = style.font_weight.as_deref().and_then(|w| w.parse().ok()).unwrap_or(400.);
                     if let Some(family) = style.font_family.as_ref() {
                         inh.font_family = Some(family.clone());
                     }
@@ -5790,10 +6582,12 @@ fn layout_dom_once(
                         inh.font_variation_settings.clone_from(settings);
                     }
                     if let Some(spacing) = style.letter_spacing {
-                        inh.letter_spacing = spacing;
+                        let fraction = style.letter_spacing_fraction;
+                        inh.letter_spacing = [spacing - fraction * style.font_size.unwrap_or(16.), fraction];
                     }
                     if let Some(spacing) = style.word_spacing {
-                        inh.word_spacing = spacing;
+                        let fraction = style.word_spacing_fraction;
+                        inh.word_spacing = [spacing - fraction * style.font_size.unwrap_or(16.), fraction];
                     }
                     if let Some(non_normal) = style.letter_spacing_non_normal {
                         inh.letter_spacing_non_normal = non_normal;
@@ -5810,6 +6604,7 @@ fn layout_dom_once(
                     }
                     inh.visibility_hidden =
                         style.visibility_hidden.unwrap_or(inh.visibility_hidden);
+                    inh.svg_pointer_events = style.svg_pointer_events.or(inh.svg_pointer_events);
                     inh.pointer_events_none =
                         style.pointer_events_none.unwrap_or(inh.pointer_events_none);
                     inh.has_zero_opacity |= style.opacity.is_some_and(|value| value <= 0.0);
@@ -5825,6 +6620,9 @@ fn layout_dom_once(
                     if let Some(value) = style.overflow_wrap {
                         inh.overflow_wrap = value;
                     }
+                    inh.language = style.text_language;
+                    inh.text_align_last = style.text_align_last;
+                    inh.line_break = style.line_break.unwrap_or(inh.line_break);
                     if let Some(value) = style.word_break {
                         inh.word_break = value;
                     }
@@ -5837,10 +6635,13 @@ fn layout_dom_once(
                     if let Some(value) = &style.text_shadow {
                         inh.text_shadow = Some(Arc::clone(value));
                     }
+                    inh.longhands = style.longhands.clone();
+                    inh.font_properties = style.font_properties.clone();
                     if let Some(value) = style.font_style_italic {
                         inh.italic = value;
                     }
                     inh.box_sizing = style.box_sizing;
+                    if style.is_table_box { inh.containing_table_collapsed = style.border_collapse; }
                     if let Some(value) = style.border_collapse {
                         inh.border_collapse = value;
                     }
@@ -5860,7 +6661,9 @@ fn layout_dom_once(
                     (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
                     child_cb_height_deferred |= inh.cb_height_deferred
                         && matches!(style.height, crate::Dimension::Percent(_));
-                    child_cb_height_definite = !child_cb_height_deferred && matches!(
+                    child_cb_grid_height_deferred |= inh.cb_grid_height_deferred
+                        && matches!(style.height, crate::Dimension::Percent(_));
+                    child_cb_height_definite = !child_cb_height_deferred && !child_cb_grid_height_deferred && matches!(
                         style.height,
                         crate::Dimension::Px(_) | crate::Dimension::Percent(_)
                     );
@@ -5906,15 +6709,43 @@ fn layout_dom_once(
                             .max(0.0)
                     };
                 }
+                if inh.container_type != crate::ContainerType::Normal { inh.color_container[0] = child_cb_width; }
+                if inh.container_type == crate::ContainerType::Size { inh.color_container[1] = child_cb_height; }
                 inh.cb_width = child_cb_width;
                 inh.cb_height = child_cb_height;
                 inh.cb_height_definite = child_cb_height_definite;
                 inh.cb_height_deferred = child_cb_height_deferred;
+                inh.cb_grid_height_deferred = child_cb_grid_height_deferred;
                 for child in style_children(tree, id).into_iter().rev() {
                     queue.push((child, inh.clone()));
                 }
                 continue;
             }
+            let absolute_basis = styles.get(&id).filter(|s| s.position == Some(taffy::Position::Absolute)
+                && !s.position_fixed && s.inset_expressions.iter().flatten().any(|v| v.contains('%')))
+                .and_then(|_| {
+                    let mut node = rendered_parent(tree, id);
+                    while let Some(parent) = node {
+                        let s = styles.get(&parent)?;
+                        if s.position.is_some() || s.establishes_positioning_containing_block() {
+                            let dimension = |size, padding: f32, border: f32| match size {
+                                crate::Dimension::Px(px) => Some(if s.box_sizing == crate::BoxSizing::BorderBox { (px - border).max(0.0) } else { px + padding }),
+                                _ => None,
+                            };
+                            return Some((dimension(s.width, s.padding.left + s.padding.right, s.border.left + s.border.right),
+                                dimension(s.height, s.padding.top + s.padding.bottom, s.border.top + s.border.bottom)));
+                        }
+                        node = rendered_parent(tree, parent);
+                    }
+                    None
+                });
+            let parent_corners = styles.get(&id).filter(|s| s.corner_declarations.is_some())
+                .and_then(|_| rendered_parent(tree, id)).and_then(|p| styles.get(&p)).and_then(|p| p.corner_shapes.as_deref().copied());
+            let inherit_shadow = styles.get(&id).is_some_and(|s| s.box_shadow_css.as_deref() == Some("inherit"));
+            let parent_shadow = inherit_shadow.then(|| rendered_parent(tree, id)
+                .and_then(|p| styles.get(&p)).and_then(crate::style::inherited_shadow));
+            let inherited_radii = styles.get(&id).filter(|s| crate::style::decoration::inherits_radii(s)).and_then(|_|
+                rendered_parent(tree, id).and_then(|p| styles.get(&p)).map(|s| (s.border_model.radii, s.computed_corners.clone())));
             let inherited_grid_auto_tracks = styles.get(&id).and_then(|style| {
                 (style.grid_auto_columns_inherit || style.grid_auto_rows_inherit).then(|| {
                     rendered_parent(tree, id)
@@ -5930,7 +6761,39 @@ fn layout_dom_once(
                         .unwrap_or_default()
                 })
             });
+            let layout_parent = rendered_parent(tree, id);
+            let parent_style = layout_parent.and_then(|parent| styles.get(&parent));
+            let foreground_lengths = ink_needs.relative && styles.get(&id).is_some_and(|s| s.foreground_source.is_some());
+            let parent_font = (foreground_lengths || size.ch || size.lh || size.rlh || size.ex).then(|| {
+                let initial;
+                let font = match parent_style {
+                    Some(parent) => parent,
+                    None => { initial = crate::LayoutStyle::default(); &initial }
+                };
+                let em = font.font_size.unwrap_or(16.);
+                let ch = if ink_needs.ch || size.ch { engine.zero_advance(font) } else { em * 0.5 };
+                let line = if ink_needs.lh || ink_needs.rlh || size.lh || size.rlh { engine.selected_line_height(font) } else { 0. };
+                let ex = if size.ex { engine.x_height(font) } else { em * 0.5 };
+                (em, ch, ex, line)
+            });
+            let parent_direction = parent_style.and_then(|s| s.direction).unwrap_or_default();
+            let parent_inlinifies = parent_style.is_some_and(|s| s.inlinify_children);
+            let first_child_pseudos = parent_style.filter(|s| s.first_line_style.is_some() || s.first_letter_style.is_some())
+                .filter(|_| styles.get(&id).is_some_and(|s| s.display == crate::Display::Block && !s.is_inline_block
+                    && s.float.is_none() && s.position != Some(taffy::Position::Absolute)))
+                .filter(|_| layout_parent.is_some_and(|parent| rendered_children(tree, parent).into_iter().take_while(|&child| child != id).all(|child| {
+                    styles.get(&child).map_or_else(|| tree.borrow_node(child).is_some_and(|n|
+                        n.text_content_of_text_node().is_none_or(|s| s.trim().is_empty())),
+                        |s| s.display == crate::Display::None || s.float.is_some() || s.position == Some(taffy::Position::Absolute))
+                })))
+                .map(|s| (s.first_line_style.clone(), s.first_letter_style.clone()));
+            let annotated_ruby = styles.get(&id).is_some_and(|s| matches!(s.ruby_display, crate::RubyDisplay::Container | crate::RubyDisplay::Block))
+                && ruby::has_annotation(tree, id, &styles);
             if let Some(style) = styles.get_mut(&id) {
+                if let Some((first_line, first_letter)) = first_child_pseudos {
+                    if style.first_line_style.is_none() { style.first_line_style = first_line; }
+                    if style.first_letter_style.is_none() { style.first_letter_style = first_letter; }
+                }
                 if style.grid_auto_columns_inherit {
                     style.grid_auto_columns = inherited_grid_auto_tracks
                         .as_ref()
@@ -5970,39 +6833,44 @@ fn layout_dom_once(
                     }
                     style.display_inherit = false;
                 }
-                inh.display = style.display;
-                match style.direction {
-                    Some(direction) => inh.direction = direction,
-                    None => style.direction = Some(inh.direction),
+                ruby::inlinify(style, parent_inlinifies);
+                if style.ruby_display == crate::RubyDisplay::Container { style.is_inline_block = annotated_ruby; }
+                if style.display_contents && tree.with_node(id, |node| node.as_element().is_some_and(|element| {
+                    element.ns.as_ref() == "http://www.w3.org/1999/xhtml" && matches!(element.local.as_ref(),
+                        "br" | "wbr" | "meter" | "progress" | "canvas" | "embed" | "object" | "audio" |
+                        "iframe" | "img" | "video" | "frame" | "frameset" | "input" | "textarea" | "select")
+                })).unwrap_or(false) {
+                    style.display = crate::Display::None;
+                    style.display_contents = false;
                 }
-                crate::style::resolve_logical_borders(style);
+                inh.display = style.display;
+                (inh.writing_mode, inh.direction) = crate::style::logical_flow::inherit_axes(style, inh.writing_mode, inh.direction);
+                style.decoration_parent = if style.is_inline_block || style.float.is_some()
+                    || style.position == Some(taffy::Position::Absolute) { None } else { inh.decoration_parent };
+                inh.decoration_parent = decorating_box(id, style);
                 inh.display_contents = style.display_contents;
                 inh.is_inline_block = style.is_inline_block;
                 inh.flow_root = style.flow_root;
                 inh.is_table_box = style.is_table_box;
                 inh.is_table_cell_box = style.is_table_cell_box;
                 inh.table_row_display = style.table_row_display;
-                match style.color {
-                    Some(c) => inh.color = Some(c),
-                    None => style.color = inh.color,
-                }
                 // Resolve a relative font-size against the PARENT (em/%) or
                 // ROOT (rem) font-size before inheriting it downward.
+                if style.inherit_opacity { style.opacity = inh.opacity; }
+                inh.opacity = style.opacity;
                 let parent_fs = inh.font_size.unwrap_or(16.0);
-                if let Some(expression) = style.font_size_expression.as_deref() {
-                    style.font_size = crate::style::resolve_contextual_length(
-                        expression, parent_fs, root_fs, vw, vh, parent_fs,
-                    );
-                } else if let Some(raw) = style.font_size_raw {
-                    let resolved = match raw {
-                        crate::Dimension::Percent(p) => parent_fs * p,
-                        crate::Dimension::Em(v) => parent_fs * v,
-                        d => match d.resolve(parent_fs, root_fs, vw, vh) {
-                            crate::Dimension::Px(p) => p,
-                            _ => parent_fs,
-                        },
-                    };
-                    style.font_size = Some(resolved);
+                if matches!(style.font_size_expression.as_deref(), Some("revert" | "revert-layer")) {
+                    tree.with_node(id, |n| {
+                        if let Some(e) = n.as_element() { crate::style::restore_font_size_origin(style, e.local.as_ref()); }
+                    });
+                }
+                let font_root = if id == root_id { 16.0 } else { root_fs };
+                style.local_font_size = style.font_size.is_some() || style.font_size_raw.is_some()
+                    || style.font_size_expression.is_some();
+                if style.font_size_expression.is_some() || style.font_size_raw.is_some() {
+                    let (_, ch, ex, line) = parent_font.unwrap_or((parent_fs, parent_fs * 0.5, parent_fs * 0.5, 0.));
+                    style.font_size = relative_font_size(style, parent_fs, font_root, [ch, ex], viewport,
+                        (line, root_line.get().copied().unwrap_or(line)));
                 }
                 match style.font_size {
                     Some(s) => inh.font_size = Some(s),
@@ -6011,41 +6879,92 @@ fn layout_dom_once(
                 // em in non-font-size properties is relative to this element's
                 // OWN computed font-size; resolve every relative length now.
                 let em_px = style.font_size.unwrap_or(parent_fs);
+                if style.pending_math.is_some() {
+                    crate::style::math::resolve_pending(style, tree, id, &mut sibling_positions, em_px, root_fs, vw, vh);
+                }
+                crate::style::border_lengths::resolve_spacing(style, em_px, root_fs, vw, vh);
+                let computed_weight = style.font_weight.as_deref().and_then(|w| {
+                    w.parse::<f32>().ok().or_else(|| crate::color::numeric(w, [em_px, root_fs]).filter(|v| !v.1).map(|v| v.0.clamp(1., 1000.)))
+                })
+                    .unwrap_or_else(|| match style.font_weight.as_deref() {
+                        None | Some("inherit" | "unset") => inh.font_weight,
+                        value => crate::style::computed_font_weight(value, inh.font_weight.round() as u16) as f32,
+                    });
+                style.font_weight = Some(computed_weight.to_string());
+                inh.font_weight = computed_weight;
+                match &style.font_family {
+                    Some(f) => inh.font_family = Some(f.clone()),
+                    None => style.font_family = inh.font_family.clone(),
+                }
+                inh.geometric_text_rendering = *style.geometric_text_rendering.get_or_insert(inh.geometric_text_rendering);
+                let (needs_ch, needs_ex) = glyph_unit_needs(style);
+                let ex = if needs_ex { engine.x_height(style) } else { em_px * 0.5 };
+                let ch = if ink_needs.ch || needs_ch { engine.zero_advance(style) } else { em_px * 0.5 };
+                let length = |value: &str, basis| crate::style::used_font_length(value, [em_px, root_fs, ch], [vw, vh], basis);
+                let resolve = |d: crate::Dimension| match d {
+                    crate::Dimension::Ex(n) => crate::Dimension::Px(n * ex),
+                    crate::Dimension::Ch(n) => crate::Dimension::Px(n * ch),
+                    _ => d.resolve(em_px, root_fs, vw, vh),
+                };
+                if let Some(expression) = style.line_height_expression.as_deref() {
+                    if let Some(resolved) = length(expression, em_px) {
+                        style.line_height = Some(
+                            if crate::style::line_height_expression_is_length(expression) {
+                                crate::LineHeight::Px(resolved)
+                            } else {
+                                crate::LineHeight::Ratio(resolved)
+                            },
+                        );
+                    }
+                } else if let Some(crate::LineHeight::Relative(relative)) = style.line_height {
+                    let pixels = match relative {
+                        crate::Dimension::Percent(percent) => em_px * percent,
+                        dimension => match resolve(dimension) {
+                            crate::Dimension::Px(pixels) => pixels,
+                            _ => em_px,
+                        },
+                    };
+                    style.line_height = Some(crate::LineHeight::Px(pixels));
+                }
+                let line = if ink_needs.lh || ink_needs.rlh {
+                    match style.line_height.unwrap_or(inh.line_height) {
+                        crate::LineHeight::Px(px) => px,
+                        crate::LineHeight::Ratio(ratio) => em_px * ratio,
+                        _ => engine.selected_line_height(style),
+                    }
+                } else { 0. };
+                let siblings = if ink_needs.siblings { element_sibling_position(tree, id) } else { [1; 2] };
+                let lengths = crate::color::ColorLengths { em: em_px, rem: root_fs, ch, line: (line, root_line.get().copied().unwrap_or(line)),
+                    container: inh.color_container, viewport: [viewport.0, viewport.1], siblings };
+                if let Some(expression) = &style.variation_source {
+                    style.font_variation_settings = crate::style::font_variation_settings_in(expression, lengths);
+                }
+                crate::fonts::resolve_width(style, lengths);
+                let foreground = parent_font.filter(|_| foreground_lengths).map_or(lengths, |(em, ch, _ex, line)| crate::color::ColorLengths {
+                    em, ch, line: (line, root_line.get().copied().unwrap_or(line)),
+                    rem: if id == root_id { em } else { root_fs }, ..lengths
+                });
+                inh.color = crate::color::resolve_foreground(style, inh.color, foreground);
+                crate::color::inherit_line_inks(style, &inh.line_inks, lengths);
+                inh.line_inks = style.line_inks.clone();
+                inh.background.resolve(style, lengths);
+                crate::style::resolve_border_cascade(style, Some((em_px,root_fs,vw,vh,inh.border_widths)));
+                inh.border_widths = style.border_model.specified_widths;
                 if let Some(shadows) = style.text_shadow.as_mut() {
                     for shadow in Arc::make_mut(shadows) {
-                        shadow.offset_x = shadow.offset_x.resolve(em_px, root_fs, vw, vh);
-                        shadow.offset_y = shadow.offset_y.resolve(em_px, root_fs, vw, vh);
-                        shadow.blur = shadow.blur.resolve(em_px, root_fs, vw, vh);
+                        shadow.offset_x = resolve(shadow.offset_x);
+                        shadow.offset_y = resolve(shadow.offset_y);
+                        shadow.blur = resolve(shadow.blur);
                     }
                     inh.text_shadow = style.text_shadow.clone();
                 } else {
                     style.text_shadow = inh.text_shadow.clone();
                 }
+                crate::style::intrinsic_size::resolve(style, em_px, root_fs, vw, vh);
+                crate::style::decoration::resolve_lengths(style, inherited_radii.as_ref().map(|(r, c)| (*r, c)), [em_px, root_fs, ch], vw, vh);
                 crate::style::set_grid_calc_context(style, em_px, root_fs, vw, vh);
-                if let Some(expression) = style.letter_spacing_expression.as_deref() {
-                    style.letter_spacing = crate::style::resolve_contextual_length(
-                        expression, em_px, root_fs, vw, vh, em_px,
-                    );
-                } else if let Some(raw) = style.letter_spacing_raw {
-                    style.letter_spacing = match raw.resolve(em_px, root_fs, vw, vh) {
-                        crate::Dimension::Px(pixels) if pixels.is_finite() => Some(pixels),
-                        _ => None,
-                    };
-                }
-                match style.letter_spacing {
-                    Some(spacing) if spacing.is_finite() => inh.letter_spacing = spacing,
-                    _ => style.letter_spacing = Some(inh.letter_spacing),
-                }
-                if let Some(raw) = style.word_spacing_raw {
-                    style.word_spacing = match raw.resolve(em_px, root_fs, vw, vh) {
-                        crate::Dimension::Px(pixels) if pixels.is_finite() => Some(pixels),
-                        _ => None,
-                    };
-                }
-                match style.word_spacing {
-                    Some(spacing) if spacing.is_finite() => inh.word_spacing = spacing,
-                    _ => style.word_spacing = Some(inh.word_spacing),
-                }
+                (inh.letter_spacing, inh.word_spacing) = crate::style::used_text_spacing(style, inh.letter_spacing,
+                    inh.word_spacing, em_px, root_fs, [vw, vh], [ch, ex]);
                 match style.letter_spacing_non_normal {
                     Some(non_normal) => inh.letter_spacing_non_normal = non_normal,
                     None => style.letter_spacing_non_normal = Some(inh.letter_spacing_non_normal),
@@ -6077,57 +6996,29 @@ fn layout_dom_once(
                 crate::style::recompute_overflow(style);
                 (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
                 if let Some(expression) = style.row_gap_expression.as_deref() {
-                    style.row_gap = crate::style::resolve_contextual_length(
-                        expression,
-                        em_px,
-                        root_fs,
-                        vw,
-                        vh,
-                        inh.cb_width,
-                    );
+                    style.row_gap = length(expression, inh.cb_width);
                 }
                 if let Some(expression) = style.column_gap_expression.as_deref() {
-                    style.column_gap = crate::style::resolve_contextual_length(
-                        expression,
-                        em_px,
-                        root_fs,
-                        vw,
-                        vh,
-                        inh.cb_width,
-                    );
+                    style.column_gap = length(expression, inh.cb_width);
                 }
-                if let Some(expression) = style.line_height_expression.as_deref() {
-                    if let Some(resolved) = crate::style::resolve_contextual_length(
-                        expression, em_px, root_fs, vw, vh, em_px,
-                    ) {
-                        style.line_height = Some(
-                            if crate::style::line_height_expression_is_length(expression) {
-                                crate::LineHeight::Px(resolved)
-                            } else {
-                                crate::LineHeight::Ratio(resolved)
-                            },
-                        );
-                    }
-                } else if let Some(crate::LineHeight::Relative(relative)) = style.line_height {
-                    let pixels = match relative {
-                        crate::Dimension::Percent(percent) => em_px * percent,
-                        dimension => match dimension.resolve(em_px, root_fs, vw, vh) {
-                            crate::Dimension::Px(pixels) => pixels,
-                            _ => em_px,
-                        },
-                    };
-                    style.line_height = Some(crate::LineHeight::Px(pixels));
-                }
+
                 let cb_w = inh.cb_width;
                 for index in 0..6 {
                     let Some(expression) = style.size_expressions[index].as_deref() else {
                         continue;
                     };
-                    if index == 1 && inh.cb_height_deferred {
+                    if index == 1 && !inh.cb_height_definite && !matches!(style.position, Some(taffy::Position::Absolute)) {
                         if let Some(percent) = crate::style::functional_percentage_factor(expression) {
                             style.height = crate::Dimension::Percent(percent);
                             continue;
                         }
+                    }
+                    let indefinite_percent = !inh.cb_height_definite && !inh.cb_height_deferred
+                        && expression.contains('%') && style.position != Some(taffy::Position::Absolute);
+                    if matches!(index, 1 | 5) && indefinite_percent {
+                        if index == 1 { style.height = crate::Dimension::Auto; }
+                        else { style.max_height = crate::Dimension::Auto; }
+                        continue;
                     }
                     // A proper replaced box's cyclic percentage maximum has a
                     // distinct intrinsic-sizing rule. Preserve functional
@@ -6143,24 +7034,32 @@ fn layout_dom_once(
                         }
                     }
                     let percent_base = if matches!(index, 1 | 3 | 5) {
-                        if inh.cb_height_definite {
-                            inh.cb_height
-                        } else {
-                        viewport.1
-                        }
+                        if inh.cb_height_definite { inh.cb_height }
+                        else if index == 3 && indefinite_percent { 0.0 }
+                        else { viewport.1 }
                     } else {
                         cb_w
                     };
-                    let Some(px) = crate::style::resolve_contextual_length(
-                        expression,
-                        em_px,
-                        root_fs,
-                        vw,
-                        vh,
-                        percent_base,
-                    ) else {
+                    let pixels = if expression.contains("lh") {
+                        let height = |line, font| match line {
+                            crate::LineHeight::Px(px) => px,
+                            crate::LineHeight::Ratio(n) => n * font,
+                            _ => engine.selected_line_height(style),
+                        };
+                        let line = height(style.line_height.unwrap_or(inh.line_height), em_px);
+                        let root_height = root_line.get().copied().unwrap_or(line);
+                        crate::style::math::line_relative_length(expression, [em_px, root_fs, ch], viewport, percent_base, (line, root_height))
+                    } else {
+                        length(expression, percent_base)
+                    };
+                    let Some(px) = pixels else {
                         continue;
                     };
+                    #[cfg(feature = "paint")]
+                    let px = if expression.split(|c: char| !c.is_ascii_alphabetic())
+                        .any(|unit| unit.eq_ignore_ascii_case("ch") || unit.eq_ignore_ascii_case("ex")) {
+                        crate::inline::layout_unit_floor(px)
+                    } else { px };
                     let resolved = crate::Dimension::Px(px);
                     match index {
                         0 => style.width = resolved,
@@ -6171,51 +7070,83 @@ fn layout_dom_once(
                         _ => style.max_height = resolved,
                     }
                 }
-                style.width = style.width.resolve(em_px, root_fs, vw, vh);
-                style.height = style.height.resolve(em_px, root_fs, vw, vh);
-                style.min_width = style.min_width.resolve(em_px, root_fs, vw, vh);
-                style.min_height = style.min_height.resolve(em_px, root_fs, vw, vh);
-                style.max_width = style.max_width.resolve(em_px, root_fs, vw, vh);
-                style.max_height = style.max_height.resolve(em_px, root_fs, vw, vh);
-                style.flex_basis = style.flex_basis.resolve(em_px, root_fs, vw, vh);
+                #[cfg(not(feature = "paint"))]
+                let resolve_size = resolve;
+                #[cfg(feature = "paint")]
+                let resolve_size = |dimension| {
+                    let resolved = resolve(dimension);
+                    let uses_font_metrics = matches!(dimension, crate::Dimension::Ch(_) | crate::Dimension::Ex(_))
+                        || matches!(dimension, crate::Dimension::Em(_)) && em_px.fract() != 0.0
+                        || matches!(dimension, crate::Dimension::Rem(_)) && root_fs.fract() != 0.0;
+                    if uses_font_metrics {
+                        if let crate::Dimension::Px(pixels) = resolved {
+                            let pixels = crate::inline::layout_unit_floor(pixels);
+                            return crate::Dimension::Px(pixels);
+                        }
+                    }
+                    resolved
+                };
+                style.width = resolve_size(style.width);
+                style.height = resolve_size(style.height);
+                style.min_width = resolve_size(style.min_width);
+                style.min_height = resolve_size(style.min_height);
+                style.max_width = resolve_size(style.max_width);
+                style.max_height = resolve_size(style.max_height);
+                style.flex_basis = resolve_size(style.flex_basis);
                 if matches!(style.height, crate::Dimension::Percent(_))
                     && !inh.cb_height_definite
                     && !inh.cb_height_deferred
+                    && !inh.cb_grid_height_deferred
                     && !matches!(style.position, Some(taffy::Position::Absolute))
                 {
+                    if let crate::Dimension::Percent(percentage) = style.height {
+                        style.indefinite_height_percentage = Some(percentage);
+                    }
                     style.height = crate::Dimension::Auto;
                 }
                 child_cb_height_deferred |= inh.cb_height_deferred
                     && matches!(style.height, crate::Dimension::Percent(_));
-                child_cb_height_definite = !child_cb_height_deferred && matches!(
+                child_cb_grid_height_deferred |= inh.cb_grid_height_deferred
+                    && matches!(style.height, crate::Dimension::Percent(_));
+                child_cb_height_definite = !child_cb_height_deferred && !child_cb_grid_height_deferred && matches!(
                     style.height,
                     crate::Dimension::Px(_) | crate::Dimension::Percent(_)
                 );
                 if child_cb_height_definite {
                     definite_height_nodes.insert(id);
                 }
+                let table_relative_basis = (inh.cb_height_definite && style.position == Some(taffy::Position::Relative)
+                    && !style.position_sticky && (style.table_row_display.is_some() || style.is_table_cell_box))
+                    .then_some(inh.cb_height);
+                if let Some(basis) = table_relative_basis.or(indefinite_relative_inset.then_some(0.)) {
+                    for i in [0, 2] {
+                        if let Some(crate::Dimension::Percent(value)) = style.inset[i] {
+                            style.inset[i] = Some(crate::Dimension::Px(value * basis));
+                        }
+                    }
+                }
                 for index in 0..4 {
                     let Some(expression) = style.inset_expressions[index].as_deref() else {
                         continue;
                     };
-                    let percent_base = if matches!(index, 1 | 3) {
-                        cb_w
+                    let horizontal = matches!(index, 1 | 3);
+                    if !horizontal && indefinite_relative_inset && expression.contains('%') {
+                        style.inset[index] = Some(crate::Dimension::Px(0.));
+                        continue;
+                    }
+                    let percent_base = if horizontal {
+                        absolute_basis.and_then(|(width, _)| width).unwrap_or(cb_w)
+                    } else if style.position == Some(taffy::Position::Relative) && inh.cb_height_definite {
+                        inh.cb_height
                     } else {
-                        viewport.1
+                        absolute_basis.and_then(|(_, height)| height).unwrap_or(viewport.1)
                     };
-                    style.inset[index] = crate::style::resolve_contextual_length(
-                        expression,
-                        em_px,
-                        root_fs,
-                        vw,
-                        vh,
-                        percent_base,
-                    )
+                    style.inset[index] = length(expression, percent_base)
                     .map(crate::Dimension::Px);
                 }
                 for i in style.inset.iter_mut() {
                     if let Some(d) = i {
-                        *i = Some(d.resolve(em_px, root_fs, vw, vh));
+                        *i = Some(resolve(*d));
                     }
                 }
                 // A fixed box is positioned against the initial containing
@@ -6250,16 +7181,6 @@ fn layout_dom_once(
                         style.height,
                         crate::Dimension::Px(_) | crate::Dimension::Percent(_)
                     );
-                }
-                let computed_weight = crate::style::computed_font_weight(
-                    style.font_weight.as_deref(),
-                    inh.font_weight,
-                );
-                style.font_weight = Some(computed_weight.to_string());
-                inh.font_weight = computed_weight;
-                match &style.font_family {
-                    Some(f) => inh.font_family = Some(f.clone()),
-                    None => style.font_family = inh.font_family.clone(),
                 }
                 match style.font_optical_sizing {
                     Some(value) => inh.font_optical_sizing = value,
@@ -6297,7 +7218,7 @@ fn layout_dom_once(
                 }
                 match style.text_indent {
                     Some(indent) => {
-                        let indent = indent.resolve(em_px, root_fs, vw, vh);
+                        let indent = resolve(indent);
                         style.text_indent = Some(indent);
                         inh.text_indent = indent;
                     }
@@ -6305,6 +7226,8 @@ fn layout_dom_once(
                 }
                 inh.visibility_hidden = style.visibility_hidden.unwrap_or(inh.visibility_hidden);
                 style.computed_visibility_hidden = inh.visibility_hidden;
+                inh.svg_pointer_events = style.svg_pointer_events.or(inh.svg_pointer_events);
+                style.svg_pointer_events = inh.svg_pointer_events;
                 match style.pointer_events_none {
                     Some(value) => inh.pointer_events_none = value,
                     None => style.pointer_events_none = Some(inh.pointer_events_none),
@@ -6319,14 +7242,29 @@ fn layout_dom_once(
                     Some(v) => inh.line_height = v,
                     None => style.line_height = Some(inh.line_height),
                 }
-                match style.white_space {
-                    Some(v) => inh.white_space = v,
-                    None => style.white_space = Some(inh.white_space),
+                if id == root_id && crate::style::image_values::needs_line_height(style) {
+                    root_line.get_or_init(|| engine.selected_line_height(style));
                 }
+                crate::style::transform_metrics::resolve(style, &engine, root_transform_metrics);
+                if style.image_uses_line_units {
+                    let line = engine.selected_line_height(style);
+                    crate::style::image_values::resolve_line_units(style, line, root_line.get().copied().unwrap_or(line));
+                }
+                if let Some(source) = parent_shadow {
+                    style.box_shadow_css = source;
+                }
+                crate::style::resolve_box_shadows(style, em_px, root_fs, vw, vh);
+                inh.white_space = crate::white_space::resolve(style, inh.white_space);
                 match style.overflow_wrap {
                     Some(v) => inh.overflow_wrap = v,
                     None => style.overflow_wrap = Some(inh.overflow_wrap),
                 }
+                style.text_language = tree.with_node(id, |n| n.get_attribute("lang").or_else(|| n.get_attribute("xml:lang"))
+                    .map(crate::TextLanguage::parse)).flatten().unwrap_or(inh.language);
+                inh.language = style.text_language;
+                style.text_align_last = style.text_align_last.or(inh.text_align_last);
+                inh.text_align_last = style.text_align_last;
+                inh.line_break = *style.line_break.get_or_insert(inh.line_break);
                 match style.word_break {
                     Some(v) => inh.word_break = v,
                     None => style.word_break = Some(inh.word_break),
@@ -6339,6 +7277,36 @@ fn layout_dom_once(
                     Some(v) => inh.text_transform = v,
                     None => style.text_transform = Some(inh.text_transform),
                 }
+                crate::style::longhands::inherit(style, &inh.longhands);
+                if style.marker.as_ref().is_some_and(|marker| marker.pseudo.as_deref().is_none_or(|pseudo| pseudo.generated_content.is_none())) {
+                    let image = crate::style::image_values::marker_source(style);
+                    if let Some(marker) = &mut style.marker { marker.image = image; }
+                }
+                if crate::style::longhands::raw(style, "text-align") == "-webkit-match-parent" {
+                    let keyword = inh.longhands.as_ref().and_then(|v| v.get("text-align")).map(String::as_str)
+                        .unwrap_or(match inh.text_align {
+                            Some(taffy::AlignItems::CENTER) => "center",
+                            Some(taffy::AlignItems::FLEX_END) => "end",
+                            _ => "start",
+                        });
+                    let physical = match (id == root_id, keyword, parent_direction == taffy::Direction::Rtl) {
+                        (true, _, _) => "start",
+                        (_, "start", false) | (_, "end", true) => "left",
+                        (_, "start", true) | (_, "end", false) => "right",
+                        (_, value, _) => value,
+                    };
+                    if let Some(values) = &mut style.longhands {
+                        std::sync::Arc::make_mut(values).insert("text-align", physical.into());
+                    }
+                }
+                crate::style::longhands::resolve_lengths(style, root_fs, viewport);
+                inh.longhands = style.longhands.clone();
+                crate::fonts::inherit(style, &inh.font_properties);
+                if let Some(sheet) = sheet {
+                    style.glyph_palette = crate::font_palette::resolve(style, &sheet.palettes);
+                    style.named_font_features = crate::font_feature_values::resolve(style, &sheet.feature_values);
+                }
+                inh.font_properties = style.font_properties.clone();
                 match style.font_style_italic {
                     Some(v) => inh.italic = v,
                     None => style.font_style_italic = Some(inh.italic),
@@ -6351,6 +7319,9 @@ fn layout_dom_once(
                     Some(value) => inh.border_collapse = value,
                     None => style.border_collapse = Some(inh.border_collapse),
                 }
+                crate::style::border_shape::resolve_corners(style, parent_corners);
+                style.apply_table_corners(inh.containing_table_collapsed);
+                if style.is_table_box { inh.containing_table_collapsed = style.border_collapse; }
                 let is_table_part = tree.borrow_node(id).map_or(false, |node| {
                     node.as_element().map_or(false, |name| {
                         matches!(
@@ -6374,9 +7345,7 @@ fn layout_dom_once(
                 // back into `LayoutStyle` after the final layout.
                 for i in 0..4 {
                     if let Some(expression) = style.padding_expressions[i].as_deref() {
-                        if let Some(px) = crate::style::resolve_contextual_length(
-                            expression, em_px, root_fs, vw, vh, cb_w,
-                        ) {
+                        if let Some(px) = length(expression, cb_w) {
                             match i {
                                 0 => style.padding.top = px.max(0.0),
                                 1 => style.padding.right = px.max(0.0),
@@ -6386,9 +7355,7 @@ fn layout_dom_once(
                         }
                     }
                     if let Some(expression) = style.margin_expressions[i].as_deref() {
-                        if let Some(px) = crate::style::resolve_contextual_length(
-                            expression, em_px, root_fs, vw, vh, cb_w,
-                        ) {
+                        if let Some(px) = length(expression, cb_w) {
                             match i {
                                 0 => style.margin.top = px,
                                 1 => style.margin.right = px,
@@ -6398,7 +7365,7 @@ fn layout_dom_once(
                         }
                     }
                     if let Some(relative) = style.padding_relative[i] {
-                        if let crate::Dimension::Px(px) = relative.resolve(em_px, root_fs, vw, vh) {
+                        if let crate::Dimension::Px(px) = resolve(relative) {
                             match i {
                                 0 => style.padding.top = px.max(0.0),
                                 1 => style.padding.right = px.max(0.0),
@@ -6408,7 +7375,7 @@ fn layout_dom_once(
                         }
                     }
                     if let Some(relative) = style.margin_relative[i] {
-                        if let crate::Dimension::Px(px) = relative.resolve(em_px, root_fs, vw, vh) {
+                        if let crate::Dimension::Px(px) = resolve(relative) {
                             match i {
                                 0 => style.margin.top = px,
                                 1 => style.margin.right = px,
@@ -6428,6 +7395,13 @@ fn layout_dom_once(
                     }
                 }
 
+                for edges in [&mut style.padding, &mut style.margin] {
+                    edges.top = crate::box_layout_unit(edges.top);
+                    edges.right = crate::box_layout_unit(edges.right);
+                    edges.bottom = crate::box_layout_unit(edges.bottom);
+                    edges.left = crate::box_layout_unit(edges.left);
+                }
+
                 // Pseudo-elements inherit the originating element's COMPUTED
                 // values. They were cascaded beside the host before this
                 // top-down pass, so inheriting its still-unresolved specified
@@ -6437,28 +7411,42 @@ fn layout_dom_once(
                 // then fill every omitted inherited property from the host's
                 // now-final computed style.
                 let host_color = style.color;
+                let host_opacity = style.opacity;
                 let host_font_size = style.font_size.unwrap_or(parent_fs);
-                let host_word_spacing = style.word_spacing.unwrap_or(0.0);
-                let host_letter_spacing = style.letter_spacing.unwrap_or(0.0);
+                let units = font_size_units([style.first_line_style.as_deref(), style.first_letter_style.as_deref(),
+                    style.before_pseudo.as_deref(), style.after_pseudo.as_deref()].into_iter().flatten());
+                let host_ch = if units.ch { engine.zero_advance(style) } else { host_font_size * 0.5 };
+                let host_ex = if units.ex { engine.x_height(style) } else { host_font_size * 0.5 };
+                let host_line = if units.lh || units.rlh { engine.selected_line_height(style) } else { 0. };
+                let pseudo_size = |pseudo: &crate::LayoutStyle| relative_font_size(pseudo, host_font_size,
+                    root_fs, [host_ch, host_ex], viewport, (host_line, root_line.get().copied().unwrap_or(host_line)));
+                let host_word_spacing = inh.word_spacing;
+                let host_letter_spacing = inh.letter_spacing;
                 let host_letter_spacing_non_normal =
                     style.letter_spacing_non_normal.unwrap_or(false);
                 let host_weight = crate::style::used_font_weight(style);
                 let host_family = style.font_family.clone();
                 let host_optical_sizing = style.font_optical_sizing;
+                let host_geometric_text_rendering = style.geometric_text_rendering;
                 let host_variation_settings = style.font_variation_settings.clone();
                 let host_line_height = style.line_height;
                 let host_white_space = style.white_space;
                 let host_overflow_wrap = style.overflow_wrap;
                 let host_word_break = style.word_break;
+                let host_line_break = style.line_break;
                 let host_text_wrap_style = style.text_wrap_style;
                 let host_transform = style.text_transform;
                 let host_text_shadow = style.text_shadow.clone();
                 let host_italic = style.font_style_italic;
+                let host_font_properties = style.font_properties.clone();
+                let host_longhands = style.longhands.clone();
                 let host_text_align = style.text_align;
                 let host_text_indent = style.text_indent;
                 let host_invisible = style.effectively_invisible;
                 let host_display = style.display;
-                let host_direction = style.direction.unwrap_or(taffy::Direction::Ltr);
+                let host_direction = inh.direction;
+                let host_writing_mode = inh.writing_mode;
+                let host_corners = style.corner_shapes.as_deref().copied();
                 let host_display_contents = style.display_contents;
                 let host_is_inline_block = style.is_inline_block;
                 let host_flow_root = style.flow_root;
@@ -6471,11 +7459,14 @@ fn layout_dom_once(
                 let host_grid_auto_row_calcs = style.grid_calc_expressions[3].clone();
                 let (host_overflow_x, host_overflow_y) =
                     crate::style::computed_overflow_axes(style);
+                let host_shadow = [style.before_pseudo.as_deref(), style.after_pseudo.as_deref()].into_iter().flatten()
+                    .any(|pseudo| pseudo.box_shadow_css.as_deref() == Some("inherit"))
+                    .then(|| crate::style::inherited_shadow(style)).flatten();
                 let settle_pseudo = |pseudo: &mut crate::LayoutStyle| {
-                    if pseudo.direction.is_none() {
-                        pseudo.direction = Some(host_direction);
+                    if pseudo.box_shadow_css.as_deref() == Some("inherit") {
+                        pseudo.box_shadow_css = host_shadow.clone();
                     }
-                    crate::style::resolve_logical_borders(pseudo);
+                    crate::style::logical_flow::inherit_axes(pseudo, host_writing_mode, host_direction);
                     if pseudo.grid_auto_columns_inherit {
                         pseudo.grid_auto_columns = host_grid_auto_columns.clone();
                         pseudo.grid_calc_expressions[2] = host_grid_auto_column_calcs.clone();
@@ -6501,6 +7492,10 @@ fn layout_dom_once(
                         }
                         pseudo.display_inherit = false;
                     }
+                    pseudo.border_collapse.get_or_insert(inh.border_collapse);
+                    pseudo.writing_mode.get_or_insert(inh.writing_mode);
+                    crate::style::border_shape::resolve_corners(pseudo, host_corners);
+                    pseudo.apply_table_corners(inh.containing_table_collapsed);
                     if pseudo.overflow_inherit_x {
                         pseudo.overflow_specified_x = host_overflow_x;
                         pseudo.overflow_inherit_x = false;
@@ -6510,49 +7505,37 @@ fn layout_dom_once(
                         pseudo.overflow_inherit_y = false;
                     }
                     crate::style::recompute_overflow(pseudo);
-                    if let Some(expression) = pseudo.font_size_expression.as_deref() {
-                        pseudo.font_size = crate::style::resolve_contextual_length(
-                            expression,
-                            host_font_size,
-                            root_fs,
-                            vw,
-                            vh,
-                            host_font_size,
-                        );
-                    } else if let Some(raw) = pseudo.font_size_raw {
-                        pseudo.font_size = Some(match raw {
-                            crate::Dimension::Percent(percent) => host_font_size * percent,
-                            crate::Dimension::Em(value) => host_font_size * value,
-                            dimension => match dimension.resolve(host_font_size, root_fs, vw, vh) {
-                                crate::Dimension::Px(pixels) => pixels,
-                                _ => host_font_size,
-                            },
-                        });
-                    } else if pseudo.font_size.is_none() {
-                        pseudo.font_size = Some(host_font_size);
-                    }
+                    pseudo.font_size = pseudo_size(pseudo).or(pseudo.font_size).or(Some(host_font_size));
                     let pseudo_em = pseudo.font_size.unwrap_or(host_font_size);
+                    crate::style::border_lengths::resolve_spacing(pseudo, pseudo_em, root_fs, vw, vh);
+                    crate::style::resolve_border_cascade(pseudo, Some((pseudo_em,root_fs,vw,vh,inh.border_widths)));
                     crate::style::set_grid_calc_context(pseudo, pseudo_em, root_fs, vw, vh);
-                    if let Some(expression) = pseudo.letter_spacing_expression.as_deref() {
-                        pseudo.letter_spacing = crate::style::resolve_contextual_length(
-                            expression, pseudo_em, root_fs, vw, vh, pseudo_em,
-                        );
-                    } else if let Some(raw) = pseudo.letter_spacing_raw {
-                        pseudo.letter_spacing = match raw.resolve(pseudo_em, root_fs, vw, vh) {
-                            crate::Dimension::Px(pixels) if pixels.is_finite() => Some(pixels),
-                            _ => None,
-                        };
-                    } else if pseudo.letter_spacing.is_none() {
-                        pseudo.letter_spacing = Some(host_letter_spacing);
+                    let weight = crate::style::computed_font_weight(
+                        pseudo.font_weight.as_deref(),
+                        host_weight,
+                    );
+                    pseudo.font_weight = Some(weight.to_string());
+                    if pseudo.font_family.is_none() {
+                        pseudo.font_family = host_family.clone();
                     }
-                    if let Some(raw) = pseudo.word_spacing_raw {
-                        pseudo.word_spacing = match raw.resolve(pseudo_em, root_fs, vw, vh) {
-                            crate::Dimension::Px(pixels) if pixels.is_finite() => Some(pixels),
-                            _ => None,
-                        };
-                    } else if pseudo.word_spacing.is_none() {
-                        pseudo.word_spacing = Some(host_word_spacing);
+                    if pseudo.font_optical_sizing.is_none() {
+                        pseudo.font_optical_sizing = host_optical_sizing;
                     }
+                    if pseudo.font_variation_settings.is_none() {
+                        pseudo.font_variation_settings = host_variation_settings.clone();
+                    }
+                    pseudo.geometric_text_rendering = pseudo.geometric_text_rendering.or(host_geometric_text_rendering);
+                    let (needs_ch, needs_ex) = glyph_unit_needs(pseudo);
+                    let ex = if needs_ex { engine.x_height(pseudo) } else { pseudo_em * 0.5 };
+                    let ch = if needs_ch { engine.zero_advance(pseudo) } else { pseudo_em * 0.5 };
+                    crate::style::decoration::resolve_lengths(pseudo, Some((style.border_model.radii, &style.computed_corners)), [pseudo_em, root_fs, ch], vw, vh);
+                    let length = |value: &str, basis| crate::style::used_font_length(value, [pseudo_em, root_fs, ch], [vw, vh], basis);
+                    let resolve = |dimension: crate::Dimension| match dimension {
+                        crate::Dimension::Ex(n) => crate::Dimension::Px(n * ex),
+                        crate::Dimension::Ch(n) => crate::Dimension::Px(n * ch),
+                        _ => dimension.resolve(pseudo_em, root_fs, vw, vh),
+                    };
+                    crate::style::used_text_spacing(pseudo, host_letter_spacing, host_word_spacing, pseudo_em, root_fs, [vw, vh], [ch, ex]);
                     if pseudo.letter_spacing_non_normal.is_none() {
                         pseudo.letter_spacing_non_normal = Some(host_letter_spacing_non_normal);
                     }
@@ -6563,14 +7546,7 @@ fn layout_dom_once(
                             } else {
                                 cb_w
                             };
-                            if let Some(px) = crate::style::resolve_contextual_length(
-                                expression,
-                                pseudo_em,
-                                root_fs,
-                                vw,
-                                vh,
-                                percent_base,
-                            ) {
+                            if let Some(px) = length(expression, percent_base) {
                                 let resolved = crate::Dimension::Px(px);
                                 match index {
                                     0 => pseudo.width = resolved,
@@ -6583,17 +7559,15 @@ fn layout_dom_once(
                             }
                         }
                     }
-                    pseudo.width = pseudo.width.resolve(pseudo_em, root_fs, vw, vh);
-                    pseudo.height = pseudo.height.resolve(pseudo_em, root_fs, vw, vh);
-                    pseudo.min_width = pseudo.min_width.resolve(pseudo_em, root_fs, vw, vh);
-                    pseudo.min_height = pseudo.min_height.resolve(pseudo_em, root_fs, vw, vh);
-                    pseudo.max_width = pseudo.max_width.resolve(pseudo_em, root_fs, vw, vh);
-                    pseudo.max_height = pseudo.max_height.resolve(pseudo_em, root_fs, vw, vh);
+                    pseudo.width = resolve(pseudo.width);
+                    pseudo.height = resolve(pseudo.height);
+                    pseudo.min_width = resolve(pseudo.min_width);
+                    pseudo.min_height = resolve(pseudo.min_height);
+                    pseudo.max_width = resolve(pseudo.max_width);
+                    pseudo.max_height = resolve(pseudo.max_height);
                     for index in 0..4 {
                         if let Some(relative) = pseudo.padding_relative[index] {
-                            if let crate::Dimension::Px(px) =
-                                relative.resolve(pseudo_em, root_fs, vw, vh)
-                            {
+                            if let crate::Dimension::Px(px) = resolve(relative) {
                                 match index {
                                     0 => pseudo.padding.top = px.max(0.0),
                                     1 => pseudo.padding.right = px.max(0.0),
@@ -6603,9 +7577,7 @@ fn layout_dom_once(
                             }
                         }
                         if let Some(relative) = pseudo.margin_relative[index] {
-                            if let crate::Dimension::Px(px) =
-                                relative.resolve(pseudo_em, root_fs, vw, vh)
-                            {
+                            if let crate::Dimension::Px(px) = resolve(relative) {
                                 match index {
                                     0 => pseudo.margin.top = px,
                                     1 => pseudo.margin.right = px,
@@ -6624,27 +7596,11 @@ fn layout_dom_once(
                             }
                         }
                         if let Some(inset) = pseudo.inset[index] {
-                            pseudo.inset[index] = Some(inset.resolve(pseudo_em, root_fs, vw, vh));
+                            pseudo.inset[index] = Some(resolve(inset));
                         }
                     }
-                    let weight = crate::style::computed_font_weight(
-                        pseudo.font_weight.as_deref(),
-                        host_weight,
-                    );
-                    pseudo.font_weight = Some(weight.to_string());
-                    if pseudo.font_family.is_none() {
-                        pseudo.font_family = host_family.clone();
-                    }
-                    if pseudo.font_optical_sizing.is_none() {
-                        pseudo.font_optical_sizing = host_optical_sizing;
-                    }
-                    if pseudo.font_variation_settings.is_none() {
-                        pseudo.font_variation_settings = host_variation_settings.clone();
-                    }
                     if let Some(expression) = pseudo.line_height_expression.as_deref() {
-                        if let Some(resolved) = crate::style::resolve_contextual_length(
-                            expression, pseudo_em, root_fs, vw, vh, pseudo_em,
-                        ) {
+                        if let Some(resolved) = length(expression, pseudo_em) {
                             pseudo.line_height = Some(
                                 if crate::style::line_height_expression_is_length(expression) {
                                     crate::LineHeight::Px(resolved)
@@ -6656,7 +7612,7 @@ fn layout_dom_once(
                     } else if let Some(crate::LineHeight::Relative(relative)) = pseudo.line_height {
                         let pixels = match relative {
                             crate::Dimension::Percent(percent) => pseudo_em * percent,
-                            dimension => match dimension.resolve(pseudo_em, root_fs, vw, vh) {
+                            dimension => match resolve(dimension) {
                                 crate::Dimension::Px(pixels) => pixels,
                                 _ => pseudo_em,
                             },
@@ -6665,12 +7621,20 @@ fn layout_dom_once(
                     } else if pseudo.line_height.is_none() {
                         pseudo.line_height = host_line_height;
                     }
+                    crate::style::transform_metrics::resolve(pseudo, &engine, root_transform_metrics);
+                    if pseudo.image_uses_line_units {
+                        let line = engine.selected_line_height(pseudo);
+                        crate::style::image_values::resolve_line_units(pseudo, line, root_line.get().copied().unwrap_or(line));
+                    }
+                    crate::style::resolve_box_shadows(pseudo, pseudo_em, root_fs, vw, vh);
                     if pseudo.white_space.is_none() {
                         pseudo.white_space = host_white_space;
                     }
                     if pseudo.overflow_wrap.is_none() {
                         pseudo.overflow_wrap = host_overflow_wrap;
                     }
+                    if pseudo.inherit_opacity { pseudo.opacity = host_opacity; }
+                    pseudo.line_break = pseudo.line_break.or(host_line_break);
                     if pseudo.word_break.is_none() {
                         pseudo.word_break = host_word_break;
                     }
@@ -6692,6 +7656,13 @@ fn layout_dom_once(
                     } else {
                         pseudo.text_shadow = host_text_shadow.clone();
                     }
+                    crate::fonts::inherit(pseudo, &host_font_properties);
+                    crate::style::longhands::inherit(pseudo, &host_longhands);
+                    if let Some(sheet) = sheet {
+                        pseudo.glyph_palette = crate::font_palette::resolve(pseudo, &sheet.palettes);
+                        pseudo.named_font_features = crate::font_feature_values::resolve(pseudo, &sheet.feature_values);
+                    }
+                    crate::style::longhands::resolve_lengths(pseudo, root_fs, viewport);
                     if pseudo.font_style_italic.is_none() {
                         pseudo.font_style_italic = host_italic;
                     }
@@ -6701,14 +7672,25 @@ fn layout_dom_once(
                     if pseudo.text_indent.is_none() {
                         pseudo.text_indent = host_text_indent;
                     } else if let Some(indent) = pseudo.text_indent {
-                        pseudo.text_indent = Some(indent.resolve(pseudo_em, root_fs, vw, vh));
+                        pseudo.text_indent = Some(resolve(indent));
                     }
                     pseudo.effectively_invisible = host_invisible;
                 };
+                for pseudo in [&mut style.first_letter_style, &mut style.first_line_style].into_iter().flatten() {
+                    if pseudo.background_images.is_none() {
+                        if let Some(url) = &pseudo.background_image {
+                            pseudo.background_images = Some(std::sync::Arc::from([crate::style::image_values::ImageSource::Url(url.clone(), 1.0)]));
+                        }
+                    }
+                    if let Some(size) = pseudo_size(pseudo) { pseudo.font_size = Some(size); }
+                }
                 if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
                     settle_pseudo(pseudo);
                 }
                 if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
+                    settle_pseudo(pseudo);
+                }
+                if let Some(pseudo) = style.marker.as_deref_mut().and_then(|marker| marker.pseudo.as_deref_mut()) {
                     settle_pseudo(pseudo);
                 }
 
@@ -6753,10 +7735,13 @@ fn layout_dom_once(
                     };
                 }
             }
+            if inh.container_type != crate::ContainerType::Normal { inh.color_container[0] = child_cb_width; }
+            if inh.container_type == crate::ContainerType::Size { inh.color_container[1] = child_cb_height; }
             inh.cb_width = child_cb_width;
             inh.cb_height = child_cb_height;
             inh.cb_height_definite = child_cb_height_definite;
             inh.cb_height_deferred = child_cb_height_deferred;
+            inh.cb_grid_height_deferred = child_cb_grid_height_deferred;
             for child in style_children(tree, id).into_iter().rev() {
                 queue.push((child, inh.clone()));
             }
@@ -6814,12 +7799,27 @@ fn layout_dom_once(
             })
             .collect();
         for (&id, style) in styles.iter_mut() {
+            #[cfg(feature = "paint")]
+            if (style.corner_shapes.is_some() || style.border_shape.is_some()) && style.clips_overflow_x() && style.clips_overflow_y() {
+                overflow_shape_nodes.push(id);
+            }
+            #[cfg(feature = "paint")]
+            if needs_image_lengths(style) || image_pseudo_styles(style).into_iter().flatten().any(needs_image_lengths) {
+                image_length_nodes.push(id);
+            }
+            if style.filter_color_ops.iter().chain(&style.backdrop_filter)
+                .any(|ops| ops.iter().any(|op| matches!(op, crate::FilterOperation::Math(_)))) {
+                filter_math_nodes.push(id);
+            }
             let Some(node) = tree.borrow_node(id) else {
                 continue;
             };
             let Some(element) = node.as_element() else {
                 continue;
             };
+            if Some(id) != formatting_root && element.local.as_ref() == "foreignObject" && element.ns.as_ref() == "http://www.w3.org/2000/svg" {
+                foreign_nodes.push(id);
+            }
             if element.local.as_ref() == "button"
                 && style.width == crate::Dimension::Auto
                 && native_button_contents.contains_key(&id)
@@ -7123,9 +8123,24 @@ fn layout_dom_once(
 
         // Absolute/fixed boxes and floats are blockified externally but retain
         // their inner formatting mode and their context-specific shrink-fit.
-        for style in styles.values_mut() {
+        for (&id, style) in &mut styles {
             if matches!(style.position, Some(taffy::Position::Absolute)) || style.float.is_some() {
                 crate::blockify_outer_display(style);
+            }
+            // A retained cascade entry can still carry the previous image's
+            // dimensions. Restore the CSS ratio before applying current bytes.
+            if style.replaced_intrinsic.is_some()
+                && style.replaced_intrinsic != intrinsic.get(&id).copied()
+                && tree.get_node(id).is_some_and(|node| node.as_element()
+                    .is_some_and(|element| element.local.as_ref() == "img"))
+            {
+                style.intrinsic_size = None;
+                style.replaced_intrinsic = None;
+                style.ratio_only_available_width = None;
+                if style.aspect_ratio_is_intrinsic && !style.aspect_ratio_is_mapped {
+                    style.aspect_ratio = style.preferred_ratio.used();
+                    style.aspect_ratio_is_intrinsic = false;
+                }
             }
         }
         blockify_generated_pseudos(&mut styles);
@@ -7175,7 +8190,7 @@ fn layout_dom_once(
                 s.intrinsic_size = metadata.natural_size();
                 s.replaced_intrinsic = Some(metadata);
                 s.ratio_only_available_width = ratio_only_available_widths.get(&nid).copied();
-                if (s.aspect_ratio.is_none() || s.aspect_ratio_is_mapped)
+                if (s.aspect_ratio.is_none() || s.preferred_ratio.auto || s.aspect_ratio_is_mapped)
                     && metadata.ratio.is_some()
                 {
                     s.aspect_ratio = metadata.ratio;
@@ -7285,7 +8300,9 @@ fn layout_dom_once(
                 &id_map,
                 &styles,
                 &ifc_items.static_positions,
+                &mut ifc_items.inline_continuations,
             );
+            let has_inline_anchors = ifc_items.inline_continuations.values().any(InlineContainingBlock::has_anchor);
             let available = taffy::Size {
                 width: taffy::AvailableSpace::Definite(initial_cb_width),
                 height: taffy::AvailableSpace::Definite(viewport.1),
@@ -7517,7 +8534,9 @@ fn layout_dom_once(
                             .unwrap_or_default()
                             .into_iter()
                             .filter_map(|cell| {
-                                let gc = taffy_tree.style(cell).ok()?.grid_column.clone();
+                                let cell_style = taffy_tree.style(cell).ok()?;
+                                if cell_style.position == taffy::Position::Absolute { return None; }
+                                let gc = &cell_style.grid_column;
                                 let col = match gc.start {
                                     GridPlacement::Line(l) => (l.as_i16().max(1) as usize) - 1,
                                     _ => return None,
@@ -7692,22 +8711,14 @@ fn layout_dom_once(
 
                 let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 if deferred_cyclic_inline_sizes.is_empty()
-                    && apply_fit_content_widths(
+                    && intrinsic_box::resolve(
                         &mut taffy_tree,
                         &id_map,
                         &styles,
-                        initial_cb_width,
-                        |tree, node, width| {
-                            tree.compute_layout_with_measure_context(
-                                node,
-                                taffy::Size {
-                                    width,
-                                    height: taffy::AvailableSpace::MaxContent,
-                                },
-                                &mut measure,
-                            )
-                            .ok()?;
-                            tree.layout(node).ok().map(|layout| layout.size.width)
+                        [initial_cb_width, viewport.1], root_fs,
+                        |tree, node, space| {
+                            tree.compute_layout_with_measure_context(node, space, &mut measure).ok()?;
+                            Some(tree.unrounded_layout(node).size)
                         },
                     )
                 {
@@ -7748,22 +8759,14 @@ fn layout_dom_once(
                             );
                         }
                         DeferredFlexReflowPhase::FitContent => {
-                            if apply_fit_content_widths(
+                            if intrinsic_box::resolve(
                                 tree,
                                 &id_map,
                                 resolved_styles,
-                                initial_cb_width,
-                                |tree, node, width| {
-                                    tree.compute_layout_with_measure_context(
-                                        node,
-                                        taffy::Size {
-                                            width,
-                                            height: taffy::AvailableSpace::MaxContent,
-                                        },
-                                        &mut measure,
-                                    )
-                                    .ok()?;
-                                    tree.layout(node).ok().map(|layout| layout.size.width)
+                                [initial_cb_width, viewport.1], root_fs,
+                                |tree, node, space| {
+                                    tree.compute_layout_with_measure_context(node, space, &mut measure).ok()?;
+                                    Some(tree.unrounded_layout(node).size)
                                 },
                             ) {
                                 let _ = tree.compute_layout_with_measure_context(
@@ -7775,11 +8778,20 @@ fn layout_dom_once(
                         }
                     },
                 );
+                columns::resolve_widths(&mut taffy_tree, &mut id_map, &styles, &mut ifc_items, root_fs, viewport, |tree| {
+                    let _ = tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                });
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
-                if apply_float_continuations(tree, &mut taffy_tree, &id_map, &styles, &ifc_items) {
+                if column_blocks::layout_spanned_sets(&mut taffy_tree, &mut id_map, &styles, &mut ifc_items) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
+                if float_shapes::layout(&mut taffy_tree, &ifc_items.shape_groups, &styles, root_fs, viewport, _shape_images) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
+                if apply_float_continuations(tree, &mut taffy_tree, taffy_root, &id_map, &styles, &ifc_items) {
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
@@ -7820,10 +8832,15 @@ fn layout_dom_once(
                 // manufacture scrolling overflow. The resolver snapshots all
                 // candidates before changing any parent, preserving nested
                 // static-position candidates.
-                if !static_position_candidates.is_empty() {
+                if has_inline_anchors || !static_position_candidates.is_empty() {
+                    let mut offsets = position_offsets(&taffy_tree, taffy_root, initial_containing_block, &ifc_items.positioned_tables, &styles);
+                    for (owner, block) in &ifc_items.inline_continuations {
+                        block.resolve(&mut taffy_tree, &styles[owner], &mut offsets);
+                    }
                     resolve_static_positions_and_reparent(
                         &mut taffy_tree,
                         &static_position_candidates,
+                        &offsets,
                     );
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
@@ -7833,22 +8850,14 @@ fn layout_dom_once(
             {
                 let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 if deferred_cyclic_inline_sizes.is_empty()
-                    && apply_fit_content_widths(
+                    && intrinsic_box::resolve(
                         &mut taffy_tree,
                         &id_map,
                         &styles,
-                        initial_cb_width,
-                        |tree, node, width| {
-                            tree.compute_layout_with_measure_context(
-                                node,
-                                taffy::Size {
-                                    width,
-                                    height: taffy::AvailableSpace::MaxContent,
-                                },
-                                &mut measure,
-                            )
-                            .ok()?;
-                            tree.layout(node).ok().map(|layout| layout.size.width)
+                        [initial_cb_width, viewport.1], root_fs,
+                        |tree, node, space| {
+                            tree.compute_layout_with_measure_context(node, space, &mut measure).ok()?;
+                            Some(tree.unrounded_layout(node).size)
                         },
                     )
                 {
@@ -7882,22 +8891,14 @@ fn layout_dom_once(
                             let _ = tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                         }
                         DeferredFlexReflowPhase::FitContent => {
-                            if apply_fit_content_widths(
+                            if intrinsic_box::resolve(
                                 tree,
                                 &id_map,
                                 resolved_styles,
-                                initial_cb_width,
-                                |tree, node, width| {
-                                    tree.compute_layout_with_measure_context(
-                                        node,
-                                        taffy::Size {
-                                            width,
-                                            height: taffy::AvailableSpace::MaxContent,
-                                        },
-                                        &mut measure,
-                                    )
-                                    .ok()?;
-                                    tree.layout(node).ok().map(|layout| layout.size.width)
+                                [initial_cb_width, viewport.1], root_fs,
+                                |tree, node, space| {
+                                    tree.compute_layout_with_measure_context(node, space, &mut measure).ok()?;
+                                    Some(tree.unrounded_layout(node).size)
                                 },
                             ) {
                                 let _ = tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
@@ -7905,10 +8906,16 @@ fn layout_dom_once(
                         }
                     },
                 );
+                columns::resolve_widths(&mut taffy_tree, &mut id_map, &styles, &mut ifc_items, root_fs, viewport, |tree| {
+                    let _ = tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                });
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
                     let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
-                if apply_float_continuations(tree, &mut taffy_tree, &id_map, &styles, &ifc_items) {
+                if column_blocks::layout_spanned_sets(&mut taffy_tree, &mut id_map, &styles, &mut ifc_items) {
+                    let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
+                if apply_float_continuations(tree, &mut taffy_tree, taffy_root, &id_map, &styles, &ifc_items) {
                     let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
                 if apply_table_row_geometry(&mut taffy_tree, &id_map, &styles, &ifc_items) {
@@ -7940,10 +8947,15 @@ fn layout_dom_once(
                 // Keep the no-paint geometry path in the same final-position
                 // contract as screenshots: static coordinates are resolved
                 // after every pass that can move in-flow placeholders.
-                if !static_position_candidates.is_empty() {
+                if has_inline_anchors || !static_position_candidates.is_empty() {
+                    let mut offsets = position_offsets(&taffy_tree, taffy_root, initial_containing_block, &ifc_items.positioned_tables, &styles);
+                    for (owner, block) in &ifc_items.inline_continuations {
+                        block.resolve(&mut taffy_tree, &styles[owner], &mut offsets);
+                    }
                     resolve_static_positions_and_reparent(
                         &mut taffy_tree,
                         &static_position_candidates,
+                        &offsets,
                     );
                     let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
@@ -7963,8 +8975,11 @@ fn layout_dom_once(
                 .map(|(index, generated)| (generated.node, index))
                 .collect();
             generated_rects.resize(ifc_items.generated.len(), None);
+            for &owner in ifc_items.inline_continuations.keys().chain(&ifc_items.fragmented_blocks) { inline_fragments.insert(owner, Vec::new()); }
+            let offsets = position_offsets(&taffy_tree, taffy_root, initial_containing_block, &ifc_items.positioned_tables, &styles);
             compute_absolute_rects(
                 &taffy_tree,
+                &offsets,
                 taffy_root,
                 initial_cb_x,
                 0.0,
@@ -7972,12 +8987,26 @@ fn layout_dom_once(
                 &words,
                 &mut rects,
                 &mut grid_overflow,
+                &mut grid_tracks,
                 &mut text_runs,
                 &mut anon_rects,
                 &generated_nodes,
                 &mut generated_rects,
+                &mut inline_fragments,
             );
-            inline_fragments = synthesize_ordinary_inline_fragments(&mut rects, &styles, &engine);
+            for &(owner, row) in &ifc_items.column_rule_rows {
+                if let Some(origin) = rects.get(&owner) {
+                    column_rules.entry(owner).or_default().extend(column_blocks::rule_positions(&taffy_tree, row, *origin));
+                }
+            }
+            #[cfg(feature = "paint")]
+            float_shapes::inline_geometry(&ifc_items.shape_groups, tree, &taffy_tree, &words, &styles, &mut rects, &mut inline_fragments);
+            for (owner, pieces) in &inline_fragments {
+                if styles.get(owner).is_some_and(|s| !s.ignores_used_box_sizes()) {
+                    if let Some(union) = pieces.iter().copied().reduce(|a,b| a.union(&b)) { rects.insert(*owner,union); }
+                }
+            }
+            inline_fragments = synthesize_ordinary_inline_fragments(&mut rects, &styles, &engine, inline_fragments);
             synthesize_row_rects(tree, &styles, &mut rects);
         }
     }
@@ -7986,11 +9015,52 @@ fn layout_dom_once(
     let mut clip_rects = HashMap::new();
     let mut translates = HashMap::new();
     let mut transforms = HashMap::new();
+    let mut local_transforms = HashMap::new();
+    let root_font_size = root.and_then(|id| styles.get(&id)).and_then(|s| s.font_size).unwrap_or(16.);
     if let Some(root_id) = root {
-        let root_font_size = styles
-            .get(&root_id)
-            .and_then(|style| style.font_size)
-            .unwrap_or(16.0);
+        #[cfg(feature = "paint")]
+        for id in image_length_nodes {
+            use crate::style::image_values::{needs_container_bases, needs_image_ch};
+            let current = &styles[&id];
+            let resolve = |style: &crate::LayoutStyle, parent| {
+                let bases = needs_container_bases(style).then(|| {
+                    container_length_bases(tree, parent, style, &styles, &rects, viewport)
+                });
+                let ch = needs_image_ch(style).then(|| engine.zero_advance(style));
+                (bases, ch)
+            };
+            let metrics = resolve(current, rendered_parent(tree, id));
+            let pseudo_metrics = image_pseudo_styles(current).map(|pseudo| pseudo.map(|s| resolve(s, Some(id))));
+            let style = styles.get_mut(&id).unwrap();
+            (style.image_container_bases, style.image_ch) = metrics;
+            let marker = style.marker.as_deref_mut().and_then(|m| m.pseudo.as_deref_mut());
+            let pseudos = [style.before_pseudo.as_deref_mut(), style.after_pseudo.as_deref_mut(), marker,
+                style.first_line_style.as_deref_mut(), style.first_letter_style.as_deref_mut()];
+            for (style, metrics) in pseudos.into_iter().zip(pseudo_metrics) {
+                if let (Some(style), Some(metrics)) = (style, metrics) {
+                    (style.image_container_bases, style.image_ch) = metrics;
+                }
+            }
+        }
+        #[cfg(feature = "paint")]
+        for id in overflow_shape_nodes {
+            let (Some(style), Some(rect)) = (styles.get_mut(&id), rects.get(&id)) else { continue };
+            style.overflow_shape = crate::paint::border_shape::OverflowShape::resolve(style, rect, root_font_size, viewport).map(Arc::new);
+        }
+        for id in filter_math_nodes {
+            use crate::style::{filter_math, math::{Calculation, NumericContext}};
+            let current = &styles[&id];
+            let container = filter_math::needs(current, Calculation::uses_container).then(|| {
+                container_length_bases(tree, rendered_parent(tree, id), current, &styles, &rects, viewport)
+            });
+            let line = filter_math::needs(current, Calculation::uses_line_height).then(|| {
+                let root = styles.get(&root_id).unwrap_or(current);
+                (engine.selected_line_height(current), engine.selected_line_height(root))
+            });
+            let style = styles.get_mut(&id).unwrap();
+            let context = NumericContext { font: style.font_size.unwrap_or(16.), root: root_font_size, viewport, line, container };
+            crate::style::filter_math::resolve_style(style, context);
+        }
         resolve_clip_rects(
             tree,
             root_id,
@@ -8001,8 +9071,9 @@ fn layout_dom_once(
             &styles,
             &mut clip_rects,
             &mut translates,
-            crate::Affine2::IDENTITY,
+            crate::Matrix4::IDENTITY,
             &mut transforms,
+            &mut local_transforms,
             root_font_size,
             viewport,
         );
@@ -8042,7 +9113,7 @@ fn layout_dom_once(
             // Clips live in screen space; the container's own box joins the
             // chain shifted by its accumulated translate.
             let inherited = clip_rects.get(nid).cloned().flatten();
-            let clip = if style.overflow_hidden {
+            let clip = if style.overflow_hidden || style.has_paint_containment() {
                 let (tx, ty) = translates.get(nid).copied().unwrap_or((0.0, 0.0));
                 let own = OverflowClip::for_box(rect, style, tx, ty);
                 Some(match inherited {
@@ -8053,7 +9124,8 @@ fn layout_dom_once(
                 inherited
             }
             .map(|clip| clip.viewport_rect(viewport));
-            engine.finalize(idx, origin, cw, clip);
+            let ch = rect.height - style.padding.top - style.padding.bottom - style.border.top - style.border.bottom;
+            engine.finalize_box(idx, origin, cw, ch.max(0.), clip);
         }
     }
     // Anonymous run leaves have no DOM node and no border/padding of their
@@ -8063,7 +9135,7 @@ fn layout_dom_once(
     for (parent, items) in &ifc_items.runs {
         let inherited = clip_rects.get(parent).cloned().flatten();
         let clip = match (styles.get(parent), rects.get(parent)) {
-            (Some(style), Some(prect)) if style.overflow_hidden => {
+            (Some(style), Some(prect)) if style.overflow_hidden || style.has_paint_containment() => {
                 let (tx, ty) = translates.get(parent).copied().unwrap_or((0.0, 0.0));
                 let own = OverflowClip::for_box(prect, style, tx, ty);
                 Some(match inherited {
@@ -8076,7 +9148,7 @@ fn layout_dom_once(
         .map(|clip| clip.viewport_rect(viewport));
         for &idx in items {
             if let Some(rect) = anon_rects.get(&idx) {
-                engine.finalize(idx, (rect.x, rect.y), rect.width, clip);
+                engine.finalize_box(idx, (rect.x, rect.y), rect.width, rect.height, clip);
             }
         }
     }
@@ -8093,7 +9165,7 @@ fn layout_dom_once(
             .map(|clip| clip.viewport_rect(viewport));
         for &idx in items {
             if let Some(rect) = anon_rects.get(&idx) {
-                engine.finalize(idx, (rect.x, rect.y), rect.width, clip);
+                engine.finalize_box(idx, (rect.x, rect.y), rect.width, rect.height, clip);
             }
         }
     }
@@ -8104,8 +9176,9 @@ fn layout_dom_once(
     // The common paragraph with no nested inline owner skips both this work and
     // the second clip-tree walk.
     #[cfg(feature = "paint")]
-    if engine.has_inline_owners() {
-        let canonical = synthesize_shaped_inline_fragments(tree, &mut rects, &styles, &engine);
+    if engine.has_inline_owners() || !ifc_items.word_items.is_empty() {
+        let (canonical, scroll_bounds) = synthesize_shaped_inline_fragments(tree, &mut rects, &styles, &engine, &ifc_items.word_items);
+        inline_scroll_bounds = scroll_bounds;
         if !canonical.is_empty() {
             let relative_offsets = canonical
                 .keys()
@@ -8120,6 +9193,7 @@ fn layout_dom_once(
             clip_rects.clear();
             translates.clear();
             transforms.clear();
+            local_transforms.clear();
             if let Some(root_id) = root {
                 let root_font_size = styles
                     .get(&root_id)
@@ -8135,8 +9209,9 @@ fn layout_dom_once(
                     &styles,
                     &mut clip_rects,
                     &mut translates,
-                    crate::Affine2::IDENTITY,
+                    crate::Matrix4::IDENTITY,
                     &mut transforms,
+                    &mut local_transforms,
                     root_font_size,
                     viewport,
                 );
@@ -8155,14 +9230,23 @@ fn layout_dom_once(
                 }
             }
         }
-    }
+    } else { inline_scroll_bounds = HashMap::new(); }
+    #[cfg(not(feature = "paint"))]
+    { inline_scroll_bounds = HashMap::new(); }
 
-    let generated_boxes = ifc_items
+    let generated_boxes: Vec<_> = ifc_items
         .generated
         .iter()
         .zip(generated_rects)
         .filter_map(|(generated, rect)| {
+            if generated.text_end > generated.text_start {
+                if let Some(items) = ifc_items.word_items.get_mut(&generated.host) {
+                    items.retain(|i| !(generated.text_start..generated.text_end).contains(i));
+                }
+            }
             rect.map(|rect| GeneratedBox {
+                text_start: generated.text_start,
+                text_end: generated.text_end,
                 host: generated.host,
                 kind: generated.kind,
                 rect,
@@ -8170,16 +9254,24 @@ fn layout_dom_once(
         })
         .collect();
 
-    (
-        DomLayout {
+    let generated_transforms = generated_transforms(tree, &generated_boxes, &rects, &styles, &transforms, root_font_size, viewport);
+
+    DomLayout {
+            foreign_objects: HashMap::new(),
+            foreign_nodes,
             rects,
             grid_overflow,
+            column_rules,
+            grid_tracks,
+            inline_scroll_bounds,
             inline_fragments,
             styles,
             custom_properties,
             clip_rects,
             translates,
             transforms,
+            local_transforms,
+            generated_transforms,
             text_runs,
             #[cfg(feature = "paint")]
             text_engine: engine,
@@ -8190,11 +9282,7 @@ fn layout_dom_once(
             #[cfg(feature = "paint")]
             word_ifc_items: ifc_items.word_items,
             generated_boxes,
-        },
-        signature,
-        query_stats,
-        cascade_time,
-    )
+    }
 }
 
 /// Convert Taffy's ordinary-inline line surrogate into the element's actual
@@ -8208,8 +9296,8 @@ fn synthesize_ordinary_inline_fragments(
     rects: &mut HashMap<NodeId, Rect>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
+    mut fragments: HashMap<NodeId, Vec<Rect>>,
 ) -> HashMap<NodeId, Vec<Rect>> {
-    let mut fragments = HashMap::new();
     let mut unions = Vec::new();
     for (&id, style) in styles {
         if !style.ignores_used_box_sizes() {
@@ -8219,25 +9307,13 @@ fn synthesize_ordinary_inline_fragments(
             continue;
         };
         let font_height = engine.inline_font_box_height(style).max(0.0);
-        let line_height = engine.selected_line_height(style).max(0.0);
-        // Taffy's surrogate may be taller than this element's own strut when
-        // a nested inline enlarges the line. Center the element's logical
-        // line-height inside that allocation before removing its leading.
-        let logical_top = flow_rect.y + (flow_rect.height - line_height) / 2.0;
-        let fragment = Rect {
-            x: flow_rect.x,
-            y: logical_top + (line_height - font_height) / 2.0
-                - style.padding.top
-                - style.border.top,
-            width: flow_rect.width,
-            height: font_height
-                + style.padding.top
-                + style.padding.bottom
-                + style.border.top
-                + style.border.bottom,
-        };
-        fragments.insert(id, vec![fragment]);
-        unions.push((id, fragment));
+        let pieces = fragments.entry(id).or_insert_with(|| vec![flow_rect]);
+        for flow_rect in pieces.iter_mut() {
+            *flow_rect = inline_position::visual_fragment(*flow_rect, style, font_height);
+        }
+        if let Some(union) = pieces.iter().copied().reduce(|a, b| a.union(&b)) {
+            unions.push((id, union));
+        }
     }
     for (id, union) in unions {
         rects.insert(id, union);
@@ -8256,7 +9332,7 @@ fn shaped_item_clip(
 ) -> Option<Rect> {
     let inherited = clip_rects.get(&owner).cloned().flatten();
     let clip = match (styles.get(&owner), rects.get(&owner)) {
-        (Some(style), Some(rect)) if style.overflow_hidden => {
+        (Some(style), Some(rect)) if style.overflow_hidden || style.has_paint_containment() => {
             let (tx, ty) = translates.get(&owner).copied().unwrap_or((0.0, 0.0));
             let own = OverflowClip::for_box(rect, style, tx, ty);
             Some(match inherited {
@@ -8275,9 +9351,39 @@ fn synthesize_shaped_inline_fragments(
     rects: &mut HashMap<NodeId, Rect>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
-) -> HashMap<NodeId, Vec<Rect>> {
-    let mut fragments: HashMap<NodeId, Vec<((usize, usize), Rect)>> = HashMap::new();
-    for shaped in engine.inline_owner_line_fragments() {
+    word_items: &HashMap<NodeId, Vec<usize>>,
+) -> (HashMap<NodeId, Vec<Rect>>, HashMap<NodeId, Rect>) {
+    let mut fragments: HashMap<NodeId, Vec<((usize, usize), Rect, Option<[f32; 2]>)>> = HashMap::new();
+    let mut shaped_fragments = engine.inline_owner_line_fragments();
+    let mut word_fragments = HashMap::<NodeId, Vec<(usize, f32, f32, f32)>>::new();
+    for (&node, items) in word_items {
+        if !tree.with_node(node, |n| n.text_content_of_text_node().is_some()).unwrap_or(false) { continue; }
+        let mut ancestor = rendered_parent(tree, node);
+        while let Some(owner) = ancestor {
+            let Some(style) = styles.get(&owner) else { break };
+            if !style.display_contents {
+                if !style.ignores_used_box_sizes() || rects.contains_key(&owner) { break; }
+                let pieces = word_fragments.entry(owner).or_default();
+                pieces.extend(items.iter().enumerate().filter_map(|(n,&i)| {
+                    engine.word_fragment(i, items.get(n + 1).copied()).map(|(x,y,w)| (i,x,y,w))
+                }));
+            }
+            ancestor = rendered_parent(tree, owner);
+        }
+    }
+    for (owner, mut words) in word_fragments {
+        words.sort_unstable_by_key(|word| word.0);
+        for line in words.chunk_by(|a,b| a.2 == b.2) {
+            let (item_index, _, baseline_y, _) = line[0];
+            let x = line.iter().map(|word| word.1).fold(f32::INFINITY, f32::min);
+            let right = line.iter().map(|word| word.1 + word.3).fold(f32::NEG_INFINITY, f32::max);
+            let (x, width) = crate::inline::text_fragment_extent(x, right);
+            shaped_fragments.push(crate::inline::InlineOwnerLineFragment {
+                owner, item_index, line_index: 0, x, baseline_y, empty_line: None, width, scroll_edges: None,
+            });
+        }
+    }
+    for shaped in shaped_fragments {
         let Some(style) = styles.get(&shaped.owner) else {
             continue;
         };
@@ -8290,9 +9396,12 @@ fn synthesize_shaped_inline_fragments(
             // shaped fragment would make the DOM geometry canonical.
             continue;
         };
+        let baseline = shaped.empty_line.map_or(shaped.baseline_y, |(top, height)| {
+            top + ascent + ((height - ascent - descent) * 0.5).floor()
+        });
         let rect = Rect {
             x: shaped.x + relative_x,
-            y: shaped.baseline_y - ascent - style.padding.top - style.border.top + relative_y,
+            y: baseline - ascent - style.padding.top - style.border.top + relative_y,
             width: shaped.width,
             height: ascent
                 + descent
@@ -8304,34 +9413,29 @@ fn synthesize_shaped_inline_fragments(
         fragments
             .entry(shaped.owner)
             .or_default()
-            .push(((shaped.item_index, shaped.line_index), rect));
+            .push(((shaped.item_index, shaped.line_index), rect, shaped.scroll_edges.map(|[l,r]| [l + relative_x, r + relative_x])));
     }
 
     let mut canonical = HashMap::with_capacity(fragments.len());
+    let mut scroll_bounds = HashMap::new();
     for (owner, mut pieces) in fragments {
-        pieces.sort_by(|(order_a, rect_a), (order_b, rect_b)| {
+        pieces.sort_by(|(order_a, rect_a, _), (order_b, rect_b, _)| {
             order_a
                 .cmp(order_b)
                 .then_with(|| rect_a.x.total_cmp(&rect_b.x))
         });
-        let fragments = pieces.into_iter().map(|(_, rect)| rect).collect::<Vec<_>>();
-        let mut union = fragments[0];
-        for fragment in &fragments[1..] {
-            let left = union.x.min(fragment.x);
-            let top = union.y.min(fragment.y);
-            let right = (union.x + union.width).max(fragment.x + fragment.width);
-            let bottom = (union.y + union.height).max(fragment.y + fragment.height);
-            union = Rect {
-                x: left,
-                y: top,
-                width: (right - left).max(0.0),
-                height: (bottom - top).max(0.0),
-            };
+        if pieces.iter().any(|(_, _, edges)| edges.is_some()) {
+            let bounds = pieces.iter().map(|(_, rect, edges)| edges.map_or(*rect, |[l,r]| Rect {
+                x: l, width: (r-l).max(0.), ..*rect
+            })).reduce(|a, b| a.union(&b)).unwrap();
+            scroll_bounds.insert(owner, bounds);
         }
+        let fragments = pieces.into_iter().map(|(_, rect, _)| rect).collect::<Vec<_>>();
+        let union = fragments.iter().copied().reduce(|a, b| a.union(&b)).unwrap();
         rects.insert(owner, union);
         canonical.insert(owner, fragments);
     }
-    canonical
+    (canonical, scroll_bounds)
 }
 
 #[cfg(feature = "paint")]
@@ -8417,6 +9521,50 @@ fn folded_inline_relative_offset(
         current = rendered_parent(tree, id);
     }
     Some(offset)
+}
+
+#[cfg(feature = "paint")]
+fn needs_image_lengths(style: &crate::LayoutStyle) -> bool {
+    use crate::style::image_values::{needs_container_bases, needs_image_ch};
+    needs_container_bases(style) || needs_image_ch(style)
+}
+
+#[cfg(feature = "paint")]
+fn image_pseudo_styles(style: &crate::LayoutStyle) -> [Option<&crate::LayoutStyle>; 5] {
+    [style.before_pseudo.as_deref(), style.after_pseudo.as_deref(),
+        style.marker.as_deref().and_then(|m| m.pseudo.as_deref()),
+        style.first_line_style.as_deref(), style.first_letter_style.as_deref()]
+}
+
+fn container_length_bases(
+    tree: &DomTree,
+    mut parent: Option<NodeId>,
+    current: &crate::LayoutStyle,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &HashMap<NodeId, Rect>,
+    viewport: (f32, f32),
+) -> [f32; 4] {
+    let vertical = current.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb;
+    let mut bases = [None; 4];
+    while let Some(ancestor) = parent {
+        parent = rendered_parent(tree, ancestor);
+        let Some(s) = styles.get(&ancestor) else { continue };
+        let container_type = effective_container_type(s);
+        if s.display_contents || container_type == crate::ContainerType::Normal { continue; }
+        let Some(rect) = rects.get(&ancestor) else { continue };
+        let width = (rect.width - s.padding.left - s.padding.right - s.border.left - s.border.right).max(0.);
+        let height = (rect.height - s.padding.top - s.padding.bottom - s.border.top - s.border.bottom).max(0.);
+        let vertical = s.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb;
+        let both = container_type == crate::ContainerType::Size;
+        if both || !vertical { bases[0].get_or_insert(width); }
+        if both || vertical { bases[1].get_or_insert(height); }
+        bases[2].get_or_insert(if vertical { height } else { width });
+        if both { bases[3].get_or_insert(if vertical { width } else { height }); }
+        if bases.iter().all(Option::is_some) { break; }
+    }
+    let fallback = [viewport.0, viewport.1, if vertical { viewport.1 } else { viewport.0 },
+        if vertical { viewport.0 } else { viewport.1 }];
+    std::array::from_fn(|i| bases[i].unwrap_or(fallback[i]))
 }
 
 fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::ContainerSnapshot {
@@ -8650,10 +9798,10 @@ fn effective_grid_child_style_mut<'a>(
     }
 }
 
-/// Walk the tree; for each `display: grid` element that declares
-/// `grid-template-areas`, resolve each box child's `grid-area` name to a taffy
-/// line placement. `display:contents` wrappers are transparent here for the
-/// same reason they are transparent when the Taffy child list is built.
+/// Mark the items of every grid container in a vertical writing mode, whose
+/// placements map to the transposed taffy grid. `display:contents` wrappers are
+/// transparent here for the same reason they are transparent when the Taffy
+/// child list is built.
 fn resolve_grid_areas(
     tree: &DomTree,
     root: NodeId,
@@ -8664,84 +9812,15 @@ fn resolve_grid_areas(
         for cid in tree.children(id) {
             stack.push(cid);
         }
-        let (areas, col_lines, row_lines) = match styles.get(&id) {
-            Some(s) if s.display == crate::Display::Grid => (
-                s.grid_areas.clone().filter(|a| !a.is_empty()),
-                s.grid_col_line_names.clone(),
-                s.grid_row_line_names.clone(),
-            ),
-            _ => continue,
-        };
-        if areas.is_none() && col_lines.is_none() && row_lines.is_none() {
+        if !styles.get(&id).is_some_and(|s| s.display == crate::Display::Grid
+            && s.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb)
+        {
             continue;
         }
         let mut grid_children = Vec::new();
-        collect_effective_grid_children(
-            tree,
-            &rendered_children(tree, id),
-            styles,
-            &mut grid_children,
-        );
-
-        if let Some(areas) = &areas {
-            // name -> (row_start, row_end, col_start, col_end) in 0-based track indices.
-            let mut spans: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
-            for (r, row) in areas.iter().enumerate() {
-                for (c, name) in row.iter().enumerate() {
-                    if name == "." {
-                        continue;
-                    }
-                    spans
-                        .entry(name.clone())
-                        .and_modify(|s| {
-                            s.0 = s.0.min(r);
-                            s.1 = s.1.max(r);
-                            s.2 = s.2.min(c);
-                            s.3 = s.3.max(c);
-                        })
-                        .or_insert((r, r, c, c));
-                }
-            }
-
-            for child in grid_children.iter().copied() {
-                let Some(cstyle) = effective_grid_child_style_mut(child, styles) else {
-                    continue;
-                };
-                let Some(name) = cstyle.grid_area_name.clone() else {
-                    continue;
-                };
-                if let Some(&(r0, r1, c0, c1)) = spans.get(&name) {
-                    use taffy::style_helpers::line;
-                    cstyle.grid_row = Some(taffy::Line {
-                        start: line((r0 + 1) as i16),
-                        end: line((r1 + 2) as i16),
-                    });
-                    cstyle.grid_column = Some(taffy::Line {
-                        start: line((c0 + 1) as i16),
-                        end: line((c1 + 2) as i16),
-                    });
-                }
-            }
-        }
-
-        // Named grid lines: resolve children placed with `grid-column`/`grid-row`
-        // values that reference a line name against this container's maps.
-        if col_lines.is_some() || row_lines.is_some() {
-            for child in grid_children.iter().copied() {
-                let Some(cstyle) = effective_grid_child_style_mut(child, styles) else {
-                    continue;
-                };
-                if let (Some(raw), Some(map)) = (cstyle.grid_column_raw.clone(), &col_lines) {
-                    if let Some(l) = resolve_named_placement(&raw, map) {
-                        cstyle.grid_column = Some(l);
-                    }
-                }
-                if let (Some(raw), Some(map)) = (cstyle.grid_row_raw.clone(), &row_lines) {
-                    if let Some(l) = resolve_named_placement(&raw, map) {
-                        cstyle.grid_row = Some(l);
-                    }
-                }
-            }
+        collect_effective_grid_children(tree, &rendered_children(tree, id), styles, &mut grid_children);
+        for child in grid_children {
+            if let Some(item) = effective_grid_child_style_mut(child, styles) { item.grid_item_vertical = true; }
         }
     }
 }
@@ -8966,8 +10045,7 @@ fn apply_full_span_column_subgrids<F>(
 where
     F: FnMut(&mut TaffyTree<usize>, taffy::NodeId) -> Option<f32>,
 {
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(taffy, dom)| (*dom, *taffy)).collect();
+    let taffy_by_dom = boxes_by_element(id_map);
     let mut plans = Vec::new();
 
     for (&dom, style) in styles {
@@ -9042,6 +10120,7 @@ where
             leaves,
         });
     }
+    plans.sort_by_key(|plan| u64::from(plan.parent));
 
     let mut changed = false;
     for plan in plans {
@@ -9142,59 +10221,9 @@ where
     changed
 }
 
-/// Resolve a raw `grid-column`/`grid-row` value that names grid lines into a
-/// numeric `taffy::Line`, using `map` (line-name -> 1-based line number). Handles
-/// `a / b` (each side a name, integer, or `span n`) and the single-ident
-/// `grid-column: foo` area shorthand (`foo-start / foo-end`). Returns `None` when
-/// a referenced name is absent, leaving the item to auto-place.
-fn resolve_named_placement(
-    raw: &str,
-    map: &HashMap<String, i16>,
-) -> Option<taffy::Line<taffy::GridPlacement>> {
-    use taffy::style_helpers::{line, span};
-    let side = |tok: &str, is_start: bool| -> Option<taffy::GridPlacement> {
-        let t = tok.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
-            return Some(taffy::GridPlacement::Auto);
-        }
-        if let Some(n) = t.strip_prefix("span") {
-            if let Ok(s) = n.trim().parse::<u16>() {
-                return Some(span(s));
-            }
-        }
-        if let Ok(i) = t.parse::<i16>() {
-            return Some(line(i));
-        }
-        map.get(t)
-            .or_else(|| map.get(&format!("{t}-{}", if is_start { "start" } else { "end" })))
-            .map(|&l| line(l))
-    };
-    if let Some((a, b)) = raw.split_once('/') {
-        Some(taffy::Line {
-            start: side(a, true)?,
-            end: side(b, false)?,
-        })
-    } else {
-        let name = raw.trim();
-        if let Some(&s) = map.get(&format!("{name}-start")) {
-            let end = map
-                .get(&format!("{name}-end"))
-                .map(|&e| line(e))
-                .unwrap_or(taffy::GridPlacement::Auto);
-            return Some(taffy::Line {
-                start: line(s),
-                end,
-            });
-        }
-        map.get(name).map(|&s| taffy::Line {
-            start: line(s),
-            end: taffy::GridPlacement::Auto,
-        })
-    }
-}
-
 fn compute_absolute_rects(
     taffy_tree: &TaffyTree<usize>,
+    position_offsets: &HashMap<taffy::NodeId, (f32, f32)>,
     taffy_id: taffy::NodeId,
     abs_x: f32,
     abs_y: f32,
@@ -9202,22 +10231,22 @@ fn compute_absolute_rects(
     words: &HashMap<taffy::NodeId, (NodeId, String)>,
     rects: &mut HashMap<NodeId, Rect>,
     grid_overflow: &mut HashMap<NodeId, Rect>,
+    grid_tracks: &mut HashMap<NodeId, Box<[taffy::DetailedGridTracksInfo; 2]>>,
     text_runs: &mut HashMap<NodeId, Vec<(Rect, String)>>,
     anon_rects: &mut HashMap<usize, Rect>,
     generated_nodes: &HashMap<taffy::NodeId, usize>,
     generated_rects: &mut [Option<Rect>],
+    inline_fragments: &mut HashMap<NodeId, Vec<Rect>>,
 ) {
     if let Ok(layout) = taffy_tree.layout(taffy_id) {
-        let x = abs_x + layout.location.x;
-        let y = abs_y + layout.location.y;
-        let rect = Rect {
-            x,
-            y,
-            width: layout.size.width,
-            height: layout.size.height,
-        };
-
-        if let Some(dom_id) = id_map.get(&taffy_id) {
+        let (dx, dy) = position_offsets.get(&taffy_id).copied().unwrap_or_default();
+        let local = crate::local_border_box(layout);
+        let x = abs_x + local.x + crate::box_layout_unit(dx);
+        let y = abs_y + local.y + crate::box_layout_unit(dy);
+        let rect = Rect { x, y, ..local };
+        let dom_id = id_map.get(&taffy_id);
+        if let Some(dom_id) = dom_id {
+            if let Some(pieces) = inline_fragments.get_mut(dom_id) { pieces.push(rect); }
             rects.insert(*dom_id, rect);
             if let taffy::tree::DetailedLayoutInfo::Grid(info) = taffy_tree.detailed_layout_info(taffy_id) {
                 let right = info.columns.end_offset;
@@ -9227,6 +10256,7 @@ fn compute_absolute_rects(
                 {
                     grid_overflow.insert(*dom_id, Rect { x, y, width: right, height: bottom });
                 }
+                grid_tracks.insert(*dom_id, Box::new([info.columns.clone(), info.rows.clone()]));
             }
         } else if let Some(&item) = taffy_tree.get_node_context(taffy_id) {
             // A taffy leaf with an engine-item context but no DOM id is an
@@ -9250,6 +10280,7 @@ fn compute_absolute_rects(
             for child_id in children {
                 compute_absolute_rects(
                     taffy_tree,
+                    position_offsets,
                     child_id,
                     x,
                     y,
@@ -9257,10 +10288,12 @@ fn compute_absolute_rects(
                     words,
                     rects,
                     grid_overflow,
+                    grid_tracks,
                     text_runs,
                     anon_rects,
                     generated_nodes,
                     generated_rects,
+                    inline_fragments,
                 );
             }
         }
@@ -9268,12 +10301,47 @@ fn compute_absolute_rects(
 }
 
 #[derive(Clone, Copy)]
+enum StaticRectangle {
+    Grid,
+    Block(crate::WritingMode),
+}
+
+#[derive(Clone, Copy)]
+enum StaticMarker {
+    Inline(taffy::NodeId),
+    /// A block-level box starts at the line-start edge of the line box the marker
+    /// stretches across, below that line when in-flow content precedes it there.
+    Block { node: taffy::NodeId, after_line: bool },
+    /// An out-of-flow box between column content starts at the block start of its column
+    /// fragment, across the fragment's inline extent.
+    Fragment(taffy::NodeId),
+}
+
+impl StaticMarker {
+    fn node(self) -> taffy::NodeId {
+        match self {
+            Self::Inline(node) | Self::Block { node, .. } | Self::Fragment(node) => node,
+        }
+    }
+}
+
+/// `Some(block_level)` when an absolutely positioned box takes a static position.
+fn static_marker_level(style: &crate::LayoutStyle) -> Option<bool> {
+    let needs_static = (style.inset[0].is_none() && style.inset[2].is_none())
+        || (style.inset[1].is_none() && style.inset[3].is_none());
+    (!style.display_contents && matches!(style.position, Some(taffy::Position::Absolute)) && needs_static)
+        .then_some(!style.static_position_inline)
+}
+
+#[derive(Clone, Copy)]
 struct StaticPositionCandidate {
+    area: Option<(taffy::NodeId, StaticRectangle, [taffy::AbsoluteAlignment; 2])>,
     child: taffy::NodeId,
     target: taffy::NodeId,
-    placeholder: Option<taffy::NodeId>,
+    placeholder: Option<StaticMarker>,
     inline_axis: bool,
     block_axis: bool,
+    end: (bool, bool),
 }
 
 /// Attach positioned boxes to their CSS containing block rather than their
@@ -9291,12 +10359,10 @@ fn reparent_inset_positioned_nodes(
     taffy_root: taffy::NodeId,
     id_map: &HashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
-    static_positions: &HashMap<NodeId, taffy::NodeId>,
+    static_positions: &HashMap<NodeId, StaticMarker>,
+    inline_continuations: &mut HashMap<NodeId, InlineContainingBlock>,
 ) -> Vec<StaticPositionCandidate> {
-    let reverse: HashMap<NodeId, taffy::NodeId> = id_map
-        .iter()
-        .map(|(&taffy_id, &dom_id)| (dom_id, taffy_id))
-        .collect();
+    let reverse = boxes_by_element(id_map);
     let mut nearest_abs_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
     let mut nearest_fixed_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
     let mut static_candidates = Vec::new();
@@ -9345,20 +10411,55 @@ fn reparent_inset_positioned_nodes(
         } else {
             inherited_abs_cb
         };
+        let explicit_alignment = style.alignment_values[4..].iter()
+            .any(|value| !matches!(value.keyword(), "" | "auto" | "normal" | "stretch"));
+        if explicit_alignment {
+            if let Some(containing) = id_map.get(&target).and_then(|id| styles.get(id)) {
+                if let Ok(mut child_style) = taffy_tree.style(child).cloned() {
+                    child_style.absolute_alignment = crate::style::flow_size::absolute_alignment(style, containing);
+                    let _ = taffy_tree.set_style(child, child_style);
+                }
+            }
+        }
+        let target = if let Some((fragment, inline_style)) = id_map.get(&target).and_then(|id|
+            Some((inline_continuations.get_mut(id)?, styles.get(id)?)))
+        { fragment.target(taffy_tree, inline_style).unwrap_or(target) } else { target };
         let Some(current) = taffy_tree.parent(child) else {
             continue;
         };
         let placeholder = static_positions.get(&dom_id).copied();
-        if current == target && placeholder.is_none() {
+        let area = if !has_block_inset || !has_inline_inset {
+            id_map.get(&current).and_then(|id| styles.get(id)).and_then(|source| {
+                let mode = source.writing_mode.unwrap_or_default();
+                let (source_node, kind) = if let Some(StaticMarker::Fragment(node)) = placeholder {
+                    (node, StaticRectangle::Block(mode))
+                } else if source.display == crate::Display::Grid && current != target {
+                    (current, StaticRectangle::Grid)
+                } else if explicit_alignment && placeholder.is_none() && (source.display == crate::Display::Block
+                    || (source.display == crate::Display::Inline && source.is_inline_block)) {
+                    (current, StaticRectangle::Block(mode))
+                } else { return None; };
+                let axes = crate::style::flow_size::absolute_alignment(style, source);
+                let reverse = mode.reversed_axes(source.direction == Some(taffy::Direction::Rtl));
+                let start = |reverse| taffy::AbsoluteAlignment { position: taffy::AlignSelf::START, reverse, overflow: taffy::AbsoluteOverflow::ContainingBlock };
+                Some((source_node, kind, [axes.width.unwrap_or_else(|| start(reverse.0)), axes.height.unwrap_or_else(|| start(reverse.1))]))
+            })
+        } else { None };
+        if current == target && placeholder.is_none() && area.is_none() {
             continue;
         }
         if !has_block_inset || !has_inline_inset {
+            let end = id_map.get(&current).and_then(|id| styles.get(id)).map_or((false, false), |source| {
+                source.writing_mode.unwrap_or_default().reversed_axes(source.direction == Some(taffy::Direction::Rtl))
+            });
             static_candidates.push(StaticPositionCandidate {
+                area,
                 child,
                 target,
                 placeholder,
                 inline_axis: !has_inline_inset,
                 block_axis: !has_block_inset,
+                end,
             });
             continue;
         }
@@ -9369,7 +10470,33 @@ fn reparent_inset_positioned_nodes(
     static_candidates
 }
 
-fn taffy_global_origin(taffy_tree: &TaffyTree<usize>, node: taffy::NodeId) -> Option<(f32, f32)> {
+fn position_offsets(tree: &TaffyTree<usize>, root: taffy::NodeId, viewport: taffy::NodeId,
+    tables: &[PositionedTable], styles: &HashMap<NodeId, crate::LayoutStyle>) -> HashMap<taffy::NodeId, (f32, f32)> {
+    let mut offsets = PositionedTable::offsets(tables, tree, styles);
+    let Ok(layout) = tree.layout(root) else { return offsets };
+    let rtl = tree.style(root).is_ok_and(|style| style.direction == taffy::Direction::Rtl);
+    let dx = if rtl { -layout.margin.right } else { layout.margin.left };
+    let dy = layout.margin.top;
+    if dx != 0. || dy != 0. { offsets.insert(root, (dx, dy)); }
+    if viewport != root {
+        if let Ok(view) = tree.layout(viewport) {
+            let x = dx + layout.location.x + view.location.x;
+            let y = dy + layout.location.y + view.location.y;
+            if x != 0. || y != 0. { offsets.insert(viewport, (-x, -y)); }
+        }
+    }
+    offsets
+}
+
+fn boxes_by_element(id_map: &HashMap<taffy::NodeId, NodeId>) -> HashMap<NodeId, taffy::NodeId> {
+    let mut boxes: HashMap<NodeId, taffy::NodeId> = HashMap::with_capacity(id_map.len());
+    for (&node, &dom) in id_map {
+        boxes.entry(dom).and_modify(|chosen| if u64::from(node) < u64::from(*chosen) { *chosen = node; }).or_insert(node);
+    }
+    boxes
+}
+
+fn taffy_global_origin(taffy_tree: &TaffyTree<usize>, node: taffy::NodeId, offsets: &HashMap<taffy::NodeId, (f32, f32)>) -> Option<(f32, f32)> {
     let mut current = Some(node);
     let mut x = 0.0;
     let mut y = 0.0;
@@ -9377,6 +10504,7 @@ fn taffy_global_origin(taffy_tree: &TaffyTree<usize>, node: taffy::NodeId) -> Op
         let layout = taffy_tree.layout(id).ok()?;
         x += layout.location.x;
         y += layout.location.y;
+        if let Some((dx, dy)) = offsets.get(&id) { x += dx; y += dy; }
         current = taffy_tree.parent(id);
     }
     Some((x, y))
@@ -9575,19 +10703,12 @@ fn narrow_intersecting_descendants(
 fn apply_float_continuations(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
+    root: taffy::NodeId,
     id_map: &HashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
-    let reverse: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
-    let Some(root) = id_map
-        .keys()
-        .copied()
-        .find(|node| taffy_tree.parent(*node).is_none())
-    else {
-        return false;
-    };
+    let reverse = boxes_by_element(id_map);
     let mut preliminary_rects = HashMap::with_capacity(id_map.len());
     collect_taffy_global_rects(taffy_tree, root, 0.0, 0.0, &mut preliminary_rects);
     let mut changed = false;
@@ -9689,6 +10810,7 @@ fn apply_table_row_geometry(
             else {
                 continue;
             };
+            if cell_style.position == taffy::Position::Absolute { continue; }
             let row = match cell_style.grid_row.start {
                 GridPlacement::Line(line) => (line.as_i16().max(1) as usize) - 1,
                 _ => continue,
@@ -9811,6 +10933,18 @@ fn apply_table_row_geometry(
 
         if let Ok(current) = taffy_tree.style(table_node) {
             let mut fixed = current.clone();
+            if let Some(style) = table_dom.and_then(|id| styles.get(&id)) {
+                if table_has_height || style.max_height != crate::Dimension::Auto {
+                    if let Ok(layout) = taffy_tree.layout(table_node) {
+                        let edges = layout.padding.top + layout.padding.bottom + layout.border.top + layout.border.bottom;
+                        let content_floor = row_heights.iter().sum::<f32>() + row_gap * nrows.saturating_sub(1) as f32;
+                        if content_floor + edges > layout.size.height {
+                            let floor = if style.box_sizing == crate::BoxSizing::BorderBox { content_floor + edges } else { content_floor };
+                            fixed.min_size.height = taffy::Dimension::length(floor);
+                        }
+                    }
+                }
+            }
             fixed.grid_template_rows = row_heights
                 .iter()
                 .map(|height| {
@@ -9873,8 +11007,8 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
                 let candidate = (low + high) * 0.5;
                 let mut used = 1usize;
                 let mut current = 0.0f32;
-                for weight in &weights {
-                    if current > 0.0 && current + *weight > candidate {
+                for (i, weight) in weights.iter().enumerate() {
+                    if set.forced[i] || current > 0.0 && current + *weight > candidate {
                         used += 1;
                         current = *weight;
                     } else {
@@ -9889,27 +11023,20 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
             }
         }
 
-        // Pack from the end at the smallest feasible height. This leaves the
-        // first columns filled first (column-major source order) while still
-        // guaranteeing one item for every non-empty column.
-        let mut ranges = Vec::with_capacity(groups);
-        let mut end = weights.len();
-        for remaining_groups in (1..=groups).rev() {
-            let earliest = remaining_groups - 1;
-            let mut start = end;
-            let mut used = 0.0f32;
-            while start > earliest {
-                let next = weights[start - 1];
-                if start < end && used + next > high + 0.001 {
-                    break;
-                }
-                start -= 1;
-                used += next;
+        let height = set.fill_height.unwrap_or(high);
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        let mut used = 0.;
+        for (index, weight) in weights.iter().enumerate() {
+            if index > start && (set.forced[index] || used + weight > height + 0.001)
+                && ranges.len() + 1 < column_count {
+                ranges.push(start..index);
+                start = index;
+                used = 0.;
             }
-            ranges.push(start..end);
-            end = start;
+            used += weight;
         }
-        ranges.reverse();
+        ranges.push(start..weights.len());
 
         for (index, column) in set.columns.iter().enumerate() {
             let children = ranges
@@ -10100,6 +11227,7 @@ fn repair_intrinsic_column_flex_negative_margins(
 fn resolve_static_positions_and_reparent(
     taffy_tree: &mut TaffyTree<usize>,
     candidates: &[StaticPositionCandidate],
+    offsets: &HashMap<taffy::NodeId, (f32, f32)>,
 ) {
     // Harvest every placeholder coordinate before mutating parent links.
     // Otherwise reparenting an outer candidate changes the global-origin walk
@@ -10107,12 +11235,21 @@ fn resolve_static_positions_and_reparent(
     // coordinates.
     let mut resolved = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        let Some(child_origin) = taffy_global_origin(
-            taffy_tree, candidate.placeholder.unwrap_or(candidate.child),
+        let Some(mut child_origin) = taffy_global_origin(
+            taffy_tree, candidate.placeholder.map_or(candidate.child, StaticMarker::node), offsets,
         ) else {
             continue;
         };
-        let Some(target_origin) = taffy_global_origin(taffy_tree, candidate.target) else {
+        if let Some(StaticMarker::Block { node, after_line }) = candidate.placeholder {
+            let Some(line) = taffy_tree.parent(node) else { continue; };
+            let (Some(line_origin), Ok(line_box), Ok(marker)) =
+                (taffy_global_origin(taffy_tree, line, offsets), taffy_tree.layout(line), taffy_tree.layout(node)) else { continue; };
+            child_origin = (
+                line_origin.0 + if candidate.end.0 { line_box.size.width } else { 0. },
+                child_origin.1 + if after_line { marker.size.height } else { 0. },
+            );
+        }
+        let Some(target_origin) = taffy_global_origin(taffy_tree, candidate.target, offsets) else {
             continue;
         };
         let Ok(child_layout) = taffy_tree.layout(candidate.child) else {
@@ -10123,30 +11260,44 @@ fn resolve_static_positions_and_reparent(
         } else {
             child_layout.margin
         };
-        let Ok(target_layout) = taffy_tree.layout(candidate.target) else {
-            continue;
-        };
-        let target_border = target_layout.border;
-        let Ok(current_style) = taffy_tree.style(candidate.child) else {
-            continue;
-        };
-        let mut style = current_style.clone();
-
-        if candidate.inline_axis {
-            style.inset.left =
-                length(child_origin.0 - target_origin.0 - target_border.left - child_margin.left);
+        let mut margin_origin = (child_origin.0 - child_margin.left, child_origin.1 - child_margin.top);
+        if let Some((source, kind, axes)) = candidate.area {
+            let Some(origin) = taffy_global_origin(taffy_tree, source, offsets) else { continue; };
+            let Ok(area) = taffy_tree.layout(source) else { continue; };
+            let mut start = [origin.0 + area.border.left + area.padding.left, origin.1 + area.border.top + area.padding.top];
+            let mut extent = [area.content_box_width(), area.content_box_height()];
+            if let StaticRectangle::Block(mode) = kind {
+                let block = usize::from(mode == crate::WritingMode::HorizontalTb);
+                start[block] = if block == 1 { margin_origin.1 } else if axes[0].reverse {
+                    start[0] + extent[0]
+                } else { start[0] };
+                extent[block] = 0.;
+            }
+            let margin = if candidate.placeholder.map(StaticMarker::node) == Some(source) { child_layout.margin } else { child_margin };
+            let free_x = extent[0] - child_layout.size.width - margin.horizontal_axis_sum();
+            let free_y = extent[1] - child_layout.size.height - margin.vertical_axis_sum();
+            margin_origin = (start[0] + axes[0].offset(free_x), start[1] + axes[1].offset(free_y));
         }
-        if candidate.block_axis {
-            style.inset.top =
-                length(child_origin.1 - target_origin.1 - target_border.top - child_margin.top);
-        }
-        resolved.push((*candidate, style));
+        let (end_x, end_y) = if candidate.area.is_some() { (false, false) } else { candidate.end };
+        let margin_size = if candidate.placeholder.is_some() { (0., 0.) } else {
+            (child_layout.size.width + child_margin.horizontal_axis_sum(), child_layout.size.height + child_margin.vertical_axis_sum())
+        };
+        let edge = |origin: f32, size: f32, end: bool| taffy::StaticEdge { offset: origin + if end { size } else { 0. }, end };
+        let position = taffy::Point {
+            x: candidate.inline_axis.then(|| edge(margin_origin.0 - target_origin.0, margin_size.0, end_x)),
+            y: candidate.block_axis.then(|| edge(margin_origin.1 - target_origin.1, margin_size.1, end_y)),
+        };
+        resolved.push((*candidate, position));
     }
 
-    for (candidate, style) in resolved {
+    for (candidate, position) in resolved {
         let Some(current) = taffy_tree.parent(candidate.child) else {
             continue;
         };
+        if current == candidate.target {
+            let _ = taffy_tree.set_static_margin_position(candidate.child, position);
+            continue;
+        }
         if taffy_tree.remove_child(current, candidate.child).is_err() {
             continue;
         }
@@ -10157,7 +11308,7 @@ fn resolve_static_positions_and_reparent(
             let _ = taffy_tree.add_child(current, candidate.child);
             continue;
         }
-        if taffy_tree.set_style(candidate.child, style).is_err() {
+        if taffy_tree.set_static_margin_position(candidate.child, position).is_err() {
             let _ = taffy_tree.remove_child(candidate.target, candidate.child);
             let _ = taffy_tree.add_child(current, candidate.child);
         }
@@ -10202,15 +11353,18 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 
     // Box-tree traversal needs only this predicate, not an owned copy of the
     // node's text and attributes.
-    let Some(is_closed_html_details) = tree.with_node(id, |node| {
-        node.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                && name.local.as_ref() == "details"
-                && node.get_attribute("open").is_none()
+    let Some((is_closed_html_details, is_html_select)) = tree.with_node(id, |node| {
+        node.as_element().map_or((false, false), |name| {
+            let html = name.ns.as_ref() == "http://www.w3.org/1999/xhtml";
+            (html && name.local.as_ref() == "details" && node.get_attribute("open").is_none(),
+                html && name.local.as_ref() == "select")
         })
     }) else {
         return Vec::new();
     };
+    // A select is a control that paints its selected option itself; its options, groups,
+    // separators and any other children are picker content and generate no boxes in the page.
+    if is_html_select { return Vec::new(); }
     if !is_closed_html_details {
         return tree.children(id);
     }
@@ -10675,6 +11829,44 @@ fn is_flattenable_inline(
         && style.float.is_none()
 }
 
+fn word_leaf_needs_leading_space(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>) -> bool {
+    let mut current = id;
+    while let Some(parent) = rendered_parent(tree, current) {
+        let previous = if tree.assigned_nodes(parent).is_some() || tree.shadow_root(parent).is_some() {
+            let children = rendered_children(tree, parent);
+            children.iter().position(|&child| child == current).and_then(|n| n.checked_sub(1)).map(|n| children[n])
+        } else {
+            tree.borrow_node(current).and_then(|node| node.prev_sibling)
+        };
+        if let Some(previous) = previous {
+            current = previous;
+            loop {
+                let Some(node) = tree.borrow_node(current) else { return false };
+                if let Some(text) = node.text_content_of_text_node() {
+                    if let Some(c) = text.chars().next_back() { return !crate::white_space::collapsible_character(c); }
+                    break;
+                }
+                let Some(style) = styles.get(&current) else { break };
+                if style.display == crate::Display::None || style.position == Some(taffy::Position::Absolute) || style.box_float().is_some() {
+                    break;
+                }
+                if node.as_element().is_some_and(|name| name.local.as_ref() == "br") { return false; }
+                if !style.display_contents && !is_flattenable_inline(tree, current, styles) {
+                    return crate::is_inline_level_box(style);
+                }
+                let Some(last) = rendered_children(tree, current).last().copied() else { break };
+                current = last;
+            }
+        } else {
+            if !styles.get(&parent).is_some_and(|s| s.display_contents || is_flattenable_inline(tree, parent, styles)) {
+                return false;
+            }
+            current = parent;
+        }
+    }
+    false
+}
+
 /// Split a text node into one taffy leaf per word (a whitespace-delimited
 /// token, each keeping a single trailing space so adjacent words stay
 /// visually separated), so it can wrap across several lines within its
@@ -10701,9 +11893,10 @@ fn build_text_words(
     };
 
     let mut display_text = String::new();
-    let mut in_space = false;
+    let mut in_space = contents.starts_with(crate::white_space::collapsible_character)
+        && !word_leaf_needs_leading_space(tree, id, styles);
     for c in contents.chars() {
-        if c.is_whitespace() {
+        if crate::white_space::collapsible_character(c) {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -10737,6 +11930,7 @@ fn build_text_words(
             id,
             &display_text,
             style,
+            rendered_parent(tree, id).and_then(|parent| crate::inline::text_clip_owner(tree, styles, parent)).map(crate::inline::TextFillOwner::Element),
             taffy_tree,
             words,
             engine,
@@ -10773,27 +11967,31 @@ fn build_shaped_word_leaves(
     source_id: NodeId,
     text: &str,
     style: &crate::LayoutStyle,
+    fill: Option<crate::inline::TextFillOwner>,
     taffy_tree: &mut TaffyTree<usize>,
     words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
-    for token in tokenize_with_spaces(text) {
-        if token.trim().is_empty() {
-            continue;
+    let mut tokens = tokenize_with_spaces(text).into_iter();
+    while let Some(mut token) = tokens.next() {
+        if token == " " {
+            if let Some(word) = tokens.next() { token.push_str(&word); }
         }
         // A token normally retains one trailing collapsed space. Shape it as
         // preformatted content so the item keeps that advance instead of the
         // paragraph path trimming collapsible trailing whitespace.
         let mut token_style = style.clone();
         token_style.white_space = Some(crate::WhiteSpace::Pre);
-        let Some(item) = engine.push_generated_text(&token, &token_style) else {
+        let Some(item) = engine.push_generated_text(&token, &token_style, fill) else {
             // Returning no leaves makes the caller use the deterministic
             // layout-only/static-font fallback for the whole text node.
             return Vec::new();
         };
         let (width, height) = engine.measure_word(item);
+        #[cfg(feature = "paint")]
+        let width = crate::inline::layout_unit_ceil(width);
         let taffy_style = taffy::Style {
             size: taffy::Size {
                 width: taffy::Dimension::length(width.max(0.0)),
@@ -10824,7 +12022,7 @@ fn build_shaped_word_leaves(
     leaves
 }
 
-fn transform_word_leaf_text(text: &str, transform: crate::TextTransform) -> String {
+pub(crate) fn transform_word_leaf_text(text: &str, transform: crate::TextTransform) -> String {
     match transform {
         crate::TextTransform::None => text.to_string(),
         crate::TextTransform::Uppercase => text.chars().flat_map(char::to_uppercase).collect(),
@@ -10874,7 +12072,7 @@ fn build_word_leaves(
             // height, so it never adds a spurious blank row when it lands
             // between block-level siblings (e.g. formatting whitespace
             // around a run of now-collapsed, display:none list items).
-            let height = if token.trim().is_empty() {
+            let height = if token.chars().all(crate::white_space::collapsible_character) {
                 0.0
             } else {
                 line_height.max(0.0)
@@ -10893,6 +12091,25 @@ fn build_word_leaves(
         .collect()
 }
 
+fn inside_marker_leaves(
+    host: NodeId, style: &crate::LayoutStyle, tree: &mut TaffyTree<usize>,
+    words: &mut HashMap<taffy::NodeId, (NodeId, String)>, engine: &mut crate::inline::TextEngine,
+    ifc_items: &mut IfcRegistry,
+) -> Vec<taffy::NodeId> {
+    match style.marker.as_deref() {
+        Some(marker) if marker.inside && !marker.text.is_empty() => {
+            let mut marker_style = marker.pseudo.as_deref().unwrap_or(style).clone();
+            marker_style.text_transform = Some(crate::TextTransform::None);
+            if marker.symbol {
+                (marker_style.underline, marker_style.overline, marker_style.line_through) = (None, None, None);
+                marker_style.decoration_parent = None;
+            }
+            build_pseudo_content(host, None, &marker.text, &marker_style, tree, words, engine, ifc_items)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Build the word leaves for a `::before`/`::after` literal `content`,
 /// registered against the host element's own id (there is no real DOM text
 /// node backing generated content, so its geometry is reported under the
@@ -10900,6 +12117,7 @@ fn build_word_leaves(
 /// text node's words are).
 fn build_pseudo_content(
     id: NodeId,
+    kind: Option<GeneratedBoxKind>,
     content: &str,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
@@ -10907,7 +12125,12 @@ fn build_pseudo_content(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
-    let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
+    // A list marker (no generated-box kind) has no text-clip background of its own.
+    let owner = kind.map(|kind| match kind {
+        GeneratedBoxKind::Before => crate::inline::TextFillOwner::Before(id),
+        GeneratedBoxKind::After => crate::inline::TextFillOwner::After(id),
+    }).filter(|_| crate::inline::paints_text_clip(style));
+    let shaped = build_shaped_word_leaves(id, content, style, owner, taffy_tree, words, engine, ifc_items);
     if !shaped.is_empty() {
         return shaped;
     }
@@ -10928,12 +12151,14 @@ fn build_pseudo_content(
     )
 }
 
-fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&str>) -> bool {
+pub(crate) fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&str>) -> bool {
+    if style.display_contents { return false; }
     content == Some("")
         || style.content_image.is_some()
         || style.display != crate::Display::Inline
         || style.is_inline_block
         || style.position.is_some()
+        || style.float.is_some()
         || style.margin != crate::Edges::default()
         || style.margin_auto.iter().any(|value| *value)
         || style.padding != crate::Edges::default()
@@ -10944,9 +12169,9 @@ fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&st
         || style.background_radial_gradient.is_some()
         || style.background_conic_gradient.is_some()
         || style.background_image.is_some()
-        || style.mask_image.is_some()
+        || style.has_css_mask_or_clip()
         || style.box_shadow.is_some()
-        || !style.border_model.radii.is_zero()
+        || !style.border_model.radii.is_zero() || style.computed_corners.is_some()
         || style.overflow_hidden
         || !style.transform_ops.is_empty()
         || style.individual_translate.is_some()
@@ -10984,17 +12209,18 @@ fn build_in_flow_pseudo(
     let content = pseudo.before_content.as_deref();
     if !pseudo_requires_generated_box(pseudo, content) {
         let leaves =
-            build_pseudo_content(host, content?, pseudo, taffy_tree, words, engine, ifc_items);
+            build_pseudo_content(host, Some(kind), content?, pseudo, taffy_tree, words, engine, ifc_items);
         return (!leaves.is_empty()).then_some((leaves, false));
     }
 
+    let prior_words = ifc_items.word_items.get(&host).map_or(0, Vec::len);
     let children = content
         // CSS table fixup discards whitespace-only text between table
         // structures. Clearfixes conventionally use `content:" "`, so
         // retaining that text as a measured leaf gives the otherwise-empty
         // generated table a spurious space glyph of intrinsic width.
         .filter(|text| !text.is_empty() && !(pseudo.is_table_box && text.trim().is_empty()))
-        .map(|text| build_pseudo_content(host, text, pseudo, taffy_tree, words, engine, ifc_items))
+        .map(|text| build_pseudo_content(host, Some(kind), text, pseudo, taffy_tree, words, engine, ifc_items))
         .unwrap_or_default();
     let mut taffy_style = to_taffy_style(pseudo);
     // A block pseudo's outer participation is block-level, but its generated
@@ -11011,9 +12237,11 @@ fn build_in_flow_pseudo(
     } else {
         taffy_tree.new_with_children(taffy_style, &children).ok()?
     };
-    ifc_items
-        .generated
-        .push(GeneratedBoxBuild { host, kind, node });
+    let own_words = ifc_items.word_items.get(&host).and_then(|items| items.get(prior_words..)).unwrap_or_default();
+    let (text_start, text_end) = if pseudo.has_css_mask_or_clip() {
+        own_words.first().zip(own_words.last()).map_or((0, 0), |(&a, &b)| (a, b + 1))
+    } else { (0, 0) };
+    ifc_items.generated.push(GeneratedBoxBuild { host, kind, node, text_start, text_end });
     let block_level = pseudo.display != crate::Display::Inline && !pseudo.is_inline_block;
     Some((vec![node], block_level))
 }
@@ -11034,6 +12262,19 @@ fn tokenize_with_spaces(text: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+fn element_sibling_position(tree: &DomTree, id: NodeId) -> [u32; 2] {
+    let Some(parent) = tree.with_node(id, |n| n.parent).flatten() else { return [1; 2]; };
+    let mut count = 0;
+    let mut index = 1;
+    for child in tree.children(parent) {
+        if tree.with_node(child, |n| n.as_element().is_some()) == Some(true) {
+            count += 1;
+            if id == child { index = count; }
+        }
+    }
+    [index, count]
 }
 
 /// Give each `<tr>`/`<tbody>`/`<thead>`/`<tfoot>` its CSS table-grid band. In
@@ -11193,7 +12434,7 @@ fn reliable_normal_flow_content_width(
     if style.float.is_some()
         || matches!(style.position, Some(taffy::Position::Absolute))
         || style.is_inline_block
-        || style.width_fit_content
+        || style.width_fit_content || style.size_keywords.is_some()
         || style.size_expressions[0].is_some()
     {
         return None;
@@ -11213,7 +12454,7 @@ fn reliable_normal_flow_content_width(
                 parent_style.display,
                 crate::Display::Flex | crate::Display::Grid
             ) || parent_style.internal_flex_container
-                || parent_style.column_count.is_some()
+                || columns::is_multicol(parent_style)
             {
                 return None;
             }
@@ -11277,7 +12518,7 @@ fn reliable_declared_content_width(
         return None;
     }
     let style = styles.get(&id)?;
-    if style.width_fit_content
+    if style.width_fit_content || style.size_keywords.is_some()
         || style.size_expressions[0].is_some()
         || style.size_expressions[2].is_some()
         || style.size_expressions[4].is_some()
@@ -11414,7 +12655,7 @@ fn reliable_table_available_width(
                 parent_style.display,
                 crate::Display::Flex | crate::Display::Grid
             ) || parent_style.internal_flex_container
-                || parent_style.column_count.is_some()
+                || columns::is_multicol(parent_style)
             {
                 return None;
             }
@@ -11423,163 +12664,6 @@ fn reliable_table_available_width(
         _ => initial_cb_width,
     };
     Some((containing_width - table_style.margin.left - table_style.margin.right).max(0.0))
-}
-
-/// Resolve the `width: fit-content` keyword after the containing inline space
-/// is known.
-///
-/// Blink's shrink-to-fit helper and Gecko's `ShrinkISizeToFit` use the CSS
-/// intrinsic-size formula:
-///
-/// `max(min-content, min(max-content, available - inline margins))`.
-///
-/// Taffy's box-size `Dimension` has no intrinsic keyword, so these nodes are
-/// initially built as `width:auto`. That preliminary layout is useful: for a
-/// stretched grid item it exposes the item's actual grid-area width (which can
-/// be much narrower than the grid container), and for a normal block it
-/// exposes its fill-available width. We snapshot that available space, measure
-/// the subtree at min/max-content, then install the resulting definite
-/// preferred width before the final root layout.
-fn apply_fit_content_widths<F>(
-    taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    initial_cb_width: f32,
-    mut intrinsic_width: F,
-) -> bool
-where
-    F: FnMut(&mut TaffyTree<usize>, taffy::NodeId, taffy::AvailableSpace) -> Option<f32>,
-{
-    struct Candidate {
-        node: taffy::NodeId,
-        available: f32,
-        margin: f32,
-        inline_edges: f32,
-        content_box: bool,
-    }
-
-    // Snapshot every containing-space input before intrinsic subtree
-    // measurements overwrite cached node layouts.
-    let candidates: Vec<Candidate> = id_map
-        .iter()
-        .filter_map(|(&node, &dom)| {
-            let style = styles.get(&dom)?;
-            if !style.width_fit_content || style.ignores_used_box_sizes() {
-                return None;
-            }
-            let layout = taffy_tree.layout(node).ok()?;
-            let margin = layout.margin.left + layout.margin.right;
-            let inline_edges = layout.padding.left
-                + layout.padding.right
-                + layout.border.left
-                + layout.border.right;
-
-            let parent = taffy_tree.parent(node);
-            let parent_content = parent
-                .and_then(|parent| taffy_tree.layout(parent).ok())
-                .map(|layout| layout.content_box_width())
-                .unwrap_or(initial_cb_width)
-                .max(0.0);
-
-            // `auto` stretches in these exact inline-axis situations, so its
-            // preliminary margin-box width is the local available space. In
-            // particular this preserves a grid area's track width instead of
-            // incorrectly using the entire grid container.
-            let uses_preliminary_stretch = parent
-                .and_then(|parent| taffy_tree.style(parent).ok())
-                .map(|parent_style| match parent_style.display {
-                    taffy::Display::Block => {
-                        style.float.is_none()
-                            && !matches!(style.position, Some(taffy::Position::Absolute))
-                    }
-                    taffy::Display::Grid => {
-                        let child_style = taffy_tree.style(node).ok();
-                        let horizontal = child_style
-                            .and_then(|child| child.justify_self)
-                            .or(parent_style.justify_items)
-                            .unwrap_or(taffy::AlignItems::NORMAL);
-                        let vertical = child_style
-                            .and_then(|child| child.align_self)
-                            .or(parent_style.align_items)
-                            .unwrap_or(taffy::AlignItems::NORMAL);
-                        let normal = if child_style.is_some_and(|child| child.item_is_replaced)
-                            || (child_style.is_some_and(|child| child.aspect_ratio.is_some())
-                                && vertical == taffy::AlignItems::STRETCH)
-                        {
-                            taffy::AlignItems::START
-                        } else {
-                            taffy::AlignItems::STRETCH
-                        };
-                        let child_align = horizontal.resolve_normal(normal);
-                        child_align == taffy::AlignItems::STRETCH
-                    }
-                    taffy::Display::Flex
-                        if matches!(
-                            parent_style.flex_direction,
-                            taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
-                        ) =>
-                    {
-                        let child_align = taffy_tree
-                            .style(node)
-                            .ok()
-                            .and_then(|child| child.align_self)
-                            .or(parent_style.align_items)
-                            .unwrap_or(taffy::AlignItems::NORMAL)
-                            .resolve_normal(taffy::AlignItems::STRETCH);
-                        child_align == taffy::AlignItems::STRETCH
-                    }
-                    _ => false,
-                })
-                .unwrap_or(false);
-            let available = if uses_preliminary_stretch {
-                (layout.size.width + margin).max(0.0)
-            } else {
-                parent_content
-            };
-
-            Some(Candidate {
-                node,
-                available,
-                margin,
-                inline_edges,
-                content_box: style.box_sizing == crate::BoxSizing::ContentBox,
-            })
-        })
-        .collect();
-
-    let mut changed = false;
-    for candidate in candidates {
-        let Some(min_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MinContent,
-        ) else {
-            continue;
-        };
-        let Some(max_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MaxContent,
-        ) else {
-            continue;
-        };
-        let fill = (candidate.available - candidate.margin).max(0.0);
-        let used_outer = min_content.max(max_content.min(fill));
-        let declaration = if candidate.content_box {
-            (used_outer - candidate.inline_edges).max(0.0)
-        } else {
-            used_outer.max(0.0)
-        };
-        let Ok(current) = taffy_tree.style(candidate.node) else {
-            continue;
-        };
-        let mut resolved = current.clone();
-        resolved.size.width = taffy::Dimension::length(declaration);
-        if taffy_tree.set_style(candidate.node, resolved).is_ok() {
-            changed = true;
-        }
-    }
-    changed
 }
 
 fn table_row_display(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>)
@@ -11797,12 +12881,22 @@ fn distribute_auto_table_columns(
         if delta_total <= f32::EPSILON {
             return lower.to_vec();
         }
-        let scale = ((wanted - lower_total) / delta_total).clamp(0.0, 1.0);
-        lower
-            .iter()
-            .zip(upper)
-            .map(|(low, high)| low + (high - low).max(0.0) * scale)
-            .collect()
+        let available = crate::box_layout_unit(wanted - lower_total);
+        let mut remaining = available;
+        let mut last = None;
+        let mut sizes = lower.to_vec();
+        for (i, (&low, &high)) in lower.iter().zip(upper).enumerate() {
+            if high > low {
+                let portion = crate::box_layout_unit(available * (high - low) / delta_total);
+                sizes[i] += portion;
+                remaining -= portion;
+                last = Some(i);
+            }
+        }
+        if let Some(i) = last {
+            sizes[i] += remaining;
+        }
+        sizes
     };
 
     if target <= min_total {
@@ -11972,13 +13066,32 @@ fn build_table(
         node.as_element()
             .is_some_and(|element| element.local.as_ref() == "table")
     });
+    let children = rendered_children(tree, id);
+    if style.before_pseudo.is_none() && style.after_pseudo.is_none() && children.iter().all(|child| {
+        styles.get(child).is_some_and(|s| s.display == crate::Display::None)
+            || tree.with_node(*child, |node| match &node.data {
+                obscura_dom::tree::NodeData::Text { contents } => contents.trim().is_empty(),
+                _ => !node.is_element(),
+            }).unwrap_or(true)
+    }) {
+        let mut empty = to_taffy_style(style);
+        if style.width == crate::Dimension::Auto && style.size_expressions[0].is_none() {
+            empty.size.width = taffy::Dimension::length(0.);
+        }
+        if style.border_collapse == Some(true) {
+            empty.padding = taffy::Rect::zero();
+            empty.border = taffy::Rect::zero();
+        }
+        let node = taffy_tree.new_leaf(empty).ok()?;
+        id_map.insert(node, id);
+        return Some(node);
+    }
     let mut rows: Vec<(NodeId, usize)> = Vec::new();
     let authored_row_children = if native_html_table {
         collect_table_rows(tree, id, styles, &mut rows);
         if rows.is_empty() { return None; }
         None
     } else {
-        let children = rendered_children(tree, id);
         let mut flattened = Vec::new();
         flatten_contents_children(tree, &children, styles, &mut flattened);
         // Full anonymous-table fixup is not represented yet. Falling back to
@@ -12400,6 +13513,11 @@ fn build_table(
     };
     let table_node = taffy_tree.new_with_children(tstyle, &children).ok()?;
     id_map.insert(table_node, id);
+    if explicit_rows {
+        if let Some(table) = PositionedTable::build(tree, id, table_node, &rows, &children, styles, taffy_tree, id_map) {
+            ifc_items.positioned_tables.push(table);
+        }
+    }
     ifc_items.table_rows.insert(table_node, row_min);
     if fixed_layout {
         ifc_items.fixed_table_cols.insert(table_node, fixed_columns);
@@ -12691,62 +13809,6 @@ fn container_auto_block_size(
     }
 }
 
-/// Apply explicit `contain` and `container-type`'s implicit size containment.
-///
-/// The default contain-intrinsic-size is zero. Fill-available block boxes keep
-/// their normal auto inline size, which is already descendant-independent.
-/// Shrink-to-fit boxes instead receive a zero intrinsic inline size, and a
-/// `size` container with auto block-size receives a zero intrinsic block size.
-/// Descendants remain in the layout tree and may visibly overflow; size
-/// containment is not paint containment and must not clip them.
-fn apply_container_size_containment(
-    tree: &DomTree,
-    id: NodeId,
-    style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    taffy_style: &mut taffy::Style,
-) {
-    let kind = effective_size_containment(style);
-    if kind == crate::ContainerType::Normal {
-        return;
-    }
-
-    if matches!(style.min_width, crate::Dimension::Auto) {
-        taffy_style.min_size.width = taffy::Dimension::length(0.0);
-    }
-    let ratio_transfers_inline_size =
-        style.aspect_ratio.is_some() && !matches!(style.height, crate::Dimension::Auto);
-    if matches!(style.width, crate::Dimension::Auto) && !ratio_transfers_inline_size {
-        match container_auto_inline_size(tree, id, style, styles) {
-            ContainerAutoInlineSize::Intrinsic => {
-                taffy_style.size.width = taffy::Dimension::length(0.0);
-            }
-            ContainerAutoInlineSize::StretchedGridItem => {
-                taffy_style.intrinsic_size_containment.width = true;
-            }
-            ContainerAutoInlineSize::FillAvailable => {}
-        }
-    }
-
-    if kind == crate::ContainerType::Size {
-        if matches!(style.min_height, crate::Dimension::Auto) {
-            taffy_style.min_size.height = taffy::Dimension::length(0.0);
-        }
-        let ratio_transfers_block_size =
-            style.aspect_ratio.is_some() && !matches!(style.width, crate::Dimension::Auto);
-        if matches!(style.height, crate::Dimension::Auto) && !ratio_transfers_block_size {
-            match container_auto_block_size(tree, id, style, styles) {
-                ContainerAutoBlockSize::Intrinsic => {
-                    taffy_style.size.height = taffy::Dimension::length(0.0);
-                }
-                ContainerAutoBlockSize::StretchedGridItem => {
-                    taffy_style.intrinsic_size_containment.height = true;
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 struct DeferredCyclicInlineSize {
     node: NodeId,
@@ -13010,8 +14072,7 @@ where
     if deferred.is_empty() {
         return false;
     }
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
+    let taffy_by_dom = boxes_by_element(id_map);
 
     // This is the final-reflow boundary: preserve the main size selected by
     // the outer flex algorithm while descendants are resolved against it.
@@ -13269,6 +14330,8 @@ fn is_in_flow_grid_item(
     }
 }
 
+mod ruby;
+
 fn build(
     tree: &DomTree,
     id: NodeId,
@@ -13278,6 +14341,31 @@ fn build(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> Option<taffy::NodeId> {
+    let style = styles.get(&id)?;
+    let node = build_box(tree, id, taffy_tree, id_map, words, engine, ifc_items, styles, style)?;
+    let kind = effective_size_containment(style);
+    if kind != crate::ContainerType::Normal {
+        let vertical = style.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb;
+        let axes = taffy::Size { width: kind == crate::ContainerType::Size || !vertical,
+            height: kind == crate::ContainerType::Size || vertical };
+        let size = taffy::Size { width: crate::style::intrinsic_size::used(style, 0),
+            height: crate::style::intrinsic_size::used(style, 1) };
+        taffy_tree.set_contained_inner_size(node, axes, size).ok()?;
+    }
+    Some(node)
+}
+
+fn build_box(
+    tree: &DomTree,
+    id: NodeId,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &mut HashMap<taffy::NodeId, NodeId>,
+    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    engine: &mut crate::inline::TextEngine,
+    ifc_items: &mut IfcRegistry,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    style: &crate::LayoutStyle,
 ) -> Option<taffy::NodeId> {
     // Only the name and native-control flags survive this read. Avoid
     // copying every attribute (including inline data URLs) for each box.
@@ -13291,16 +14379,25 @@ fn build(
             node.get_attribute("open").is_some(),
         ))
     })??;
-    let style = styles.get(&id)?;
     if style.display == crate::Display::None {
         return None;
+    }
+
+    if style.content_hidden && !style.ignores_used_box_sizes() && !ifc_items.forced_content.contains(&id) {
+        let leaf = taffy_tree.new_leaf(to_taffy_style(style)).ok()?;
+        id_map.insert(leaf, id);
+        return Some(leaf);
+    }
+
+    if (style.ruby_display == crate::RubyDisplay::Container && style.is_inline_block) || style.ruby_display == crate::RubyDisplay::Block {
+        return ruby::build_ruby(tree, id, taffy_tree, id_map, words, engine, ifc_items, styles);
     }
 
     // Real table layout: every computed table box becomes a CSS grid so columns negotiate
     // across rows (the flex approximation could not) and colspan/rowspan map to
     // grid spans. Falls through to the generic path only if the table has no
     // usable rows/cells.
-    if style.is_table_box {
+    if style.is_table_box && style.content_image.is_none() {
         if let Some(node) = build_table(
             tree, id, taffy_tree, id_map, words, engine, ifc_items, styles,
         ) {
@@ -13309,7 +14406,19 @@ fn build(
     }
 
     let mut taffy_style = to_taffy_style(style);
-    apply_container_size_containment(tree, id, style, styles, &mut taffy_style);
+    if let Some(parent) = rendered_parent(tree,id).and_then(|node| styles.get(&node)) {
+        crate::style::flow_size::map_flex_self(style,parent,&mut taffy_style);
+    }
+    if style.margin_percent.iter().any(Option::is_some) && is_in_flow_grid_item(tree, id, style, styles) {
+        for (side, percent) in [
+            (&mut taffy_style.margin.top, style.margin_percent[0]),
+            (&mut taffy_style.margin.right, style.margin_percent[1]),
+            (&mut taffy_style.margin.bottom, style.margin_percent[2]),
+            (&mut taffy_style.margin.left, style.margin_percent[3]),
+        ] {
+            if let Some(percent) = percent { *side = taffy::LengthPercentageAuto::percent(percent); }
+        }
+    }
 
     // A definite-width inline-block establishes a block formatting context:
     // an in-flow block child's auto inline size fills the containing block.
@@ -13317,11 +14426,21 @@ fn build(
     // layout, whose main-axis flex items otherwise shrink-wrap their content.
     // Express only this definite containing-block case as 100%; auto-width
     // inline-blocks must keep their normal shrink-to-fit intrinsic sizing.
+    // Inline flex and grid containers size their items by their own algorithms,
+    // and an inline-block whose in-flow content is only block-level becomes a
+    // block container that stretches the child to its width minus its margins.
     if style.width == crate::Dimension::Auto && is_in_flow_block_level(style) {
-        let parent_style = rendered_parent(tree, id).and_then(|parent| styles.get(&parent));
-        if parent_style
-            .is_some_and(|parent| parent.is_inline_block && parent.width != crate::Dimension::Auto)
-        {
+        let parent = rendered_parent(tree, id);
+        let parent_style = parent.and_then(|parent| styles.get(&parent));
+        if parent.zip(parent_style).is_some_and(|(parent, parent_style)| {
+            parent_style.is_inline_block
+                && parent_style.display == crate::Display::Inline
+                && parent_style.width != crate::Dimension::Auto
+                && (has_inline_content(tree, parent, styles)
+                    || has_in_flow_generated_pseudo(parent_style.before_pseudo.as_deref())
+                    || has_in_flow_generated_pseudo(parent_style.after_pseudo.as_deref())
+                    || rendered_children(tree, parent).iter().any(|child| styles.get(child).and_then(crate::LayoutStyle::box_float).is_some()))
+        }) {
             taffy_style.size.width = taffy::Dimension::percent(1.0);
         }
     }
@@ -13360,12 +14479,21 @@ fn build(
         }
     }
 
+    let replaced_tag = if style.content_image.is_some() { "img" } else { _name.local.as_ref() };
+
     // Outside a foldable inline run, BR is a zero-inline-size line
     // participant. The mixed-inline fallback adds a separate anonymous
     // full-width breaker after this mapped marker; keeping that control box
     // anonymous prevents its layout surrogate from leaking into CSSOM/paint.
-    if _name.local.as_ref() == "br" {
-        let height = crate::inline::used_line_height(style).max(0.0);
+    if replaced_tag == "br" {
+        #[cfg(feature = "paint")]
+        let height = {
+            let (ascent, descent) = engine.line_strut(style);
+            taffy_style.inline_line_box = taffy::InlineLineBox::Break { ascent };
+            ascent + descent
+        };
+        #[cfg(not(feature = "paint"))]
+        let height = engine.selected_line_height(style);
         taffy_style.size.width = taffy::style::Dimension::length(0.0);
         taffy_style.size.height = taffy::style::Dimension::length(height);
         taffy_style.flex_grow = 0.0;
@@ -13418,7 +14546,7 @@ fn build(
         }
     }
 
-    if matches!(_name.local.as_ref(), "input" | "select" | "textarea") {
+    if matches!(replaced_tag, "input" | "select" | "textarea") {
         if let Some((width, height)) = style.intrinsic_size {
             let context = engine.register_native_control(width, height, style);
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
@@ -13434,7 +14562,7 @@ fn build(
     // definite axis during the grid's final pass. Treating the SVG as a normal
     // empty container makes its intrinsic contribution zero during grid track
     // sizing, collapsing responsive logo walls to zero-height rows.
-    if _name.local.as_ref() == "svg" {
+    if replaced_tag == "svg" {
         if let Some(ratio) = style
             .aspect_ratio
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
@@ -13460,12 +14588,28 @@ fn build(
             // 300px default inline size is CSS Images' default object size;
             // the ratio supplies the corresponding block size. Definite CSS
             // axes still arrive through `known` and override this fallback.
-            let width = 300.0;
-            let height = width / ratio;
+            let (width, height) = tree.with_node(id, |node| {
+                let width = node.get_attribute("width").and_then(crate::svg_style::absolute_length);
+                let height = node.get_attribute("height").and_then(crate::svg_style::absolute_length);
+                let width = width.or_else(|| height.map(|h| h * ratio)).unwrap_or(300.);
+                (width, height.unwrap_or(width / ratio))
+            })?;
             let context = engine.register_replaced(width, height, style);
             let leaf = taffy_tree
                 .new_leaf_with_context(taffy_style, context)
                 .ok()?;
+            id_map.insert(leaf, id);
+            return Some(leaf);
+        }
+        if style.width == crate::Dimension::Auto && style.size_expressions[0].is_none() {
+            taffy_style.size.width = taffy::Dimension::length(300.0);
+        }
+        if style.height == crate::Dimension::Auto && style.size_expressions[1].is_none() {
+            taffy_style.size.height = taffy::Dimension::length(150.0);
+        }
+        if style.size_keywords.is_some() {
+            let context = engine.register_replaced(300., 150., style);
+            let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
             id_map.insert(leaf, id);
             return Some(leaf);
         }
@@ -13474,13 +14618,14 @@ fn build(
     // A loaded poster supplies `<video>`'s replaced-content dimensions before
     // decoded video metadata exists. Only use HTML's 300x150 fallback when no
     // poster intrinsic is available.
-    if !(_name.local.as_ref() == "video" && style.replaced_intrinsic.is_some()) {
-        if let Some((width, height)) = crate::inline::default_replaced_intrinsic_size(
-            _name.local.as_ref(),
+    if !(matches!(replaced_tag, "video" | "object" | "embed" | "iframe") && style.replaced_intrinsic.is_some()) {
+        let natural = (replaced_tag != "canvas").then(|| crate::inline::default_replaced_intrinsic_size(
+            replaced_tag,
             style.font_size.unwrap_or(16.0),
             has_controls,
             has_embed_source,
-        ) {
+        )).flatten();
+        if let Some((width, height)) = natural {
             let context = engine.register_replaced(width, height, style);
             let leaf = taffy_tree
                 .new_leaf_with_context(taffy_style, context)
@@ -13494,18 +14639,21 @@ fn build(
     // width. Its intrinsic dimensions participate in an auto-sized ancestor's
     // max-content measurement; once the percentage axis becomes definite, the
     // measure callback derives the other axis through the intrinsic ratio.
-    if matches!(_name.local.as_ref(), "img" | "video") {
-        if let Some(intrinsic) = style.replaced_intrinsic.or_else(|| {
+    let canvas = (replaced_tag == "canvas").then(|| tree.with_node(id, |node| {
+        let [width, height] = crate::style::html_hints::canvas_natural_size(node);
+        crate::ReplacedIntrinsic::from_dimensions(width, height)
+    })).flatten();
+    if canvas.is_some() || matches!(replaced_tag, "img" | "video" | "object" | "embed" | "iframe") {
+        if let Some(intrinsic) = canvas.or(style.replaced_intrinsic).or_else(|| {
             style
                 .intrinsic_size
                 .map(|(width, height)| crate::ReplacedIntrinsic::from_dimensions(width, height))
         }) {
-            let (width, height) = intrinsic.natural_size().unwrap_or((300.0, 150.0));
-            let intrinsic_ratio = intrinsic.ratio.unwrap_or(2.0);
+            let preferred_width_without_ratio = intrinsic.width.unwrap_or(300.0);
             let preferred_ratio = style
                 .aspect_ratio
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
-                .unwrap_or(intrinsic_ratio);
+                .or(intrinsic.ratio);
 
             // Taffy has one preferred-size field but CSS intrinsic sizing has
             // separate preferred and min-content contributions. For a proper
@@ -13520,9 +14668,9 @@ fn build(
                 let preferred_width = match style.width {
                     crate::Dimension::Px(width) => Some(width),
                     crate::Dimension::Auto => match style.height {
-                        crate::Dimension::Px(height) => Some(height * preferred_ratio),
+                        crate::Dimension::Px(height) => Some(preferred_ratio.map_or(preferred_width_without_ratio, |r| height * r)),
                         _ => Some(
-                            crate::inline::constrained_auto_replaced_size(width, height, style)
+                            crate::inline::constrained_auto_replaced_size(intrinsic, style)
                                 .width,
                         ),
                     },
@@ -13567,16 +14715,17 @@ fn build(
                 && intrinsic.height.is_none()
                 && intrinsic.ratio.is_some();
             if matches!(style.width, crate::Dimension::Auto)
-                && matches!(style.height, crate::Dimension::Auto)
+                && (style.height == crate::Dimension::Auto || preferred_ratio.is_none())
                 && !has_percentage_constraint
                 && !ratio_only
                 && !is_in_flow_grid_item(tree, id, style, styles)
             {
                 let constrained =
-                    crate::inline::constrained_auto_replaced_size(width, height, style);
+                    crate::inline::constrained_auto_replaced_size(intrinsic, style);
                 taffy_style.size.width = taffy::Dimension::length(constrained.width);
-                if has_definite_constraint {
+                if has_definite_constraint && style.height == crate::Dimension::Auto {
                     taffy_style.size.height = taffy::Dimension::length(constrained.height);
+                    taffy_style.aspect_ratio = None;
                 }
             }
 
@@ -13615,6 +14764,12 @@ fn build(
         }
     }
 
+    if style.content_image.is_some() {
+        let leaf = taffy_tree.new_leaf(taffy_style).ok()?;
+        id_map.insert(leaf, id);
+        return Some(leaf);
+    }
+
     // If this container is a pure-text inline formatting context, collapse its
     // whole subtree to one leaf shaped and line-broken by cosmic-text (real
     // text layout), sized on demand by the measure function. This is the fast,
@@ -13626,6 +14781,24 @@ fn build(
         && !is_open;
     if !is_closed_html_details && !ifc_items.float_aware_blocks.contains(&id) {
         if let Some(item) = engine.try_build(tree, id, styles) {
+            // In a block container the auto block size of an orthogonal flow is its content size, so
+            // the line layout fixes the width. A flex or grid item keeps the width open: `stretch`
+            // alignment sizes an auto block size (CSS Box Alignment 3 section 6.1), and the item's
+            // measure function supplies the content size otherwise.
+            let parent = rendered_parent(tree,id).and_then(|p| styles.get(&p));
+            let aligned_item = parent.is_some_and(|p| matches!(p.display, crate::Display::Flex | crate::Display::Grid));
+            if style.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb && style.width == crate::Dimension::Auto
+                && !aligned_item {
+                let available = |d| if let crate::Dimension::Px(value) = d { Some(value) } else { None };
+                let limit = parent.and_then(|p| available(p.height).or_else(|| available(p.max_height)));
+                let inline = available(style.height).or(limit);
+                if let Some(width) = engine.orthogonal_width(item,inline) {
+                    taffy_style.size.width = taffy::Dimension::length(width);
+                    if style.height == crate::Dimension::Auto {
+                        if let Some(limit) = limit { taffy_style.max_size.height = taffy::Dimension::length(limit); }
+                    }
+                }
+            }
             if style.display == crate::Display::Block && style.width == crate::Dimension::Auto {
                 // A pure-text block is still a fill-available block. Its shaped
                 // inline context performs text alignment internally; retaining
@@ -13736,43 +14909,23 @@ fn build(
             }
         }
     }
-    // Main-axis auto margins absorb positive free space before
-    // `justify-content` is applied. Taffy 0.12 currently applies both: it
-    // end-justifies the items and then adds the auto-margin space again,
-    // placing later controls far outside the container (MDN's theme/language
-    // controls landed beyond x=2100). Neutralize justify-content whenever an
-    // in-flow flex item owns a main-axis auto margin; taffy then performs the
-    // auto-margin distribution correctly.
-    if style.display == crate::Display::Flex {
-        let column = matches!(
-            style.flex_direction,
-            Some(taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse)
-        );
-        let has_main_auto_margin = dom_children.iter().any(|cid| {
-            styles.get(cid).map_or(false, |child| {
-                if column {
-                    child.margin_auto[0] || child.margin_auto[2]
-                } else {
-                    child.margin_auto[1] || child.margin_auto[3]
-                }
-            })
-        });
-        if has_main_auto_margin {
-            taffy_style.justify_content = Some(taffy::JustifyContent::FLEX_START);
-        }
-    }
     // `float` has no effect on a flex or grid item. Legacy stylesheets often
     // leave floats on children after a newer rule turns their parent into a
     // flex container; routing those children through the block float-zone
     // approximation corrupts flex sizing and percentage-margin placement.
     // Hidden children generate no float boxes.
     let has_float_child = style.display == crate::Display::Block
-        && dom_children.iter().any(|&cid| {
-            styles.get(&cid).is_some_and(|s| {
-                s.float.is_some() && s.display != crate::Display::None
-            })
-        });
-    let native_float_band =
+        && dom_children.iter().any(|cid| styles.get(cid).and_then(crate::LayoutStyle::box_float).is_some());
+    #[cfg(feature = "paint")]
+    let shaped_floats = has_float_child && float_shapes::accepts(tree, &dom_children, styles, style.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb);
+    #[cfg(not(feature = "paint"))]
+    let shaped_floats = false;
+    let floated_run = (has_float_child && !shaped_floats).then(|| {
+        let start = trailing_inline_run(tree, &dom_children, styles, style)?;
+        let item = engine.try_build_run(tree, id, &dom_children[start..], styles)?;
+        Some((start, item))
+    }).flatten();
+    let native_float_band = floated_run.is_some() ||
         has_float_child && can_use_native_float_band(tree, style, &dom_children, styles);
     let has_in_flow_block_child = dom_children
         .iter()
@@ -13868,13 +15021,48 @@ fn build(
         taffy_style.display = taffy::style::Display::Block;
     }
 
+    let mode = style.writing_mode.unwrap_or_default();
+    if taffy_style.display == taffy::style::Display::Block && !native_float_band
+        && vertical_block_flow(tree, id, styles, &mut ifc_items.vertical_block_flow)
+    {
+        let (right_to_left, bottom_to_top) = mode.reversed_axes(style.direction == Some(taffy::Direction::Rtl));
+        taffy_style.vertical_block_flow = true;
+        taffy_style.direction = if right_to_left { taffy::Direction::Rtl } else { taffy::Direction::Ltr };
+        taffy_style.vertical_axis_reversed = bottom_to_top;
+    }
+
     if native_float_band {
         // Native float placement is only selected for the guarded flat-band
         // shape. It requires a real block formatting context on the parent.
         taffy_style.display = taffy::style::Display::Block;
     }
 
-    let mut child_ids: Vec<taffy::NodeId> = if native_float_band {
+    #[cfg(feature = "paint")]
+    let shape_children = shaped_floats.then(|| {
+        taffy_style.display = taffy::Display::Block;
+        float_shapes::build(tree, id, &dom_children, taffy_tree, id_map, words, engine, ifc_items, styles)
+    });
+    #[cfg(not(feature = "paint"))]
+    let shape_children = None;
+    let mut child_ids: Vec<taffy::NodeId> = if let Some(children) = shape_children {
+        children
+    } else if let Some((start, item)) = floated_run {
+        let mut children = Vec::new();
+        for id in &dom_children[..start] {
+            if let Some(style) = styles.get(id).filter(|s| s.float.is_some() && s.display != crate::Display::None) {
+                for float in build_any(tree, *id, taffy_tree, id_map, words, engine, ifc_items, styles) {
+                    set_native_float_clear(taffy_tree, float, style, false);
+                    children.push(float);
+                }
+            }
+        }
+        let leaf = taffy_tree.new_leaf_with_context(taffy::Style {
+            display: taffy::Display::Block, ..run_leaf_style()
+        }, item).ok()?;
+        ifc_items.runs.entry(id).or_default().push(item);
+        children.push(leaf);
+        children
+    } else if native_float_band {
         build_children_with_native_float_band(
             tree,
             id,
@@ -13916,6 +15104,7 @@ fn build(
             .collect()
     };
     if !native_float_band {
+        let mut prefix = inside_marker_leaves(id, style, taffy_tree, words, engine, ifc_items);
         if let Some((mut before, _)) = build_in_flow_pseudo(
             id,
             GeneratedBoxKind::Before,
@@ -13925,8 +15114,11 @@ fn build(
             engine,
             ifc_items,
         ) {
-            before.append(&mut child_ids);
-            child_ids = before;
+            prefix.append(&mut before);
+        }
+        if !prefix.is_empty() {
+            prefix.append(&mut child_ids);
+            child_ids = prefix;
         }
         if let Some((mut after, _)) = build_in_flow_pseudo(
             id,
@@ -13972,76 +15164,50 @@ fn build(
         }
     }
 
-    let multicol_count = style
-        .column_count
-        .filter(|count| *count > 1)
-        .map(usize::from);
-    // Box-level balancing is sound only when every generated direct box is an
-    // authored atomic fragment. Ordinary prose needs line-level fragmentation;
-    // pretending its paragraph boxes are columns would be worse than the
-    // current single-column fallback. This gate intentionally makes
-    // `break-inside:avoid` the capability boundary until inline fragment
-    // continuations exist.
-    let atomic_multicol_children = !child_ids.is_empty()
-        && child_ids.iter().all(|child| {
-            id_map
-                .get(child)
-                .and_then(|dom_id| styles.get(dom_id))
-                .map_or(false, |child_style| {
-                    child_style.break_inside_avoid
-                        && child_style.float.is_none()
-                        && !matches!(child_style.position, Some(taffy::Position::Absolute))
-                })
-        });
-    let taffy_id = if let Some(column_count) = multicol_count.filter(|_| atomic_multicol_children) {
-        // A multicol container keeps its ordinary outer/block box, but its
-        // inner formatting context is a horizontal sequence of equal-width
-        // fragmentainers. Taffy does not expose CSS fragmentation, so build
-        // those fragmentainers explicitly. The first preliminary layout puts
-        // every child in column one, which measures each subtree at the exact
-        // final column width. `apply_multicol_balance` then performs the
-        // bounded Gecko-style feasible-height search and reparents the
-        // already measured boxes before the final layout.
-        taffy_style.display = taffy::style::Display::Flex;
-        taffy_style.flex_direction = taffy::FlexDirection::Row;
-        taffy_style.flex_wrap = taffy::FlexWrap::NoWrap;
-        if style.column_gap.is_none() {
-            taffy_style.gap.width =
-                taffy::style::LengthPercentage::length(style.font_size.unwrap_or(16.0));
-        }
-        let column_style = taffy::Style {
-            display: taffy::style::Display::Block,
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: taffy::style::Dimension::length(0.0),
-            min_size: taffy::Size {
-                width: taffy::style::Dimension::length(0.0),
-                height: taffy::style::Dimension::auto(),
-            },
-            ..Default::default()
-        };
-        let mut columns = Vec::with_capacity(column_count);
-        columns.push(
-            taffy_tree
-                .new_with_children(column_style.clone(), &child_ids)
-                .ok()?,
-        );
-        for _ in 1..column_count {
-            columns.push(taffy_tree.new_leaf(column_style.clone()).ok()?);
-        }
-        let multicol = taffy_tree.new_with_children(taffy_style, &columns).ok()?;
-        ifc_items.multicol.push(MulticolBuild {
-            columns,
-            children: child_ids,
-        });
-        multicol
-    } else if child_ids.is_empty() {
+    let preferred = columns::preferred_width(style);
+    let count = style.column_count.and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
+    let column_context = preferred.is_some() || count.is_some_and(|n| n > 1 || matches!(style.height, crate::Dimension::Px(_))
+        || crate::style::longhands::raw(style, "column-height") != "auto");
+    let taffy_id = if child_ids.is_empty() {
         taffy_tree.new_leaf(taffy_style).ok()?
     } else {
-        taffy_tree.new_with_children(taffy_style, &child_ids).ok()?
+        let node = taffy_tree.new_with_children(taffy_style, &child_ids).ok()?;
+        if column_context {
+            let content = columns::ColumnContent::new(id, child_ids, taffy_tree, id_map, styles, ifc_items)?;
+            if preferred.is_some() || style.column_gap_expression.as_deref().is_some_and(|s| s.contains('%')) {
+                ifc_items.column_widths.push(columns::PendingWidth { node, content, width: preferred });
+            } else if let Some(count) = count {
+                let gap = style.column_gap.unwrap_or(style.font_size.unwrap_or(16.));
+                content.fragment(node, count, gap, taffy_tree, id_map, styles, ifc_items);
+            }
+        }
+        node
     };
     id_map.insert(taffy_id, id);
     Some(taffy_id)
+}
+
+/// A block container in a vertical writing mode lays its children out along the horizontal block axis when its
+/// in-flow content is block-level only and every such child that is itself a vertical block container does too:
+/// block sizes from the horizontal layout of inline content or floats in a vertical box are not stacked.
+fn vertical_block_flow(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>,
+    cache: &mut HashMap<NodeId, bool>) -> bool {
+    if let Some(&known) = cache.get(&id) { return known; }
+    let Some(style) = styles.get(&id) else { return false; };
+    let vertical_block = |style: &crate::LayoutStyle| (style.display == crate::Display::Block
+        || (style.display == crate::Display::Inline && style.is_inline_block))
+        && style.writing_mode.is_some_and(|mode| mode != crate::WritingMode::HorizontalTb);
+    let capable = vertical_block(style)
+        && !has_inline_content(tree, id, styles)
+        && !has_in_flow_generated_pseudo(style.before_pseudo.as_deref())
+        && !has_in_flow_generated_pseudo(style.after_pseudo.as_deref())
+        && rendered_children(tree, id).into_iter().all(|child| styles.get(&child).is_none_or(|child_style| {
+            child_style.display == crate::Display::None || matches!(child_style.position, Some(taffy::Position::Absolute))
+                || (child_style.box_float().is_none()
+                    && (!vertical_block(child_style) || vertical_block_flow(tree, child, styles, cache)))
+        }));
+    cache.insert(id, capable);
+    capable
 }
 
 fn inline_wrapper_float(
@@ -14088,6 +15254,97 @@ fn inline_wrapper_float(
         .map(|_| *child)
 }
 
+/// `after_line` is `None` for an inline-level box; for a block-level box it says
+/// whether in-flow content precedes the box on its line.
+fn static_position_marker(taffy_tree: &mut TaffyTree<usize>, ifc_items: &mut IfcRegistry, id: NodeId,
+    after_line: Option<bool>) -> Option<taffy::NodeId> {
+    let marker = taffy_tree.new_leaf(taffy::Style {
+        inline_line_box: taffy::InlineLineBox::Placeholder,
+        size: taffy::Size {
+            width: taffy::Dimension::length(0.0),
+            height: if after_line.is_some() { taffy::Dimension::auto() } else { taffy::Dimension::length(0.0) },
+        },
+        flex_shrink: 0.0,
+        align_self: Some(if after_line.is_some() { taffy::AlignSelf::STRETCH } else { taffy::AlignSelf::FLEX_START }),
+        ..Default::default()
+    }).ok()?;
+    ifc_items.static_positions.insert(id, match after_line {
+        Some(after_line) => StaticMarker::Block { node: marker, after_line },
+        None => StaticMarker::Inline(marker),
+    });
+    Some(marker)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_line_pieces(
+    pieces: Vec<crate::inline::fragments::Piece>, tree: &DomTree, taffy_tree: &mut TaffyTree<usize>,
+    id_map: &mut HashMap<taffy::NodeId, NodeId>, words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    engine: &mut crate::inline::TextEngine, ifc_items: &mut IfcRegistry,
+    styles: &HashMap<NodeId, crate::LayoutStyle>, out_of_flow: &[NodeId], line: &mut LineState, top: bool,
+) -> Option<Vec<taffy::NodeId>> {
+    use crate::inline::fragments::Piece;
+    let mut atoms = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::Atom(id) => {
+                let Some(block) = styles.get(&id).and_then(static_marker_level) else {
+                    let built = build_any(tree, id, taffy_tree, id_map, words, engine, ifc_items, styles);
+                    line.has_content |= !built.is_empty();
+                    atoms.extend(built);
+                    continue;
+                };
+                let marker = static_position_marker(taffy_tree, ifc_items, id, block.then_some(line.has_content))?;
+                if block && !top { line.block_markers.push(marker); } else { atoms.push(marker); }
+                if !out_of_flow.contains(&id) {
+                    atoms.extend(build_any(tree, id, taffy_tree, id_map, words, engine, ifc_items, styles));
+                }
+            }
+            Piece::Inline { owner, first, last, children } => {
+                let style = styles.get(&owner)?;
+                let mut fragment = to_taffy_style(style);
+                fragment.display = taffy::Display::Flex;
+                fragment.align_items = Some(taffy::AlignItems::BASELINE);
+                fragment.min_size.height = taffy::Dimension::length(crate::inline::used_line_height(style));
+                if !first || !last {
+                    if !style.clones_box_decoration() {
+                        if !first {
+                            fragment.margin.left = taffy::LengthPercentageAuto::length(0.);
+                            fragment.border.left = taffy::LengthPercentage::length(0.);
+                            fragment.padding.left = taffy::LengthPercentage::length(0.);
+                        }
+                        if !last {
+                            fragment.margin.right = taffy::LengthPercentageAuto::length(0.);
+                            fragment.border.right = taffy::LengthPercentage::length(0.);
+                            fragment.padding.right = taffy::LengthPercentage::length(0.);
+                        }
+                    }
+                }
+                let children = build_line_pieces(children, tree, taffy_tree, id_map, words, engine, ifc_items, styles, out_of_flow, line, false)?;
+                let leaf = taffy_tree.new_with_children(fragment, &children).ok()?;
+                id_map.insert(leaf, owner);
+                if !first || !last {
+                    InlineContainingBlock::record(&mut ifc_items.inline_continuations, owner, leaf,
+                        || engine.inline_font_box_height(style).max(0.));
+                }
+                atoms.push(leaf);
+                line.has_content = true;
+                if top {
+                    atoms.append(&mut line.block_markers);
+                }
+            }
+        }
+    }
+    Some(atoms)
+}
+
+/// Block-level static-position markers stretch across a line box, so markers met
+/// inside inline boxes are placed after the outermost inline box on that line.
+#[derive(Default)]
+struct LineState {
+    has_content: bool,
+    block_markers: Vec<taffy::NodeId>,
+}
+
 /// Build a block container whose children mix inline-level and block-level
 /// content, preserving real block layout for the block children.
 ///
@@ -14125,10 +15382,8 @@ fn build_mixed_block(
     // block children, so it is applied to the runs below instead.
     taffy_style.display = taffy::style::Display::Block;
 
-    // Splice display:contents children and drop nothing else, so runs
-    // partition over the child list exactly as CSS sees it.
     let mut flat: Vec<NodeId> = Vec::new();
-    flatten_contents_children(tree, dom_children, styles, &mut flat);
+    flatten_boxless_inline_children(tree, dom_children, styles, &mut flat);
 
     enum Seg {
         Run(Vec<NodeId>),
@@ -14157,22 +15412,26 @@ fn build_mixed_block(
             if s.display == crate::Display::None {
                 continue;
             }
-            if matches!(s.position, Some(taffy::Position::Absolute)) {
-                if s.static_position_inline &&
-                    ((s.inset[0].is_none() && s.inset[2].is_none()) ||
-                     (s.inset[1].is_none() && s.inset[3].is_none()))
-                {
-                    out_of_flow.push(cid);
-                    true
-                } else {
-                    segs.push(Seg::OutOfFlow(cid));
-                    continue;
+            if !s.display_contents && matches!(s.position, Some(taffy::Position::Absolute)) {
+                match static_marker_level(s) {
+                    Some(false) => {
+                        out_of_flow.push(cid);
+                        true
+                    }
+                    Some(true) if run_index.is_some() => {
+                        out_of_flow.push(cid);
+                        true
+                    }
+                    _ => {
+                        segs.push(Seg::OutOfFlow(cid));
+                        continue;
+                    }
                 }
             } else {
                 let is_forced_break = node
                     .as_element()
                     .map_or(false, |element| element.local.as_ref() == "br");
-                is_forced_break || crate::is_inline_level_box(s)
+                is_forced_break || s.display_contents || crate::is_inline_level_box(s)
             }
         } else {
             false
@@ -14195,6 +15454,7 @@ fn build_mixed_block(
     // Inline pseudos join the first/last inline run. A block-level pseudo is
     // a real direct child of this block and therefore sits outside the
     // anonymous run wrappers, exactly like an authored block child.
+    let mut marker = inside_marker_leaves(id, style, taffy_tree, words, engine, ifc_items);
     let before = build_in_flow_pseudo(
         id,
         GeneratedBoxKind::Before,
@@ -14213,7 +15473,11 @@ fn build_mixed_block(
         engine,
         ifc_items,
     );
-    let (before_leaves, before_block) = before.unwrap_or_else(|| (Vec::new(), false));
+    let (mut before_leaves, before_block) = before.unwrap_or_else(|| (Vec::new(), false));
+    if !before_block && !marker.is_empty() {
+        marker.append(&mut before_leaves);
+        std::mem::swap(&mut marker, &mut before_leaves);
+    }
     let (after_leaves, after_block) = after.unwrap_or_else(|| (Vec::new(), false));
     let mut before_pending = !before_block && !before_leaves.is_empty();
     let mut after_pending = !after_block && !after_leaves.is_empty();
@@ -14222,6 +15486,9 @@ fn build_mixed_block(
     let last_flow = segs.iter().rposition(|seg| !matches!(seg, Seg::OutOfFlow(_)));
     let mut child_ids: Vec<taffy::NodeId> = Vec::new();
     if before_block {
+        if !marker.is_empty() {
+            child_ids.push(taffy_tree.new_with_children(run_wrapper_style(style, true), &marker).ok()?);
+        }
         child_ids.extend(before_leaves.iter().copied());
     }
     for (i, seg) in segs.into_iter().enumerate() {
@@ -14256,7 +15523,9 @@ fn build_mixed_block(
                 child_ids.extend(built);
             }
             Seg::Run(run) => {
-                let has_text_strut = run.iter().any(|&cid| {
+                // Every line box starts with a strut (CSS 2.1 section 10.8.1); the quirks-mode
+                // line height calculation drops it from lines without text.
+                let has_text_strut = !tree.is_quirks() || run.iter().any(|&cid| {
                     tree.borrow_node(cid).map_or(false, |node| {
                         matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
                     })
@@ -14295,27 +15564,38 @@ fn build_mixed_block(
                         continue;
                     }
                 }
+                if !join_before && !join_after {
+                    if let Some(lines) = crate::inline::fragments::forced_lines(tree, run, styles) {
+                        for line in lines {
+                            let mut state = LineState::default();
+                            let mut atoms = build_line_pieces(line.pieces, tree, taffy_tree, id_map,
+                                words, engine, ifc_items, styles, &out_of_flow, &mut state, true)?;
+                            if let Some(br) = line.end {
+                                atoms.extend(build_any(tree, br, taffy_tree, id_map, words, engine, ifc_items, styles));
+                            }
+                            if !atoms.is_empty() {
+                                let strut = state.has_content || line.end.is_some();
+                                let wrapper = taffy_tree.new_with_children(run_wrapper_style(style, strut), &atoms).ok()?;
+                                child_ids.push(wrapper);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let mut atoms: Vec<taffy::NodeId> = Vec::new();
                 if join_before {
                     atoms.extend(before_leaves.iter().copied());
                     before_pending = false;
                 }
+                let mut line_has_content = !atoms.is_empty();
+                let mut run_has_content = line_has_content;
                 for &rc in run {
-                    if styles.get(&rc).is_some_and(|s| {
-                        matches!(s.position, Some(taffy::Position::Absolute))
-                    }) {
-                        let placeholder = taffy_tree.new_leaf(taffy::Style {
-                            size: taffy::Size {
-                                width: taffy::Dimension::length(0.0),
-                                height: taffy::Dimension::length(0.0),
-                            },
-                            flex_shrink: 0.0,
-                            ..Default::default()
-                        }).ok()?;
-                        ifc_items.static_positions.insert(rc, placeholder);
-                        atoms.push(placeholder);
+                    if let Some(block) = styles.get(&rc).and_then(static_marker_level) {
+                        atoms.push(static_position_marker(taffy_tree, ifc_items, rc, block.then_some(line_has_content))?);
                         continue;
                     }
+                    run_has_content = true;
+                    line_has_content = true;
                     let is_forced_break = tree.borrow_node(rc).is_some_and(|node| {
                         node.as_element()
                             .is_some_and(|element| element.local.as_ref() == "br")
@@ -14332,6 +15612,8 @@ fn build_mixed_block(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
                         ));
                         let breaker_style = taffy::Style {
+                            inline_line_box: taffy::InlineLineBox::Placeholder,
+                            align_self: Some(taffy::AlignItems::FLEX_START),
                             flex_grow: 0.0,
                             flex_shrink: 0.0,
                             flex_basis: taffy::style::Dimension::percent(1.0),
@@ -14342,6 +15624,7 @@ fn build_mixed_block(
                             ..Default::default()
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
+                        line_has_content = false;
                     } else {
                         atoms.extend(build_any(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
@@ -14356,8 +15639,19 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
+                let mut wrapper_style = run_wrapper_style(style, has_text_strut && (run_has_content || join_after));
+                let has_atomic_baseline = run.iter().any(|id| styles.get(id)
+                    .is_some_and(|s| s.is_inline_block && s.vertical_align.is_none()));
+                if has_atomic_baseline {
+                    wrapper_style.align_items = Some(taffy::AlignItems::BASELINE);
+                    #[cfg(feature = "paint")]
+                    let (ascent, descent) = if tree.is_quirks() { (0., 0.) } else { engine.line_strut(style) };
+                    #[cfg(not(feature = "paint"))]
+                    let (ascent, descent) = (0., 0.);
+                    wrapper_style.inline_line_box = taffy::InlineLineBox::Root { ascent, descent };
+                }
                 let wrapper = taffy_tree
-                    .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
+                    .new_with_children(wrapper_style, &atoms)
                     .ok()?;
                 child_ids.push(wrapper);
             }
@@ -14518,6 +15812,7 @@ fn inline_wraps_only_in_flow_blocks(
     };
     if style.display != crate::Display::Inline
         || style.is_inline_block
+        || style.is_replaced_box
         || style.before_pseudo.is_some()
         || style.after_pseudo.is_some()
         || style.float.is_some()
@@ -14588,7 +15883,7 @@ pub(crate) fn flatten_boxless_inline_children(
             || inline_wraps_only_in_flow_blocks(tree, cid, styles)
         {
             #[cfg(feature = "paint")]
-            if !display_contents {
+            {
                 let mut has_text = false;
                 if crate::inline::inline_child_ok(tree, cid, styles, &mut has_text) {
                     out.push(cid);
@@ -14867,7 +16162,13 @@ fn max_definite_table_content_width(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<f32> {
     let mut best: Option<f32> = None;
-    for descendant in tree.descendants(id) {
+    let mut pending = rendered_children(tree, id);
+    while let Some(descendant) = pending.pop() {
+        if styles.get(&descendant).is_some_and(|style|
+            style.display == crate::Display::None || style.position == Some(taffy::Position::Absolute)) {
+            continue;
+        }
+        pending.extend(rendered_children(tree, descendant));
         let structural = styles
             .get(&descendant)
             .is_some_and(|style| style.is_table_cell_box)
@@ -14951,6 +16252,25 @@ fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
             .as_deref()
             .map_or(true, |content| content.trim().is_empty())
 }
+
+fn trailing_inline_run(tree: &DomTree, children: &[NodeId], styles: &HashMap<NodeId, crate::LayoutStyle>,
+    parent: &crate::LayoutStyle) -> Option<usize> {
+    if parent.before_pseudo.is_some() || parent.after_pseudo.is_some() ||
+        parent.internal_flex_container || parent.is_table_box || parent.writing_mode.unwrap_or_default() != crate::WritingMode::HorizontalTb {
+        return None;
+    }
+    let rectangular_float = |id: &NodeId| styles.get(id).is_some_and(|s| s.display != crate::Display::None &&
+        s.float.is_some() && s.position != Some(taffy::Position::Absolute) &&
+        s.image_longhands.as_deref().and_then(|values| values.get("shape-outside")).is_none_or(|shape| shape == "none"));
+    let start = children.iter().rposition(rectangular_float)? + 1;
+    if start == children.len() { return None; }
+    let collapses = parent.white_space.unwrap_or_default().collapse() == "collapse";
+    children[..start].iter().all(|id| rectangular_float(id) || tree.with_node(*id, |node| match &node.data {
+        obscura_dom::tree::NodeData::Text { contents } => collapses && contents.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n' | '\x0c')),
+        _ => node.as_element().is_none() || styles.get(id).is_some_and(|s| s.display == crate::Display::None),
+    }).unwrap_or(false)).then_some(start)
+}
+
 
 /// Native taffy floats are currently sound for a deliberately small structural
 /// subset: a flat block band made from boxed direct floats, boxed block flow,
@@ -15204,12 +16524,7 @@ fn build_children_with_float_zone(
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
-    let is_float = |cid: NodeId| {
-        styles
-            .get(&cid)
-            .map(|style| style.display != crate::Display::None && style.float.is_some())
-            .unwrap_or(false)
-    };
+    let is_float = |cid: NodeId| styles.get(&cid).and_then(crate::LayoutStyle::box_float).is_some();
 
     // A definite-height block whose only substantive contents are either one
     // full-width float or one percentage float followed by one percentage
@@ -15296,7 +16611,7 @@ fn build_children_with_float_zone(
             let split_band_flow = if parent_has_definite_height
                 && substantive.len() == 2
                 && substantive[0] == float_dom
-                && float_style.and_then(|style| style.float) == Some(crate::Float::Left)
+                && float_style.and_then(crate::LayoutStyle::box_float) == Some(crate::Float::Left)
                 && float_fills_height
             {
                 let flow_dom = substantive[1];
@@ -15387,13 +16702,13 @@ fn build_children_with_float_zone(
         .copied()
         .filter(|cid| {
             styles.get(cid).map_or(false, |style| {
-                style.float == Some(crate::Float::Right) && style.display != crate::Display::None
+                style.box_float() == Some(crate::Float::Right)
             })
         })
         .collect();
     let has_left_float = dom_children.iter().any(|cid| {
         styles.get(cid).map_or(false, |style| {
-            style.float == Some(crate::Float::Left) && style.display != crate::Display::None
+            style.box_float() == Some(crate::Float::Left)
         })
     });
     let flow_is_inline = dom_children.iter().all(|cid| {
@@ -15508,7 +16823,7 @@ fn build_children_with_float_zone(
         })
         .collect();
 
-    let float_side = styles.get(&dom_children[float_idx]).and_then(|s| s.float);
+    let float_side = styles.get(&dom_children[float_idx]).and_then(crate::LayoutStyle::box_float);
 
     // Opposing header floats share one float band even when an empty legacy
     // compatibility box sits between them. This is the classic left-logo /
@@ -15521,7 +16836,7 @@ fn build_children_with_float_zone(
             return true;
         };
         if !node.is_element() {
-            return tree.text_content(cid).trim().is_empty();
+            return node.text_content_of_text_node().is_none_or(|text| text.trim().is_empty());
         }
         let style = styles.get(&cid);
         if style.is_some_and(|style| style.display == crate::Display::None) {
@@ -15552,8 +16867,7 @@ fn build_children_with_float_zone(
     let opposite_side = dom_children
         .get(opposite_idx)
         .and_then(|cid| styles.get(cid))
-        .and_then(|style| (style.display != crate::Display::None).then_some(style.float))
-        .flatten();
+        .and_then(crate::LayoutStyle::box_float);
     if opposite_side.is_some() && opposite_side != float_side {
         let first = build(
             tree,
@@ -15612,11 +16926,12 @@ fn build_children_with_float_zone(
     let mut float_count = 1usize;
     while run_end < dom_children.len() {
         let cid = dom_children[run_end];
-        if is_float(cid) && styles.get(&cid).and_then(|style| style.float) == float_side {
+        if is_float(cid) && styles.get(&cid).and_then(crate::LayoutStyle::box_float) == float_side {
             float_count += 1;
             run_end += 1;
-        } else if tree.borrow_node(cid).map_or(false, |n| !n.is_element())
-            && tree.text_content(cid).trim().is_empty()
+        } else if tree.borrow_node(cid).is_some_and(|node| !node.is_element()
+            && node.text_content_of_text_node().is_none_or(|text| text.trim().is_empty()))
+            || styles.get(&cid).is_some_and(|style| style.display == crate::Display::None)
         {
             run_end += 1;
         } else {
@@ -15628,7 +16943,7 @@ fn build_children_with_float_zone(
             .iter()
             // Formatting whitespace between floats does not generate an
             // in-flow flex item or consume horizontal space.
-            .filter(|&&cid| styles.get(&cid).and_then(|s| s.float) == float_side)
+            .filter(|&&cid| styles.get(&cid).and_then(crate::LayoutStyle::box_float) == float_side)
             .flat_map(|&cid| {
                 build_any(
                     tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
@@ -15648,8 +16963,7 @@ fn build_children_with_float_zone(
             && dom_children
                 .get(run_end)
                 .and_then(|cid| styles.get(cid))
-                .and_then(|style| (style.display != crate::Display::None).then_some(style.float))
-                .flatten()
+                .and_then(crate::LayoutStyle::box_float)
                 == Some(crate::Float::Right))
         .then(|| dom_children[run_end]);
         if let Some(right_dom) = trailing_right {
@@ -15940,9 +17254,28 @@ fn build_children_with_float_zone(
 
 #[cfg(test)]
 mod tests {
+    mod font_config { include!("../tests/support/font_config.rs"); }
+
     use super::*;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    #[test]
+    fn svg_images_with_one_natural_dimension_keep_independent_used_axes() {
+        let tree = parse_html("<style>body{margin:0}img{display:block;box-sizing:border-box}
+            #width{height:120px;padding-bottom:20px}#height{width:200px}
+            #clamp{max-width:100px;padding-right:30px}</style>
+            <img id=width><img id=height><img id=clamp>");
+        let ids = ["width", "height", "clamp"].map(|id| tree.get_element_by_id(id).unwrap());
+        let width_only = crate::ReplacedIntrinsic { width: Some(100.), height: None, ratio: None };
+        let height_only = crate::ReplacedIntrinsic { width: None, height: Some(100.), ratio: None };
+        let images = ids.into_iter().zip([width_only, height_only, height_only]).collect();
+        let layout = layout_dom_with_web_fonts(&tree, (800., 600.), &images, &[]);
+        for (id, expected) in ids.into_iter().zip([(100., 120.), (200., 100.), (100., 100.)]) {
+            let rect = layout.rects[&id];
+            assert_eq!((rect.width, rect.height), expected);
+        }
+    }
 
     #[cfg(feature = "paint")]
     #[test]
@@ -16380,7 +17713,7 @@ mod tests {
         assert_eq!(first_style.height, crate::Dimension::Px(23.0));
         assert_eq!(first_style.padding.left, 0.0);
         assert_eq!(first_style.margin.left, 7.0);
-        assert_eq!(first_style.color, Some([0x12, 0x34, 0x56, 0xff]));
+        assert_eq!(first_style.foreground_rgba(), Some([0x12, 0x34, 0x56, 0xff]));
         assert_eq!(second_style.width, crate::Dimension::Px(67.0));
         assert_eq!(second_style.height, crate::Dimension::Px(31.0));
         assert_eq!(second_style.margin.left, 0.0);
@@ -16570,7 +17903,7 @@ mod tests {
 
         let laid = layout_dom(&tree, (200.0, 200.0));
         let assigned_style = &laid.styles[&assigned];
-        assert_eq!(assigned_style.color, Some([0x12, 0x34, 0x56, 0xff]));
+        assert_eq!(assigned_style.foreground_rgba(), Some([0x12, 0x34, 0x56, 0xff]));
         assert_eq!(assigned_style.font_size, Some(21.0));
         assert_eq!(crate::style::used_font_weight(assigned_style), 700);
         assert_eq!(
@@ -16586,13 +17919,13 @@ mod tests {
         );
 
         let fallback_style = &laid.styles[&visible_fallback];
-        assert_eq!(fallback_style.color, Some([0x65, 0x43, 0x21, 0xff]));
+        assert_eq!(fallback_style.foreground_rgba(), Some([0x65, 0x43, 0x21, 0xff]));
         assert_eq!(fallback_style.font_size, Some(17.0));
         assert_eq!(fallback_style.width, crate::Dimension::Px(31.0));
         assert!(laid.rects.contains_key(&visible_fallback));
 
         let suppressed_style = &laid.styles[&suppressed_fallback];
-        assert_eq!(suppressed_style.color, Some([0x12, 0x34, 0x56, 0xff]));
+        assert_eq!(suppressed_style.foreground_rgba(), Some([0x12, 0x34, 0x56, 0xff]));
         assert_eq!(suppressed_style.width, crate::Dimension::Px(47.0));
         assert!(
             !laid.rects.contains_key(&suppressed_fallback),
@@ -16600,7 +17933,7 @@ mod tests {
         );
 
         let unslotted_style = &laid.styles[&unslotted];
-        assert_eq!(unslotted_style.color, Some([0x01, 0x02, 0x03, 0xff]));
+        assert_eq!(unslotted_style.foreground_rgba(), Some([0x01, 0x02, 0x03, 0xff]));
         assert_eq!(unslotted_style.font_size, Some(13.0));
         assert_eq!(unslotted_style.width, crate::Dimension::Px(61.0));
         assert!(
@@ -16650,10 +17983,10 @@ mod tests {
         let forward_style = &laid.styles[&forward_slot];
         let target_style = &laid.styles[&target];
 
-        assert_eq!(bridge_style.color, Some([0x11, 0x22, 0x33, 0xff]));
-        assert_eq!(forward_style.color, Some([0x44, 0x55, 0x66, 0xff]));
+        assert_eq!(bridge_style.foreground_rgba(), Some([0x11, 0x22, 0x33, 0xff]));
+        assert_eq!(forward_style.foreground_rgba(), Some([0x44, 0x55, 0x66, 0xff]));
         assert_eq!(
-            target_style.color,
+            target_style.foreground_rgba(),
             Some([0x44, 0x55, 0x66, 0xff]),
             "the closest flattened parent wins for inherited properties"
         );
@@ -17953,13 +19286,11 @@ mod tests {
         let logo = rect("logo");
 
         assert_eq!((logo.width, logo.height), (70.0, 70.0));
+        let alone = parse_html(r#"<span id="label" style="font-size:34.5px;line-height:20px">porkbun</span>"#);
+        let label = layout_dom(&alone, (900.0, 300.0)).rects[&alone.get_element_by_id("label").unwrap()];
         assert!(
-            brand.width > 220.0,
-            "the nested float must aggregate the image and label on its max-content line: {brand:?}"
-        );
-        assert!(
-            header.width > 255.0 && header.width < 259.0,
-            "the hidden 22px toggle icon must not cap the outer shrink-to-fit width: {header:?}"
+            label.width > 0.0 && (brand.width - logo.width - label.width - 30.0).abs() <= 1.0,
+            "the nested float must aggregate the image and label on its max-content line: {brand:?}, {label:?}"
         );
         assert!(
             (header.width - brand.width - 33.0).abs() < 0.01,
@@ -18548,7 +19879,7 @@ mod tests {
             incremental.rects[&animated]
         );
         let child = tree.get_element_by_id("child").unwrap();
-        assert_eq!(incremental.styles[&child].color, Some([128, 0, 128, 255]));
+        assert_eq!(incremental.styles[&child].foreground_rgba(), Some([128, 0, 128, 255]));
     }
 
     #[test]
@@ -19505,6 +20836,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: removed,
                 old_parent: rows,
+                removed_ids: Vec::new(),
             },
             Incremental,
         );
@@ -19862,6 +21194,7 @@ mod tests {
                 TreeStyleMutation::Remove {
                     node: removed,
                     old_parent: host,
+                    removed_ids: Vec::new(),
                 },
                 Incremental,
             );
@@ -19895,6 +21228,7 @@ mod tests {
             TreeStyleMutation::Remove {
                 node: signal,
                 old_parent: host,
+                removed_ids: Vec::new(),
             },
             Incremental,
         );
@@ -19991,7 +21325,7 @@ mod tests {
                 }
                 "remove" => {
                     tree.remove_child(signal);
-                    TreeStyleMutation::Remove { node: signal, old_parent: host }
+                    TreeStyleMutation::Remove { node: signal, old_parent: host, removed_ids: Vec::new() }
                 }
                 _ => {
                     tree.append_child(destination, signal);
@@ -20158,7 +21492,7 @@ mod tests {
                 TreeStyleMutation::Insert {
                     node: child, old_parent: Some(wrapper), new_parent: answer,
                 }.into(),
-                TreeStyleMutation::Remove { node: wrapper, old_parent: answer }.into(),
+                TreeStyleMutation::Remove { node: wrapper, old_parent: answer, removed_ids: Vec::new() }.into(),
             ];
             if reinsert {
                 tree.append_child(answer, wrapper);
@@ -20591,21 +21925,23 @@ mod tests {
     }
 
     #[test]
-    fn multicol_does_not_atomize_breakable_prose_boxes() {
-        let tree = parse_html(
-            "<html><body style=\"margin:0\"><main id=\"columns\" style=\"columns:2;width:200px\">\
-             <p id=\"first\" style=\"height:100px;margin:0\"></p>\
-             <p id=\"second\" style=\"height:100px;margin:0\"></p>\
-             </main></body></html>",
-        );
-        let laid = layout_dom(&tree, (400.0, 400.0));
-        let columns = laid.rects[&tree.get_element_by_id("columns").unwrap()];
-        let first = laid.rects[&tree.get_element_by_id("first").unwrap()];
-        let second = laid.rects[&tree.get_element_by_id("second").unwrap()];
-        assert!((columns.height - 200.0).abs() < 0.1, "{columns:?}");
-        assert!((first.width - 200.0).abs() < 0.1, "{first:?}");
-        assert!((second.x - first.x).abs() < 0.1, "{second:?}");
-        assert!((second.y - first.y - 100.0).abs() < 0.1, "{second:?}");
+    fn multicol_balances_fixed_height_paragraphs() {
+        for prose in ["", "Short prose"] {
+            let tree = parse_html(&format!(
+                "<html><body style=\"margin:0\"><main id=\"columns\" style=\"columns:2;width:200px\">\
+                 <p id=\"first\" style=\"height:100px;margin:0\">{prose}</p>\
+                 <p id=\"second\" style=\"height:100px;margin:0\">{prose}</p>\
+                 </main></body></html>",
+            ));
+            let laid = layout_dom(&tree, (400.0, 400.0));
+            let columns = laid.rects[&tree.get_element_by_id("columns").unwrap()];
+            let first = laid.rects[&tree.get_element_by_id("first").unwrap()];
+            let second = laid.rects[&tree.get_element_by_id("second").unwrap()];
+            assert!((columns.height - 100.0).abs() < 0.1, "{columns:?}");
+            assert!((first.width - 92.0).abs() < 0.1, "{first:?}");
+            assert!((second.x - first.x - 108.0).abs() < 0.1, "{second:?}");
+            assert!((second.y - first.y).abs() < 0.1, "{second:?}");
+        }
     }
 
     #[test]
@@ -20980,6 +22316,17 @@ mod tests {
     }
 
     #[test]
+    fn html_dimension_and_color_hints_precede_author_style() {
+        let tree = parse_html(include_str!("../../../render-repros/html-attribute-sizes.html"));
+        let laid = layout_dom(&tree, (300.0, 180.0));
+        let style = |selector: &str| &laid.styles[&tree.query_selector(selector).unwrap().unwrap()];
+        assert_eq!(style("#prefix").width, crate::Dimension::Px(62.5));
+        assert_eq!(style("#author").width, crate::Dimension::Px(20.0));
+        assert_eq!(style("#cell").width, crate::Dimension::Percent(0.5));
+        assert_eq!(style("#cell").background_rgba(), Some([192, 0, 0, 255]));
+    }
+
+    #[test]
     fn author_cascade_honors_important_and_presentational_hint_order() {
         let tree = parse_html(
             r#"<style>
@@ -21023,7 +22370,7 @@ mod tests {
             let nid = tree.query_selector(&format!("#{id}")).unwrap().unwrap();
             let style = laid.styles.get(&nid).unwrap();
             assert_eq!(
-                style.background_color,
+                style.background_rgba(),
                 Some([0, 128, 0, 255]),
                 "wrong cascade color for {id}"
             );
@@ -21510,12 +22857,12 @@ mod tests {
         // ID specificity wins regardless of source order: the physical alias
         // and logical property compete for the same final RTL side.
         assert_eq!(
-            style("logical-last").border_model.colors.right,
+            style("logical-last").border_model.colors.right.map(crate::color::CssColor::to_rgba8),
             Some([128, 0, 128, 255])
         );
         assert_eq!(style("physical-last").border.right, 4.0);
         assert_eq!(
-            style("physical-last").border_model.colors.right,
+            style("physical-last").border_model.colors.right.map(crate::color::CssColor::to_rgba8),
             Some([0, 128, 128, 255])
         );
     }
@@ -22241,6 +23588,9 @@ mod tests {
             (500.0, 150.0),
             &HashMap::new(),
             &[crate::inline::WebFont {
+                #[cfg(feature = "paint")]
+                descriptors: None,
+                ranges: None,
                 data: std::sync::Arc::new(
                     include_bytes!("../assets/liberation-serif.ttf").to_vec(),
                 ),
@@ -22266,12 +23616,6 @@ mod tests {
         );
     }
 
-    /// Gated on `paint`: without it `TextEngine::new_with_web_fonts` ignores
-    /// the fonts it is handed, so neither half of this test has anything to
-    /// observe. `word_ifc_items` does not exist to read, and the advance-width
-    /// comparison sees the same fallback face on both sides and finds the two
-    /// widths equal. Gating only the field access would leave an assertion
-    /// that compiles and then fails.
     #[cfg(feature = "paint")]
     #[test]
     fn generated_pseudo_content_shapes_with_the_loaded_webfont() {
@@ -22288,12 +23632,15 @@ mod tests {
             <p id="token"></p>"#,
         );
         let token = tree.get_element_by_id("token").unwrap();
-        let fallback = layout_dom(&tree, (500.0, 150.0));
-        let loaded = layout_dom_with_web_fonts(
+        let mut fallback = layout_dom(&tree, (500.0, 150.0));
+        let mut loaded = layout_dom_with_web_fonts(
             &tree,
             (500.0, 150.0),
             &HashMap::new(),
             &[crate::inline::WebFont {
+                #[cfg(feature = "paint")]
+                descriptors: None,
+                ranges: None,
                 data: std::sync::Arc::new(
                     include_bytes!("../assets/liberation-serif.ttf").to_vec(),
                 ),
@@ -22303,14 +23650,13 @@ mod tests {
             }],
         );
 
-        assert!(
-            loaded.word_ifc_items.contains_key(&token),
-            "generated text must retain its webfont-shaped paint item"
-        );
-        assert_ne!(
-            fallback.text_runs[&token][0].0.width, loaded.text_runs[&token][0].0.width,
-            "the loaded face's advances must drive generated-content geometry"
-        );
+        let advance = |layout: &mut DomLayout| {
+            let item = layout.ifc_items[&token];
+            assert_eq!(layout.text_engine.item_text(item), "WWWWiiii");
+            layout.text_engine.measure(item, None).0
+        };
+        assert_ne!(advance(&mut fallback), advance(&mut loaded),
+            "the loaded face's advances must drive generated-content geometry");
     }
 
     #[test]
@@ -22875,6 +24221,7 @@ mod tests {
     #[cfg(feature = "paint")]
     #[test]
     fn anywhere_but_not_break_word_reduces_min_content() {
+        if font_config::rerun("dom::tests::anywhere_but_not_break_word_reduces_min_content", &["hintfull.conf"]) { return; }
         let tree = parse_html(
             r#"<style>
                 html,body { margin:0 }
@@ -22893,10 +24240,10 @@ mod tests {
         let laid = layout_dom(&tree, (500.0, 1000.0));
         let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
 
-        assert_eq!(width("normal"), 125.0);
-        assert_eq!(width("break-word"), 125.0);
-        assert_eq!(width("anywhere"), 14.0);
-        assert_eq!(width("break-all"), 14.0);
+        assert_eq!(width("normal"), 126.0);
+        assert_eq!(width("break-word"), 126.0);
+        assert_eq!(width("anywhere"), 13.0);
+        assert_eq!(width("break-all"), 13.0);
     }
 
     #[cfg(feature = "paint")]

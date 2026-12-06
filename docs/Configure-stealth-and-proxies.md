@@ -75,33 +75,54 @@ obscura fetch https://example.com --user-agent "Mozilla/5.0 (...) ..."
 obscura serve --user-agent "Mozilla/5.0 (...) ..."
 ```
 
-The default profile uses a Windows Chrome identity. `--user-agent` overrides
-the User-Agent; it does not change the host operating system or TLS profile.
+`--user-agent` replaces the User-Agent string in requests, in
+`navigator.userAgent` and in `Browser.getVersion`. The client hints
+(`Sec-CH-UA`, `navigator.userAgentData`) keep describing the engine, as in
+Chrome with its `--user-agent` switch. The CDP methods
+`Emulation.setUserAgentOverride` and `Network.setUserAgentOverride` also accept
+`acceptLanguage`, `platform` and `userAgentMetadata`; without
+`userAgentMetadata` the page reports no brands and requests carry no client
+hints, as in Chrome.
 
-## Browser profile, timezone, and geolocation
+## Browser identity, time zone and language
 
-The engine presents one of a built-in pool of realistic browser profiles (a mix of Windows and macOS, recent Chrome versions). Each profile keeps `navigator.platform`, `navigator.userAgentData` (platform and platform version), and the UA string internally consistent, so the surfaces a site fingerprints agree with each other. There is no GPU renderer among them: `canvas.getContext('webgl')` returns `null`, so a page cannot read a renderer string at all.
+The engine reports what it is and where it runs, the same on every surface: the
+page (`navigator`, `Intl`, `Date`, `screen`), the CDP answers
+(`Browser.getVersion`, `/json/version`) and the request headers (`User-Agent`,
+`Sec-CH-UA`, `Sec-CH-UA-Platform`, `Accept-Language`).
 
-A single stable profile is used by default. One IP cycling through different identities is itself a signal, so rotation is opt-in:
+- User agent: the reduced Chrome format with the host operating system and the
+  Chrome version whose behaviour the engine targets, for example
+  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36`.
+- Brands: the list a Chromium build of that version reports, `Chromium` and
+  the GREASE brand Chromium derives from the version; client hints go only to
+  secure origins (https, loopback, `localhost`), as in Chrome.
+- `navigator.platform`, `hardwareConcurrency` and `deviceMemory` come from the
+  host, computed as Chrome computes them (CPUs in the process's affinity mask;
+  physical memory rounded to a power of two between 2 and 32 GiB).
+- Time zone: the host's (`TZ`, else the system zone). `OBSCURA_TIMEZONE`
+  overrides it.
+- Language: the host's locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`,
+  falling back to `en-US`) for `navigator.language`, `Intl` and
+  `Accept-Language`. `Emulation.setLocaleOverride` and the `acceptLanguage`
+  parameter override it per page.
+- `window.chrome` has the members Chrome gives an ordinary page;
+  `chrome.loadTimes()` and `chrome.csi()` report the document's own timing.
+- `navigator.plugins`, `navigator.mimeTypes` and `pdfViewerEnabled` report
+  the HTML Standard's PDF viewer lists, as desktop Chrome does. Other
+  capabilities the engine does not have are not reported: no media devices,
+  no WebGPU. Permissions report a new
+  Chrome profile's default states; `navigator.onLine` follows the host's
+  network links.
 
-```bash
-OBSCURA_PROFILE=2 obscura serve          # pin a specific profile by index
-OBSCURA_ROTATE_PROFILE=1 obscura serve   # random profile per browser context
-```
-
-Timezone is driven by the process zone so `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat` report the same region. Default is `Europe/Berlin`; set it to match the exit IP:
-
-```bash
-OBSCURA_TIMEZONE=America/New_York obscura serve
-```
-
-`navigator.geolocation` reports configurable coordinates. Set them as `lat,lon` and keep them consistent with the timezone and proxy region:
+`navigator.geolocation` has no position source. With
+`OBSCURA_GEOLOCATION="lat,lon"` it reports that position; without it a request
+fails with a permission error, as in a browser where the user did not allow
+location access:
 
 ```bash
 OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
 ```
-
-Keep these aligned. A rotated or mismatched profile carries no matching TLS or timezone fingerprint, so when you pin a proxy region or TLS fingerprint, leave rotation off and set the timezone and geolocation to the same region. See [Environment variables](Environment-variables.md) for the full list.
 
 ## Combine
 
@@ -109,5 +130,5 @@ Keep these aligned. A rotated or mismatched profile carries no matching TLS or t
 obscura serve \
   --stealth \
   --proxy http://user:pass@proxy.example.com:8080 \
-  --user-agent "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ..."
+  --user-agent "MyCrawler/1.0 (+https://example.com/bot)"
 ```

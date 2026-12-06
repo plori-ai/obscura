@@ -57,6 +57,14 @@ viewport, scroll, animation, font, and resource changes. The same geometry
 therefore drives browser APIs and paint instead of maintaining separate
 measurement and screenshot models.
 
+Video sessions keep up to 16 MiB of premultiplied RGBA8 transform and effect sources. Source bounds and offsets are in the enclosing paint surface's coordinate system. The cache compares the local placement and clipping of contributors at the capture scale. Paint invalidation names the affected nodes. Independent sources outside that subtree survive. A scoped reflow can retain independent geometry when its contributors and bounds match. Cropped replays with shaped text keep the original viewport origin for glyph snapping and copy only damaged pixels back. Sampling a backdrop uses the live destination. Bounded replays include intersecting filter and blend boxes, including overlaps with other backdrop readers. Rounded silhouette coverage has a separate 16 MiB alpha cache keyed by device-space geometry and blur radius. Each cache admits repeated inputs and evicts least recently used entries. A translated leaf with a Gaussian blur can retain the filtered local surface and bilinearly sample it at its new position. A translated box with a sharp foreground keeps its device-pixel phase.
+
+In render builds, `Range.getClientRects()` maps DOM UTF-16 boundaries to the
+retained glyph clusters for each selected text node. The first range read
+indexes its inline formatting context. Later reads use that index until layout
+or inline positioning changes. The range binding also includes selected
+element boxes and unions the viewport rectangles for `getBoundingClientRect()`.
+
 Grid and table track sizing stops redistribution when floating-point rounding
 leaves both the track increases and remaining space unchanged. Reaching a
 track limit still counts as progress even when subtracting its increase rounds
@@ -76,6 +84,33 @@ The relevant paths are `Page::screenshot_with_animation_sample` and
 `ObscuraJsRuntime::take_render_resource_requests` in
 `crates/obscura-js/src/runtime.rs`, and `RenderResourceCache` in
 `crates/obscura-render/src/paint.rs`.
+
+### Animation sampling
+
+CSS and Web Animations resolve keyframe values against the element’s cascade
+at the sampled document time. Each property combines its underlying value
+with its keyframes before interpolation. Colors retain their color space in
+`CssColor`. Motion paths contribute a translation and rotation to the same
+element transform used by layout queries and paint.
+
+`css::script_property_registration` validates and serializes a registration for a stylesheet.
+The browser binding stores script registrations on the document. The cascade and animation sampler read them from the resolved stylesheet. `style::keyframe_number` parses
+unitless keyframe values and `style::easing_keyword` decodes CSS identifiers
+for the Web Animations timing interface. A frame whose only animation changes
+an unreferenced custom property can retain its pixels. Before returning the
+property to script, the runtime checks `PreparedRender::custom_sample_needs_refresh`
+and resolves the value at the requested time.
+
+For `Animation.commitStyles()`, `AnimationTimelineState::through_waapi_effect`
+takes an effect ID and local time in milliseconds and returns a timeline
+snapshot and the affected property names. Effects above the selected effect
+on the same target are excluded when the renderer computes the inline values.
+
+Run the deterministic motion, composition and timing fixtures from the repository root.
+
+```sh
+OBSCURA_BIN="$PWD/target/release/obscura" python3 render-repros/test_animation_composition.py -v
+```
 
 ## CDP execution
 
@@ -228,6 +263,10 @@ or nested shadow trees. Native selector scoping also handles `:scope`. Omitted
 or zero node IDs retain the legacy document fallback; invalid node IDs and
 invalid selectors return protocol errors rather than empty successful results.
 
+DOM selector queries and stylesheet rule insertion share the native selector parser. Element queries and `matches()` report a DOM `SyntaxError` when parsing fails. The nesting selector `&` uses the scope element at the top level. The `:dir()` and `:placeholder-shown` selectors read the direction of HTML text and the current form value. A retained render checks `StylesheetCache::form_value_affects_selectors()` when a form value changes. [Direction and placeholder fixture](../render-repros/direction-and-placeholder.html)
+
+`obscura_dom::selector::supports_selector` checks one selector in a feature query. The CSSOM bindings use `obscura_render::css::serialize_layer_names`, `container_rule_conditions` and `css_property_rule` for layer names, conditional rule descriptors and registered-property descriptors. `css::typed_value::parse` tokenizes a specified or computed declaration on demand for the Typed OM binding. `PreparedRender::computed_transform_list` serializes sampled transform functions for Typed OM and animation commits. CSSOM resolves the same operations to a matrix using the element’s reference box.
+
 Previously aliased HTML interfaces now use the same native wrapper factory as
 table/select interfaces. Parsed, created and cloned HTML nodes receive distinct
 interface prototypes and constructors; interface prototype changes do not affect
@@ -337,7 +376,7 @@ changes to the original prototype still take effect.
 
 ## Stealth
 
-`--stealth` swaps the default `reqwest` client for `obscura-net/wreq_client.rs`, which presents a real browser's TLS ClientHello, ALPN, and cipher order (a consistent Chrome fingerprint, not a randomized one) so the TLS layer matches the User-Agent and JS surfaces. It also applies the bundled tracker blocklist before any request leaves the process. Scripted `fetch()`/XHR go through the same stealth client, so subresource requests carry the same fingerprint as the navigation. `--stealth` is a global CLI flag that applies to `fetch`, `serve`, `scrape`, and `mcp`.
+`--stealth` swaps the default `reqwest` client for `obscura-net/wreq_client.rs`, which presents a Chrome TLS ClientHello, ALPN, cipher order and HTTP/2 settings (the transport library's Chrome 149 profile, the newest it has). The identity headers (`User-Agent`, `Sec-CH-UA*`, `Accept-Language`) come from `obscura-net/src/identity.rs`, as on the default transport, so both transports send what the page reports. It also applies the bundled tracker blocklist before any request leaves the process. Scripted `fetch()`/XHR go through the same stealth client, so subresource requests carry the same fingerprint as the navigation. `--stealth` is a global CLI flag that applies to `fetch`, `serve`, `scrape`, and `mcp`.
 
 ## Workspace conventions
 

@@ -1,0 +1,61 @@
+<!doctype html>
+<html><meta charset="utf-8">
+<style>
+body { margin: 0; background: #182936 }
+.tile { position: absolute; width: 42px; height: 32px; background: #de8; border-radius: 5px }
+.shadow { filter: drop-shadow(13px -8px 5px #f45) }
+.color { filter: saturate(1.4) brightness(1.2) opacity(.8) }
+#parent { position: absolute; left: 72px; top: 154px; width: 100px; height: 60px;
+    filter: drop-shadow(-16px 13px 6px #e32) contrast(1.1) }
+#child { left: 8px; top: 11px; background: #8ed }
+#inside { left: 12px; top: 22px; width: 13px; height: 14px; background: #85e }
+</style>
+<div id="parent"><div id="child" class="tile"></div></div>
+<script>
+const child = document.getElementById('child');
+const parent = child.parentElement;
+const inside = document.createElement('div');
+inside.id = 'inside';
+inside.className = 'tile';
+const tiles = Array.from({length: 7}, (_, i) => {
+    const tile = document.createElement('div');
+    tile.className = 'tile ' + (i % 2 ? 'color' : 'shadow');
+    if (i === 0) tile.style.filter = 'drop-shadow(35px -9px #f45)';
+    if (i === 2) tile.style.filter = 'drop-shadow(0 0 9px #f45)';
+    tile.style.left = (62 + (i % 4) * 146) + 'px';
+    tile.style.top = (i < 4 ? 60 : 280) + 'px';
+    if (i === 3) {
+        tile.style.width = '105px';
+        tile.style.height = '58px';
+        tile.append(inside);
+    }
+    document.body.append(tile);
+    return tile;
+});
+const overlap = document.createElement('div');
+overlap.className = 'tile';
+overlap.style.cssText = 'width:9px;height:11px;left:612px;top:90px;background:#4ae';
+document.body.append(overlap);
+window.DUR = 10;
+window.FPS = 30;
+window.READY = Promise.resolve();
+window.seek = t => {
+    const frame = Math.round(t * 30);
+    const x = frame % 2 * 40;
+    parent.style.top = (154 + Math.floor(frame / 30)) + 'px';
+    child.style.left = (8 + x) + 'px';
+    inside.style.left = (12 + frame % 35) + 'px';
+    tiles.forEach((tile, i) => {
+        const wobble = (frame * (i + 1)) % 19;
+        if (i % 2) {
+            const step = i === 3 ? Math.floor(frame / 6) : frame;
+            tile.style.translate = (step * (i + 1) % 19) + 'px ' + (step % 11) + 'px';
+        } else {
+            tile.style.left = (62 + (i % 4) * 146 + wobble) + 'px';
+            tile.style.top = ((i < 4 ? 60 : 280) + frame % 7) + 'px';
+        }
+    });
+    overlap.style.left = (612 + frame % 17) + 'px';
+};
+</script>
+</html>

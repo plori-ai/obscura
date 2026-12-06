@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; background: red; }
+html.updated, html.updated body { background: blue; }
+</style>
+<script>
+window.FPS = 32;
+window.DUR = 1;
+window.READY = Promise.resolve();
+let transition;
+window.seek = async function(t) {
+  if (!transition) {
+    const events = [];
+    transition = document.startViewTransition(async () => {
+      events.push('update');
+      await Promise.resolve();
+      document.documentElement.classList.add('updated');
+    });
+    transition.updateCallbackDone.then(() => events.push('updateCallbackDone'));
+    await transition.ready;
+    if (events.join(',') !== 'update,updateCallbackDone') throw new Error(events.join(','));
+  }
+  if (t === 6/32 || t === 7/32) {
+    for (const animation of document.getAnimations()) {
+      animation.pause();
+      animation.currentTime = 125;
+    }
+    document.documentElement.style.backgroundColor = document.body.style.backgroundColor = t === 7/32 ? 'lime' : 'blue';
+  }
+  if (t >= 0.5) {
+    transition.skipTransition();
+    await transition.finished;
+  }
+};
+</script>

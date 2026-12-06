@@ -1,0 +1,42 @@
+<!doctype html>
+<html data-seed="1"><meta charset="utf-8">
+<style>
+* { margin: 0 }
+body { background: #234 }
+#stage { position: absolute; left: 7px; top: 4px; width: 98px; height: 65px }
+#plane { position: absolute; left: 19px; top: 17px; width: 34px; height: 22px; background: #ef8; outline: 2px solid #c74 }
+#moving { position: absolute; left: 20px; top: 5px; width: 15px; height: 11px; background: #439; border-radius: 3px }
+</style>
+<div id="stage"><div id="plane"><div id="moving"></div></div></div>
+<script>
+const seed = Number(document.documentElement.dataset.seed);
+let state = seed;
+function random(n) {
+  state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+  return Math.floor(n * state / 4294967296);
+}
+const camera = 65 + random(95), angle = 9 + random(39), rise = 1 + random(5);
+const stage = document.getElementById('stage');
+const plane = document.getElementById('plane');
+const moving = document.getElementById('moving');
+stage.style.left = (random(32) - 8) + 'px';
+stage.style.top = (random(15) - 4) + 'px';
+plane.style.transformOrigin = random(80) + '% ' + random(80) + '%';
+const inherited = seed % 2 === 0;
+if (inherited) {
+  stage.style.perspective = camera + 'px';
+  stage.style.perspectiveOrigin = random(100) + '% ' + random(100) + '%';
+}
+window.DUR = .8;
+window.FPS = 30;
+window.READY = Promise.resolve();
+window.seek = t => {
+  const i = Math.round(t * 30);
+  const turn = angle + (seed % 4 < 2 ? i : 0);
+  plane.style.transform = (inherited ? '' : 'perspective(' + camera + 'px) ') +
+    'rotateY(' + turn + 'deg) rotateX(' + (seed % 19 - 9) + 'deg) translateZ(' + (seed % 11) + 'px)';
+  moving.style.left = (12 + (i * rise) % 28) + 'px';
+  moving.style.top = (5 + (i + seed) % 7) + 'px';
+};
+</script>
+</html>

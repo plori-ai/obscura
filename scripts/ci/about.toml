@@ -1,0 +1,20 @@
+# cargo-about configuration for the licence notices in release archives.
+# https://embarkstudios.github.io/cargo-about/
+# The accepted list matches the [licenses] allow list in deny.toml, plus IJG,
+# which deny.toml allows for jpeg-encoder only.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "IJG",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

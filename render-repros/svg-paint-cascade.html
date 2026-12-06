@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inherited and cascaded SVG paint</title>
+<style>
+  body { margin: 0; background: white }
+  .line { stroke-linecap: round; stroke-opacity: 75% }
+  .stop { stop-color: teal }
+</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+  <defs><linearGradient id="g"><stop class="stop" stop-color="red"/><stop offset="1" stop-color="navy"/></linearGradient></defs>
+  <rect width="200" height="100" fill="url(#g)"/>
+  <g fill-rule="evenodd" stroke="white" stroke-width="12">
+    <path id="line" class="line" stroke-linecap="butt" d="M20 30L160 70"/>
+  </g>
+</svg>

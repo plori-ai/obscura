@@ -7,6 +7,20 @@ bitflags::bitflags! {
     pub struct CacheKeyFlags: u32 {
         /// Skew by 14 degrees to synthesize italic
         const FAKE_ITALIC = 1;
+        /// Draw the outline unhinted
+        const HINT_NONE = 2;
+        /// Hint the outline vertically with the automatic hinter
+        const HINT_LIGHT = 4;
+        /// Use the automatic hinter even when the font has instructions
+        const AUTOHINT = 8;
+        /// Keep the fractional horizontal glyph origin
+        const SUBPIXEL_POSITION = 16;
+        /// Advances are unhinted
+        const LINEAR_ADVANCES = 32;
+        /// Embolden the selected face without changing its advance.
+        const FAKE_BOLD = 64;
+        /// Use unhinted outlines and subpixel advances when antialiasing is enabled.
+        const GEOMETRIC_PRECISION = 128;
     }
 }
 

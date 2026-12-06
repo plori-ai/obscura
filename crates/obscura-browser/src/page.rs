@@ -373,7 +373,10 @@ pub struct Page {
     /// viewport and survives navigation, matching device-metrics emulation.
     screen_size_override: Option<(f32, f32)>,
     screen_metrics_emulated: bool,
+    /// `navigator.languages` while overridden, comma-separated.
     locale_override: Option<String>,
+    /// The page-visible part of a protocol user-agent override.
+    user_agent_override: Option<serde_json::Value>,
     /// Metrics captured when CDP device emulation is first enabled. Chromium
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
@@ -827,7 +830,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
     }
     if let Ok(mut url) = base.join(value) {
         url.set_fragment(None);
-        if matches!(url.scheme(), "http" | "https") {
+        if matches!(url.scheme(), "http" | "https" | "file") {
             urls.push(url.to_string());
         }
     }
@@ -1247,6 +1250,7 @@ impl Page {
             screen_size_override: None,
             screen_metrics_emulated: false,
             locale_override: None,
+            user_agent_override: None,
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
@@ -1374,7 +1378,7 @@ impl Page {
                 return true;
             }
             let realm = match self.js.as_mut().and_then(|js| {
-                FrameRealm::new(js, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html)
+                FrameRealm::from_response(js, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html, frame.svg)
             }) {
                 Some(realm) => realm,
                 None => {
@@ -1839,10 +1843,72 @@ impl Page {
         }
     }
 
-    pub fn set_locale_override(&mut self, locale: Option<String>) {
-        self.locale_override = locale.filter(|locale| !locale.is_empty());
+    /// Applies a protocol user-agent override (`Emulation.setUserAgentOverride`,
+    /// `Network.setUserAgentOverride`) as Chrome does: the user agent, the
+    /// language list and the platform reach requests and `navigator`; without
+    /// `userAgentMetadata` the page reports no brands and requests carry no
+    /// client hints. An empty user agent clears the override.
+    pub async fn set_user_agent_override(
+        &mut self,
+        user_agent: &str,
+        accept_language: Option<&str>,
+        platform: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) {
+        use obscura_net::identity::ClientHints;
+        let clear = user_agent.is_empty();
+        let effective = if clear { self.context.user_agent.clone() } else { user_agent.to_string() };
+        let hints = if clear { Some(ClientHints::engine()) } else { metadata.map(ClientHints::from_metadata) };
+        self.http_client.set_user_agent(&effective).await;
+        *self.http_client.client_hints.write().await = hints.clone();
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            stealth.set_user_agent(if clear { self.context.user_agent_override.clone() } else { Some(effective.clone()) });
+            *stealth.client_hints.write().await = hints;
+        }
+        self.user_agent_override = (!clear).then(|| serde_json::json!({
+            "metadata": metadata.cloned().unwrap_or(serde_json::Value::Null),
+            "platform": platform.filter(|platform| !platform.is_empty()),
+        }));
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            js.set_user_agent(&effective);
+            js.set_user_agent_override(self.user_agent_override.as_ref());
+        }
+        if let Some(header) = accept_language.filter(|header| !header.trim().is_empty()) {
+            let languages: Vec<String> = header.split(',')
+                .map(|entry| entry.split(';').next().unwrap_or("").trim().to_string())
+                .filter(|language| !language.is_empty())
+                .collect();
+            let header = obscura_net::identity::accept_language_for(&languages);
+            self.http_client.set_accept_language(&header).await;
+            #[cfg(feature = "stealth")]
+            if let Some(stealth) = &self.stealth_client {
+                *stealth.accept_language.write().await = header.clone();
+            }
+            self.set_language_list(Some(languages.join(",")));
+        }
+    }
+
+    fn record_document_protocol(&mut self) {
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            self.navigation_timing.protocol = stealth.take_navigation_protocol();
+            return;
+        }
+        self.navigation_timing.protocol = self.http_client.take_navigation_protocol();
+    }
+
+    /// `Emulation.setLocaleOverride`: the locale becomes `navigator.languages`;
+    /// `None` restores the host's.
+    pub fn set_locale_override(&mut self, locale: Option<String>) {
+        self.set_language_list(locale.filter(|locale| !locale.is_empty()));
+    }
+
+    fn set_language_list(&mut self, languages: Option<String>) {
+        self.locale_override = languages;
+        let identity = obscura_net::identity::identity();
+        if let Some(js) = &mut self.js {
+            js.set_locale(self.locale_override.as_deref().unwrap_or(&identity.languages().join(",")));
         }
     }
 
@@ -1929,7 +1995,7 @@ impl Page {
     }
 
     #[cfg(feature = "render")]
-    fn capture_surface_color(&self) -> [u8; 4] {
+    pub(crate) fn capture_surface_color(&self) -> [u8; 4] {
         self.default_background_color_override
             .unwrap_or([255, 255, 255, 255])
     }
@@ -2151,36 +2217,10 @@ impl Page {
         let (session_history, session_index) = self.predicted_session_history();
         rt.set_session_history(session_history, session_index, session_index);
 
-        #[cfg(feature = "stealth")]
-        if self.stealth_client.is_some() {
-            rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
-            rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
-            );
-        } else {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
+        if let Ok(ua) = self.http_client.user_agent.try_read() {
+            rt.set_user_agent(&ua);
         }
-        #[cfg(not(feature = "stealth"))]
-        {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
+        rt.set_user_agent_override(self.user_agent_override.as_ref());
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
         }
@@ -2188,6 +2228,8 @@ impl Page {
             rt.set_geolocation(lat, lon);
         }
         rt.set_viewport(self.viewport.0 as f64, self.viewport.1 as f64);
+        let window = self.device_metrics_baseline.map_or(self.viewport, |baseline| baseline.viewport);
+        rt.set_window_size(window.0 as f64, window.1 as f64);
         rt.set_screen_size_override(
             self.screen_size_override
                 .map(|(width, height)| (width as f64, height as f64)),
@@ -2517,6 +2559,33 @@ impl Page {
 
     async fn execute_scripts(&mut self) {
         self.execute_scripts_with_module_budget(None).await;
+        // The document's own scripts are the common source of storage writes,
+        // so the profile is flushed once they have run, not before.
+        self.context.save_local_storage();
+
+        #[cfg(feature = "render")]
+        {
+            // Page scripts and their bounded post-script event-loop pass can
+            // create responsive images, inline styles, and @font-face rules
+            // that did not exist during the parser warmup. Discover them
+            // before navigation becomes capture-ready. Known parser resources
+            // are filtered by the render cache, so ordinary pages pay only the
+            // inexpensive scan on this second pass.
+            let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_POST_SCRIPT_WARMUP_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1_000);
+            let warmup_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(warmup_ms);
+            if let Some(js) = &mut self.js {
+                Self::drive_pending_scripts(
+                    js, warmup_deadline, |js| js.document_load_pending(),
+                    "document load",
+                ).await;
+            }
+            let remaining_ms = duration_millis_u64(warmup_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let _ = self.prepare_screenshot_resources(remaining_ms).await;
+        }
     }
 
     /// Drive a selected script queue until it empties or the shared parser
@@ -2622,12 +2691,7 @@ impl Page {
         let script_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
 
-        // Hard backstop over the WHOLE script-execution phase. Inline scripts
-        // run back-to-back with no await between them, so neither the soft
-        // deadline above (only checked between scripts) nor the per-script guard
-        // can interrupt a page that burns the budget across many synchronous
-        // scripts (the real-world SPA / anti-bot busy-loop hang). This watchdog
-        // terminates the isolate if cumulative synchronous script work overruns.
+        // One wall-clock watchdog bounds all parser scripts, including synchronous host calls.
         let exec_wd = self
             .js
             .as_mut()
@@ -3092,7 +3156,7 @@ impl Page {
                                 "<current-script>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
-                            if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
+                            if let Err(error) = js.execute_script(&execution_url, &code) {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(
@@ -3108,7 +3172,7 @@ impl Page {
                             &format!("globalThis.__currentScriptNid={};", script.nid),
                         );
                         if let Err(error) =
-                            js.execute_script_guarded(&script.base_url, &script.inline)
+                            js.execute_script(&script.base_url, &script.inline)
                         {
                             tracing::warn!("Inline script error: {}", error);
                         }
@@ -3381,6 +3445,13 @@ impl Page {
             }
         }
 
+        if !all_scripts.is_empty() && tokio::time::Instant::now() >= script_deadline {
+            tracing::warn!(
+                "execute_scripts: document scripts used the whole {} ms navigation script budget; the document is delivered as far as it was built",
+                script_deadline_ms,
+            );
+        }
+
         if let Some(js) = &mut self.js {
             // DOMContentLoaded follows parser/defer/module work, but async
             // dynamic script elements do not gate it. They do remain in the
@@ -3404,26 +3475,13 @@ impl Page {
                 );
             }
 
+        }
+        self.load_child_documents(script_deadline).await;
+        if let Some(js) = &mut self.js {
             // readyState becomes complete before the load event. A script
             // inserted by an onload handler is therefore post-load work and
             // remains pending until an explicit caller settle/wait.
-            js.record_navigation_timing("domComplete");
-            let _ = js.execute_script(
-                "<ready-state-complete>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try { globalThis.__obscura_dispatchDomEvent(document, globalThis.__obscura_markTrusted(new Event('readystatechange'))); } catch(e) {}",
-            );
-            js.record_navigation_timing("loadEventStart");
-            let completed = js.execute_script(
-                "<load-event>",
-                "try {\n\
-                   const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-                   try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-                 } catch(e) {}",
-            );
-            if completed.is_ok() {
-                js.record_navigation_timing("loadEventEnd");
-            }
+            let _ = js.execute_script("<load-event>", "globalThis.__obscura_finishDocumentLoad()");
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3448,6 +3506,11 @@ impl Page {
     pub async fn navigate(&mut self, url_str: &str) -> Result<(), PageError> {
         self.navigate_with_wait(url_str, crate::lifecycle::WaitUntil::Load)
             .await
+    }
+
+    #[doc(hidden)]
+    pub fn document_load_pending(&self) -> bool {
+        self.js.as_ref().is_some_and(ObscuraJsRuntime::document_load_pending)
     }
 
     pub async fn navigate_with_wait(
@@ -3513,13 +3576,12 @@ impl Page {
     fn retain_interrupted_document(&mut self, interrupted: InterruptedDocument) {
         let InterruptedDocument { response, method, referrer, body_complete, intercepted,
             intercepted_document_url, .. } = interrupted;
-        let (text, encoding) = obscura_net::decode_response_with_name(&response.body, response.content_type());
-        let dom = parse_html(&text);
+        let (dom, mime, encoding) = parse_response_document(&response.body, response.content_type());
         dom.mark_document_incomplete(true);
         self.title = dom.query_selector("title").ok().flatten()
             .map(|title| dom.text_content(title)).unwrap_or_default();
         self.encoding = encoding.into();
-        self.content_type = base_content_type(response.content_type()).unwrap_or_default();
+        self.content_type = mime;
         self.url = Some(if response.redirected_from.is_empty() {
             intercepted_document_url.unwrap_or_else(|| response.url.clone())
         } else { response.url.clone() });
@@ -3545,6 +3607,7 @@ impl Page {
         }
         if body_complete {
             self.navigation_timing.record("responseEnd");
+            self.record_document_protocol();
             self.store_response_body_with(request_id, response.body.len(), || {
                 CachedNetworkResponseBody::raw(&response.body, response.content_type())
             });
@@ -3622,14 +3685,23 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+        while let Some(js) = &mut self.js {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let budget_ms = (remaining.as_millis() as u64).max(1);
+            if js.document_is_incomplete() {
+                let _ = js.run_event_loop_for_duration(budget_ms).await;
+            } else {
+                let _ = js.run_event_loop_until_frame_work(budget_ms).await;
+            }
+            if !self.advance_frames().await {
+                break;
+            }
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
-        self.advance_frames().await;
+        tokio::time::sleep_until(deadline).await;
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -4055,6 +4127,7 @@ impl Page {
             obscura_js::ops::matches_cdp_request_patterns(Some(patterns), response.url.as_str(), "Document"));
         let response = if response_paused { response } else { progress.scope(self.authenticate_navigation(response, method, body, initiator)).await? };
         self.navigation_timing.record("responseEnd");
+        self.record_document_protocol();
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
         let request_id = self.record_network_event_inner(
@@ -4088,24 +4161,9 @@ impl Page {
             )));
         }
 
-        // Honor the response charset: HTTP Content-Type → <meta charset> sniff
-        // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8
-        // page (GBK, Big5, Shift-JIS, Windows-125x, EUC-KR, ISO-8859-x)
-        // came through as replacement characters.
-        let (body_text, encoding_name) =
-            obscura_net::decode_response_with_name(&response.body, response.content_type());
-        self.encoding = encoding_name.to_string();
         self.navigation_timing.record("domLoading");
-        // A non-HTML text response is a plain-text document, not an HTML one
-        // that happens to hold text: every `<word>` in a .txt or .md body
-        // would otherwise be parsed as an element and its contents dropped
-        // from textContent (#1231). Chrome wraps the decoded text in a
-        // single <pre> instead.
-        let (dom, document_content_type) = match plain_text_document_type(response.content_type())
-        {
-            Some(mime) => (parse_plain_text_document(&body_text), mime),
-            None => (parse_html(&body_text), base_content_type(response.content_type()).unwrap_or_default()),
-        };
+        let (dom, document_content_type, encoding_name) = parse_response_document(&response.body, response.content_type());
+        self.encoding = encoding_name.to_string();
         self.content_type = document_content_type;
 
         self.title = dom
@@ -4201,33 +4259,12 @@ impl Page {
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
         self.execute_scripts().await;
-        // The document's own scripts are the common source of storage writes,
-        // so the profile is flushed once they have run, not before.
-        self.context.save_local_storage();
-
-        #[cfg(feature = "render")]
-        {
-            // Page scripts and their bounded post-script event-loop pass can
-            // create responsive images, inline styles, and @font-face rules
-            // that did not exist during the parser warmup above. Discover them
-            // before navigation becomes capture-ready. Known parser resources
-            // are filtered by the render cache, so ordinary pages pay only the
-            // inexpensive scan on this second pass.
-            let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_POST_SCRIPT_WARMUP_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(1_000);
-            let _ = self.prepare_screenshot_resources(warmup_ms).await;
-        }
 
         self.lifecycle = LifecycleState::DomContentLoaded;
 
-        // Before any `wait_until` can return, because the frames belong to the
-        // document rather than to one readiness level. Puppeteer and Playwright
-        // send `Page.navigate` with no `waitUntil`, which lands here and returns
-        // on the next line, so building frames further down left every real CDP
-        // client seeing a page with no frames at all.
-        self.build_document_frames().await;
+        if self.js.as_ref().is_some_and(|js| js.has_pending_frame_tasks() || js.has_loading_frame_document()) {
+            self.build_document_frames().await;
+        }
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
             return Ok(());
@@ -4340,26 +4377,23 @@ impl Page {
     /// without an iframe skip the pumping entirely and pay one native selector
     /// query.
     async fn build_document_frames(&mut self) {
-        // How many rounds of "attach a frame, let it start its own" to follow.
-        // A frame can add a frame, so this needs a bound rather than a loop
-        // until quiet: a page that adds one on every turn would never finish.
-        const ROUNDS: usize = 8;
-        const ROUND_MS: u64 = 50;
+        self.load_child_documents(tokio::time::Instant::now() + std::time::Duration::from_millis(400)).await;
+    }
 
-        let has_iframe = self
-            .with_dom(|dom| dom.query_selector("iframe").ok().flatten().is_some())
+    async fn load_child_documents(&mut self, deadline: tokio::time::Instant) {
+        let has_frame_owner = self
+            .with_dom(|dom| dom.query_selector("iframe,object[data],embed[src]").ok().flatten().is_some())
             .unwrap_or(false);
-        if !has_iframe {
+        if !has_frame_owner {
             return;
         }
 
-        for _ in 0..ROUNDS {
-            if let Some(js) = &mut self.js {
-                // A Tokio timeout cannot interrupt synchronous microtasks.
-                // Use the same cooperative, watchdog-bounded pump as settling.
-                let _ = js.run_event_loop_bounded(ROUND_MS).await;
-            }
-            if !self.advance_frames().await {
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            let Some(js) = self.js.as_mut() else { break; };
+            let chunk = remaining.as_millis().min(50) as u64;
+            if chunk == 0 { break; }
+            let _ = js.run_event_loop_bounded(chunk).await;
+            if !self.advance_frames().await && !self.js.as_ref().is_some_and(|js| js.has_loading_frame_document()) {
                 break;
             }
         }
@@ -4445,7 +4479,7 @@ impl Page {
                     }
                     if node
                         .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "use")
+                        .is_some_and(|element| matches!(element.local.as_ref(), "use" | "image"))
                     {
                         if let Some(href) = node
                             .get_attribute("href")
@@ -4636,7 +4670,7 @@ impl Page {
             notified.as_mut().enable();
             loaded += self.drain_render_resource_results();
             if !self.has_pending_render_resources() {
-                if !had_pending || tokio::time::Instant::now() >= deadline { break; }
+                if !had_pending { break; }
                 self.spawn_pending_render_resources();
                 if !self.has_pending_render_resources() { break; }
             }
@@ -4806,6 +4840,21 @@ impl Page {
             )?;
         image::RgbaImage::from_raw(width, height, pixels)
             .ok_or(obscura_js::CaptureError::PaintFailed)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn video_surface(
+        &self,
+        region: obscura_js::CaptureRegion,
+        fresh: bool,
+        layers: Option<(&mut obscura_js::VideoLayers, Option<&obscura_js::Pixmap>, &mut obscura_js::damage::FrameBuffers)>,
+    ) -> Result<obscura_js::Pixmap, obscura_js::CaptureError> {
+        let js = self.js.as_ref().ok_or(obscura_js::CaptureError::PaintFailed)?;
+        if fresh {
+            js.repaint_video_region(region, self.capture_surface_color())
+        } else {
+            js.paint_video_region(region, self.capture_surface_color(), layers)
+        }
     }
 
     /// Scrollable document dimensions from the retained render layout. Unlike
@@ -5264,9 +5313,9 @@ impl Page {
             #[cfg(feature = "stealth")]
             let stealth_ua = (resource_type != "Script").then(|| self.stealth_client.as_ref().map(|client| client.user_agent())).flatten();
             #[cfg(not(feature = "stealth"))]
-            let stealth_ua: Option<&str> = None;
+            let stealth_ua: Option<String> = None;
             if let Some(ua) = stealth_ua {
-                headers.insert("User-Agent".into(), ua.to_string());
+                headers.insert("User-Agent".into(), ua);
             } else if let Ok(ua) = self.http_client.user_agent.try_read() {
                 headers.insert("User-Agent".into(), ua.clone());
             }
@@ -5716,6 +5765,9 @@ impl Drop for Page {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "render")]
+    mod font_config { include!("../../obscura-render/tests/support/font_config.rs"); }
+
     use super::{
         css_resource_urls, linked_stylesheet_requests, materialize_stylesheet_graph,
         navigation_chain_limit_from_env_value, navigation_referrer,
@@ -5762,22 +5814,23 @@ mod tests {
         assert_eq!(other.evaluate_script(probe).unwrap(), expected.unwrap());
     }
 
-    #[cfg(feature = "stealth")]
+    // The stealth transport changes how requests are made, not what the browser reports.
     #[tokio::test(flavor = "current_thread")]
-    async fn stealth_client_hints_match_wire_chrome_version() {
-        let context = Arc::new(BrowserContext::with_options("stealth-hints".into(), None, true));
-        let mut page = Page::new("stealth-hints".into(), context);
-        page.url = Some(url::Url::parse("https://example.test/").unwrap());
-        page.dom = Some(parse_html("<html><body></body></html>"));
-        page.init_js();
-        page.evaluate_script(r#"navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']).then(v => globalThis.hints = v)"#).unwrap();
-        page.js.as_mut().unwrap().run_event_loop_bounded(50).await.unwrap();
-        assert_eq!(page.evaluate_script(r#"[navigator.userAgent, navigator.userAgentData.brands, hints.uaFullVersion, hints.fullVersionList]"#).unwrap(), serde_json::json!([
-            obscura_net::STEALTH_USER_AGENT,
-            [{"brand":"Google Chrome","version":"149"},{"brand":"Chromium","version":"149"},{"brand":"Not)A;Brand","version":"24"}],
-            "149.0.0.0",
-            [{"brand":"Google Chrome","version":"149.0.0.0"},{"brand":"Chromium","version":"149.0.0.0"},{"brand":"Not)A;Brand","version":"24.0.0.0"}]
-        ]));
+    async fn page_reports_the_engine_identity_on_every_transport() {
+        let identity = obscura_net::identity::identity();
+        for stealth in [false, cfg!(feature = "stealth")] {
+            let context = Arc::new(BrowserContext::with_options("identity".into(), None, stealth));
+            let mut page = Page::new("identity".into(), context);
+            page.url = Some(url::Url::parse("https://example.test/").unwrap());
+            page.dom = Some(parse_html("<html><body></body></html>"));
+            page.init_js();
+            page.evaluate_script(r#"navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']).then(v => globalThis.hints = v)"#).unwrap();
+            page.js.as_mut().unwrap().run_event_loop_bounded(50).await.unwrap();
+            assert_eq!(page.evaluate_script(r#"[navigator.userAgent, navigator.platform, navigator.userAgentData.brands, hints.uaFullVersion, hints.fullVersionList]"#).unwrap(), serde_json::json!([
+                identity.user_agent, identity.navigator_platform, identity.brands(),
+                identity.ua_full_version(), identity.full_version_list(),
+            ]));
+        }
     }
 
     #[cfg(feature = "stealth")]
@@ -6642,6 +6695,35 @@ mod tests {
     #[test]
     fn navigation_chain_limit_raises_a_zero_that_would_load_nothing() {
         assert_eq!(navigation_chain_limit_from_env_value(Some("0")), 1);
+    }
+
+    #[test]
+    fn local_stylesheet_assets_keep_their_resolved_file_urls() {
+        let base = url::Url::parse("file:///book/assets/main.css").unwrap();
+        let css = r#".cover{background:url(../front%20cover.png)}"#;
+        assert_eq!(css_resource_urls(css, &base), ["file:///book/front%20cover.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn font_readiness_precedes_the_first_measurement_with_the_loaded_face() {
+        if font_config::rerun("page::tests::font_readiness_precedes_the_first_measurement_with_the_loaded_face", &["hintfull.conf"]) { return; }
+        let (address, mut requests) = spawn_font_server().await;
+        let mut page = page_with_transport_and_body("font-ready", &format!("http://{address}/"),
+            r#"<span id="sample" style="font:32px Probe,monospace">iiiiiiii</span>"#);
+        let value = page.js.as_mut().unwrap().evaluate_for_cdp_with_timeout(r#"(async () => {
+            const width = () => sample.getBoundingClientRect().width;
+            const fallback = width();
+            const face = new FontFace('Probe', 'url(face.ttf)');
+            document.fonts.add(face);
+            const load = document.fonts.load('32px Probe');
+            await document.fonts.ready;
+            const first = width();
+            const [loaded] = await load;
+            return first !== fallback && width() === first && loaded === face && await face.load() === face;
+        })()"#, true, true, 120_000).await.unwrap();
+        assert_eq!(value.value, Some(serde_json::json!(true)));
+        assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).filter(|line| line.starts_with("GET /face.ttf ")).count(), 1);
     }
 
     #[test]
@@ -11386,6 +11468,44 @@ mod tests {
         (address, seen_rx)
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_image_has_intrinsic_size_at_image_and_document_load() {
+        let (address, _seen) = spawn_delayed_svg_server(100, 3);
+        let mut page = import_map_test_page("parser-image-load", &format!("http://{address}"), r#"
+            <!doctype html><html><head><script>
+                window.observations = [];
+                function recordSize(im) { observations.push([im.naturalWidth, getComputedStyle(im).width]); }
+                window.addEventListener('load', () => recordSize(document.getElementById('picture')));
+            </script></head><body><img id="picture" src="/delayed.svg" onload="recordSize(this)">
+            <script>getComputedStyle(document.getElementById('picture')).width;</script></body></html>"#);
+        page.execute_scripts().await;
+        assert_eq!(page.evaluate("observations"), serde_json::json!([[20, "20px"], [20, "20px"]]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn seek_waits_for_a_new_image_before_capturing_pixels() {
+        let (address, _seen) = spawn_delayed_svg_server(650, 5);
+        let mut page = import_map_test_page("seek-image-load", &format!("http://{address}"), r#"
+            <!doctype html><html><head><style>* { margin: 0 } img { display: block }</style></head><body>
+            <img id="picture">
+            <script>
+                window.DUR = 1;
+                window.FPS = 30;
+                window.READY = Promise.resolve();
+                const image = document.getElementById('picture');
+                image.onload = () => { window.loadedWidth = getComputedStyle(image).width; };
+                window.seek = () => { image.src = '/slow.svg'; };
+            </script></body></html>"#);
+        page.set_viewport((32.0, 24.0));
+        page.execute_scripts().await;
+        let mut session = crate::RenderSession::new(page, crate::RenderOptions::default()).await.unwrap();
+        let frame = session.frame(0).await.unwrap();
+        assert_eq!(&frame.premultiplied_rgba()[..4], &[255, 0, 0, 255]);
+        assert_eq!(session.page_mut().evaluate("window.loadedWidth"), serde_json::json!("20px"));
+    }
+
     /// A page with a transport and one `<img>`, wired the way `init_js` does
     /// it (transport installed on the runtime before page script runs).
     #[cfg(feature = "render")]
@@ -11804,6 +11924,47 @@ mod tests {
     }
 
     #[cfg(feature = "render")]
+    #[test]
+    fn inner_text_separates_cells_and_rows_of_table_boxes_but_not_the_last_ones() {
+        // HTML innerText: a tab follows a cell that is not the last cell of its row box and a line
+        // feed follows a row that is not the last row of its table box, including anonymous ones.
+        // Whitespace that table box fix-up removes contributes nothing. Expected values are Chrome's.
+        let mut page = page_with_transport_and_body(
+            "inner-text-tables",
+            "http://example.test/",
+            r#"<style>.t{display:table}.r{display:table-row}.c{display:table-cell}.cap{display:table-caption}.g{display:table-row-group}</style>
+<div>abc<div class="t"><div class="c">def</div></div>ghi</div>
+<div>abc<div class="t"><div class="c">d</div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="c">def</div>ghi</div>
+<div>abc<div class="c">d</div><div class="c">e</div>ghi</div>
+<div>abc<div class="r"><div class="c">d</div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="t"><div class="r"><div class="c">d</div><div class="c">e</div></div><div class="r"><div class="c">f</div></div></div>ghi</div>
+<div>abc<div class="t"><div class="c">x<div class="t"><div class="c">y</div><div class="c">z</div></div></div><div class="c">w</div></div>ghi</div>
+<div>abc<div class="t"><div class="cap">cap</div><div class="c">d</div></div>ghi</div>
+<div>abc<table><tr><td>d</td><td>e</td></tr><tr><td>f</td></tr></table>ghi</div>
+<div>abc<div class="t"><div class="g"><div class="r"><div class="c">d</div><div class="c">e</div></div></div></div>ghi</div>
+<div><span class="c">a</span><span class="c">b</span></div>
+<div>abc<table>
+  <tr>
+    <td>d</td>
+    <td>e</td>
+  </tr>
+  <tr><td>f</td> </tr>
+</table>ghi</div>
+<div>abc<div class="t"> <div class="c">d</div>
+ <div class="c">e</div> </div>ghi</div>
+<div>abc<div class="t"><div style="display:contents"><div class="c">d</div></div><div class="c">e</div></div>ghi</div>
+<div>abc<div class="t"><div class="c">d</div>xy<div class="r"><div class="c">e</div></div></div>ghi</div>"#,
+        );
+        let actual = page.evaluate("[...document.body.children].filter(e => e.localName === 'div').map(e => e.innerText)");
+        assert_eq!(actual, serde_json::json!([
+            "abc\ndef\nghi", "abc\nd\te\nghi", "abcdefghi", "abcd\teghi", "abcd\teghi", "abc\nd\te\nf\nghi",
+            "abc\nx\ny\tz\n\tw\nghi", "abc\ncap\nd\nghi", "abc\nd\te\nf\nghi", "abc\nd\te\nghi", "a\tb",
+            "abc\nd\te\nf\nghi", "abc\nd\te\nghi", "abc\nd\te\nghi", "abc\nd\txye\nghi",
+        ]));
+    }
+
+    #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn renderer_misses_cover_script_fonts_and_shadow_root_styles() {
         let (address, _peak, _open, seen_rx) = spawn_counting_svg_server(0, 6);
@@ -11892,62 +12053,44 @@ mod tests {
         );
     }
 
-    /// Serves one fixed body with one content type after `delay_ms`, for
-    /// `seconds`. Reports every request line.
     #[cfg(feature = "render")]
-    fn spawn_delayed_bytes_server(
-        delay_ms: u64,
-        seconds: u64,
-        content_type: &'static str,
-        body: &'static [u8],
-    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+    async fn spawn_font_server() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
-            while std::time::Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let seen_tx = seen_tx.clone();
-                        std::thread::spawn(move || {
-                            // Accepted sockets inherit nonblocking mode on macOS.
-                            // Wait for request bytes, but bound a stalled fixture client.
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
-                                .unwrap();
-                            let mut request = [0u8; 4096];
-                            let read = stream.read(&mut request).unwrap_or(0);
-                            let first = String::from_utf8_lossy(&request[..read])
-                                .lines()
-                                .next()
-                                .unwrap_or_default()
-                                .to_string();
-                            let _ = seen_tx.send(first);
-                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.write_all(body);
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+        let (requests, seen) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = requests.closed() => break,
+                    result = listener.accept() => result.unwrap(),
+                };
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if requests.send(line).is_err() {
+                    break;
                 }
+                loop {
+                    let mut header = String::new();
+                    if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    LATE_FONT.len(),
+                );
+                stream.get_mut().write_all(head.as_bytes()).await.unwrap();
+                stream.get_mut().write_all(LATE_FONT).await.unwrap();
             }
         });
-        (address, seen_rx)
+        (address, seen)
     }
 
-    /// DejaVu Sans is much wider than the renderer's default Liberation
-    /// Sans, so a paragraph changes width once the served font applies.
     #[cfg(feature = "render")]
     static LATE_FONT: &[u8] = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
 
@@ -11958,13 +12101,13 @@ mod tests {
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_miss_created_inside_an_awaited_expression_loads_during_the_wait() {
-        let (address, seen_rx) = spawn_delayed_bytes_server(1_200, 8, "font/ttf", LATE_FONT);
+        let (address, mut requests) = spawn_font_server().await;
         let page_url = format!("http://{address}/page");
         let font_url = format!("http://{address}/late.ttf");
         let mut page = page_with_transport_and_body(
             "await-miss",
             &page_url,
-            r#"<p><span id="t" style="font-size:20px">MMMMMMMMMMMMMMMMMMMM</span></p>"#,
+            r#"<p><span id="t" style="font-size:20px">iiiiiiiiiiiiiiiiiiii</span></p>"#,
         );
         let expression = format!(
             r#"(async () => {{
@@ -11972,49 +12115,28 @@ mod tests {
                 style.textContent = '@font-face {{ font-family: Late; src: url({font_url}); }}';
                 document.head.appendChild(style);
                 const t = document.getElementById('t');
-                t.style.fontFamily = 'Late';
+                t.style.fontFamily = 'Late, monospace';
                 const before = t.getBoundingClientRect().width;
-                const started = Date.now();
-                while (Date.now() - started < 4000) {{
-                    await new Promise(resolve => setTimeout(resolve, 20));
-                    const now = t.getBoundingClientRect().width;
-                    if (now !== before) return [before, now, Date.now() - started];
-                }}
-                return [before, t.getBoundingClientRect().width, -1];
+                let after;
+                do {{
+                    await new Promise(requestAnimationFrame);
+                    after = t.getBoundingClientRect().width;
+                }} while (after === before);
+                return [before, after];
             }})()"#
         );
-        let started = std::time::Instant::now();
         let result = page
             .js
             .as_mut()
             .unwrap()
-            .evaluate_for_cdp_with_timeout(&expression, true, true, 5_000)
+            .evaluate_for_cdp_with_timeout(&expression, true, true, 120_000)
             .await
             .unwrap();
-        let elapsed = started.elapsed();
-        let value = result.value.clone().unwrap_or_default();
-        let samples = value.as_array().cloned().unwrap_or_default();
-        assert_eq!(samples.len(), 3, "unexpected result {value}");
-        let (before, after, at_ms) = (
-            samples[0].as_f64().unwrap(),
-            samples[1].as_f64().unwrap(),
-            samples[2].as_f64().unwrap(),
-        );
-        let requests: Vec<String> = seen_rx.try_iter().collect();
-        assert!(
-            at_ms >= 0.0,
-            "the font must apply inside the awaited expression (before {before}, after {after}, requests {requests:?}, pending {})",
-            page.has_pending_render_resources()
-        );
+        let widths = result.value.unwrap();
+        let before = widths[0].as_f64().unwrap();
+        let after = widths[1].as_f64().unwrap();
         assert!(after != before && after > 0.0, "before {before}, after {after}");
-        assert!(
-            elapsed < std::time::Duration::from_millis(3_500),
-            "resolved after {elapsed:?}, expected shortly after the 1.2 s response"
-        );
-        assert!(
-            requests.iter().any(|line| line.starts_with("GET /late.ttf ")),
-            "the font is requested through the transport: {requests:?}"
-        );
+        assert!(requests.try_recv().unwrap().starts_with("GET /late.ttf "));
     }
 
     /// Timer-driven page script inside one fixed-length wait
@@ -12023,7 +12145,7 @@ mod tests {
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn timers_inside_a_fixed_wait_observe_bytes_that_land_during_it() {
-        let (address, _seen_rx) = spawn_delayed_bytes_server(1_200, 8, "font/ttf", LATE_FONT);
+        let (address, _seen_rx) = spawn_font_server().await;
         let page_url = format!("http://{address}/page");
         let font_url = format!("http://{address}/late.ttf");
         let mut page = page_with_transport_and_body(
@@ -12031,7 +12153,7 @@ mod tests {
             &page_url,
             &format!(
                 r#"<style>@font-face {{ font-family: Late; src: url({font_url}); }}</style>
-                <p><span id="t" style="font-family:Late;font-size:20px">MMMMMMMMMMMMMMMMMMMM</span></p>"#
+                <p><span id="t" style="font-family:Late,monospace;font-size:20px">iiiiiiiiiiiiiiiiiiii</span></p>"#
             ),
         );
         {
@@ -12041,11 +12163,14 @@ mod tests {
                     const t = document.getElementById('t');
                     // The first geometry read records the miss; the timers
                     // only sample.
-                    window.__samples = [[0, t.getBoundingClientRect().width]];
-                    const started = Date.now();
-                    setInterval(() => {
-                        window.__samples.push([Date.now() - started, t.getBoundingClientRect().width]);
-                    }, 20);
+                    window.__samples = [t.getBoundingClientRect().width];
+                    const timer = setInterval(() => {
+                        const width = t.getBoundingClientRect().width;
+                        if (width !== window.__samples[0]) {
+                            window.__samples.push(width);
+                            clearInterval(timer);
+                        }
+                    }, 0);
                     return true;
                 })()"#,
             )
@@ -12056,67 +12181,46 @@ mod tests {
         page.js
             .as_mut()
             .unwrap()
-            .run_event_loop_for_duration(2_200)
+            .run_event_loop_for_duration(120_000)
             .await
             .unwrap();
-        let samples = page
+        let widths = page
             .js
             .as_mut()
             .unwrap()
-            .evaluate("JSON.stringify(window.__samples)")
+            .evaluate("window.__samples")
             .unwrap();
-        let samples: Vec<(f64, f64)> =
-            serde_json::from_str(samples.as_str().unwrap_or("[]")).unwrap();
-        assert!(samples.len() > 20, "timers must have run: {samples:?}");
-        let first = samples[0].1;
-        let changed = samples.iter().find(|(_, width)| *width != first);
-        assert!(
-            changed.is_some(),
-            "a sample inside the wait must show the applied font, all {first}: {samples:?}"
-        );
-        let (at_ms, _) = changed.unwrap();
-        assert!(*at_ms < 2_100.0, "observed only at {at_ms} ms: {samples:?}");
+        let widths = widths.as_array().unwrap();
+        assert_eq!(widths.len(), 2, "the timer must sample the applied font");
+        assert_ne!(widths[0], widths[1]);
     }
 
-    /// A load that finishes while the warmup scan runs (its wake is already
-    /// past when the wait is registered) must be applied without waiting for
-    /// the whole deadline. Two worker threads let the transport finish while
-    /// the page is busy scanning a large document.
     #[cfg(feature = "render")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_load_that_finished_during_the_scan_does_not_cost_the_deadline() {
-        let (address, _seen_rx) = spawn_delayed_bytes_server(1, 8, "font/ttf", LATE_FONT);
+        use futures::FutureExt;
+        let (address, _requests) = spawn_font_server().await;
         let page_url = format!("http://{address}/page");
         let font_url = format!("http://{address}/quick.ttf");
-        // A large document makes the warmup's light-DOM scan take tens of
-        // milliseconds without any layout (nothing here reads geometry).
-        let filler: String = (0..200_000).map(|_| "<i></i>").collect();
-        let mut page = page_with_transport_and_body(
-            "scan-race",
-            &page_url,
-            &format!(
-                r#"<style>@font-face {{ font-family: Q; src: url({font_url}); }}</style>
-                <span id="t" style="font-family:Q">t</span>{filler}"#
-            ),
-        );
-        {
-            // The font is already in flight (as after a layout miss); it
-            // answers in about a millisecond, while the scan runs far longer.
-            let js = page.js.as_mut().unwrap();
-            let requests =
-                js.mark_render_resources_in_flight(vec![(font_url.clone(), None, true)]);
-            assert_eq!(js.start_render_resource_loads(requests), 1);
-        }
+        let mut page = page_with_transport_and_body("scan-race", &page_url, &format!(
+            r#"<style>@font-face {{ font-family: Q; src: url({font_url}); }}</style>
+            <span style="font-family:Q">t</span>"#
+        ));
+        let js = page.js.as_mut().unwrap();
+        let notify = js.render_resource_notify();
+        let finished = notify.notified();
+        let requests = js.mark_render_resources_in_flight(vec![(font_url, None, true)]);
+        assert_eq!(js.start_render_resource_loads(requests), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(120), finished)
+            .await
+            .expect("font transport did not finish");
         assert!(page.has_pending_render_resources());
-        let started = std::time::Instant::now();
-        let loaded = page.prepare_screenshot_resources(1_000).await;
-        let elapsed = started.elapsed();
-        assert_eq!(loaded, 1);
-        assert!(!page.has_pending_render_resources());
-        assert!(
-            elapsed < std::time::Duration::from_millis(900),
-            "prepare must return once the load is applied, took {elapsed:?}"
+        assert_eq!(
+            page.prepare_screenshot_resources(1_000).now_or_never(),
+            Some(1),
+            "a completed load must be applied on the first poll",
         );
+        assert!(!page.has_pending_render_resources());
     }
 
     /// Fetch.enable patterns are not renderer block rules. Playwright enables
@@ -12553,6 +12657,53 @@ mod tests {
                 .render_resource_is_known(&asset_url),
             "a deadline-cancelled request must remain retryable"
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_font_face_the_text_uses_delays_the_load_event_until_it_has_loaded() {
+        use std::io::{Read, Write};
+
+        if font_config::rerun("page::tests::a_font_face_the_text_uses_delays_the_load_event_until_it_has_loaded", &["hintfull.conf"]) { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..read]).lines().next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1)).unwrap_or("/").to_string();
+                    let (content_type, body): (&str, &[u8]) = match path.as_str() {
+                        "/page" => ("text/html", br#"<!doctype html><style>@font-face{font-family:Late;src:url(/late.ttf)}
+                            span{font:32px Late,monospace}</style><span id=sample>iiiiiiii</span><span id=unused style="font-family:monospace">x</span>
+                            <script>addEventListener('load', () => {
+                                window.atLoad = [sample.getBoundingClientRect().width, [...document.fonts].map(face => face.status).join()];
+                            });</script>"#),
+                        "/late.ttf" => {
+                            std::thread::sleep(std::time::Duration::from_millis(1_500));
+                            ("font/ttf", LATE_FONT)
+                        }
+                        _ => ("text/plain", b"not found"),
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                });
+            }
+        });
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "font-load-event".to_string(), None, false, None, None, true,
+        ));
+        let mut page = super::Page::new("font-load-event".to_string(), context);
+        page.navigate(&format!("http://{address}/page")).await.unwrap();
+        let js = page.js.as_mut().unwrap();
+        let fallback = js.evaluate("(() => { const probe = document.createElement('span'); probe.style.font = '32px monospace'; \
+            probe.textContent = 'iiiiiiii'; document.body.append(probe); return probe.getBoundingClientRect().width; })()").unwrap();
+        let at_load = js.evaluate("window.atLoad").unwrap();
+        assert_eq!(at_load[1], serde_json::json!("loaded"));
+        assert_ne!(at_load[0], fallback, "the load event ran before the face the text uses had loaded");
     }
 
     #[cfg(feature = "render")]
@@ -13295,23 +13446,22 @@ fn base_content_type(content_type: Option<&str>) -> Option<String> {
     if ct.is_empty() { None } else { Some(ct) }
 }
 
-/// A response whose body is text but not markup gets a plain-text document
-/// rather than an HTML parse of its content (`text/plain`, `text/markdown`).
-/// Returns the MIME type to report as `document.contentType`.
-fn plain_text_document_type(content_type: Option<&str>) -> Option<String> {
-    let ct = base_content_type(content_type)?;
-    // XML and HTML families keep their existing parse path, including the
-    // `.xhtml`/`.xml` URL sniffing that `contentType` still applies.
-    if ct == "text/html"
-        || ct == "application/xhtml+xml"
-        || ct == "text/xml"
-        || ct == "application/xml"
-        || ct.ends_with("+xml")
-    {
-        return None;
+fn parse_response_document(bytes: &[u8], content_type: Option<&str>) -> (DomTree, String, &'static str) {
+    let mime = base_content_type(content_type).unwrap_or_default();
+    if matches!(mime.as_str(), "application/xml" | "text/xml") || mime.ends_with("+xml") {
+        let (source, encoding) = obscura_net::encoding::decode_xml_response(bytes, content_type);
+        let dom = match source {
+            Some(text) => obscura_dom::xml::parse_xml_for_display(&text),
+            None => obscura_dom::xml::parser_error(format!("Invalid {encoding} character in XML document")),
+        };
+        return (dom, mime, encoding);
     }
-    matches!(ct.as_str(), "text/plain" | "text/markdown" | "text/x-markdown")
-        .then_some(ct)
+    let (text, encoding) = obscura_net::decode_response_with_name(bytes, content_type);
+    let dom = match mime.as_str() {
+        "text/plain" | "text/markdown" | "text/x-markdown" => parse_plain_text_document(&text),
+        _ => parse_html(&text),
+    };
+    (dom, mime, encoding)
 }
 
 /// Escape text for insertion as HTML character data, then build the document

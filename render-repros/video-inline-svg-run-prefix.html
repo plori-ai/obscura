@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline SVG run prefix during video capture</title>
+<style>body { margin: 0; }</style>
+<svg width="160" height="120" viewBox="0 0 160 120">
+  <defs>
+    <pattern id="tiles" width="12" height="12" patternUnits="userSpaceOnUse">
+      <rect width="7" height="7" fill="#9eb3b5"/>
+    </pattern>
+  </defs>
+  <rect width="160" height="120" fill="#e7ebef"/>
+  <rect x="9" y="9" width="142" height="102" fill="url(#tiles)"/>
+  <circle cx="21" cy="60" r="17" fill="#873153" opacity=".75"/>
+</svg>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.READY = Promise.resolve();
+  window.seek = t => document.querySelector('circle').setAttribute('cx', 21 + Math.round(30 * t) * 4);
+  seek(0);
+</script>

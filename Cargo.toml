@@ -12,7 +12,7 @@ members = [
     "crates/obscura-cli",
     "crates/obscura",
 ]
-exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util"]
+exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util", "vendor/usvg"]
 
 [workspace.package]
 version = "0.1.0"
@@ -66,9 +66,18 @@ base64 = "0.22"
 [profile.release]
 panic = "unwind"
 
+# Release archives are built for speed. With opt-level "s" a 30-second 1080p render used about 57% more
+# CPU time than with opt-level 3 (measured on one animated page; a clip-heavy page 9% more); the archive
+# is about 11 MB larger uncompressed.
 [profile.release-dist]
 inherits = "release"
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# resvg parses SVG through usvg; the fork accepts every CSS font weight from 1 to 1000.
+[patch.crates-io]
+usvg = { path = "vendor/usvg" }
+resvg = { path = "vendor/resvg" }
+tiny-skia = { path = "vendor/tiny-skia" }

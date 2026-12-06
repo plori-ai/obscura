@@ -204,3 +204,168 @@ fn computed_insets_without_render_preserve_inline_values_and_auto_defaults() {
         return [c.top,c.right,c.bottom,c.left];
     })"#).unwrap(), json!([["auto","auto","auto","auto"],["5px","auto","auto","10%"]]));
 }
+
+#[cfg(feature = "render")]
+#[test]
+fn computed_calculation_orders_terms_after_declaration_and_composition() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<div></div>"));
+    rt.run_page_init();
+    let results = rt.evaluate(r#"(() => {
+        const box = document.querySelector('div');
+        const read = property => getComputedStyle(box)[property];
+        const sample = (property, from, to, composite) => {
+            const animation = box.animate([{[property]: from}, {[property]: to}],
+                {duration: 1000, fill: 'both', composite});
+            animation.pause();
+            animation.currentTime = 500;
+            const result = read(property);
+            animation.cancel();
+            return result;
+        };
+        box.style.display = 'none';
+        return ['top', 'right', 'bottom', 'left', 'flexBasis', 'borderTopLeftRadius',
+            'width', 'minHeight', 'marginLeft', 'paddingTop', 'rowGap'].map(property => {
+            box.style[property] = 'calc(72px + 13%)';
+            const declared = read(property);
+            box.style[property] = '13%';
+            return [declared, sample(property, '72px', '72px', 'add'),
+                sample(property, '72px', '72px', 'accumulate'), sample(property, '144px', '26%', 'replace')];
+        });
+    })()"#).unwrap();
+    assert_eq!(results, json!(vec![vec!["calc(13% + 72px)"; 4]; 11]));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn intrinsic_calculations_combine_with_a_compatible_basis() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<div style='display:none'></div>"));
+    rt.run_page_init();
+    let result = rt.evaluate(r#"(() => {
+        const box = document.querySelector('div');
+        const base = 'calc-size(any, 16%)';
+        const length = 'calc-size(any, 18px)';
+        box.style.width = 'calc-size(any, 18px + 16%)';
+        const values = [getComputedStyle(box).width];
+        box.style.width = base;
+        for (const composite of ['add', 'accumulate', 'replace']) {
+            const a = box.animate([{width: composite === 'replace' ? base : length}, {width: length}],
+                {duration: 1000, fill: 'both', composite});
+            a.pause();
+            a.currentTime = 500;
+            values.push(getComputedStyle(box).width);
+            a.cancel();
+        }
+        return values;
+    })()"#).unwrap();
+    assert_eq!(result, json!(["calc-size(any, 16% + 18px)", "calc-size(any, 16% + 18px)",
+        "calc-size(any, 16% + 18px)", "calc-size(any, 8% + 9px)"]));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn animated_physical_and_logical_sizes_preserve_the_intrinsic_basis() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<section><div></div><i></i></section>"));
+    rt.run_page_init();
+    let result = rt.evaluate(r#"(() => {
+        const parent = document.querySelector('section');
+        const box = parent.firstElementChild;
+        const reference = parent.lastElementChild;
+        for (const mode of ['horizontal-tb', 'vertical-rl', 'sideways-lr']) {
+            parent.style.cssText = 'interpolate-size:allow-keywords;writing-mode:' + mode;
+            const vertical = mode !== 'horizontal-tb';
+            for (const [property, physical] of [
+                ['minWidth', 'minWidth'], ['maxHeight', 'maxHeight'],
+                ['minInlineSize', vertical ? 'minHeight' : 'minWidth'],
+                ['maxBlockSize', vertical ? 'maxWidth' : 'maxHeight']
+            ]) {
+                box.style.cssText = '';
+                reference.style.cssText = '';
+                const frames = [{[property]: 'min-content'}, {[property]: '80px'}];
+                const animation = box.animate(frames, {duration: 1000, fill: 'both'});
+                animation.pause();
+                animation.currentTime = 250;
+                reference.style[physical] = 'calc-size(min-content, 20px + size * .75)';
+                const expected = getComputedStyle(reference)[physical];
+                const actual = getComputedStyle(box)[physical];
+                animation.cancel();
+                if (!expected.startsWith('calc-size(min-content,') || actual !== expected)
+                    return [mode, property, actual, expected];
+                box.style.interpolateSize = 'numeric-only';
+                const discrete = box.animate(frames, {duration: 1000, fill: 'both'});
+                discrete.pause();
+                discrete.currentTime = 250;
+                const keyword = getComputedStyle(box)[physical];
+                discrete.cancel();
+                if (keyword !== 'min-content') return [mode, property, keyword];
+            }
+        }
+        return true;
+    })()"#).unwrap();
+    assert_eq!(result, json!(true));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn overlapping_size_keyframes_interpolate_one_physical_track() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<section><div></div></section>"));
+    rt.run_page_init();
+    let result = rt.evaluate(r#"(() => {
+        const parent = document.querySelector('section');
+        const box = parent.firstElementChild;
+        for (const mode of ['horizontal-tb', 'vertical-lr']) {
+            parent.style.writingMode = mode;
+            const physical = mode === 'horizontal-tb' ? 'maxHeight' : 'maxWidth';
+            box.style.cssText = 'max-width:16px;max-height:16px';
+            for (const first of [{maxBlockSize: '90px'}, {[physical]: '90px', maxBlockSize: '5px'}]) {
+                const animation = box.animate([first, {[physical]: '150px'}], 1000);
+                animation.pause();
+                animation.currentTime = 250;
+                const value = getComputedStyle(box)[physical];
+                animation.cancel();
+                if (value !== '105px') return [mode, value];
+            }
+        }
+        return true;
+    })()"#).unwrap();
+    assert_eq!(result, json!(true));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn starting_a_size_transition_uses_the_new_interpolation_setting() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<div></div>"));
+    rt.run_page_init();
+    let result = rt.evaluate(r#"(() => {
+        const box = document.querySelector('div');
+        box.style.cssText = 'width:min-content;interpolate-size:allow-keywords;transition:width 2s 10s linear';
+        const before = getComputedStyle(box).width;
+        box.style.cssText = 'width:91px;interpolate-size:numeric-only;transition:width 2s 10s linear';
+        return [before, getComputedStyle(box).width];
+    })()"#).unwrap();
+    assert_eq!(result, json!(["0px", "91px"]));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn specified_calculations_order_terms_for_every_length_percentage_property() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<div></div>"));
+    rt.run_page_init();
+    let results = rt.evaluate(r#"(() => {
+        const box = document.querySelector('div');
+        return ['left', 'width', 'offset-distance', 'stroke-width', 'stroke-dashoffset',
+            'cx', 'cy', 'x', 'y', 'r', 'rx', 'ry'].map(property =>
+            ['calc(100px + 10%)', 'calc(2em + 10% + 1vw)', 'calc((10% + 20px) * 2)'].map(value => {
+                box.style.setProperty(property, value);
+                const text = box.style.getPropertyValue(property);
+                box.style.removeProperty(property);
+                return text;
+            }));
+    })()"#).unwrap();
+    assert_eq!(results, json!(vec![vec!["calc(10% + 100px)", "calc(10% + 2em + 1vw)", "calc(20% + 40px)"]; 12]));
+}

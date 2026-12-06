@@ -267,6 +267,10 @@ impl<'a> FontFallbackIter<'a> {
         &mut self.font_system.shape_buffer
     }
 
+    pub fn glyph_rendering(&mut self, id: fontdb::ID, size: f32) -> crate::GlyphRendering {
+        self.font_system.glyph_rendering(id, size)
+    }
+
     fn face_contains_family(&self, id: fontdb::ID, family_name: &str) -> bool {
         if let Some(face) = self.font_system.db().face(id) {
             face.families.iter().any(|(name, _)| name == family_name)

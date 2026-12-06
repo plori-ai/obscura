@@ -1170,7 +1170,7 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
                 if (globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', press)))) {{
                     var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ch,inputType:'insertText'}}));
                     if (!globalThis.__obscura_isDisabled(el) && !el.hasAttribute('readonly') && globalThis.__obscura_dispatchDomEvent(el, before)) {{
-                        var v = el.value || '', start = el.selectionStart, end = el.selectionEnd;
+                        var v = globalThis.__obscura_fieldText(el), start = el.selectionStart, end = el.selectionEnd;
                         if (start == null) start = end = v.length;
                         globalThis.__obscura_setFieldValue(el, 'value', v.slice(0,start) + ch + v.slice(end));
                         if (el.setSelectionRange && el.selectionStart != null) el.setSelectionRange(start + ch.length, start + ch.length);
@@ -1224,7 +1224,7 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
             if (allowed && key.length === 1 && (t.localName === 'textarea' || (t.localName === 'input' && ['text','search','tel','url','email','password','number'].includes(globalThis.__obscura_inputType(t)))) && !t.hasAttribute('readonly') && !globalThis.__obscura_isDisabled(t)) {{
                 var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:key,inputType:'insertText'}}));
                 if (globalThis.__obscura_dispatchDomEvent(t, before)) {{
-                    var value = t.value || '', start = t.selectionStart, end = t.selectionEnd;
+                    var value = globalThis.__obscura_fieldText(t), start = t.selectionStart, end = t.selectionEnd;
                     if (start == null) start = end = value.length;
                     globalThis.__obscura_setFieldValue(t, 'value', value.slice(0,start) + key + value.slice(end));
                     if (t.setSelectionRange && t.selectionStart != null) t.setSelectionRange(start + key.length, start + key.length);

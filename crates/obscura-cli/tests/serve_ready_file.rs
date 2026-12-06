@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -16,6 +16,9 @@ struct Ready {
     port: u16,
     websocket_path: String,
 }
+
+#[path = "support/server_ready.rs"]
+mod server_ready;
 
 struct Server {
     child: Child,
@@ -47,20 +50,8 @@ impl Server {
         Self { child, dir }
     }
 
-    fn wait_ready(&mut self) -> Ready {
-        let path = self.dir.join("ready.json");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(bytes) = std::fs::read(&path) {
-                return serde_json::from_slice(&bytes).unwrap();
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "server exited before publishing readiness"
-            );
-            assert!(Instant::now() < deadline, "server did not become ready");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    async fn wait_ready(&mut self) -> Ready {
+        server_ready::read(&mut self.child, &self.dir.join("ready.json")).await
     }
 }
 
@@ -86,7 +77,7 @@ fn temp_dir() -> PathBuf {
 fn discovery(port: u16) -> String {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(server_ready::HANG_TIMEOUT))
         .unwrap();
     write!(
         stream,
@@ -98,12 +89,12 @@ fn discovery(port: u16) -> String {
     response
 }
 
-#[test]
-fn ephemeral_servers_publish_distinct_usable_ports() {
+#[tokio::test(flavor = "current_thread")]
+async fn ephemeral_servers_publish_distinct_usable_ports() {
     let mut first = Server::spawn();
     let mut second = Server::spawn();
-    let first_ready = first.wait_ready();
-    let second_ready = second.wait_ready();
+    let first_ready = first.wait_ready().await;
+    let second_ready = second.wait_ready().await;
 
     for (server, ready) in [(&first, &first_ready), (&second, &second_ready)] {
         assert_eq!(ready.pid, server.child.id());

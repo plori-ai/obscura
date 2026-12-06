@@ -1,3 +1,8 @@
+mod state;
+mod language;
+mod scope;
+pub use scope::StyleScope;
+
 use cssparser::{CowRcStr, ToCss};
 use html5ever::{LocalName, Namespace};
 use precomputed_hash::PrecomputedHash;
@@ -18,12 +23,12 @@ use crate::tree::{DomTree, NodeData, NodeId};
 pub struct ObscuraSelector;
 
 impl parser::SelectorImpl for ObscuraSelector {
-    type ExtraMatchingData<'a> = ();
+    type ExtraMatchingData<'a> = Option<&'a mut state::RadioGroups>;
     type AttrValue = CssString;
-    type Identifier = CssString;
+    type Identifier = CssIdentifier;
     type LocalName = CssLocalName;
     type NamespaceUrl = CssNamespace;
-    type NamespacePrefix = CssString;
+    type NamespacePrefix = CssIdentifier;
     type BorrowedLocalName = CssLocalName;
     type BorrowedNamespaceUrl = CssNamespace;
     type NonTSPseudoClass = PseudoClass;
@@ -53,18 +58,39 @@ impl ToCss for CssString {
 
 impl PrecomputedHash for CssString {
     fn precomputed_hash(&self) -> u32 {
-        let mut h: u32 = 5381;
-        for b in self.0.as_bytes() {
-            h = h.wrapping_mul(33).wrapping_add(*b as u32);
-        }
-        h
+        identifier_hash(&self.0)
     }
+}
+
+fn identifier_hash(name: &str) -> u32 {
+    name.bytes().fold(5381u32, |hash, byte| hash.wrapping_mul(33).wrapping_add(byte.into()))
 }
 
 impl Default for CssString {
     fn default() -> Self {
         CssString(String::new())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct CssIdentifier(pub String);
+
+impl From<&str> for CssIdentifier {
+    fn from(value: &str) -> Self { Self(value.into()) }
+}
+
+impl AsRef<str> for CssIdentifier {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+impl ToCss for CssIdentifier {
+    fn to_css<W: std::fmt::Write>(&self, dest: &mut W) -> std::fmt::Result {
+        cssparser::serialize_identifier(&self.0, dest)
+    }
+}
+
+impl PrecomputedHash for CssIdentifier {
+    fn precomputed_hash(&self) -> u32 { identifier_hash(&self.0) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -107,6 +133,19 @@ pub enum PseudoClass {
     Enabled,
     Disabled,
     Checked,
+    Indeterminate,
+    Open,
+    Modal,
+    PopoverOpen,
+    Direction(String),
+    Language(String),
+    State(String),
+    PlaceholderShown,
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    Default,
     /// `:link` / `:any-link`: an `<a>`/`<area>` with an `href`. Extremely
     /// common (`a:link { color: ... }` is the standard way sites set their
     /// base link color), so treating it as unsupported silently drops the
@@ -154,7 +193,24 @@ impl ToCss for PseudoClass {
             PseudoClass::FocusWithin => dest.write_str(":focus-within"),
             PseudoClass::Enabled => dest.write_str(":enabled"),
             PseudoClass::Disabled => dest.write_str(":disabled"),
+            PseudoClass::Direction(value) | PseudoClass::State(value) | PseudoClass::Language(value) => {
+                dest.write_str(match self {
+                    Self::State(_) => ":state(", Self::Language(_) => ":lang(", _ => ":dir(",
+                })?;
+                cssparser::serialize_identifier(value, dest)?;
+                dest.write_str(")")
+            }
+            PseudoClass::PlaceholderShown => dest.write_str(":placeholder-shown"),
+            PseudoClass::Required => dest.write_str(":required"),
+            PseudoClass::Optional => dest.write_str(":optional"),
+            PseudoClass::ReadOnly => dest.write_str(":read-only"),
+            PseudoClass::ReadWrite => dest.write_str(":read-write"),
+            PseudoClass::Default => dest.write_str(":default"),
             PseudoClass::Checked => dest.write_str(":checked"),
+            PseudoClass::Indeterminate => dest.write_str(":indeterminate"),
+            PseudoClass::Open => dest.write_str(":open"),
+            PseudoClass::Modal => dest.write_str(":modal"),
+            PseudoClass::PopoverOpen => dest.write_str(":popover-open"),
             PseudoClass::Link => dest.write_str(":link"),
             PseudoClass::Visited => dest.write_str(":visited"),
         }
@@ -165,10 +221,23 @@ impl ToCss for PseudoClass {
 pub enum PseudoElement {
     Before,
     After,
+    Named(String),
+    Highlight(String),
+    ViewTransition { function: String, argument: String },
 }
 
 impl parser::PseudoElement for PseudoElement {
     type Impl = ObscuraSelector;
+
+    fn accepts_state_pseudo_classes(&self) -> bool { self.is_in_pseudo_element_tree() }
+
+    fn is_in_pseudo_element_tree(&self) -> bool {
+        matches!(self, Self::ViewTransition { .. })
+    }
+
+    fn specificity_count(&self) -> u32 {
+        u32::from(!matches!(self, Self::ViewTransition { argument, .. } if argument == "*"))
+    }
 }
 
 impl ToCss for PseudoElement {
@@ -176,13 +245,72 @@ impl ToCss for PseudoElement {
         match self {
             PseudoElement::Before => dest.write_str("::before"),
             PseudoElement::After => dest.write_str("::after"),
+            PseudoElement::ViewTransition { function, argument } => write!(dest, "::{function}({argument})"),
+            PseudoElement::Named(name) => write!(dest, "::{name}"),
+            PseudoElement::Highlight(name) => {
+                dest.write_str("::highlight(")?;
+                cssparser::serialize_identifier(name, dest)?;
+                dest.write_str(")")
+            }
         }
     }
 }
 
-pub struct ObscuraSelectorParser;
+pub fn cssom_pseudo(text: &str) -> Option<String> {
+    use selectors::parser::Parser;
+    let mut input = cssparser::ParserInput::new(text);
+    let mut tokens = cssparser::Parser::new(&mut input);
+    tokens.expect_colon().ok()?;
+    let double = tokens.try_parse(|p| p.expect_colon()).is_ok();
+    let location = tokens.current_source_location();
+    let parser = ObscuraSelectorParser::<false>;
+    let value = match tokens.next_including_whitespace_and_comments().ok()?.clone() {
+        cssparser::Token::Ident(name) if double || matches!(name.to_ascii_lowercase().as_str(),
+            "before" | "after" | "first-letter" | "first-line") => parser.parse_pseudo_element(location, name).ok()?,
+        cssparser::Token::Function(name) if double =>
+            tokens.parse_nested_block(|p| parser.parse_functional_pseudo_element(name, p)).ok()?,
+        _ => return None,
+    };
+    tokens.next_including_whitespace().is_err().then(|| value.to_css_string())
+}
 
-impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
+fn selector_custom_ident(name: &str) -> bool {
+    !matches!(name.to_ascii_lowercase().as_str(), "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule")
+}
+
+fn view_transition_argument<'i>(input: &mut cssparser::Parser<'i, '_>)
+    -> Result<String, cssparser::ParseError<'i, SelectorParseErrorKind<'i>>> {
+    use cssparser::Token;
+    input.skip_whitespace();
+    let mut argument = String::new();
+    let start = input.state();
+    match input.next()?.clone() {
+        Token::Ident(name) if selector_custom_ident(&name) => cssparser::serialize_identifier(&name, &mut argument).unwrap(),
+        Token::Delim('*') => argument.push('*'),
+        Token::Delim('.') => input.reset(&start),
+        token => return Err(input.new_unexpected_token_error(token)),
+    }
+    while let Ok(token) = input.next_including_whitespace().cloned() {
+        match token {
+            Token::WhiteSpace(_) => { input.expect_exhausted()?; break; }
+            Token::Delim('.') => {
+                match input.next_including_whitespace()?.clone() {
+                    Token::Ident(class) if selector_custom_ident(&class) => {
+                        argument.push('.');
+                        cssparser::serialize_identifier(&class, &mut argument).unwrap();
+                    }
+                    token => return Err(input.new_unexpected_token_error(token)),
+                }
+            }
+            token => return Err(input.new_unexpected_token_error(token)),
+        }
+    }
+    Ok(argument)
+}
+
+pub struct ObscuraSelectorParser<const FORGIVING: bool = true>;
+
+impl<'i, const FORGIVING: bool> parser::Parser<'i> for ObscuraSelectorParser<FORGIVING> {
     type Impl = ObscuraSelector;
     type Error = SelectorParseErrorKind<'i>;
 
@@ -220,12 +348,71 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
         true
     }
 
+    fn allow_forgiving_selectors(&self) -> bool { FORGIVING }
+
+    fn parse_part(&self) -> bool { true }
+
+    fn parse_parent_selector(&self) -> bool { true }
+    fn parse_nth_child_of(&self) -> bool { true }
+
+    fn parse_pseudo_element(&self, location: cssparser::SourceLocation, name: CowRcStr<'i>)
+        -> Result<PseudoElement, cssparser::ParseError<'i, Self::Error>> {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "before" => Ok(PseudoElement::Before),
+            "after" => Ok(PseudoElement::After),
+            "view-transition" | "selection" | "search-text" | "target-text" | "spelling-error" | "grammar-error" | "backdrop"
+            | "first-letter" | "first-line" | "marker" | "placeholder" | "file-selector-button" | "picker-icon" | "checkmark" =>
+                Ok(PseudoElement::Named(lower)),
+            _ => Err(location.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name))),
+        }
+    }
+
+    fn parse_functional_pseudo_element<'t>(&self, name: CowRcStr<'i>, input: &mut cssparser::Parser<'i, 't>)
+        -> Result<PseudoElement, cssparser::ParseError<'i, Self::Error>> {
+        let function = name.to_ascii_lowercase();
+        if matches!(function.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
+            let argument = view_transition_argument(input)?;
+            return Ok(PseudoElement::ViewTransition { function, argument });
+        }
+        if name.eq_ignore_ascii_case("picker") {
+            let mut names = Vec::new();
+            while !input.is_exhausted() {
+                input.expect_ident_matching("select")?;
+                names.push("select");
+            }
+            if !names.is_empty() { return Ok(PseudoElement::Named(format!("picker({})", names.join(" ")))); }
+        }
+        if name.eq_ignore_ascii_case("highlight") {
+            let ident = input.expect_ident_cloned()?;
+            if selector_custom_ident(&ident) {
+                return Ok(PseudoElement::Highlight(ident.to_string()));
+            }
+        }
+        Err(input.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name)))
+    }
+
+    fn parse_non_ts_functional_pseudo_class<'t>(&self, name: CowRcStr<'i>,
+        input: &mut cssparser::Parser<'i, 't>, _after_part: bool,
+    ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("lang") {
+            return Ok(PseudoClass::Language(input.expect_ident()?.to_string()));
+        }
+        if name.eq_ignore_ascii_case("state") {
+            return Ok(PseudoClass::State(input.expect_ident()?.to_string()));
+        }
+        if name.eq_ignore_ascii_case("dir") {
+            return Ok(PseudoClass::Direction(input.expect_ident()?.to_string()));
+        }
+        Err(input.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name)))
+    }
+
     fn parse_non_ts_pseudo_class(
         &self,
         _location: cssparser::SourceLocation,
         name: CowRcStr<'i>,
     ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
-        match name.as_ref() {
+        match name.to_ascii_lowercase().as_str() {
             "hover" => Ok(PseudoClass::Hover),
             "active" => Ok(PseudoClass::Active),
             "focus" => Ok(PseudoClass::Focus),
@@ -234,7 +421,17 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
             "enabled" => Ok(PseudoClass::Enabled),
             "disabled" => Ok(PseudoClass::Disabled),
             "checked" => Ok(PseudoClass::Checked),
+            "indeterminate" => Ok(PseudoClass::Indeterminate),
+            "open" => Ok(PseudoClass::Open),
+            "modal" => Ok(PseudoClass::Modal),
+            "popover-open" => Ok(PseudoClass::PopoverOpen),
             "link" | "any-link" => Ok(PseudoClass::Link),
+            "placeholder-shown" => Ok(PseudoClass::PlaceholderShown),
+            "required" => Ok(PseudoClass::Required),
+            "optional" => Ok(PseudoClass::Optional),
+            "read-only" => Ok(PseudoClass::ReadOnly),
+            "read-write" => Ok(PseudoClass::ReadWrite),
+            "default" => Ok(PseudoClass::Default),
             "visited" => Ok(PseudoClass::Visited),
             _ => Err(cssparser::ParseError {
                 kind: cssparser::ParseErrorKind::Custom(
@@ -255,28 +452,6 @@ pub struct DomElement<'a> {
 impl<'a> DomElement<'a> {
     pub fn new(tree: &'a DomTree, node_id: NodeId) -> Self {
         DomElement { tree, node_id }
-    }
-
-    /// Is this a form control element that `:enabled`/`:disabled` apply to?
-    fn is_form_control(&self) -> bool {
-        self.tree
-            .with_node(self.node_id, |n| {
-                n.as_element()
-                    .map(|name| {
-                        matches!(
-                            name.local.as_ref(),
-                            "input"
-                                | "button"
-                                | "select"
-                                | "textarea"
-                                | "optgroup"
-                                | "option"
-                                | "fieldset"
-                        )
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
     }
 
     /// A boolean HTML attribute's presence (its value does not matter: per
@@ -488,29 +663,39 @@ impl<'a> Element for DomElement<'a> {
         _context: &mut MatchingContext<'_, Self::Impl>,
     ) -> bool {
         match pc {
+            PseudoClass::Language(ranges) => language::matches(self.tree, self.node_id, ranges),
+            PseudoClass::State(name) => self.tree.has_custom_state(self.node_id, name),
             PseudoClass::Link => self.is_link(),
             PseudoClass::Visited => false,
-            // :enabled/:disabled/:checked reflect real, static DOM state (the
-            // disabled/checked attributes), not live user interaction, so
-            // they resolve the same way against a static snapshot as they
-            // would in a browser that never received an input event. Modern
-            // component systems (Codex, Material, Bootstrap, ...) lean on
-            // :enabled constantly for their default/base styling, so
-            // treating it as unconditionally false (as :hover/:active
-            // correctly are) made every such base rule silently inert.
-            PseudoClass::Enabled => self.is_form_control() && !self.has_boolean_attr("disabled"),
-            PseudoClass::Disabled => self.is_form_control() && self.has_boolean_attr("disabled"),
+            PseudoClass::PlaceholderShown => state::placeholder_shown(self.tree, self.node_id),
+            PseudoClass::Required => state::required(self.tree, self.node_id) == Some(true),
+            PseudoClass::Optional => state::required(self.tree, self.node_id) == Some(false),
+            PseudoClass::ReadOnly => !state::read_write(self.tree, self.node_id),
+            PseudoClass::ReadWrite => state::read_write(self.tree, self.node_id),
+            PseudoClass::Default => state::default(self.tree, self.node_id),
+            PseudoClass::Direction(value) => {
+                (value.eq_ignore_ascii_case("rtl") || value.eq_ignore_ascii_case("ltr"))
+                    && self.tree.direction_is_rtl(self.node_id) == value.eq_ignore_ascii_case("rtl")
+            }
+            PseudoClass::Enabled => state::disabled(self.tree, self.node_id) == Some(false),
+            PseudoClass::Disabled => state::disabled(self.tree, self.node_id) == Some(true),
+            PseudoClass::Modal => self.tree.top_layer_state(self.node_id, crate::tree::TopLayerKind::Modal),
+            PseudoClass::PopoverOpen => self.tree.top_layer_state(self.node_id, crate::tree::TopLayerKind::Popover),
+            PseudoClass::Open => self.tree.with_node(self.node_id, |node| {
+                node.as_element().is_some_and(|tag| tag.ns == html5ever::ns!(html) && matches!(tag.local.as_ref(), "details" | "dialog"))
+                    && node.get_attribute("open").is_some()
+            }).unwrap_or(false),
+            PseudoClass::Indeterminate => state::indeterminate(self.tree, self.node_id, _context.extra_data.as_deref_mut()),
             PseudoClass::Checked => {
                 self.tree
                     .form_control_checked(self.node_id)
                     .unwrap_or_else(|| self.has_boolean_attr("checked") || self.has_boolean_attr("selected"))
             }
             PseudoClass::Hover => self.tree.is_hovered(self.node_id),
-            // These dynamic states are not tracked yet.
-            PseudoClass::Active
-            | PseudoClass::Focus
-            | PseudoClass::FocusVisible
-            | PseudoClass::FocusWithin => false,
+            PseudoClass::Focus => self.tree.is_focused(self.node_id),
+            PseudoClass::FocusVisible => self.tree.is_focus_visible(self.node_id),
+            PseudoClass::FocusWithin => self.tree.is_focus_within(self.node_id),
+            PseudoClass::Active => false,
         }
     }
 
@@ -547,7 +732,7 @@ impl<'a> Element for DomElement<'a> {
             .map(|node_id| DomElement::new(self.tree, node_id))
     }
 
-    fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+    fn has_id(&self, id: &CssIdentifier, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
                 n.get_attribute("id")
@@ -557,7 +742,7 @@ impl<'a> Element for DomElement<'a> {
             .unwrap_or(false)
     }
 
-    fn has_class(&self, name: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+    fn has_class(&self, name: &CssIdentifier, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
                 n.get_attribute("class")
@@ -571,15 +756,15 @@ impl<'a> Element for DomElement<'a> {
             .unwrap_or(false)
     }
 
-    fn has_custom_state(&self, _name: &CssString) -> bool {
+    fn has_custom_state(&self, _name: &CssIdentifier) -> bool {
         false
     }
 
-    fn imported_part(&self, _name: &CssString) -> Option<CssString> {
+    fn imported_part(&self, _name: &CssIdentifier) -> Option<CssIdentifier> {
         None
     }
 
-    fn is_part(&self, _name: &CssString) -> bool {
+    fn is_part(&self, _name: &CssIdentifier) -> bool {
         false
     }
 
@@ -610,19 +795,9 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn is_root(&self) -> bool {
-        self.tree
-            .with_node(self.node_id, |n| {
-                n.parent
-                    .map(|parent_id| {
-                        !self.tree.is_shadow_root(parent_id)
-                            && self
-                                .tree
-                                .with_node(parent_id, |p| p.is_document())
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        self.tree.with_node(self.node_id, |node| node.parent).flatten().is_some_and(|id| {
+            self.tree.is_document_root(id) && self.tree.find_child(id, |node| node.is_element()) == Some(self.node_id)
+        })
     }
 
     fn ignores_nth_child_selectors(&self) -> bool {
@@ -650,8 +825,25 @@ const SELECTOR_CACHE_CAP: usize = 256;
 fn parse_selector_uncached(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {
     let mut parser_input = cssparser::ParserInput::new(selector);
     let mut parser = cssparser::Parser::new(&mut parser_input);
-    SelectorList::parse(&ObscuraSelectorParser, &mut parser, ParseRelative::No)
+    SelectorList::parse(&ObscuraSelectorParser::<true>, &mut parser, ParseRelative::No)
         .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
+}
+
+pub fn stylesheet_selector_text(selector: &str, nested: bool) -> Option<String> {
+    stylesheet_selector_text_in_context(selector, nested, false)
+}
+
+pub fn stylesheet_selector_text_in_context(selector: &str, nested: bool, scoped: bool) -> Option<String> {
+    let mut input = cssparser::ParserInput::new(selector);
+    let mode = if scoped { ParseRelative::ForScope } else if nested { ParseRelative::ForNesting } else { ParseRelative::No };
+    SelectorList::parse(&ObscuraSelectorParser::<true>, &mut cssparser::Parser::new(&mut input), mode)
+        .ok().map(|list| list.to_css_string())
+}
+
+pub fn supports_selector(selector: &str) -> bool {
+    let mut input = cssparser::ParserInput::new(selector);
+    SelectorList::parse(&ObscuraSelectorParser::<false>, &mut cssparser::Parser::new(&mut input), ParseRelative::No)
+        .is_ok_and(|list| list.slice().len() == 1)
 }
 
 pub fn parse_selector(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {
@@ -694,6 +886,11 @@ fn simple_id_selector(selector: &str) -> Option<&str> {
 }
 
 impl DomTree {
+    /// Resolves HTML directionality for both selectors and the rendering cascade.
+    pub fn direction_is_rtl(&self, id: NodeId) -> bool { state::is_rtl(self, id) }
+
+    pub fn auto_direction_text_root(&self, id: NodeId) -> Option<NodeId> { state::auto_text_root(self, id) }
+
     pub fn query_selector(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.query_selector_from(self.document(), selector)
     }
@@ -729,6 +926,7 @@ impl DomTree {
         }
         let selector_list = parse_selector(selector)?;
         let mut caches = selectors::context::SelectorCaches::default();
+        let mut radio_groups = state::RadioGroups::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             None,
@@ -737,11 +935,12 @@ impl DomTree {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.extra_data = Some(&mut radio_groups);
         // Element.querySelector() scopes :scope to the element on which it was
         // called. Leaving this unset makes the selector crate use the document
         // element, so `root.querySelector(':scope .nested .item')` can treat
         // `root` itself as `.nested` and return direct children incorrectly.
-        if self.with_node(root, |node| node.is_element()).unwrap_or(false) {
+        if !self.is_document_root(root) {
             context.scope_element = Some(DomElement::new(self, root).opaque());
         }
 
@@ -778,6 +977,7 @@ impl DomTree {
     ) -> Result<Vec<NodeId>, String> {
         let selector_list = parse_selector(selector)?;
         let mut caches = selectors::context::SelectorCaches::default();
+        let mut radio_groups = state::RadioGroups::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             None,
@@ -786,7 +986,8 @@ impl DomTree {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
-        if self.with_node(root, |node| node.is_element()).unwrap_or(false) {
+        context.extra_data = Some(&mut radio_groups);
+        if !self.is_document_root(root) {
             context.scope_element = Some(DomElement::new(self, root).opaque());
         }
         let mut results = Vec::new();
@@ -807,6 +1008,10 @@ impl DomTree {
         Ok(results)
     }
 
+    pub fn is_disabled_control(&self, node: NodeId) -> bool {
+        state::disabled(self, node) == Some(true)
+    }
+
     /// Test one element as the selector subject, including when it is
     /// detached or is a direct child of a shadow-tree compatibility root.
     pub fn matches_selector(&self, nid: NodeId, selector: &str) -> Result<bool, String> {
@@ -818,6 +1023,7 @@ impl DomTree {
         }
         let selector_list = parse_selector(selector)?;
         let mut caches = selectors::context::SelectorCaches::default();
+        let mut radio_groups = state::RadioGroups::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
             None,
@@ -826,6 +1032,7 @@ impl DomTree {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.extra_data = Some(&mut radio_groups);
         context.scope_element = Some(DomElement::new(self, nid).opaque());
         Ok(selectors::matching::matches_selector_list(
             &selector_list,
@@ -843,12 +1050,20 @@ impl DomTree {
     /// once, index by key, then only test the handful of candidate rules against
     /// each element instead of scanning the whole tree per rule.
     pub fn compile_rule_selector(&self, selector: &str) -> Option<CompiledSelector> {
-        let list = parse_selector(selector).ok()?;
+        self.compile_scoped_rule(selector, None)
+    }
+
+    pub fn compile_scoped_rule(&self, selector: &str, scopes: Option<std::sync::Arc<[StyleScope]>>) -> Option<CompiledSelector> {
+        let list = if scopes.is_some() {
+            let mut input = cssparser::ParserInput::new(selector);
+            SelectorList::parse(&ObscuraSelectorParser::<true>, &mut cssparser::Parser::new(&mut input), ParseRelative::ForScope).ok()?
+        } else { parse_selector(selector).ok()? };
         let sel = list.slice().first()?.clone();
         let specificity = sel.specificity();
         let keys = SubjectKeys::from_vec(subject_keys(&sel));
         let hashes = parser::AncestorHashes::new(&sel, QuirksMode::NoQuirks);
         Some(CompiledSelector {
+            scopes,
             sel,
             specificity,
             keys,
@@ -871,6 +1086,7 @@ impl DomTree {
         Matcher {
             caches: selectors::context::SelectorCaches::default(),
             ancestors: AncestorFilter::new(),
+            radio_groups: Default::default(),
             candidate_generation: 0,
             candidate_seen: Vec::new(),
         }
@@ -884,6 +1100,7 @@ impl DomTree {
 pub struct Matcher {
     caches: selectors::context::SelectorCaches,
     ancestors: AncestorFilter,
+    radio_groups: state::RadioGroups,
     candidate_generation: u32,
     candidate_seen: Vec<u32>,
 }
@@ -922,6 +1139,10 @@ impl Matcher {
     /// Match `nid` (matched as if it were the subject element; the ancestor
     /// filter reflects `nid`'s ancestors, not `nid` itself) against `compiled`.
     pub fn matches(&mut self, tree: &DomTree, nid: NodeId, compiled: &CompiledSelector) -> bool {
+        self.scope_proximity(tree, nid, compiled).is_some()
+    }
+
+    fn matches_at_scope(&mut self, tree: &DomTree, nid: NodeId, compiled: &CompiledSelector, scope: Option<NodeId>) -> bool {
         if !tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
             return false;
         }
@@ -933,6 +1154,8 @@ impl Matcher {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.extra_data = Some(&mut self.radio_groups);
+        context.scope_element = scope.map(|node| DomElement::new(tree, node).opaque());
         let element = DomElement::new(tree, nid);
         selectors::matching::matches_selector(
             &compiled.sel,
@@ -986,6 +1209,7 @@ impl Matcher {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
+        context.extra_data = Some(&mut self.radio_groups);
         let element = DomElement::new(tree, nid);
         context.current_host = Some(DomElement::new(tree, host).opaque());
         selectors::matching::matches_selector(
@@ -1044,7 +1268,7 @@ impl AncestorFilter {
                     push_hash(
                         &mut hashes,
                         &mut self.filter,
-                        CssString(id.to_string()).precomputed_hash(),
+                        CssIdentifier(id.to_string()).precomputed_hash(),
                     );
                 }
                 if let Some(class) = node.get_attribute("class") {
@@ -1052,7 +1276,7 @@ impl AncestorFilter {
                         push_hash(
                             &mut hashes,
                             &mut self.filter,
-                            CssString(c.to_string()).precomputed_hash(),
+                            CssIdentifier(c.to_string()).precomputed_hash(),
                         );
                     }
                 }
@@ -1093,6 +1317,7 @@ pub enum SelectorKey {
 
 /// A parsed selector plus its cached specificity and subject key.
 pub struct CompiledSelector {
+    scopes: Option<std::sync::Arc<[StyleScope]>>,
     sel: parser::Selector<ObscuraSelector>,
     specificity: u32,
     keys: SubjectKeys,
@@ -1100,6 +1325,7 @@ pub struct CompiledSelector {
 }
 
 impl CompiledSelector {
+
     /// Whether this selector is eligible to match a featureless shadow host.
     /// Shadow-tree stylesheets use this to retain only `:host` selectors when
     /// matching against the host in their own tree scope.

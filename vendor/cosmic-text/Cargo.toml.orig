@@ -29,8 +29,11 @@ unicode-linebreak = "0.1.5"
 unicode-script = "0.5.5"
 unicode-segmentation = "1.10.1"
 
+[dependencies.skrifa]
+version = "0.44.0"
+
 [dependencies.swash]
-version = "0.2.0"
+version = "0.2.10"
 default-features = false
 features = ["render", "scale"]
 optional = true

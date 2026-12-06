@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decorated text at a sampled underline offset</title>
+<style>
+  body { margin: 24px; background: white; color: #18324a; font: 26px/2 sans-serif; }
+  p { margin: 0; text-decoration-line: underline; text-decoration-skip-ink: auto; text-decoration-thickness: 2px; }
+  em { font-style: normal; text-emphasis: filled dot; }
+  span { text-shadow: 2px 2px 1px #99bccc; }
+</style>
+<p id="caption"><em>Ink</em> <span>glyphs</span></p>
+<script>
+  window.DUR = 5;
+  window.FPS = 30;
+  window.READY = document.fonts.ready;
+  window.seek = t => { document.getElementById("caption").style.textUnderlineOffset = (2 + t) + "px"; };
+</script>

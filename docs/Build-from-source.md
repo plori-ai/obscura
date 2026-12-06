@@ -28,9 +28,8 @@ and PDF export.
 cargo build --release -p obscura-cli --bins --features render,stealth
 ```
 
-This is the complete rendering build with the stealth wreq/BoringSSL transport,
-a consistent browser TLS fingerprint, browser-identity protections, and tracker
-blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
+This is the complete rendering build with the stealth wreq/BoringSSL transport
+(a Chrome TLS and HTTP/2 profile) and the tracker blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
 
 ## Without rendering
 

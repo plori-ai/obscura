@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Transitions of the inherited colour</title>
+<div id="host" style="color: rgb(0, 0, 255)"></div>
+<script>
+function inspect() {
+  const results = [];
+  const make = list => { const el = document.createElement('div'); host.append(el); getComputedStyle(el).color; el.style.transition = list; getComputedStyle(el).color; return el; };
+  const a = make('all 1s linear'); a.style.width = '20px'; getComputedStyle(a).width;
+  results.push(a.getAnimations().map(x => x.transitionProperty));
+  const b = make('color 1s linear'); host.style.color = 'rgb(255, 0, 0)'; getComputedStyle(b).color;
+  const t = b.getAnimations()[0]; if (t) t.currentTime = 250;
+  results.push([b.getAnimations().length, getComputedStyle(b).color]);
+  host.style.color = 'rgb(0, 0, 255)';
+  return results;
+}
+</script>

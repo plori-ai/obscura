@@ -320,7 +320,7 @@ async fn insert_text_types_into_the_focused_field() {
     .await;
     assert_eq!(
         v["result"]["value"].as_str().unwrap_or_default(),
-        r#""he'll\\o\nbye""#,
-        "insertText must type the full text with quotes, backslashes, and newlines intact"
+        r#""he'll\\o bye""#,
+        "insertText must type the full text with quotes and backslashes intact and a line break as a space"
     );
 }

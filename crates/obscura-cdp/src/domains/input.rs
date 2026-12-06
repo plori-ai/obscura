@@ -40,11 +40,11 @@ fn insert_text_js(text: &str, ime_commit: bool) -> String {
             if (!{ime_commit} && t.hasAttribute('readonly')) return;\
             var ins = {text};\
             var commitStart = {ime_commit} ? t.selectionStart : null;\
-            if ({ime_commit} && commitStart == null) commitStart = (t.value || '').length;\
+            if ({ime_commit} && commitStart == null) commitStart = globalThis.__obscura_fieldText(t).length;\
             var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
             if (!globalThis.__obscura_dispatchDomEvent(t, before)) return;\
             if (t.hasAttribute('readonly') || globalThis.__obscura_isDisabled(t)) return;\
-            var v = t.value || '';\
+            var v = globalThis.__obscura_fieldText(t);\
             var s = t.selectionStart, e = t.selectionEnd;\
             if (s == null) {{\
                 globalThis.__obscura_setFieldValue(t, 'value', v + ins);\
@@ -70,7 +70,7 @@ const BACKSPACE_JS: &str = "(function() {\
     var t = document.activeElement;\
     if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
     if (t.hasAttribute('readonly')) return;\
-    var v = t.value || '';\
+    var v = globalThis.__obscura_fieldText(t);\
     var s = t.selectionStart, e = t.selectionEnd;\
     function backCount(str, p) {\
         if (p >= 2) {\
@@ -102,7 +102,7 @@ const DELETE_JS: &str = "(function() {\
     var t = document.activeElement;\
     if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
     if (t.hasAttribute('readonly')) return;\
-    var v = t.value || '';\
+    var v = globalThis.__obscura_fieldText(t);\
     var s = t.selectionStart, e = t.selectionEnd;\
     if (s == null) return;\
     s = Math.max(0, Math.min(s, v.length));\

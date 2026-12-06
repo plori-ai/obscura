@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scroll and view timeline samples after seeking the scroll offset</title>
+<style>
+html, body { margin: 0; background: white }
+#port { position:absolute; left:20px; width:60px; height:100px; overflow:auto }
+#subject { margin-top:120px; height:60px }
+#trailing { height:220px }
+#scroll, #view { width:10px; height:10px; background:black }
+</style>
+<div id="port"><div id="subject"></div><div id="trailing"></div></div>
+<div id="scroll"></div><div id="view"></div>
+<script>
+const scroller = document.getElementById('port');
+window.READY = (async () => {
+const scrollClock = new ScrollTimeline({source:scroller, axis:'y'});
+const viewClock = new ViewTimeline({subject:document.getElementById('subject'), inset:'10px 20px'});
+const opts = {fill:'both', timeline:viewClock, rangeStart:'entry 0%', rangeEnd:'contain 100%'};
+const a = document.getElementById('scroll').animate({opacity:[0,1]}, {timeline:scrollClock,fill:'both'});
+const b = document.getElementById('view').animate({opacity:[0,1]}, opts);
+await Promise.all([a.ready, b.ready]);
+  if (viewClock.source !== scroller || viewClock.startOffset.to('px').value !== 40 ||
+      viewClock.endOffset.to('px').value !== 170) throw Error('view bounds');
+})();
+window.FPS = 30;
+window.DUR = 2;
+window.seek = t => { scroller.scrollTop = 10 * Math.round(t * FPS); };
+</script>

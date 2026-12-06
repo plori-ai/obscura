@@ -7,8 +7,33 @@
 //! of rules). The indexed cascade is closer to how real browsers match: bucket
 //! rules, gather candidates per element, then match and sort by specificity.
 
+pub(crate) mod composition;
+mod font_animation;
+pub(crate) mod animation_range;
+pub use animation_range::serialize_animation_range;
+pub(crate) mod transform_interpolation;
+pub(crate) mod transitions;
+#[cfg(feature = "paint")]
+pub mod typed_value;
+pub mod registration;
+pub mod counter_style;
+pub(crate) mod animation_controls;
+pub(crate) mod pseudo_style;
+pub(crate) mod view_pseudos;
+mod size_interpolation;
+mod media_features;
+mod media_queries;
+mod query_feature;
+mod style_range;
+mod variables;
+pub(crate) use variables::{substitution_syntax, VariableSubstitutionSyntax};
+mod attributes;
+mod rollback;
+pub(crate) mod easing;
+use easing::{Easing, SampleEasing};
+
 use obscura_dom::selector::{CompiledSelector, Matcher, SelectorKey};
-use obscura_dom::tree::{DomTree, NodeId};
+use obscura_dom::tree::{DomTree, NodeId, RegisteredCustomProperty};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1448,7 +1473,6 @@ fn note_selector_for_invalidation(
 /// in the selector.  Keep this deliberately broader than the property parser;
 /// an extra self invalidation is cheap, while missing a supported `attr()`
 /// spelling would retain stale computed values.
-#[cfg(feature = "paint")]
 pub(crate) fn declaration_value_reads_attribute(value: &str, attribute: &str) -> bool {
     if !value.as_bytes().windows(4).any(|part| part.eq_ignore_ascii_case(b"attr")) {
         return false;
@@ -1581,6 +1605,7 @@ struct ContainerQuery {
 enum ContainerQueryExpr {
     Feature(ContainerSizeFeature),
     Style { name: String, value: Option<String> },
+    StyleRange(style_range::Range),
     /// Syntactically valid future/general-enclosed syntax has Kleene
     /// `unknown` truth. Retaining it prevents one unknown comma arm from
     /// discarding supported alternatives in the same `@container` rule.
@@ -1588,14 +1613,6 @@ enum ContainerQueryExpr {
     Not(Box<ContainerQueryExpr>),
     And(Vec<ContainerQueryExpr>),
     Or(Vec<ContainerQueryExpr>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContainerQueryAxis {
-    Width,
-    Height,
-    InlineSize,
-    BlockSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1607,21 +1624,16 @@ enum ContainerQueryComparison {
     Equal,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct ContainerSizeFeature {
-    axis: ContainerQueryAxis,
-    comparison: ContainerQueryComparison,
-    length: ContainerQueryLength,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ContainerQueryLength {
-    Px(f32),
-    Em(f32),
-    Rem(f32),
+    text: String,
+    inline: bool,
+    block: bool,
 }
 
 struct ParsedRule {
+    scopes: Option<std::sync::Arc<[obscura_dom::selector::StyleScope]>>,
+    starting: bool,
     selector: String,
     declarations: String,
     container_condition_id: ContainerConditionId,
@@ -1672,12 +1684,19 @@ fn is_root_element(tree: &DomTree, nid: NodeId) -> bool {
         .is_some_and(|parent| parent.is_document())
 }
 
+fn transition_timing_property(name: &str) -> bool {
+    name.eq_ignore_ascii_case("transition") || name.eq_ignore_ascii_case("transition-duration")
+        || name.eq_ignore_ascii_case("transition-delay")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DeclarationStreamFlags {
     has_custom_properties: bool,
+    rolls_back: bool,
     has_var: bool,
     has_color_scheme: bool,
     has_animation: bool,
+    has_transition_timing: bool,
     may_name_animation: bool,
     has_transform: bool,
     has_opacity: bool,
@@ -1690,12 +1709,16 @@ struct DeclarationStreamFlags {
 fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
     let mut flags = DeclarationStreamFlags::default();
     for declaration in crate::style::split_declarations(css) {
-        let Some((name, value)) = declaration.split_once(':') else {
+        let Some((name, value)) = crate::style::declaration_parts(declaration) else {
             continue;
         };
         let name = name.trim();
         flags.has_custom_properties |= name.starts_with("--") && name.len() > 2;
-        flags.has_var |= value.contains("var(");
+        flags.has_var |= variables::may_substitute(value) || attributes::referenced(value);
+        flags.rolls_back |= name.eq_ignore_ascii_case("all") || value.trim().eq_ignore_ascii_case("revert")
+            || value.trim().eq_ignore_ascii_case("revert-layer") || (variables::may_substitute(value)
+                && value.as_bytes().windows(6).any(|part| part.eq_ignore_ascii_case(b"revert")));
+        flags.has_transition_timing |= transition_timing_property(name);
         if name.eq_ignore_ascii_case("color-scheme") {
             flags.has_color_scheme = true;
         }
@@ -1722,6 +1745,7 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
 }
 
 struct PseudoRule {
+    view: Option<Box<view_pseudos::ViewSelector>>,
     sel: CompiledSelector,
     specificity: u32,
     normal_decls: String,
@@ -1874,6 +1898,34 @@ struct LayerRegistry {
     next_child: HashMap<Vec<u32>, u32>,
 }
 
+fn layer_names(prelude: &str) -> Option<Vec<Vec<String>>> {
+    let mut input = cssparser::ParserInput::new(prelude);
+    let mut parser = cssparser::Parser::new(&mut input);
+    parser.parse_comma_separated(|p| {
+        let mut names = Vec::new();
+        loop {
+            let name = p.expect_ident_cloned()?;
+            if matches!(name.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default") {
+                return Err(p.new_custom_error::<(), ()>(()));
+            }
+            names.push(name.to_string());
+            if p.try_parse(|p| p.expect_delim('.')).is_err() { break; }
+        }
+        Ok(names)
+    }).ok()
+}
+
+pub fn serialize_layer_names(prelude: &str) -> Option<Vec<String>> {
+    Some(layer_names(prelude)?.into_iter().map(|names| {
+        let mut text = String::new();
+        for name in names {
+            if !text.is_empty() { text.push('.'); }
+            cssparser::serialize_identifier(&name, &mut text).unwrap();
+        }
+        text
+    }).collect())
+}
+
 impl LayerRegistry {
     fn allocate(&mut self, parent: &[u32]) -> LayerOrder {
         let next = self.next_child.entry(parent.to_vec()).or_default();
@@ -1889,13 +1941,15 @@ impl LayerRegistry {
         parent: Option<&LayerOrder>,
         qualified_name: &str,
     ) -> Option<LayerOrder> {
+        let mut names = layer_names(qualified_name)?;
+        if names.len() != 1 { return None; }
+        Some(self.register_path(parent, names.pop()?))
+    }
+
+    fn register_path(&mut self, parent: Option<&LayerOrder>, names: Vec<String>) -> LayerOrder {
         let mut path = parent.map_or_else(Vec::new, |layer| layer.0.clone());
-        for component in qualified_name.split('.') {
-            let component = component.trim();
-            if component.is_empty() {
-                return None;
-            }
-            let key = (path.clone(), component.to_string());
+        for component in names {
+            let key = (path.clone(), component);
             let layer = if let Some(layer) = self.named.get(&key) {
                 layer.clone()
             } else {
@@ -1905,7 +1959,7 @@ impl LayerRegistry {
             };
             path = layer.0.clone();
         }
-        Some(LayerOrder(path))
+        LayerOrder(path)
     }
 
     fn register_anonymous(&mut self, parent: Option<&LayerOrder>) -> LayerOrder {
@@ -1913,8 +1967,8 @@ impl LayerRegistry {
     }
 
     fn register_statement(&mut self, parent: Option<&LayerOrder>, prelude: &str) {
-        for name in prelude.split(',') {
-            let _ = self.register_named(parent, name.trim());
+        if let Some(paths) = layer_names(prelude) {
+            for path in paths { self.register_path(parent, path); }
         }
     }
 }
@@ -1950,13 +2004,13 @@ fn compare_layer_order(
     }
 }
 
-fn compare_rule_cascade(
+fn compare_rule_cascade<T: Ord>(
     left_layer: Option<&LayerOrder>,
     left_specificity: u32,
-    left_order: usize,
+    left_order: T,
     right_layer: Option<&LayerOrder>,
     right_specificity: u32,
-    right_order: usize,
+    right_order: T,
     important: bool,
 ) -> std::cmp::Ordering {
     let layer = compare_layer_order(left_layer, right_layer);
@@ -1966,16 +2020,10 @@ fn compare_rule_cascade(
         .then(left_order.cmp(&right_order))
 }
 
+const COUNTER_STYLE_SELECTOR_PREFIX: &str = "\0counter-style:";
 const PROPERTY_REGISTRATION_SELECTOR_PREFIX: &str = "\0property:";
 const KEYFRAMES_SELECTOR_PREFIX: &str = "\0keyframes:";
 const WEBKIT_KEYFRAMES_SELECTOR_PREFIX: &str = "\0webkit-keyframes:";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RegisteredCustomProperty {
-    syntax: String,
-    inherits: bool,
-    initial_value: Option<String>,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 struct KeyframeStop {
@@ -1989,7 +2037,24 @@ struct KeyframeStop {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AnimatedProperty {
+    AspectRatio,
+    IntrinsicSize(usize),
+    LogicalSize(usize),
+    LineHeight,
+    BorderSpacing(usize),
+    Display,
+    ContentVisibility,
+    SvgProperty(&'static str),
+    SvgGeometry(&'static str),
+    Font(&'static str),
+    Discrete(&'static str),
+    Scalar(&'static str),
+    Length(&'static str),
+    Longhand(&'static str),
+    Decoration(&'static str),
     Transform,
+    TransformOrigin,
+    PerspectiveOrigin,
     Translate,
     Rotate,
     Scale,
@@ -2013,32 +2078,94 @@ enum AnimatedProperty {
     PaddingLeft,
     RowGap,
     ColumnGap,
+    ColumnCount,
     FlexBasis,
     Opacity,
     Color,
     BackgroundColor,
+    OutlineColor,
+    OutlineStyle,
     BorderTopColor,
     BorderRightColor,
     BorderBottomColor,
     BorderLeftColor,
-    BackgroundPosition,
+    Filter,
+    BackdropFilter,
+    BoxShadow,
+    TextShadow,
     Visibility,
 }
 
 impl AnimatedProperty {
+    fn css_name(self) -> &'static str {
+        match self {
+            Self::AspectRatio => "aspect-ratio",
+            Self::LogicalSize(i) => size_interpolation::LOGICAL[i],
+            Self::IntrinsicSize(i) => crate::style::intrinsic_size::NAMES[i],
+            Self::Font(name) | Self::SvgProperty(name) | Self::SvgGeometry(name) | Self::Discrete(name) | Self::Longhand(name) | Self::Length(name) | Self::Scalar(name) | Self::Decoration(name) => name,
+            Self::LineHeight => "line-height",
+            Self::BorderSpacing(_) => "border-spacing",
+            Self::Display => "display",
+            Self::ContentVisibility => "content-visibility",
+            Self::Transform => "transform",
+            Self::TransformOrigin => "transform-origin",
+            Self::PerspectiveOrigin => "perspective-origin",
+            Self::Translate => "translate",
+            Self::Rotate => "rotate",
+            Self::Scale => "scale",
+            Self::Width => "width",
+            Self::Height => "height",
+            Self::MinWidth => "min-width",
+            Self::MinHeight => "min-height",
+            Self::MaxWidth => "max-width",
+            Self::MaxHeight => "max-height",
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::MarginTop => "margin-top",
+            Self::MarginRight => "margin-right",
+            Self::MarginBottom => "margin-bottom",
+            Self::MarginLeft => "margin-left",
+            Self::PaddingTop => "padding-top",
+            Self::PaddingRight => "padding-right",
+            Self::PaddingBottom => "padding-bottom",
+            Self::PaddingLeft => "padding-left",
+            Self::RowGap => "row-gap",
+            Self::ColumnGap => "column-gap",
+            Self::ColumnCount => "column-count",
+            Self::FlexBasis => "flex-basis",
+            Self::Opacity => "opacity",
+            Self::Color => "color",
+            Self::OutlineStyle => "outline-style",
+            Self::OutlineColor => "outline-color",
+            Self::BackgroundColor => "background-color",
+            Self::BorderTopColor => "border-top-color",
+            Self::BorderRightColor => "border-right-color",
+            Self::BorderBottomColor => "border-bottom-color",
+            Self::BorderLeftColor => "border-left-color",
+            Self::Filter => "filter",
+            Self::BackdropFilter => "backdrop-filter",
+            Self::BoxShadow => "box-shadow",
+            Self::TextShadow => "text-shadow",
+            Self::Visibility => "visibility",
+        }
+    }
+
     fn effect_impact(self) -> crate::AnimationEffectImpact {
         use AnimatedProperty::*;
         match self {
             Opacity
             | Color
+            | OutlineColor | OutlineStyle | Scalar("outline-offset" | "outline-width")
             | BackgroundColor
             | BorderTopColor
             | BorderRightColor
             | BorderBottomColor
             | BorderLeftColor
-            | BackgroundPosition
+            | Filter | BackdropFilter | BoxShadow | TextShadow
             | Visibility => crate::AnimationEffectImpact::Paint,
-            Transform
+            AspectRatio | IntrinsicSize(_) | LogicalSize(_) | TransformOrigin | PerspectiveOrigin | Font(_) | BorderSpacing(_) | LineHeight | ContentVisibility | Display | Decoration("box-decoration-break" | "offset-path" | "offset-rotate" | "offset-distance" | "offset-anchor" | "offset-position") | SvgProperty(_) | SvgGeometry(_) | Discrete(_) | Longhand(_) | Length(_) | Scalar(_) | Transform
             | Translate
             | Rotate
             | Scale
@@ -2061,14 +2188,16 @@ impl AnimatedProperty {
             | PaddingBottom
             | PaddingLeft
             | RowGap
-            | ColumnGap
+            | ColumnGap | ColumnCount
             | FlexBasis => crate::AnimationEffectImpact::Geometry,
+            Decoration(_) => crate::AnimationEffectImpact::Paint,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AnimatedDeclaration {
+    order: usize,
     name: String,
     value: String,
 }
@@ -2078,12 +2207,62 @@ struct PropertyTrackStop {
     offset: f32,
     source_order: usize,
     declaration: AnimatedDeclaration,
+    easing: Option<Easing>,
+    composite: Option<composition::Composite>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Keyframes {
+pub(crate) struct Keyframes {
+    has_origin_rollback: bool,
+    size_aliases: Option<Box<size_interpolation::AliasedTracks>>,
+    custom: HashMap<String, Vec<PropertyTrackStop>>,
     stops: Vec<KeyframeStop>,
     tracks: HashMap<AnimatedProperty, Vec<PropertyTrackStop>>,
+}
+
+impl Keyframes {
+    pub(crate) fn from_waapi(frames: Vec<(f32, String, String, std::collections::BTreeMap<String, String>)>) -> Self {
+        let mut result = Self::default();
+        for (source_order, (offset, easing, composite, properties)) in frames.into_iter().enumerate() {
+            for (name, value) in properties {
+                result.has_origin_rollback |= value.trim().eq_ignore_ascii_case("revert") || value.contains("var(");
+                if name.starts_with("--") {
+                    result.custom.entry(name.clone()).or_default().push(PropertyTrackStop {
+                        offset, source_order, easing: easing::parse(&easing), composite: composition::Composite::parse(&composite),
+                        declaration: AnimatedDeclaration { order: 0, name, value },
+                    });
+                    continue;
+                }
+                for property in animated_properties_for_declaration(&name) {
+                    let track = result.tracks.entry(property).or_default();
+                    if let Some(previous) = track.last().filter(|stop| stop.source_order == source_order) {
+                        let priority = crate::style::logical_flow::keyframe_precedence;
+                        if let (Some(old), Some(new)) = (priority(&previous.declaration.name), priority(&name)) {
+                            if old > new { continue; }
+                            track.pop();
+                        }
+                    }
+                    track.push(PropertyTrackStop {
+                        offset, source_order, easing: easing::parse(&easing), composite: composition::Composite::parse(&composite),
+                        declaration: AnimatedDeclaration { order: usize::from(!matches!(property, AnimatedProperty::LogicalSize(_))), name: name.clone(), value: value.clone() },
+                    });
+                }
+            }
+        }
+        result.size_aliases = size_interpolation::AliasedTracks::new(&result.tracks, false);
+        result
+    }
+
+    pub(crate) fn property_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.keys().map(String::as_str).chain(self.tracks.keys().map(|p| p.css_name()))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool { self.tracks.is_empty() && self.custom.is_empty() }
+
+    pub(crate) fn impact(&self) -> crate::AnimationEffectImpact {
+        if !self.custom.is_empty() { return crate::AnimationEffectImpact::Geometry; }
+        self.tracks.keys().copied().map(AnimatedProperty::effect_impact).max().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2192,6 +2371,8 @@ pub(crate) struct ContainerQueryStats {
 }
 
 struct StyleQueryContainer {
+    font: f32,
+    line: f32,
     id: NodeId,
     container_type: crate::ContainerType,
     names: Vec<String>,
@@ -2199,6 +2380,9 @@ struct StyleQueryContainer {
 }
 
 struct StyleQueryValues<'a> {
+    font: f32,
+    line: (f32, f32),
+    viewport: (f32, f32),
     props: &'a HashMap<String, String>,
     parent_props: Option<&'a HashMap<String, String>>,
     registrations: &'a HashMap<String, RegisteredCustomProperty>,
@@ -2232,7 +2416,12 @@ impl<'a> ContainerQueryEvaluator<'a> {
         props: &std::rc::Rc<HashMap<String, String>>,
     ) {
         if let Some(containers) = self.style_containers.as_mut() {
-            containers.push(StyleQueryContainer {
+            let font = style.font_size.unwrap_or(16.0);
+            let line = match style.line_height {
+                Some(crate::LineHeight::Ratio(ratio)) => font * ratio,
+                Some(crate::LineHeight::Px(px)) => px, _ => font * 1.2,
+            };
+            containers.push(StyleQueryContainer { font, line,
                 id, container_type: style.container_type,
                 names: style.container_names.clone(), props: props.clone(),
             });
@@ -2355,13 +2544,15 @@ impl<'a> ContainerQueryEvaluator<'a> {
                         return (ContainerQueryTruth::Unknown, Some(current.id));
                     }
                     let values = StyleQueryValues {
+                        font: current.font, line: (current.line, containers.first().map_or(current.line, |c| c.line)),
+                        viewport: sheet.viewport,
                         props: &current.props,
                         parent_props: index.checked_sub(1).map(|parent| &*containers[parent].props),
                         registrations: &sheet.registered_custom_properties,
                     };
                     return (evaluate_container_query_expr(
                         query.condition.as_ref().expect("style query condition"), container,
-                        self.snapshot.root_font_size, Some(&values),
+                        self.snapshot.root_font_size, sheet.viewport, Some(&values),
                     ), Some(current.id));
                 }
             }
@@ -2406,6 +2597,7 @@ impl<'a> ContainerQueryEvaluator<'a> {
                                     condition,
                                     Some(container),
                                     self.snapshot.root_font_size,
+                                    sheet.viewport,
                                     None,
                                 )
                             });
@@ -2427,23 +2619,10 @@ struct ContainerQueryRequiredAxes {
 
 fn container_query_required_axes(expr: &ContainerQueryExpr) -> ContainerQueryRequiredAxes {
     match expr {
-        ContainerQueryExpr::Feature(feature) => match feature.axis {
-            ContainerQueryAxis::Width | ContainerQueryAxis::InlineSize => {
-                ContainerQueryRequiredAxes {
-                    inline: true,
-                    block: false,
-                    style: false,
-                }
-            }
-            ContainerQueryAxis::Height | ContainerQueryAxis::BlockSize => {
-                ContainerQueryRequiredAxes {
-                    inline: false,
-                    block: true,
-                    style: false,
-                }
-            }
+        ContainerQueryExpr::Feature(feature) => ContainerQueryRequiredAxes {
+            inline: feature.inline, block: feature.block, style: false,
         },
-        ContainerQueryExpr::Style { .. } => ContainerQueryRequiredAxes {
+        ContainerQueryExpr::Style { .. } | ContainerQueryExpr::StyleRange(_) => ContainerQueryRequiredAxes {
             style: true, ..Default::default()
         },
         ContainerQueryExpr::Unknown => ContainerQueryRequiredAxes::default(),
@@ -2466,40 +2645,28 @@ fn evaluate_container_query_expr(
     expr: &ContainerQueryExpr,
     container: Option<&ContainerBox>,
     root_font_size: f32,
+    viewport: (f32, f32),
     style_values: Option<&StyleQueryValues<'_>>,
 ) -> ContainerQueryTruth {
     match expr {
         ContainerQueryExpr::Feature(feature) => {
             let Some(container) = container else { return ContainerQueryTruth::Unknown };
-            let actual = match feature.axis {
-                ContainerQueryAxis::Width | ContainerQueryAxis::InlineSize => {
-                    container.content_width
-                }
-                ContainerQueryAxis::Height | ContainerQueryAxis::BlockSize => {
-                    container.content_height
-                }
-            };
-            let threshold = match feature.length {
-                ContainerQueryLength::Px(value) => value,
-                ContainerQueryLength::Em(value) => value * container.font_size,
-                ContainerQueryLength::Rem(value) => value * root_font_size,
-            };
-            if !actual.is_finite() || !threshold.is_finite() {
+            let size = (container.content_width, container.content_height);
+            if (feature.inline && !size.0.is_finite()) || (feature.block && !size.1.is_finite()) {
                 return ContainerQueryTruth::Unknown;
             }
-            let matches = match feature.comparison {
-                ContainerQueryComparison::Min => actual >= threshold,
-                ContainerQueryComparison::Max => actual <= threshold,
-                ContainerQueryComparison::GreaterThan => actual > threshold,
-                ContainerQueryComparison::LessThan => actual < threshold,
-                ContainerQueryComparison::Equal => actual == threshold,
-            };
-            if matches {
-                ContainerQueryTruth::True
-            } else {
-                ContainerQueryTruth::False
+            let environment = query_feature::Environment::container(
+                viewport, container.font_size, root_font_size, size);
+            match query_feature::evaluate(&feature.text, environment).and_then(|feature| feature.truth) {
+                Some(true) => ContainerQueryTruth::True,
+                Some(false) => ContainerQueryTruth::False,
+                None => ContainerQueryTruth::Unknown,
             }
         }
+        ContainerQueryExpr::StyleRange(range) => match style_values {
+            Some(values) if range.evaluate(values, root_font_size) => ContainerQueryTruth::True,
+            Some(_) => ContainerQueryTruth::False, None => ContainerQueryTruth::Unknown,
+        },
         ContainerQueryExpr::Style { name, value } => {
             let Some(values) = style_values else { return ContainerQueryTruth::Unknown };
             // shortcut: Typed registrations need retained computed values before their style queries can be evaluated.
@@ -2526,7 +2693,7 @@ fn evaluate_container_query_expr(
         }
         ContainerQueryExpr::Unknown => ContainerQueryTruth::Unknown,
         ContainerQueryExpr::Not(inner) => {
-            evaluate_container_query_expr(inner, container, root_font_size, style_values).not()
+            evaluate_container_query_expr(inner, container, root_font_size, viewport, style_values).not()
         }
         ContainerQueryExpr::And(items) => {
             let mut truth = ContainerQueryTruth::True;
@@ -2535,6 +2702,7 @@ fn evaluate_container_query_expr(
                     item,
                     container,
                     root_font_size,
+                    viewport,
                     style_values,
                 ));
                 if truth == ContainerQueryTruth::False {
@@ -2550,6 +2718,7 @@ fn evaluate_container_query_expr(
                     item,
                     container,
                     root_font_size,
+                    viewport,
                     style_values,
                 ));
                 if truth == ContainerQueryTruth::True {
@@ -2563,6 +2732,7 @@ fn evaluate_container_query_expr(
 
 /// An indexed set of author rules ready for fast per-element matching.
 pub struct Stylesheet {
+    starting: Option<Box<Stylesheet>>,
     rules: Vec<Rule>,
     /// Rules whose subject can match this stylesheet's featureless shadow
     /// host. Kept separate because a host is outside the shadow tree's normal
@@ -2573,12 +2743,20 @@ pub struct Stylesheet {
     /// this stylesheet's host supplied as the selector tree scope.
     slotted_rules: Vec<usize>,
     invalidation_map: InvalidationMap,
+    pub(crate) counter_styles: HashMap<String,counter_style::Rule>,
     registered_custom_properties: HashMap<String, RegisteredCustomProperty>,
+    has_custom_keyframes: bool,
+    has_normal_rollback: bool,
+    has_transition_timing: bool,
+    has_origin_rollback: bool,
+    viewport: (f32, f32),
     /// Index zero is the unconditional sentinel.
     container_conditions: Vec<ContainerConditionNode>,
     /// Every offset from each `@keyframes` rule. The opacity sampler resolves
     /// property-specific segments at the stylesheet's explicit sample time.
     keyframes: HashMap<String, Keyframes>,
+    pub(crate) feature_values: crate::font_feature_values::Rules,
+    pub(crate) palettes: crate::font_palette::Rules,
     animation_sample_time: crate::AnimationSampleTime,
     by_root: Vec<usize>,
     by_id: HashMap<String, Vec<usize>>,
@@ -2593,6 +2771,7 @@ pub struct Stylesheet {
     before_rules: PseudoRuleMap,
     after_rules: PseudoRuleMap,
     placeholder_rules: PseudoRuleMap,
+    named_pseudo_rules: HashMap<String, PseudoRuleMap>,
 }
 
 const MAX_STYLESHEET_CACHE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
@@ -2615,24 +2794,75 @@ pub struct StylesheetCache {
 }
 
 struct CachedStylesheet {
-    sources: Vec<String>,
+    registrations: Option<Arc<HashMap<String, RegisteredCustomProperty>>>,
+    sources: Vec<StylesheetSource>,
     viewport_bits: (u32, u32),
     media_type: CssMediaType,
     source_bytes: usize,
     sheet: Arc<Stylesheet>,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct StylesheetSource {
+    pub text: String,
+    pub scope_root: Option<NodeId>,
+}
+
 impl StylesheetCache {
+    pub fn may_start_transition(&self, last_mutation: Option<&crate::RetainedStyleMutation>) -> bool {
+        if self.entry.as_ref().is_some_and(|entry| entry.sheet.has_transition_timing) {
+            return true;
+        }
+        match last_mutation {
+            Some(crate::RetainedStyleMutation::Attribute(attribute)) if attribute.name.eq_ignore_ascii_case("style") =>
+                attribute.new_value.as_deref().is_some_and(|css| css.split(';')
+                    .any(|decl| decl.split_once(':').is_some_and(|(name, _)| transition_timing_property(name.trim())))),
+            _ => false,
+        }
+    }
+
+    pub fn custom_states_affect_selectors(&self) -> bool {
+        self.entry.as_ref().is_none_or(|entry| !entry.sheet.invalidation_map().state_dependencies("state").is_empty())
+    }
+
+    pub fn indeterminate_affects_selectors(&self) -> bool {
+        self.entry.as_ref().is_none_or(|entry| !entry.sheet.invalidation_map().state_dependencies("indeterminate").is_empty())
+    }
+
+    pub fn form_value_affects_selectors(&self) -> bool {
+        self.entry.as_ref().is_none_or(|entry| {
+            let map = entry.sheet.invalidation_map();
+            !map.state_dependencies("placeholder-shown").is_empty() || !map.state_dependencies("dir").is_empty()
+        })
+    }
+
+    pub fn css_keyframe_declarations(&mut self, tree: &DomTree, viewport: (f32, f32),
+        media: CssMediaType, name: &str) -> Vec<(f32, String)> {
+        let sources = crate::dom::document_stylesheet_sources(tree, viewport, media);
+        let (sheet, _) = self.get_or_parse(tree, &sources, viewport, media);
+        let Some(frames) = sheet.keyframes.get(name) else { return Vec::new(); };
+        let mut stops = normalized_keyframe_offsets(&frames.stops);
+        stops.sort_by(|a,b| a.0.total_cmp(&b.0));
+        stops.into_iter().map(|(offset, stop)| (offset,
+            crate::style::partition_declarations(&stop.declarations).0)).collect()
+    }
+
     // A style-only read must not replace the key that validates retained layout
     // styles. A miss goes through normal preparation before taking this path.
     pub(crate) fn get(
         &self,
-        sources: &[String],
+        tree: &DomTree,
+        sources: &[StylesheetSource],
         viewport: (f32, f32),
         media_type: CssMediaType,
     ) -> Option<Arc<Stylesheet>> {
         let entry = self.entry.as_ref()?;
-        (entry.viewport_bits == (viewport.0.to_bits(), viewport.1.to_bits())
+        let registrations_match = match (&entry.registrations, tree.registered_properties()) {
+            (None, None) => true,
+            (Some(cached), Some(current)) => Arc::ptr_eq(cached, &current),
+            _ => false,
+        };
+        (registrations_match && entry.viewport_bits == (viewport.0.to_bits(), viewport.1.to_bits())
             && entry.media_type == media_type && entry.sources == sources)
             .then(|| Arc::clone(&entry.sheet))
     }
@@ -2640,18 +2870,18 @@ impl StylesheetCache {
     pub(crate) fn get_or_parse(
         &mut self,
         tree: &DomTree,
-        sources: &[String],
+        sources: &[StylesheetSource],
         viewport: (f32, f32),
         media_type: CssMediaType,
     ) -> (Arc<Stylesheet>, bool) {
         let viewport_bits = (viewport.0.to_bits(), viewport.1.to_bits());
-        if let Some(sheet) = self.get(sources, viewport, media_type) {
+        if let Some(sheet) = self.get(tree, sources, viewport, media_type) {
             self.hits = self.hits.saturating_add(1);
             return (sheet, true);
         }
 
         self.misses = self.misses.saturating_add(1);
-        let sheet = Arc::new(Stylesheet::parse_for_viewport_and_media(
+        let sheet = Arc::new(Stylesheet::from_sources(
             tree,
             sources,
             viewport,
@@ -2659,16 +2889,18 @@ impl StylesheetCache {
         ));
         let source_bytes = sources
             .iter()
-            .try_fold(0usize, |total, source| total.checked_add(source.len()));
+            .try_fold(0usize, |total, source| total.checked_add(source.text.len()));
         let compiled_rules = sheet.rules.len()
             + sheet.before_rules.rules.len()
             + sheet.after_rules.rules.len()
-            + sheet.placeholder_rules.rules.len();
+            + sheet.placeholder_rules.rules.len()
+            + sheet.named_pseudo_rules.values().map(|map| map.rules.len()).sum::<usize>();
         if source_bytes.is_some_and(|bytes| bytes <= MAX_STYLESHEET_CACHE_SOURCE_BYTES)
             && compiled_rules <= MAX_STYLESHEET_CACHE_RULES
         {
             let source_bytes = source_bytes.unwrap_or_default();
             self.entry = Some(CachedStylesheet {
+                registrations: tree.registered_properties(),
                 sources: sources.to_vec(),
                 viewport_bits,
                 media_type,
@@ -2699,6 +2931,8 @@ impl Stylesheet {
     /// A match only means a declaration could affect animation; the full
     /// cascade remains responsible for names, media, and display eligibility.
     pub(crate) fn may_animate_elements(&self, tree: &DomTree) -> bool {
+        if self.before_rules.rules.iter().chain(&self.after_rules.rules).any(|rule|
+            rule.normal_flags.may_name_animation || rule.important_flags.may_name_animation) { return true; }
         let has_candidates = self.rules.iter().any(|rule| {
             rule.normal_flags.may_name_animation || rule.important_flags.may_name_animation
         });
@@ -2797,9 +3031,11 @@ impl Stylesheet {
     pub(crate) fn animation_affects_non_geometric_style(&self, name: &str) -> bool {
         // Only tracks exposed by the partial CSSOM snapshot require live sampling.
         self.keyframes.get(name).is_some_and(|keyframes| {
-            keyframes.tracks.keys().any(|property| matches!(property,
-                AnimatedProperty::Opacity | AnimatedProperty::Color
+            !keyframes.custom.is_empty() || keyframes.tracks.keys().any(|property| matches!(property,
+                AnimatedProperty::Display | AnimatedProperty::Opacity | AnimatedProperty::Color
                     | AnimatedProperty::BackgroundColor | AnimatedProperty::Visibility
+                    | AnimatedProperty::Discrete("float" | "clear" | "position" | "pointer-events")
+                    | AnimatedProperty::Scalar("z-index")
             ))
         })
     }
@@ -2827,6 +3063,7 @@ impl Stylesheet {
                 .iter()
                 .chain(&self.after_rules.rules)
                 .chain(&self.placeholder_rules.rules)
+                .chain(self.named_pseudo_rules.values().flat_map(|map| &map.rules))
                 .any(|rule| rule.container_condition_id != ContainerConditionId::NONE)
     }
 
@@ -3002,17 +3239,32 @@ impl Stylesheet {
         media_type: CssMediaType,
         animation_sample_time: crate::AnimationSampleTime,
     ) -> Self {
+        Self::compile(tree, sources.iter().map(|s| (s.as_str(), None)), viewport, media_type, animation_sample_time, false)
+    }
+
+    pub(crate) fn from_sources(tree: &DomTree, sources: &[StylesheetSource], viewport: (f32, f32), media_type: CssMediaType) -> Self {
+        Self::compile(tree, sources.iter().map(|s| (s.text.as_str(), s.scope_root)), viewport, media_type, Default::default(), false)
+    }
+
+    fn compile<'a>(tree: &DomTree, sources: impl Iterator<Item = (&'a str, Option<NodeId>)> + Clone, viewport: (f32, f32), media_type: CssMediaType,
+        animation_sample_time: crate::AnimationSampleTime, include_starting: bool) -> Self {
+        let mut has_starting = false;
         let mut sheet = Stylesheet {
+            starting: None,
             rules: Vec::new(),
             host_rules: Vec::new(),
             slotted_rules: Vec::new(),
             invalidation_map: InvalidationMap::default(),
+            counter_styles: HashMap::new(),
             registered_custom_properties: HashMap::new(),
+            has_custom_keyframes: false, has_origin_rollback: false, has_normal_rollback: false, has_transition_timing: false, viewport,
             container_conditions: vec![ContainerConditionNode {
                 parent: ContainerConditionId::NONE,
                 alternatives: Vec::new(),
             }],
             keyframes: HashMap::new(),
+            palettes: Default::default(),
+            feature_values: Default::default(),
             animation_sample_time,
             by_root: Vec::new(),
             by_id: HashMap::new(),
@@ -3024,11 +3276,12 @@ impl Stylesheet {
             before_rules: PseudoRuleMap::default(),
             after_rules: PseudoRuleMap::default(),
             placeholder_rules: PseudoRuleMap::default(),
+            named_pseudo_rules: HashMap::new(),
         };
         let mut order = 0usize;
         let mut layers = LayerRegistry::default();
         let mut keyframe_winners = HashMap::<String, (Option<LayerOrder>, bool, usize)>::new();
-        for src in sources {
+        for (src, root) in sources.clone() {
             let parsed = parse_stylesheet_for_viewport_preserving_containers_in_layer(
                 src,
                 viewport,
@@ -3039,12 +3292,27 @@ impl Stylesheet {
                 None,
             );
             for ParsedRule {
+                scopes,
+                starting,
                 selector,
                 declarations: decls,
                 container_condition_id,
                 layer,
             } in parsed
             {
+                let mut scopes = scopes;
+                if let (Some(root), Some(scopes)) = (root, &mut scopes) {
+                    for scope in std::sync::Arc::make_mut(scopes) { scope.set_implicit_root(root); }
+                }
+                if starting && !include_starting { has_starting = true; continue; }
+                if let Some(families) = selector.strip_prefix("@font-feature-values ") {
+                    crate::font_feature_values::rule(&mut sheet.feature_values, families, &decls);
+                    continue;
+                }
+                if let Some(name) = selector.strip_prefix("@font-palette-values ") {
+                    crate::font_palette::rule(&mut sheet.palettes, name, &decls);
+                    continue;
+                }
                 let keyframe = selector
                     .strip_prefix(KEYFRAMES_SELECTOR_PREFIX)
                     .map(|name| (name, false))
@@ -3067,10 +3335,17 @@ impl Stylesheet {
                     );
                     if replaces {
                         let keyframes = compile_keyframe_body(&decls);
+                        sheet.has_custom_keyframes |= !keyframes.custom.is_empty();
+                        sheet.has_origin_rollback |= keyframes.has_origin_rollback;
                         sheet.keyframes.insert(name.to_string(), keyframes);
                         keyframe_winners.insert(name.to_string(), (layer.clone(), prefixed, order));
                     }
                     order += 1;
+                    continue;
+                }
+                if let Some(name) = selector.strip_prefix(COUNTER_STYLE_SELECTOR_PREFIX) {
+                    let rule = counter_style::Rule::parse(&decls);
+                    if rule.defines_style() { sheet.counter_styles.insert(name.to_owned(), rule); }
                     continue;
                 }
                 if let Some(name) = selector.strip_prefix(PROPERTY_REGISTRATION_SELECTOR_PREFIX) {
@@ -3081,9 +3356,19 @@ impl Stylesheet {
                     }
                     continue;
                 }
+                if let Some(scopes) = &scopes {
+                    for scope in scopes.iter() {
+                        let (start, end) = scope.selectors();
+                        for boundary in [start, end].into_iter().flatten() {
+                            note_selector_for_invalidation(&mut sheet.invalidation_map, &boundary, order);
+                        }
+                    }
+                    sheet.invalidation_map.mark_conservative(order);
+                }
                 let sel_trim = selector.trim();
                 if let Some(base) = strip_pseudo_element(sel_trim, "before") {
-                    if let Some(sel) = tree.compile_rule_selector(base) {
+                    let base = base.as_ref();
+                    if let Some(sel) = tree.compile_scoped_rule(base, scopes.clone()) {
                         note_selector_for_invalidation(
                             &mut sheet.invalidation_map,
                             base,
@@ -3095,11 +3380,13 @@ impl Stylesheet {
                             order,
                         );
                         let (normal_decls, important_decls) =
-                            crate::style::partition_declarations(&decls);
+                            crate::style::partition_style_rule(&decls);
                         let normal_flags = declaration_stream_flags(&normal_decls);
                         let important_flags = declaration_stream_flags(&important_decls);
+                        sheet.has_transition_timing |= normal_flags.has_transition_timing || important_flags.has_transition_timing;
                         let specificity = sel.specificity();
                         sheet.before_rules.push(PseudoRule {
+                            view: None,
                             sel,
                             specificity,
                             normal_decls,
@@ -3126,7 +3413,8 @@ impl Stylesheet {
                     continue;
                 }
                 if let Some(base) = strip_pseudo_element(sel_trim, "after") {
-                    if let Some(sel) = tree.compile_rule_selector(base) {
+                    let base = base.as_ref();
+                    if let Some(sel) = tree.compile_scoped_rule(base, scopes.clone()) {
                         note_selector_for_invalidation(
                             &mut sheet.invalidation_map,
                             base,
@@ -3138,11 +3426,13 @@ impl Stylesheet {
                             order,
                         );
                         let (normal_decls, important_decls) =
-                            crate::style::partition_declarations(&decls);
+                            crate::style::partition_style_rule(&decls);
                         let normal_flags = declaration_stream_flags(&normal_decls);
                         let important_flags = declaration_stream_flags(&important_decls);
+                        sheet.has_transition_timing |= normal_flags.has_transition_timing || important_flags.has_transition_timing;
                         let specificity = sel.specificity();
                         sheet.after_rules.push(PseudoRule {
+                            view: None,
                             sel,
                             specificity,
                             normal_decls,
@@ -3164,8 +3454,10 @@ impl Stylesheet {
                     order += 1;
                     continue;
                 }
-                if let Some(base) = strip_pseudo_element(sel_trim, "placeholder") {
-                    if let Some(sel) = tree.compile_rule_selector(base) {
+                let view_only_child = view_pseudos::only_child_selector(sel_trim);
+                if let Some((base, pseudo)) = named_pseudo_selector(view_only_child.unwrap_or(sel_trim)) {
+                    let base = base.as_ref();
+                    if let Some(sel) = tree.compile_scoped_rule(base, scopes.clone()) {
                         note_selector_for_invalidation(
                             &mut sheet.invalidation_map,
                             base,
@@ -3176,12 +3468,19 @@ impl Stylesheet {
                             &decls,
                             order,
                         );
+                        let filtered = pseudo_style::restricted(&pseudo).then(|| pseudo_style::declarations(&pseudo, &decls));
                         let (normal_decls, important_decls) =
-                            crate::style::partition_declarations(&decls);
+                            crate::style::partition_style_rule(filtered.as_deref().unwrap_or(&decls));
                         let normal_flags = declaration_stream_flags(&normal_decls);
                         let important_flags = declaration_stream_flags(&important_decls);
-                        let specificity = sel.specificity();
-                        sheet.placeholder_rules.push(PseudoRule {
+                        sheet.has_transition_timing |= normal_flags.has_transition_timing || important_flags.has_transition_timing;
+                        let view = view_pseudos::ViewSelector::from_cssom(&pseudo, view_only_child.is_some());
+                        if view_only_child.is_some() && view.is_none() { continue; }
+                        let specificity = sel.specificity() + view.as_ref().map_or(0, |selector| selector.specificity());
+                        let rules = if pseudo == "placeholder" { &mut sheet.placeholder_rules }
+                            else { sheet.named_pseudo_rules.entry(view.as_ref().map(|selector| selector.role.name().to_owned()).unwrap_or(pseudo)).or_default() };
+                        rules.push(PseudoRule {
+                            view: view.map(Box::new),
                             sel,
                             specificity,
                             normal_decls,
@@ -3203,7 +3502,7 @@ impl Stylesheet {
                     order += 1;
                     continue;
                 }
-                let Some(sel) = tree.compile_rule_selector(&selector) else {
+                let Some(sel) = tree.compile_scoped_rule(&selector, scopes) else {
                     if selector_requires_conservative_tracking(&selector) {
                         note_selector_for_invalidation(
                             &mut sheet.invalidation_map,
@@ -3224,10 +3523,12 @@ impl Stylesheet {
                     &decls,
                     order,
                 );
-                let (normal_decls, important_decls) = crate::style::partition_declarations(&decls);
+                let (normal_decls, important_decls) = crate::style::partition_style_rule(&decls);
                 let specificity = sel.specificity();
                 let normal_flags = declaration_stream_flags(&normal_decls);
+                sheet.has_normal_rollback |= normal_flags.rolls_back;
                 let important_flags = declaration_stream_flags(&important_decls);
+                sheet.has_transition_timing |= normal_flags.has_transition_timing || important_flags.has_transition_timing;
                 let idx = sheet.rules.len();
                 if sel.matches_featureless_host() {
                     sheet.host_rules.push(idx);
@@ -3274,7 +3575,79 @@ impl Stylesheet {
                 order += 1;
             }
         }
+        if let Some(properties) = tree.registered_properties() {
+            sheet.registered_custom_properties.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        for registration in sheet.registered_custom_properties.values_mut() {
+            if let Some(initial) = &mut registration.initial_value {
+                if let Some(computed) = registration::computed(&registration.syntax, initial, &LayoutStyle::default(), 16., viewport) {
+                    *initial = computed;
+                }
+            }
+        }
+        if has_starting {
+            sheet.starting = Some(Box::new(Self::compile(tree, sources, viewport, media_type, animation_sample_time, true)));
+        }
         sheet
+    }
+
+    pub(crate) fn sample_pseudo_transitions(&self, tree: &DomTree, matcher: &mut Matcher, node: NodeId, before: bool,
+        target: Option<&mut LayoutStyle>, previous: Option<&LayoutStyle>, props: &HashMap<String,String>, host: &LayoutStyle,
+        sample: crate::AnimationSample, timeline: &mut crate::AnimationTimelineState, evaluator: Option<&mut ContainerQueryEvaluator<'_>>) {
+        let key = (node,Some(before));
+        let previous = previous.filter(|s| s.display != crate::Display::None);
+        let Some(style) = target.filter(|s| host.display != crate::Display::None && !host.ancestor_display_none
+            && s.transitions.as_ref().is_some_and(|list| s.display != crate::Display::None
+                || (previous.is_some() && list.transitions_display()))) else {
+            timeline.transitions.remove(&key);
+            return;
+        };
+        let starting = self.starting.as_ref().filter(|_| previous.is_none()).and_then(|sheet| {
+            let (first,last,_) = sheet.all_pseudo_styles(tree,matcher,node,props,host,evaluator);
+            if before { first } else { last }
+        }).filter(|seed| seed.display != crate::Display::None);
+        let list = style.transitions.take().unwrap();
+        let pseudo = if before { "::before" } else { "::after" };
+        let mut animated = std::collections::HashSet::new();
+        for (effect,local) in timeline.waapi_for_node(node,sample.time) {
+            if effect.pseudo.as_deref() == Some(pseudo) && animation_effect_progress(&effect.animation.timing,local,
+                effect.iteration_start,effect.end_delay, effect.playback_rate < 0.0, effect.aligned_edges).is_some() { animated.extend(effect.tracks.tracks.keys().copied()); }
+        }
+        timeline.transitions.entry(key).or_default().sample(style, previous.or(starting.as_ref()), &list, sample, &animated, host.color);
+        if style.display == crate::Display::None { timeline.transitions.remove(&key); }
+        style.transitions = Some(list);
+    }
+
+    pub(crate) fn sample_css_pseudo(&self, node: NodeId, before: bool, target: Option<&mut LayoutStyle>,
+        props: &HashMap<String,String>, parent: &LayoutStyle, sample: crate::AnimationSample,
+        timeline: &mut crate::AnimationTimelineState) {
+        if self.keyframes.is_empty() { return; }
+        let Some(style) = target.filter(|s| (s.animation_name.is_some() || s.animation_lists.is_some())
+            && s.display != crate::Display::None && !parent.ancestor_display_none) else {
+            timeline.retain_css_animation_indices(node, Some(before), &[], sample);
+            return;
+        };
+        let entries: Vec<_> = if let Some(lists) = &style.animation_lists {
+            lists.names.iter().enumerate().map(|(i,n)| (n.clone(),lists.timing(i))).collect()
+        } else { vec![(style.animation_name.clone(),style.animation_timing)] };
+        let names: Vec<_> = entries.iter().map(|(n,_)| n.as_deref().filter(|n| self.keyframes.contains_key(*n))).collect();
+        timeline.retain_css_animation_indices(node,Some(before),&names,sample);
+        let mut sampled = false;
+        for (i,(name,timing)) in entries.into_iter().enumerate() {
+            let Some((name,frames)) = name.as_ref().and_then(|n| self.keyframes.get_key_value(n)) else { continue; };
+            let Some((local, active, backwards)) = timeline.sample_css_target(node,Some(before),i,crate::AnimationInstanceKey {name:name.clone()},timing,sample) else { continue; };
+            style.animation_local_time_ms = local.milliseconds;
+            style.animation_has_render_effect |= !frames.tracks.is_empty();
+            style.css_animation_active |= active && !frames.tracks.is_empty();
+            style.animation_effect_impact = style.animation_effect_impact.max(frames.impact());
+            if let Some(progress) = animation_directed_progress(&timing, local, backwards) {
+                sample_animation_properties(frames,style,progress,props,Some(parent),None,i);
+                sampled = true;
+            }
+        }
+        if let Some(important) = style.pseudo_important.clone().filter(|_| sampled) {
+            crate::style::apply_declarations_with_locked_color_scheme(style, &important);
+        }
     }
 
     pub fn pseudo_styles(
@@ -3286,8 +3659,18 @@ impl Stylesheet {
         host_style: &LayoutStyle,
     ) -> (Option<LayoutStyle>, Option<LayoutStyle>) {
         let (before, after, _) =
-            self.pseudo_styles_internal(tree, matcher, nid, props, host_style, None);
+            self.pseudo_styles_internal(tree, matcher, nid, props, host_style, None, None);
         (before, after)
+    }
+
+    pub(crate) fn marker_style(&self, tree: &DomTree, matcher: &mut Matcher, nid: NodeId,
+        props: &HashMap<String,String>, host: &LayoutStyle) -> Option<LayoutStyle> {
+        self.named_pseudo_rules.get("marker")?;
+        let mut style = self.pseudo_styles_internal(tree,matcher,nid,props,host,None,Some(pseudo_style::Query::Typographic("marker"))).0?;
+        // The UA rule `::marker { text-transform: none }` (CSS Lists 3 section 3.1) sits under author
+        // declarations, so the marker does not inherit its item's transform.
+        style.text_transform.get_or_insert(crate::TextTransform::None);
+        Some(style)
     }
 
     pub(crate) fn all_pseudo_styles(
@@ -3303,10 +3686,10 @@ impl Stylesheet {
         Option<LayoutStyle>,
         Option<LayoutStyle>,
     ) {
-        self.pseudo_styles_internal(tree, matcher, nid, props, host_style, evaluator)
+        self.pseudo_styles_internal(tree, matcher, nid, props, host_style, evaluator, None)
     }
 
-    fn pseudo_styles_internal(
+    pub(crate) fn pseudo_styles_internal(
         &self,
         tree: &DomTree,
         matcher: &mut Matcher,
@@ -3314,24 +3697,35 @@ impl Stylesheet {
         props: &HashMap<String, String>,
         host_style: &LayoutStyle,
         mut evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
+        request: Option<pseudo_style::Query<'_>>,
     ) -> (
         Option<LayoutStyle>,
         Option<LayoutStyle>,
         Option<LayoutStyle>,
     ) {
+        let quotation = tree.with_node(nid, |n| n.as_element().is_some_and(|e| e.local.as_ref() == "q")).unwrap_or(false);
+        let (query, inherited_pseudo, view) = match request {
+            Some(pseudo_style::Query::Computed(name)) => (Some(name), pseudo_style::restricted(name).then_some(name), None),
+            Some(pseudo_style::Query::Typographic(name)) => (Some(name), None, None),
+            Some(pseudo_style::Query::View(subject)) => (Some(subject.role.name()), Some(subject.role.name()), Some(subject)),
+            None => (None, None, None),
+        };
         let mut build = |rules: &PseudoRuleMap, matcher: &mut Matcher, is_placeholder: bool| {
-            let mut normal_matched: Vec<(u32, usize, usize)> = Vec::new();
-            let mut important_matched: Vec<(u32, usize, usize)> = Vec::new();
+            let mut normal_matched: Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)> = Vec::new();
+            let mut important_matched: Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)> = Vec::new();
             if rules.candidate_slot_count != 0 {
                 matcher.begin_candidate_collection(rules.candidate_slot_count);
             }
             let mut consider =
                 |bucket: Option<&Vec<usize>>,
-                 normal_matched: &mut Vec<(u32, usize, usize)>,
-                 important_matched: &mut Vec<(u32, usize, usize)>| {
+                 normal_matched: &mut Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)>,
+                 important_matched: &mut Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)>| {
                     let Some(indices) = bucket else { return };
                     for &index in indices {
                         let rule = &rules.rules[index];
+                        if let Some(selector) = &rule.view {
+                            if !view.is_some_and(|v| selector.matches(v.name, v.classes, v.only_child)) { continue; }
+                        }
                         if rule.candidate_slot != NO_CANDIDATE_SLOT
                             && !matcher.mark_candidate(rule.candidate_slot as usize)
                         {
@@ -3341,15 +3735,15 @@ impl Stylesheet {
                         // elements. Full selector matching remains authoritative.
                         // Container lookup is an ancestor walk, so keep it behind
                         // the selector match as well.
-                        if matcher.matches(tree, nid, &rule.sel)
-                            && self.container_condition_is_active(
+                        let Some(distance) = matcher.scope_proximity(tree, nid, &rule.sel) else { continue };
+                        if self.container_condition_is_active(
                                 rule.container_condition_id,
                                 nid,
                                 ContainerQuerySubjectKind::OriginatingPseudo,
                                 &mut evaluator,
                             )
                         {
-                            let matched = (rule.specificity, rule.order, index);
+                            let matched = (rule.specificity, (std::cmp::Reverse(distance), rule.order), index);
                             if !rule.normal_decls.is_empty() {
                                 normal_matched.push(matched);
                             }
@@ -3409,7 +3803,11 @@ impl Stylesheet {
                 &mut important_matched,
             );
 
-            if normal_matched.is_empty() && important_matched.is_empty() {
+            let quote = quotation.then(|| {
+                if std::ptr::eq(rules, &self.before_rules) { Some(true) }
+                else if std::ptr::eq(rules, &self.after_rules) { Some(false) } else { None }
+            }).flatten();
+            if view.is_none() && normal_matched.is_empty() && important_matched.is_empty() && quote.is_none() {
                 return None;
             }
             if normal_matched.len() > 1 {
@@ -3442,25 +3840,32 @@ impl Stylesheet {
             // by default. LayoutStyle's general default is block because it
             // primarily represents ordinary DOM boxes, so set the pseudo
             // initial value explicitly before applying author declarations.
-            let mut style = LayoutStyle {
-                display: crate::Display::Inline,
-                ..Default::default()
-            };
+            let mut style = view.map_or_else(|| LayoutStyle { display: crate::Display::Inline, ..Default::default() },
+                |v| v.initial_style());
+            if let Some(name) = inherited_pseudo {
+                pseudo_style::inherit(&mut style, host_style, name);
+            }
             style.color_scheme_dark = host_style.color_scheme_dark;
+            style.inherited_sizing = crate::style::flow_size::Inherited::from_style(host_style);
+            style.image_device_scale = host_style.image_device_scale;
             if is_placeholder {
                 // Chromium's light native-control placeholder color. Author
                 // declarations cascade over this UA-origin initial value.
-                style.color = Some([117, 117, 117, 255]);
+                style.color = Some(crate::color::CssColor::Rgba([117, 117, 117, 255]));
             }
             let inherited_color_scheme_dark = host_style.color_scheme_dark;
-            let mut generated_content = None;
+            if let Some(opening) = quote {
+                crate::style::apply_value(&mut style, "content", if opening { "open-quote" } else { "close-quote" });
+            }
+            let view_origin = view.filter(|v| v.timeline.is_some_and(|timeline| timeline.waapi_for_node(nid, v.sample.time)
+                .any(|(effect, _)| effect.tracks.has_origin_rollback))).map(|_| style.clone());
             for &(_, _, index) in &normal_matched {
                 let rule = &rules.rules[index];
                 if !rule.normal_flags.has_color_scheme {
                     continue;
                 }
                 let expanded =
-                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid)));
                 crate::style::apply_color_scheme_declarations_from(
                     &mut style,
                     &expanded,
@@ -3475,7 +3880,7 @@ impl Stylesheet {
                 let expanded = substitute_declarations(
                     &rule.important_decls,
                     props,
-                    rule.important_flags.has_var,
+                    rule.important_flags.has_var, Some((tree, nid)),
                 );
                 crate::style::apply_color_scheme_declarations_from(
                     &mut style,
@@ -3483,27 +3888,41 @@ impl Stylesheet {
                     inherited_color_scheme_dark,
                 );
             }
-            for &(_, _, index) in &normal_matched {
-                let rule = &rules.rules[index];
-                let expanded =
-                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
-                crate::style::apply_declarations_with_locked_color_scheme(&mut style, &expanded);
-                if let Some(value) = extract_content(&expanded, tree, nid) {
-                    generated_content = value;
+            if view.is_some() && normal_matched.iter().any(|&(_, _, index)| rules.rules[index].normal_flags.rolls_back) {
+                let blocks: Vec<_> = normal_matched.iter().map(|&(_, _, index)| {
+                    let rule = &rules.rules[index];
+                    (substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid))),
+                        rule.layer.as_ref())
+                }).collect();
+                rollback::author_rules(&mut style, &blocks);
+            } else {
+                for &(_, _, index) in &normal_matched {
+                    let rule = &rules.rules[index];
+                    let expanded =
+                        substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid)));
+                    crate::style::apply_declarations_with_locked_color_scheme(&mut style, &expanded);
                 }
             }
+            if let Some((subject, timeline)) = view.and_then(|v| Some((v, v.timeline?))) {
+                sample_waapi_properties_from_origin(timeline, nid, &mut style, subject.sample, Some(props),
+                    Some(&subject.role.css_name(subject.name)), Some(host_style), view_origin.as_ref());
+            }
+            let mut important = String::new();
             for &(_, _, index) in &important_matched {
                 let rule = &rules.rules[index];
                 let expanded = substitute_declarations(
                     &rule.important_decls,
                     props,
-                    rule.important_flags.has_var,
+                    rule.important_flags.has_var, Some((tree, nid)),
                 );
                 crate::style::apply_declarations_with_locked_color_scheme(&mut style, &expanded);
-                if let Some(value) = extract_content(&expanded, tree, nid) {
-                    generated_content = value;
-                }
+                important.push_str(&expanded);
+                important.push(';');
             }
+            style.pseudo_important = (!important.is_empty()).then(|| important.into());
+            let content = crate::style::longhands::raw(&style, "content");
+            let content = if content == "inherit" { crate::style::longhands::raw(host_style, "content") } else { content };
+            let generated_content = generated_content_items(content);
             style.before_content = generated_content
                 .as_ref()
                 .map(|items| generated_content_with_zero_counters(items));
@@ -3516,12 +3935,20 @@ impl Stylesheet {
                     style.color = host_style.color;
                 }
                 Some(style)
-            } else if style.generated_content.is_some() || style.content_image.is_some() {
+            } else if query.is_some() || style.generated_content.is_some() || style.content_image.is_some() {
                 Some(style)
             } else {
                 None
             }
         };
+        if let Some(name) = query {
+            let rules = match name {
+                "before" => Some(&self.before_rules), "after" => Some(&self.after_rules),
+                "placeholder" => Some(&self.placeholder_rules), _ => self.named_pseudo_rules.get(name),
+            };
+            if let Some(map) = rules { return (build(map, matcher, name == "placeholder"), None, None); }
+            return (view.and_then(|_| build(&PseudoRuleMap::default(), matcher, false)), None, None);
+        }
         let supports_placeholder = tree
             .borrow_node(nid)
             .is_some_and(|node| {
@@ -3751,6 +4178,7 @@ impl Stylesheet {
             animation_sample,
             animation_timeline,
             false,
+            None,
         )
     }
 
@@ -3819,6 +4247,7 @@ impl Stylesheet {
             animation_sample,
             animation_timeline,
             false,
+            None,
         )
     }
 
@@ -3844,6 +4273,7 @@ impl Stylesheet {
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
+        ancestors: Option<&HashMap<NodeId, LayoutStyle>>,
     ) -> Option<HashMap<String, String>> {
         self.apply_internal(
             tree,
@@ -3861,6 +4291,7 @@ impl Stylesheet {
             animation_sample,
             animation_timeline,
             ancestor_display_none,
+            ancestors,
         )
     }
 
@@ -3881,7 +4312,14 @@ impl Stylesheet {
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
+        ancestors: Option<&HashMap<NodeId, LayoutStyle>>,
     ) -> Option<HashMap<String, String>> {
+        let queried = animation_timeline.queried_before.remove(&nid);
+        let before = queried.as_ref().or_else(|| ancestors.and_then(|styles| styles.get(&nid)))
+            .filter(|old| !old.ancestor_display_none && old.display != crate::Display::None);
+        style.ancestor_display_none = ancestor_display_none;
+        let starting_seed = self.starting.as_deref().filter(|_| before.is_none() && !ancestor_display_none)
+            .map(|sheet| (sheet, style.clone()));
         let shadow_host_declarations = shadow_host_sheet
             .map(|sheet| {
                 sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
@@ -3925,15 +4363,15 @@ impl Stylesheet {
         // stylesheet has very few important declarations, so cloning and
         // sorting every matching normal-only rule into an empty important pass
         // is substantial wasted work on every element.
-        let mut normal_matched: Vec<(u32, usize, usize)> = Vec::new();
-        let mut important_matched: Vec<(u32, usize, usize)> = Vec::new();
+        let mut normal_matched: Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)> = Vec::new();
+        let mut important_matched: Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)> = Vec::new();
         if self.candidate_slot_count != 0 {
             matcher.begin_candidate_collection(self.candidate_slot_count);
         }
         let mut consider =
             |bucket: Option<&Vec<usize>>,
-             normal_matched: &mut Vec<(u32, usize, usize)>,
-             important_matched: &mut Vec<(u32, usize, usize)>| {
+             normal_matched: &mut Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)>,
+             important_matched: &mut Vec<(u32, (std::cmp::Reverse<usize>, usize), usize)>| {
                 if let Some(idxs) = bucket {
                     for &i in idxs {
                         let rule = &self.rules[i];
@@ -3944,15 +4382,15 @@ impl Stylesheet {
                         }
                         // Container lookup is an ancestor walk. Keep it behind
                         // selector matching and cache the result per condition.
-                        if matcher.matches(tree, nid, &rule.sel)
-                            && self.container_condition_is_active(
+                        let Some(distance) = matcher.scope_proximity(tree, nid, &rule.sel) else { continue };
+                        if self.container_condition_is_active(
                                 rule.container_condition_id,
                                 nid,
                                 ContainerQuerySubjectKind::Element,
                                 &mut evaluator,
                             )
                         {
-                            let matched = (rule.specificity, rule.order, i);
+                            let matched = (rule.specificity, (std::cmp::Reverse(distance), rule.order), i);
                             if !rule.normal_decls.is_empty() {
                                 normal_matched.push(matched);
                             }
@@ -4043,7 +4481,7 @@ impl Stylesheet {
         }
 
         let (inline_normal, inline_important) = inline_css
-            .map(crate::style::partition_declarations)
+            .map(crate::style::partition_style_rule)
             .unwrap_or_default();
 
         // Pass 1: collect this element's own custom properties (`--x: value`),
@@ -4071,6 +4509,8 @@ impl Stylesheet {
         // Detect the uncommon transition before cloning the potentially large
         // custom-property map. This follows the browser rule-tree model where
         // unchanged computed values are shared down the tree.
+        let root_size = || ancestors.and_then(|all| tree.children(tree.document()).into_iter().find_map(|id| all.get(&id)))
+            .and_then(|s| s.font_size).unwrap_or(16.0);
         let registrations_change_parent = self.registered_custom_properties.iter().any(
             |(name, registration)| {
                 if registration.inherits && parent_props.contains_key(name) {
@@ -4082,43 +4522,34 @@ impl Stylesheet {
                 }
             },
         );
-        let effective = if !has_own_custom_properties && !registrations_change_parent {
+        let mut scheme_values = Vec::new();
+        let mut effective = if !has_own_custom_properties && !registrations_change_parent {
             None
         } else {
-            let mut own: Vec<(String, String)> = Vec::new();
-            let mut collect_custom = |css: &str| {
-                for decl in crate::style::split_declarations(css) {
-                    if let Some((name, val)) = decl.split_once(':') {
-                        let name = name.trim();
-                        if name.starts_with("--") && name.len() > 2 {
-                            own.push((name.to_string(), val.trim().to_string()));
-                        }
-                    }
-                }
-            };
+            let mut own = Vec::new();
             if shadow_normal_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.normal);
+                variables::collect(&shadow_scope_declarations.normal, None, &mut own);
             }
             for &(_, _, i) in &normal_matched {
                 let rule = &self.rules[i];
                 if rule.normal_flags.has_custom_properties {
-                    collect_custom(&rule.normal_decls);
+                    variables::collect(&rule.normal_decls, rule.layer.as_ref(), &mut own);
                 }
             }
             if inline_normal_flags.has_custom_properties {
-                collect_custom(&inline_normal);
+                variables::collect(&inline_normal, None, &mut own);
             }
             for &(_, _, i) in &important_matched {
                 let rule = &self.rules[i];
                 if rule.important_flags.has_custom_properties {
-                    collect_custom(&rule.important_decls);
+                    variables::collect(&rule.important_decls, rule.layer.as_ref(), &mut own);
                 }
             }
             if inline_important_flags.has_custom_properties {
-                collect_custom(&inline_important);
+                variables::collect(&inline_important, None, &mut own);
             }
             if shadow_important_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.important);
+                variables::collect(&shadow_scope_declarations.important, None, &mut own);
             }
 
             let mut resolved_props = parent_props.clone();
@@ -4134,9 +4565,11 @@ impl Stylesheet {
             }
             let registration_changed_props = registrations_change_parent;
             let has_own = !own.is_empty();
-            let mut own_names = std::collections::HashSet::new();
-            for (k, v) in own {
-                own_names.insert(k.clone());
+            let mut own_names = HashMap::new();
+            for (index, declaration) in own.iter().enumerate() {
+                let k = declaration.name.as_ref().to_owned();
+                let v = declaration.value;
+                own_names.insert(declaration.name.as_ref(), index);
                 let registration = self.registered_custom_properties.get(&k);
                 let set_initial = |props: &mut HashMap<String, String>| {
                     if let Some(initial) =
@@ -4158,25 +4591,27 @@ impl Stylesheet {
                         props.remove(&k);
                     }
                 };
+                let mut v = Cow::Borrowed(v);
+                if v.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("attr("))
+                    && registration.is_some_and(|entry| entry.syntax.split('|').all(|part| matches!(
+                        part.trim().trim_end_matches(['+', '#']), "<integer>" | "<number>" | "<length>" |
+                        "<percentage>" | "<length-percentage>" | "<angle>" | "<time>" | "<resolution>"
+                    ))) {
+                    if let Some(value) = tree.with_node(nid, |node| registration::attribute_value(&v, node, 0)).flatten() {
+                        v = Cow::Owned(value);
+                    }
+                }
                 match v.trim().to_ascii_lowercase().as_str() {
                     "initial" => set_initial(&mut resolved_props),
                     "inherit" => inherit(&mut resolved_props),
-                    "unset" | "revert" | "revert-layer"
+                    "unset" | "revert"
                         if registration.is_some_and(|entry| !entry.inherits) =>
                     {
                         set_initial(&mut resolved_props);
                     }
-                    "unset" | "revert" | "revert-layer" => inherit(&mut resolved_props),
+                    "unset" | "revert" => inherit(&mut resolved_props),
                     _ => {
-                        let valid = registration.is_none_or(|entry| {
-                            substitute_var_value(&v, &resolved_props, 0)
-                                .is_some_and(|value| registered_value_matches(entry, &value))
-                        });
-                        if valid {
-                            resolved_props.insert(k, v);
-                        } else {
-                            set_initial(&mut resolved_props);
-                        }
+                        resolved_props.insert(k, v.into_owned());
                     }
                 }
             }
@@ -4186,23 +4621,26 @@ impl Stylesheet {
             // then pass those substituted values to descendants. Re-resolving an
             // inherited `--b:var(--a)` after a child overrides `--a` is observably
             // wrong: browsers keep the parent's already-computed `--b`.
-            let resolution_environment = resolved_props.clone();
-            for name in own_names {
-                let Some(value) = resolution_environment.get(&name) else {
-                    continue;
-                };
-                if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
-                    resolved_props.insert(name, computed);
-                } else if let Some(initial) = self
-                    .registered_custom_properties
-                    .get(&name)
-                    .and_then(|entry| entry.initial_value.clone())
-                {
-                    resolved_props.insert(name, initial);
-                } else {
-                    resolved_props.remove(&name);
+            variables::resolve_declarations(&own, &own_names, &mut resolved_props, |name, value| {
+                let registration = self.registered_custom_properties.get(name);
+                let initial = registration.and_then(|entry| entry.initial_value.as_ref());
+                let inherited = parent_props.get(name).or(initial);
+                let unset = if registration.is_some_and(|entry| !entry.inherits) { initial } else { inherited };
+                match value.as_deref().map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("initial") => initial.cloned(),
+                    Some(v) if v.eq_ignore_ascii_case("inherit") => inherited.cloned(),
+                    Some(v) if v.eq_ignore_ascii_case("revert") || v.eq_ignore_ascii_case("unset") => unset.cloned(),
+                    _ => match (registration, value) {
+                        (Some(entry), Some(v)) if entry.syntax.contains("<color>") && v.to_ascii_lowercase().contains("light-dark(") => {
+                            scheme_values.push((name.to_owned(), v.clone()));
+                            Some(v)
+                        }
+                        (Some(entry), value) => value.and_then(|v| registration::computed(&entry.syntax, &v, style, root_size(), self.viewport))
+                            .or_else(|| unset.cloned()),
+                        (None, value) => value,
+                    }
                 }
-            }
+            });
             if has_own || registration_changed_props {
                 Some(resolved_props)
             } else {
@@ -4210,6 +4648,9 @@ impl Stylesheet {
             }
         };
         let props = effective.as_ref().unwrap_or(parent_props);
+        if local == "rect" {
+            tree.with_node(nid, |node| crate::svg_style::resolve_rect_size_hints(node, style, props));
+        }
 
         let inherited_color_scheme_dark = style.color_scheme_dark;
         // `light-dark()` resolves against the element's final used color
@@ -4220,7 +4661,7 @@ impl Stylesheet {
             let expanded = substitute_declarations(
                 &shadow_scope_declarations.normal,
                 props,
-                shadow_normal_flags.has_var,
+                shadow_normal_flags.has_var, Some((tree, nid)),
             );
             crate::style::apply_color_scheme_declarations_from(
                 style,
@@ -4234,7 +4675,7 @@ impl Stylesheet {
                 continue;
             }
             let expanded =
-                substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+                substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid)));
             crate::style::apply_color_scheme_declarations_from(
                 style,
                 &expanded,
@@ -4243,7 +4684,7 @@ impl Stylesheet {
         }
         if inline_normal_flags.has_color_scheme {
             let expanded =
-                substitute_declarations(&inline_normal, props, inline_normal_flags.has_var);
+                substitute_declarations(&inline_normal, props, inline_normal_flags.has_var, Some((tree, nid)));
             crate::style::apply_color_scheme_declarations_from(
                 style,
                 &expanded,
@@ -4256,7 +4697,7 @@ impl Stylesheet {
                 continue;
             }
             let expanded =
-                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
+                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var, Some((tree, nid)));
             crate::style::apply_color_scheme_declarations_from(
                 style,
                 &expanded,
@@ -4265,7 +4706,7 @@ impl Stylesheet {
         }
         if inline_important_flags.has_color_scheme {
             let expanded =
-                substitute_declarations(&inline_important, props, inline_important_flags.has_var);
+                substitute_declarations(&inline_important, props, inline_important_flags.has_var, Some((tree, nid)));
             crate::style::apply_color_scheme_declarations_from(
                 style,
                 &expanded,
@@ -4276,7 +4717,7 @@ impl Stylesheet {
             let expanded = substitute_declarations(
                 &shadow_scope_declarations.important,
                 props,
-                shadow_important_flags.has_var,
+                shadow_important_flags.has_var, Some((tree, nid)),
             );
             crate::style::apply_color_scheme_declarations_from(
                 style,
@@ -4285,22 +4726,111 @@ impl Stylesheet {
             );
         }
 
+        if tree.is_focus_visible(nid) && !matches!(local, "html" | "body" | "iframe" | "embed" | "object") {
+            let offset = tree.with_node(nid, |node| match local {
+                "input" if node.get_attribute("type").is_some_and(|kind|
+                    kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")) => 2.0,
+                "a" if node.get_attribute("href").is_some() => 1.0,
+                _ => 0.0,
+            }).unwrap_or_default();
+            let tone = if style.color_scheme_dark { 238 } else { 16 };
+            style.outline = crate::OutlineModel {
+                style: crate::BorderStyle::Auto, specified_width: 1.0, offset,
+                color: Some(crate::color::CssColor::Rgba([tone, tone, tone, 255])),
+            };
+        }
+
+        if let Some(properties) = effective.as_mut() {
+            for (name, value) in scheme_values {
+                let entry = &self.registered_custom_properties[&name];
+                if let Some(computed) = registration::computed(&entry.syntax, &value, style, root_size(), self.viewport)
+                    .or_else(|| entry.inherits.then(|| parent_props.get(&name).cloned()).flatten())
+                    .or_else(|| entry.initial_value.clone()) {
+                    properties.insert(name, computed);
+                } else { properties.remove(&name); }
+            }
+        }
+        let props = effective.as_ref().unwrap_or(parent_props);
         // Pass 2: apply normal declarations with `var()` substituted against
         // the resolved custom-property map.
-        let expanded = substitute_declarations(
-            &shadow_scope_declarations.normal,
-            props,
-            shadow_normal_flags.has_var,
-        );
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
-        for &(_, _, i) in &normal_matched {
-            let rule = &self.rules[i];
-            let expanded =
-                substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
-            crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        let can_name_animation = || inline_normal_flags.has_animation || inline_important_flags.has_animation
+            || shadow_normal_flags.has_animation || shadow_important_flags.has_animation
+            || normal_matched.iter().any(|&(_,_,i)| self.rules[i].normal_flags.has_animation)
+            || important_matched.iter().any(|&(_,_,i)| self.rules[i].important_flags.has_animation);
+        let mut has_waapi = false;
+        let mut has_custom_effect = false;
+        let mut rollback = self.has_origin_rollback && can_name_animation();
+        for (effect, _) in animation_timeline.waapi_for_node(nid, animation_sample.time) {
+            has_waapi = true;
+            if effect.pseudo.is_none() {
+                rollback |= effect.tracks.has_origin_rollback;
+                has_custom_effect |= !effect.tracks.custom.is_empty();
+            }
         }
-        let expanded = substitute_declarations(&inline_normal, props, inline_normal_flags.has_var);
-        crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        let before_author = rollback.then(|| style.clone());
+        let custom_base = ((self.has_custom_keyframes && can_name_animation()) || has_custom_effect).then(|| style.clone());
+        let restore_font_layer = |style: &mut LayoutStyle, excluded: Option<Option<&LayerOrder>>, props: &HashMap<String, String>| {
+            if style.font_size_expression.as_deref() != Some("revert-layer") { return; }
+            let mut lower = crate::style::ua_style(local);
+            let mut boundary = None;
+            let mut preceding = (lower.font_size, lower.font_size_raw, lower.font_size_expression.clone());
+            for &(_, _, i) in &normal_matched {
+                let rule = &self.rules[i];
+                if excluded.is_some_and(|layer| !compare_layer_order(rule.layer.as_ref(), layer).is_lt()) { break; }
+                if boundary != Some(rule.layer.as_ref()) {
+                    preceding = (lower.font_size, lower.font_size_raw, lower.font_size_expression.clone());
+                    boundary = Some(rule.layer.as_ref());
+                }
+                let css = substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid)));
+                for declaration in crate::style::split_declarations(&css) {
+                    let Some((property, value)) = declaration.split_once(':') else { continue; };
+                    let property = property.trim();
+                    if property.eq_ignore_ascii_case("font") || property.eq_ignore_ascii_case("font-size") {
+                        crate::style::apply_value(&mut lower, &property.to_ascii_lowercase(), value.trim());
+                    }
+                }
+                if lower.font_size_expression.as_deref() == Some("revert-layer") {
+                    (lower.font_size, lower.font_size_raw, lower.font_size_expression) = preceding.clone();
+                }
+            }
+            (style.font_size, style.font_size_raw, style.font_size_expression) =
+                (lower.font_size, lower.font_size_raw, lower.font_size_expression);
+        };
+        let apply_normal = |style: &mut LayoutStyle, props: &HashMap<String,String>| {
+            if shadow_normal_flags.rolls_back || inline_normal_flags.rolls_back ||
+                self.has_normal_rollback && normal_matched.iter().any(|&(_, _, i)| self.rules[i].normal_flags.rolls_back) {
+                let mut blocks = Vec::with_capacity(normal_matched.len() + 2);
+                blocks.push((substitute_declarations(&shadow_scope_declarations.normal, props, shadow_normal_flags.has_var, Some((tree, nid))), None));
+                for &(_, _, i) in &normal_matched {
+                    let rule = &self.rules[i];
+                    blocks.push((substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid))), rule.layer.as_ref()));
+                }
+                let inline_layer = LayerOrder(Vec::new());
+                blocks.push((substitute_declarations(&inline_normal, props, inline_normal_flags.has_var, Some((tree, nid))), Some(&inline_layer)));
+                rollback::author_rules(style, &blocks);
+                return;
+            }
+            let expanded = substitute_declarations(
+                &shadow_scope_declarations.normal,
+                props,
+                shadow_normal_flags.has_var, Some((tree, nid)),
+            );
+            crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+            for &(_, _, i) in &normal_matched {
+                let rule = &self.rules[i];
+                let expanded =
+                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var, Some((tree, nid)));
+                crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+                restore_font_layer(style, Some(rule.layer.as_ref()), props);
+            }
+            let expanded = substitute_declarations(&inline_normal, props, inline_normal_flags.has_var, Some((tree, nid)));
+            crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+            restore_font_layer(style, None, props);
+        };
+        apply_normal(style, props);
+        let mut css_samples = Vec::new();
+        let mut custom_updates = HashMap::new();
+        let root_size = || font_animation::root_size(tree, ancestors);
 
         // Animation control properties from author !important participate in
         // computed timing, while the animated value itself remains below the
@@ -4313,7 +4843,20 @@ impl Stylesheet {
                 .iter()
                 .any(|&(_, _, i)| self.rules[i].important_flags.has_animation);
         style.animation_has_render_effect = false;
+        style.css_animation_active = false;
+        style.custom_animation_active = false;
         style.animation_effect_impact = crate::AnimationEffectImpact::None;
+        let animation_parent = || ancestors.and_then(|styles|
+            crate::dom::rendered_parent(tree, nid).and_then(|parent| styles.get(&parent)));
+        if style.inherited_transforms != 0 {
+            crate::style::transform_inheritance::resolve(style, animation_parent(), root_size(), self.viewport);
+        }
+        if style.inherited_image_sources != 0 {
+            crate::style::image_values::inherit_sources(style, animation_parent());
+        }
+        if style.inherit_animation != 0 {
+            if let Some(parent) = animation_parent() { animation_controls::inherit(style, parent); }
+        }
         if !self.keyframes.is_empty() && (style.animation_name.is_some() || style.animation_lists.is_some() || important_has_animation)
         {
             let mut animation_style = style.clone();
@@ -4322,16 +4865,19 @@ impl Stylesheet {
             for &(_, _, i) in &important_matched {
                 let rule = &self.rules[i];
                 let expanded = substitute_declarations(
-                    &rule.important_decls, props, rule.important_flags.has_var,
+                    &rule.important_decls, props, rule.important_flags.has_var, Some((tree, nid)),
                 );
                 crate::style::apply_animation_declarations(&mut animation_style, &expanded);
             }
-            let expanded = substitute_declarations(&inline_important, props, inline_important_flags.has_var);
+            let expanded = substitute_declarations(&inline_important, props, inline_important_flags.has_var, Some((tree, nid)));
             crate::style::apply_animation_declarations(&mut animation_style, &expanded);
             let expanded = substitute_declarations(
-                &shadow_scope_declarations.important, props, shadow_important_flags.has_var,
+                &shadow_scope_declarations.important, props, shadow_important_flags.has_var, Some((tree, nid)),
             );
             crate::style::apply_animation_declarations(&mut animation_style, &expanded);
+            if animation_style.inherit_animation != 0 {
+                if let Some(parent) = animation_parent() { animation_controls::inherit(&mut animation_style, parent); }
+            }
             if ancestor_display_none || animation_style.display == crate::Display::None {
                 animation_timeline.suppress_css_animation(nid, animation_sample);
             } else {
@@ -4344,20 +4890,21 @@ impl Stylesheet {
                     };
                 let names: Vec<_> = entries.iter().map(|(name, _)|
                     name.filter(|name| self.keyframes.contains_key(*name))).collect();
-                animation_timeline.retain_css_animation_indices(nid, &names, animation_sample);
+                animation_timeline.retain_css_animation_indices(nid, None, &names, animation_sample);
                 for (index, ((_, timing), name)) in entries.iter().zip(names).enumerate() {
                     let Some(name) = name else { continue; };
                     let Some(keyframes) = self.keyframes.get(name) else { continue; };
-                    style.animation_has_render_effect |= !keyframes.tracks.is_empty();
-                    style.animation_effect_impact = style.animation_effect_impact.max(keyframes
-                        .tracks.keys().copied().map(AnimatedProperty::effect_impact)
-                        .max().unwrap_or_default());
-                    let local_sample = animation_timeline.sample_for(
-                        nid, index, crate::AnimationInstanceKey { name: name.to_string() },
-                        *timing, animation_sample,
-                    );
-                    if index == 0 { style.animation_local_time_ms = local_sample.milliseconds; }
-                    sample_animation_properties(keyframes, style, timing, local_sample, props);
+                    let Some((local_sample, active, backwards)) = animation_timeline.sample_for(
+                        nid, index, crate::AnimationInstanceKey { name: name.to_string() }, *timing, animation_sample,
+                    ) else { continue; };
+                    let progress = animation_directed_progress(timing, local_sample, backwards);
+                    if !keyframes.custom.is_empty() {
+                        if let Some(progress) = progress {
+                            composition::custom::sample(keyframes, &self.registered_custom_properties, props, parent_props, progress,
+                                style.easing_for_index(index), 0.0, style, root_size(), self.viewport, &mut custom_updates);
+                        }
+                    }
+                    css_samples.push((keyframes, progress, local_sample, active, index));
                 }
             }
         } else {
@@ -4369,13 +4916,44 @@ impl Stylesheet {
         // author !important. Keep the renderer-side effect separate from the
         // authored declaration block so cancel() reveals the exact underlying
         // value and CSSOM never observes a synthetic inline rewrite.
-        let has_waapi = animation_timeline
-            .waapi_for_node(nid, animation_sample.time)
-            .next()
-            .is_some();
+        if has_custom_effect {
+            for (effect, time) in animation_timeline.waapi_for_node(nid, animation_sample.time) {
+                if effect.tracks.custom.is_empty() || effect.pseudo.is_some() { continue; }
+                if let Some(position) = waapi_position(effect, time) {
+                    composition::custom::sample(&effect.tracks, &self.registered_custom_properties, props, parent_props, position.progress,
+                        None, if effect.accumulate_iterations { position.iteration } else { 0.0 }, style, root_size(), self.viewport, &mut custom_updates);
+                }
+            }
+        }
+        let effective = if let Some(mut base) = custom_base.filter(|_| !custom_updates.is_empty()) {
+            let normals = std::iter::once(shadow_scope_declarations.normal.as_str())
+                .chain(normal_matched.iter().map(|&(_, _, i)| self.rules[i].normal_decls.as_str())).chain([inline_normal.as_ref()]);
+            let important = important_matched.iter().map(|&(_, _, i)| self.rules[i].important_decls.as_str())
+                .chain([inline_important.as_ref(), shadow_scope_declarations.important.as_str()]);
+            let vars = composition::custom::dependents(normals.map(|v| (v,false)).chain(important.map(|v| (v,true))), props, custom_updates);
+            apply_normal(&mut base, &vars);
+            *style = base;
+            Some(vars)
+        } else { effective };
+        let props = effective.as_ref().unwrap_or(parent_props);
+        for (keyframes, progress, local_sample, active, index) in css_samples {
+            style.animation_has_render_effect |= !keyframes.is_empty();
+            style.css_animation_active |= active && !keyframes.tracks.is_empty();
+            style.custom_animation_active |= active && !keyframes.custom.is_empty();
+            style.animation_effect_impact = style.animation_effect_impact.max(keyframes.impact());
+            if index == 0 { style.animation_local_time_ms = local_sample.milliseconds; }
+            style.animation_root_font_size = Some(root_size());
+            if let Some(progress) = progress {
+                sample_animation_properties(keyframes, style, progress, props, animation_parent(), before_author.as_ref(), index);
+            }
+        }
+        crate::svg_animation::apply_sampled_properties(style);
         let waapi_underlying_transform_ops = has_waapi.then(|| style.transform_ops.clone());
         let waapi_underlying_opacity = style.opacity;
-        sample_waapi_properties(animation_timeline, nid, style, animation_sample);
+        if has_waapi {
+            style.animation_root_font_size = Some(root_size());
+            sample_waapi_properties_from_origin(animation_timeline, nid, style, animation_sample, Some(props), None, animation_parent(), before_author.as_ref());
+        }
 
         let important_has_transform = shadow_important_flags.has_transform
             || inline_important_flags.has_transform
@@ -4391,16 +4969,18 @@ impl Stylesheet {
         for &(_, _, i) in &important_matched {
             let rule = &self.rules[i];
             let expanded =
-                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
+                substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var, Some((tree, nid)));
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+            restore_font_layer(style, Some(rule.layer.as_ref()), props);
         }
         let expanded =
-            substitute_declarations(&inline_important, props, inline_important_flags.has_var);
+            substitute_declarations(&inline_important, props, inline_important_flags.has_var, Some((tree, nid)));
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        restore_font_layer(style, None, props);
         let expanded = substitute_declarations(
             &shadow_scope_declarations.important,
             props,
-            shadow_important_flags.has_var,
+            shadow_important_flags.has_var, Some((tree, nid)),
         );
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         style.waapi_sample_state =
@@ -4412,6 +4992,50 @@ impl Stylesheet {
                     opacity_fast_path: !important_has_opacity,
                 })
             });
+        if style.inherited_transforms != 0 {
+            crate::style::transform_inheritance::resolve(style, animation_parent(), root_size(), self.viewport);
+        }
+        if style.inherited_image_sources != 0 {
+            crate::style::image_values::inherit_sources(style, animation_parent());
+        }
+        if important_has_animation && style.inherit_animation != 0 {
+            if let Some(parent) = animation_parent() { animation_controls::inherit(style, parent); }
+        }
+        style.transition_active = false;
+        if let Some(list) = style.transitions.take() {
+            if !ancestor_display_none && (style.display != crate::Display::None || (before.is_some() && list.transitions_display())) {
+                let mut animated = std::collections::HashSet::new();
+                for (effect, local) in animation_timeline.waapi_for_node(nid,animation_sample.time) {
+                    if effect.pseudo.is_some() || animation_effect_progress(&effect.animation.timing,local,
+                        effect.iteration_start,effect.end_delay, effect.playback_rate < 0.0, effect.aligned_edges).is_none() { continue; }
+                    animated.extend(effect.tracks.tracks.keys().copied());
+                    for frame in &effect.animation.keyframes {
+                        if frame.opacity.is_some() { animated.insert(AnimatedProperty::Opacity); }
+                        if frame.transform.is_some() { animated.insert(AnimatedProperty::Transform); }
+                    }
+                }
+                let starting = starting_seed.map(|(sheet, mut seed)| {
+                    sheet.apply_internal(tree, matcher, nid, id, classes, local, &mut seed, parent_props, inline_css,
+                        shadow_host_sheet, slotted_scopes, evaluator, animation_sample, &mut Default::default(),
+                        ancestor_display_none, ancestors);
+                    seed
+                }).filter(|seed| seed.display != crate::Display::None);
+                let inherited_color = ancestors.and_then(|styles| {
+                    let mut node = nid;
+                    loop {
+                        node = crate::dom::rendered_parent(tree, node)?;
+                        if let Some(color) = styles.get(&node)?.color { return Some(color); }
+                    }
+                });
+                animation_timeline.transitions.entry((nid,None)).or_default().sample(style, before.or(starting.as_ref()), &list, animation_sample, &animated, inherited_color);
+            }
+            if ancestor_display_none || style.display == crate::Display::None {
+                animation_timeline.transitions.remove(&(nid,None));
+            }
+            style.transitions = Some(list);
+        } else if !animation_timeline.transitions.is_empty() {
+            animation_timeline.transitions.remove(&(nid,None));
+        }
         effective
     }
 }
@@ -4441,13 +5065,13 @@ pub(crate) fn resample_visual_waapi(
         return None;
     }
     let has_transform_effect = animations.iter().any(|(animation, _)| {
-        animation.keyframes.iter().any(|frame| frame.transform.is_some())
+        animation.animation.keyframes.iter().any(|frame| frame.transform.is_some())
     });
     let has_opacity_effect = animations.iter().any(|(animation, _)| {
-        animation.keyframes.iter().any(|frame| frame.opacity.is_some())
+        animation.animation.keyframes.iter().any(|frame| frame.opacity.is_some())
     });
     let all_effects_supported = animations.iter().all(|(animation, _)| {
-        animation
+        animation.pseudo.is_none() && animation.tracks.is_empty() && animation.animation
             .keyframes
             .iter()
             .any(|frame| frame.transform.is_some() || frame.opacity.is_some())
@@ -4467,7 +5091,7 @@ pub(crate) fn resample_visual_waapi(
         crate::CB_TRIGGER_TRANSFORM,
         has_underlying_transform,
     );
-    sample_waapi_properties(timeline, node, &mut sampled, sample);
+    sample_waapi_properties(timeline, node, &mut sampled, sample, None, None, None);
     Some(ResampledVisualWaapi {
         transform_ops: sampled.transform_ops,
         opacity: sampled.opacity,
@@ -4479,23 +5103,58 @@ pub(crate) fn resample_visual_waapi(
     })
 }
 
-fn sample_waapi_properties(
+fn waapi_position(effect: &crate::RegisteredAnimation, local_time: crate::AnimationSampleTime) -> Option<EffectPosition> {
+    let animation = &effect.animation;
+    let mut position = animation_effect_progress(&animation.timing, local_time, effect.iteration_start, effect.end_delay, effect.playback_rate < 0.0, effect.aligned_edges)?;
+    position.progress = if let Some(curve) = &effect.curve {
+        curve.sample_boundary(position.progress, position.before)
+    } else if let Some(samples) = animation.linear_easing.as_deref() {
+        sample_linear_easing(samples, position.progress)
+    } else if let Some(points) = animation.easing {
+        sample_cubic_bezier(points, position.progress)
+    } else { position.progress };
+    Some(position)
+}
+
+pub(crate) fn sample_waapi_properties(
     timeline: &crate::AnimationTimelineState,
     node: NodeId,
     style: &mut LayoutStyle,
     sample: crate::AnimationSample,
+    props: Option<&HashMap<String, String>>,
+    pseudo: Option<&str>,
+    parent: Option<&LayoutStyle>,
 ) {
-    for (animation, local_time) in timeline.waapi_for_node(node, sample.time) {
-        let Some(mut progress) = animation_directed_progress(&animation.timing, local_time) else {
-            continue;
-        };
-        if let Some(samples) = animation.linear_easing.as_deref() {
-            progress = sample_linear_easing(samples, progress);
-        } else if let Some(points) = animation.easing {
-            progress = sample_cubic_bezier(points, progress);
-        }
+    sample_waapi_properties_from_origin(timeline, node, style, sample, props, pseudo, parent, None);
+}
+
+fn sample_waapi_properties_from_origin(
+    timeline: &crate::AnimationTimelineState,
+    node: NodeId,
+    style: &mut LayoutStyle,
+    sample: crate::AnimationSample,
+    props: Option<&HashMap<String, String>>,
+    pseudo: Option<&str>,
+    parent: Option<&LayoutStyle>,
+    before_author: Option<&LayoutStyle>,
+) {
+    for (effect, local_time) in timeline.waapi_for_node(node, sample.time) {
+        if effect.pseudo.as_deref() != pseudo { continue; }
+        let restricted = pseudo.and_then(|p| p.strip_prefix("::")).filter(|p| pseudo_style::restricted(p));
+        let animation = &effect.animation;
+        let Some(position) = waapi_position(effect, local_time) else { continue };
+        let progress = position.progress;
         let underlying = style.clone();
 
+        if let Some(props) = props {
+            for (property, track) in effect.tracks.sampled_tracks(&underlying) {
+                if restricted.is_some_and(|p| !pseudo_style::allows(p, property.css_name())) { continue; }
+                if let Some(value) = sample_property_track(property, track, &underlying, progress, props, effect.keyframe_curve.as_ref(), parent, before_author, if effect.accumulate_iterations { position.iteration } else { 0.0 }) {
+                    apply_animation_value(style, property, value);
+                }
+            }
+        }
+        if restricted.is_some() { continue; }
         let opacity_track = animation
             .keyframes
             .iter()
@@ -4519,21 +5178,23 @@ fn sample_waapi_properties(
                 }
                 let mut endpoint = underlying.clone();
                 crate::style::apply_animation_property_value(&mut endpoint, "transform", value);
-                Some((frame.offset, endpoint.transform_ops))
+                Some((frame.offset, AnimationValue::Transform(endpoint.transform_ops), None))
             })
             .collect::<Vec<_>>();
-        if let Some(value) = sample_transform_waapi_track(
-            &transform_track,
-            underlying.transform_ops.clone(),
-            progress,
-        ) {
-            apply_animation_value(
-                style,
-                AnimatedProperty::Transform,
-                AnimationValue::Transform(value),
-            );
+        if !transform_track.is_empty() {
+            let base = AnimationValue::Transform(underlying.transform_ops);
+            if let Some(value) = sample_resolved_track(transform_track, base, progress, None, 0.) {
+                apply_animation_value(style, AnimatedProperty::Transform, value);
+            }
         }
     }
+}
+
+pub fn sample_animation_easing(value: &str, progress: f64, before: bool) -> Option<f64> {
+    Some(match easing::parse(value)? {
+        Easing::Steps(count, pos) => easing::sample_steps(count, pos, progress, before),
+        curve => f64::from(curve.sample_boundary(progress as f32, before)),
+    })
 }
 
 fn sample_linear_easing(samples: &[f32], progress: f32) -> f32 {
@@ -4546,8 +5207,16 @@ fn sample_linear_easing(samples: &[f32], progress: f32) -> f32 {
     samples[index] + (samples[index + 1] - samples[index]) * local
 }
 
-fn sample_cubic_bezier(points: [f32; 4], progress: f32) -> f32 {
+pub(crate) fn sample_cubic_bezier(points: [f32; 4], progress: f32) -> f32 {
     let [x1, y1, x2, y2] = points;
+    if progress <= 0.0 {
+        return if x1 > 0.0 { progress * y1 / x1 } else if x2 > 0.0 && y1 == 0.0 { progress * y2 / x2 } else { 0.0 };
+    }
+    if progress >= 1.0 {
+        let slope = if x2 < 1.0 { (1.0-y2)/(1.0-x2) }
+            else if x1 < 1.0 && y2 == 1.0 { (1.0-y1)/(1.0-x1) } else { 0.0 };
+        return 1.0 + (progress-1.0)*slope;
+    }
     let target = progress.clamp(0.0, 1.0);
     let component = |t: f32, first: f32, second: f32| {
         let inverse = 1.0 - t;
@@ -4558,13 +5227,15 @@ fn sample_cubic_bezier(points: [f32; 4], progress: f32) -> f32 {
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..14 {
         let middle = (low + high) * 0.5;
-        if component(middle, x1, x2) < target {
+        let x = component(middle, x1, x2);
+        if x == target { return component(middle, y1, y2); }
+        if x < target {
             low = middle;
         } else {
             high = middle;
         }
     }
-    component((low + high) * 0.5, y1, y2).clamp(0.0, 1.0)
+    component((low + high) * 0.5, y1, y2)
 }
 
 fn sample_numeric_waapi_track(
@@ -4574,16 +5245,6 @@ fn sample_numeric_waapi_track(
 ) -> Option<f32> {
     sample_waapi_track(track, underlying, progress, |from, to, position| {
         from + (to - from) * position
-    })
-}
-
-fn sample_transform_waapi_track(
-    track: &[(f32, Vec<crate::TransformOp>)],
-    underlying: Vec<crate::TransformOp>,
-    progress: f32,
-) -> Option<Vec<crate::TransformOp>> {
-    sample_waapi_track(track, underlying, progress, |from, to, position| {
-        interpolate_transform_list(from, to, position)
     })
 }
 
@@ -4614,13 +5275,13 @@ fn sample_waapi_track<T: Clone>(
     {
         return Some(value.clone());
     }
-    if progress < resolved[0].0 {
+    if progress < resolved[0].0 && resolved.get(1).is_some_and(|stop| stop.0 == resolved[0].0) {
         return Some(resolved[0].1.clone());
     }
-    for pair in resolved.windows(2) {
+    for (index, pair) in resolved.windows(2).enumerate() {
         let (from_offset, from) = (&pair[0].0, &pair[0].1);
         let (to_offset, to) = (&pair[1].0, &pair[1].1);
-        if progress <= *to_offset {
+        if progress <= *to_offset || index + 2 == resolved.len() {
             if progress == *to_offset || from_offset == to_offset {
                 return Some(to.clone());
             }
@@ -4659,23 +5320,41 @@ fn compile_keyframe_body(css: &str) -> Keyframes {
         return Keyframes::default();
     }
 
+    let mut custom = HashMap::<String, Vec<PropertyTrackStop>>::new();
     let mut tracks = HashMap::<AnimatedProperty, Vec<PropertyTrackStop>>::new();
     for (offset, stop) in normalized_keyframe_offsets(&stops) {
         // CSS Animations ignores important declarations in keyframes.
         let (normal, _) = crate::style::partition_declarations(&stop.declarations);
         let mut declarations = HashMap::<AnimatedProperty, AnimatedDeclaration>::new();
-        for raw in crate::style::split_declarations(&normal) {
+        let mut custom_declarations = HashMap::new();
+        let mut easing = None;
+        let mut composite = None;
+        for (order, raw) in crate::style::split_declarations(&normal).into_iter().enumerate() {
             let Some((name, value)) = raw.trim().split_once(':') else {
                 continue;
             };
-            let name = name.trim().to_ascii_lowercase();
+            let name = name.trim();
+            if name.starts_with("--") {
+                custom_declarations.insert(name.to_owned(), value.trim().to_owned());
+                continue;
+            }
+            let name = name.to_ascii_lowercase();
             let value = value.trim();
+            if name == "animation-composition" {
+                composite = composition::Composite::parse(value).or(composite);
+                continue;
+            }
+            if name == "animation-timing-function" {
+                easing = easing::parse(value).or(easing);
+                continue;
+            }
             if value.is_empty()
                 || (!value.contains("var(") && !supports_animation_declaration(&name, value))
             {
                 continue;
             }
             let declaration = AnimatedDeclaration {
+                order,
                 name: name.clone(),
                 value: value.to_string(),
             };
@@ -4683,15 +5362,21 @@ fn compile_keyframe_body(css: &str) -> Keyframes {
                 declarations.insert(property, declaration.clone());
             }
         }
+        for (name, value) in custom_declarations {
+            custom.entry(name.clone()).or_default().push(PropertyTrackStop {
+                offset, source_order: stop.source_order, easing: easing.clone(), composite,
+                declaration: AnimatedDeclaration { order: 0, name, value },
+            });
+        }
         for (property, declaration) in declarations {
             tracks.entry(property).or_default().push(PropertyTrackStop {
                 offset,
                 source_order: stop.source_order,
-                declaration,
+                easing: easing.clone(), composite, declaration,
             });
         }
     }
-    for track in tracks.values_mut() {
+    for track in tracks.values_mut().chain(custom.values_mut()) {
         track.sort_by(|left, right| {
             left.offset
                 .total_cmp(&right.offset)
@@ -4707,7 +5392,9 @@ fn compile_keyframe_body(css: &str) -> Keyframes {
         }
         *track = merged;
     }
-    Keyframes { stops, tracks }
+    let has_origin_rollback = tracks.values().flatten().any(|s| s.declaration.value.eq_ignore_ascii_case("revert") || s.declaration.value.contains("var("));
+    let size_aliases = size_interpolation::AliasedTracks::new(&tracks, true);
+    Keyframes { stops, tracks, custom, has_origin_rollback, size_aliases }
 }
 
 fn supports_animation_declaration(name: &str, value: &str) -> bool {
@@ -4741,9 +5428,48 @@ fn extract_keyframes(css: &str) -> Vec<(String, Keyframes)> {
 }
 
 fn animated_properties_for_declaration(name: &str) -> Vec<AnimatedProperty> {
+    if let Some(index) = size_interpolation::LOGICAL.iter().position(|&p| p == name) {
+        return vec![AnimatedProperty::LogicalSize(index)];
+    }
+    if name == "contain-intrinsic-size" { return vec![AnimatedProperty::IntrinsicSize(0), AnimatedProperty::IntrinsicSize(1)]; }
+    if let Some(i) = crate::style::intrinsic_size::NAMES.iter().position(|k| *k == name) {
+        return vec![AnimatedProperty::IntrinsicSize(i)];
+    }
+    if let Some(&property) = crate::svg_style::GEOMETRY.iter().find(|&&p| p == name) {
+        return vec![AnimatedProperty::SvgGeometry(property)];
+    }
+    if let Some(prop) = crate::svg_style::property(name) {
+        if !composition::decoration::PROPERTIES.contains(&name) {
+            return vec![AnimatedProperty::SvgProperty(prop.name)];
+        }
+    }
     use AnimatedProperty::*;
+    if name == "text-decoration" {
+        return vec![Longhand("text-decoration-line"), Longhand("text-decoration-thickness"), Longhand("text-decoration-style"), Longhand("text-decoration-color")];
+    }
+    if name == "text-emphasis" { return vec![Longhand("text-emphasis-style"), Longhand("text-emphasis-color")]; }
+    if let Some((key, _, _)) = crate::style::longhands::property(name) { return vec![Longhand(key)]; }
+    if name.starts_with("font") {
+        if let Some(properties) = font_animation::properties(name) { return properties; }
+    }
     match name {
+        "aspect-ratio" => vec![AspectRatio],
+        "line-height" => vec![LineHeight],
+        "border-spacing" => vec![BorderSpacing(0), BorderSpacing(1)],
+        "display" => vec![Display],
+        "content-visibility" => vec![ContentVisibility],
+        "column-count" => vec![ColumnCount],
+        "columns" => vec![Longhand("column-width"), ColumnCount],
+        "filter" => vec![Filter],
+        "backdrop-filter" | "-webkit-backdrop-filter" => vec![BackdropFilter],
+        "box-shadow" => vec![BoxShadow],
+        "text-shadow" => vec![TextShadow],
         "transform" => vec![Transform],
+        "transform-origin" => vec![TransformOrigin],
+        "perspective-origin" => vec![PerspectiveOrigin],
+        "perspective" => vec![Length("perspective")],
+        "letter-spacing" => vec![Length("letter-spacing")],
+        "word-spacing" => vec![Length("word-spacing")],
         "translate" => vec![Translate],
         "rotate" => vec![Rotate],
         "scale" => vec![Scale],
@@ -4781,7 +5507,19 @@ fn animated_properties_for_declaration(name: &str) -> Vec<AnimatedProperty> {
         "opacity" => vec![Opacity],
         "color" | "-webkit-text-fill-color" => vec![Color],
         "background-color" => vec![BackgroundColor],
-        "background" => vec![BackgroundColor, BackgroundPosition],
+        "background-position" => vec![Decoration("background-position-x"), Decoration("background-position-y")],
+        "background" => vec![BackgroundColor, Decoration("background-position-x"), Decoration("background-position-y"), Decoration("background-image"), Decoration("background-size")],
+        "mask" | "-webkit-mask" => vec![Decoration("mask-image"), Decoration("mask-position"), Decoration("mask-size")],
+        "border-image" => ["border-image-source","border-image-slice","border-image-width","border-image-outset"].map(Decoration).to_vec(),
+        "border-radius" | "-webkit-border-radius" => composition::decoration::CORNERS.map(Decoration).to_vec(),
+        _ if name.starts_with("corner-") => crate::style::border_shape::corner_longhands(name)
+            .into_iter().flatten().copied().map(Decoration).collect(),
+        "-webkit-clip-path" => vec![Decoration("clip-path")],
+        "-webkit-box-decoration-break" => vec![Decoration("box-decoration-break")],
+        "-webkit-mask-image" => vec![Decoration("mask-image")],
+        "outline" => vec![OutlineColor, Scalar("outline-width"), OutlineStyle],
+        "outline-color" => vec![OutlineColor],
+        "outline-style" => vec![OutlineStyle],
         "border-color" => vec![
             BorderTopColor,
             BorderRightColor,
@@ -4798,10 +5536,30 @@ fn animated_properties_for_declaration(name: &str) -> Vec<AnimatedProperty> {
         "border-right" | "border-right-color" => vec![BorderRightColor],
         "border-bottom" | "border-bottom-color" => vec![BorderBottomColor],
         "border-left" | "border-left-color" => vec![BorderLeftColor],
-        "background-position" => vec![BackgroundPosition],
         "visibility" => vec![Visibility],
-        _ => Vec::new(),
+        _ => composition::decoration::PROPERTIES.iter().find(|p| **p == name).map(|p| Decoration(p))
+            .or_else(|| composition::DISCRETE.iter().find(|p| **p == name).map(|p| Discrete(p)))
+            .or_else(|| composition::SCALARS.iter().find(|p| **p == name).map(|p| Scalar(p)))
+            .into_iter().collect(),
     }
+}
+
+pub fn serialize_keyframe_selector(value: &str) -> Option<String> {
+    let mut result = Vec::new();
+    for part in crate::style::split_top_level(value, ',') {
+        let parts = crate::style::split_ws_paren(part.trim());
+        let (name, value) = match parts.as_slice() {
+            [v] => (None,*v),
+            [name,v] if animation_range::named(&name.to_ascii_lowercase()) => (Some(name.to_ascii_lowercase()),*v),
+            _ => return None,
+        };
+        if name.is_some() && matches!(value.to_ascii_lowercase().as_str(),"from" | "to") { return None; }
+        let offset = parse_keyframe_offset(value)?;
+        let percent = if value.trim_start().starts_with("calc(") { value.to_string() }
+            else { format!("{}%",offset*100.0) };
+        result.push(name.map_or_else(|| percent.clone(), |n| format!("{n} {percent}")));
+    }
+    Some(result.join(", "))
 }
 
 fn parse_keyframe_offset(value: &str) -> Option<f32> {
@@ -4809,6 +5567,7 @@ fn parse_keyframe_offset(value: &str) -> Option<f32> {
     match value.as_str() {
         "from" => Some(0.0),
         "to" => Some(1.0),
+        s if s.starts_with("calc(") => crate::style::functional_percentage_factor(s).filter(|t| (0.0..=1.0).contains(t)),
         _ => value
             .strip_suffix('%')?
             .trim()
@@ -4826,45 +5585,79 @@ enum AnimationPhase {
     After,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum AnimatedLength {
     Auto,
     Dimension(crate::Dimension),
     Expression(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum AnimationValue {
+    RegisteredList(registration::AnimatedList),
+    AspectRatio(crate::style::aspect_ratio::AspectRatio),
+    IntrinsicSize(crate::style::intrinsic_size::Size),
+    FontAxes(Vec<crate::FontVariationSetting>),
+    ContentVisibility(&'static str),
+    Display(&'static str),
+    SvgLength(crate::svg_style::GeometryLength),
+    Keyword(Option<String>),
+    SizeKeyword { css: String, allow_keywords: bool },
+    Decoration(&'static str, composition::decoration::Value),
+    Count(Option<i32>),
+    Filters(Vec<crate::FilterOperation>),
+    BoxShadows(Vec<composition::shadow::Shadow>),
+    TextShadows(Vec<crate::TextShadow>),
     Length(AnimatedLength),
     Number(f32),
-    Color([u8; 4]),
+    Color(crate::color::CssColor),
+    LineInk(crate::color::LineInk),
+    CurrentColor,
     Transform(Vec<crate::TransformOp>),
-    Translate(crate::TransformLength, crate::TransformLength),
-    Rotate(f32),
-    Scale(f32, f32),
-    BackgroundPosition(crate::BackgroundPosition),
+    Translate(Option<[crate::TransformLength; 3]>),
+    Rotate(Option<([f32; 3], f32)>),
+    Scale(Option<[f32; 3]>),
     Visibility(bool),
+}
+
+/// `auto` is a keyword; every other ink is a colour whose `currentcolor` resolves after the sampled `color`.
+fn line_ink_value(ink: crate::color::LineInk) -> AnimationValue {
+    if ink == crate::color::LineInk::Auto { AnimationValue::Keyword(Some("auto".into())) } else { AnimationValue::LineInk(ink) }
+}
+
+impl AnimationValue {
+    pub(super) fn resolve_current_color(self, current: Option<crate::color::CssColor>) -> Self {
+        match self {
+            AnimationValue::CurrentColor => AnimationValue::Color(current.unwrap_or(crate::color::BLACK)),
+            value => value,
+        }
+    }
 }
 
 fn sample_animation_properties(
     keyframes: &Keyframes,
     style: &mut LayoutStyle,
-    timing: &crate::AnimationTiming,
-    sample_time: crate::AnimationSampleTime,
+    progress: f32,
     props: &HashMap<String, String>,
+    parent: Option<&LayoutStyle>,
+    before_author: Option<&LayoutStyle>,
+    index: usize,
 ) {
-    let Some(progress) = animation_directed_progress(timing, sample_time) else {
-        return;
-    };
     // Keep the base style immutable while resolving every property. Otherwise
     // one sampled property could accidentally become another track's implicit
     // endpoint, which is not how the animation cascade origin is defined.
     let underlying = style.clone();
-    for (&property, track) in &keyframes.tracks {
-        if let Some(value) = sample_property_track(property, track, &underlying, progress, props) {
+    for (property, track) in keyframes.sampled_tracks(&underlying) {
+        if let Some(value) = sample_property_track(property, track, &underlying, progress, props, underlying.easing_for_index(index), parent, before_author, 0.0) {
             apply_animation_value(style, property, value);
         }
     }
+}
+
+fn rollback_value<T>(keyword: &str, before_author: impl FnOnce() -> T, before_layer: impl FnOnce() -> T) -> Option<T> {
+    if keyword.eq_ignore_ascii_case("revert") { Some(before_author()) }
+    else if keyword.eq_ignore_ascii_case("revert-layer") || keyword.eq_ignore_ascii_case("revert-rule") { Some(before_layer()) }
+    else { None }
 }
 
 fn sample_property_track(
@@ -4873,9 +5666,30 @@ fn sample_property_track(
     underlying: &LayoutStyle,
     progress: f32,
     props: &HashMap<String, String>,
+    default_curve: Option<&Easing>,
+    parent: Option<&LayoutStyle>,
+    before_author: Option<&LayoutStyle>,
+    iteration: f32,
 ) -> Option<AnimationValue> {
-    let underlying_value = animation_value_from_style(property, underlying)?;
-    let mut resolved = Vec::<(f32, AnimationValue)>::with_capacity(track.len() + 2);
+    let ink_index = crate::color::line_ink_index(property.css_name());
+    let read = |style: &LayoutStyle| match (property, ink_index) {
+        (_, Some(index)) => Some(line_ink_value(crate::color::inherit_specified_line_ink(
+            crate::color::specified_line_ink(style, index), parent, index))),
+        (AnimatedProperty::Font("font-size"), _) => {
+            let inherited = parent.and_then(|p| p.font_size).unwrap_or(16.);
+            Some(AnimationValue::Number(font_animation::size(style, inherited, underlying.animation_root_font_size.unwrap_or(16.))))
+        }
+        (AnimatedProperty::Font("font-weight"), _) => {
+            let inherited = parent.map_or(400, crate::style::used_font_weight);
+            let weight = style.font_weight.as_deref().and_then(|weight| weight.parse::<f32>().ok())
+                .unwrap_or_else(|| crate::style::computed_font_weight(style.font_weight.as_deref(), inherited) as f32);
+            Some(AnimationValue::Number(weight))
+        }
+        _ => animation_value_from_style(property, style)
+            .map(|value| value.resolve_current_color(style.color.or(parent.and_then(|parent| parent.color)))),
+    };
+    let underlying_value = read(underlying)?;
+    let mut resolved = Vec::<(f32, AnimationValue, Option<&Easing>)>::with_capacity(track.len() + 2);
     for stop in track {
         let Some(value) = substitute_var_value(&stop.declaration.value, props, 0) else {
             continue;
@@ -4883,32 +5697,82 @@ fn sample_property_track(
         if !supports_animation_declaration(&stop.declaration.name, &value) {
             continue;
         }
-        let mut endpoint = underlying.clone();
-        crate::style::apply_animation_property_value(&mut endpoint, &stop.declaration.name, &value);
-        if let Some(value) = animation_value_from_style(property, &endpoint) {
-            resolved.push((stop.offset, value));
+        let endpoint = if let Some(rollback) = rollback_value(&value, || {
+            let default_style = LayoutStyle::default();
+            let prior = before_author.unwrap_or(&default_style);
+            let inherited = match property {
+                AnimatedProperty::Color => prior.color.is_none(),
+                AnimatedProperty::Font("font-size") => prior.font_size.is_none(),
+                AnimatedProperty::LineHeight => prior.line_height.is_none(),
+                AnimatedProperty::Visibility => prior.visibility_hidden.is_none(),
+                _ => false,
+            };
+            read(if inherited { parent.unwrap_or(prior) } else { prior })
+        }, || Some(underlying_value.clone())) {
+            rollback
+        } else if let Some(index) = ink_index {
+            crate::color::parse_line_ink(index, &value, underlying.color_scheme_dark)
+                .map(|ink| line_ink_value(crate::color::inherit_specified_line_ink(ink, parent, index)))
+        } else if matches!(property, AnimatedProperty::Discrete(name) if crate::style::transform_inheritance::discrete(underlying, name).is_none()) {
+            Some(AnimationValue::Keyword(Some(value)))
+        } else if matches!(property, AnimatedProperty::Decoration(_)) && matches!(value.as_str(), "initial" | "unset" | "revert" | "revert-layer") {
+            if value == "unset" && property == AnimatedProperty::Decoration("object-position") {
+                animation_value_from_style(property, parent.unwrap_or(&LayoutStyle::default()))
+            } else {
+                animation_value_from_style(property, &LayoutStyle::default())
+            }
+        } else if value.eq_ignore_ascii_case("unset") && matches!(property, AnimatedProperty::Font(_) | AnimatedProperty::Color | AnimatedProperty::LineHeight | AnimatedProperty::Longhand("accent-color" | "text-underline-offset")) {
+            animation_value_from_style(property, parent.unwrap_or(&LayoutStyle::default()))
+        } else if matches!(property, AnimatedProperty::Opacity | AnimatedProperty::BackgroundColor |
+            AnimatedProperty::PaddingTop | AnimatedProperty::PaddingRight | AnimatedProperty::PaddingBottom | AnimatedProperty::PaddingLeft)
+            && matches!(value.to_ascii_lowercase().as_str(), "initial" | "unset") {
+            animation_value_from_style(property, &LayoutStyle::default())
+        } else if value.eq_ignore_ascii_case("inherit") {
+            parent.and_then(|parent| animation_value_from_style(property, parent))
+        } else {
+            let mut endpoint = underlying.clone();
+            crate::style::apply_animation_property_value(&mut endpoint, &stop.declaration.name, &value);
+            read(&endpoint)
+        };
+        if let Some(value) = endpoint.map(|value| value.resolve_current_color(underlying.color.or(parent.and_then(|parent| parent.color)))) {
+            let value = composition::compose(&underlying_value, value, stop.composite.unwrap_or(underlying.animation_composite));
+            resolved.push((stop.offset, value, stop.easing.as_ref().or(default_curve)));
         }
     }
+    sample_resolved_track(resolved, underlying_value, progress, default_curve, iteration)
+}
+
+fn sample_resolved_track<'a>(mut resolved: Vec<(f32, AnimationValue, Option<&'a Easing>)>,
+    underlying_value: AnimationValue, progress: f32, default_curve: Option<&'a Easing>, iteration: f32) -> Option<AnimationValue> {
     if resolved.is_empty() {
         return None;
     }
     if resolved.first().is_none_or(|stop| stop.0 > 0.0) {
-        resolved.insert(0, (0.0, underlying_value.clone()));
+        resolved.insert(0, (0.0, underlying_value.clone(), default_curve));
     }
     if resolved.last().is_none_or(|stop| stop.0 < 1.0) {
-        resolved.push((1.0, underlying_value));
+        resolved.push((1.0, underlying_value, default_curve));
     }
-    if progress <= resolved[0].0 {
+    if iteration > 0.0 {
+        if let Some((_,last,_)) = resolved.last().cloned() {
+            for (_,value,_) in &mut resolved { composition::accumulate_iterations(value,&last,iteration); }
+        }
+    }
+    if progress <= resolved[0].0 && resolved.get(1).is_some_and(|stop| stop.0 == resolved[0].0) {
         return Some(resolved.remove(0).1);
     }
-    for pair in resolved.windows(2) {
+    for (index, pair) in resolved.windows(2).enumerate() {
         let (from_offset, from_value) = (&pair[0].0, &pair[0].1);
         let (to_offset, to_value) = (&pair[1].0, &pair[1].1);
-        if progress <= *to_offset {
-            if progress == *to_offset || to_offset == from_offset {
+        if progress <= *to_offset || index + 2 == resolved.len() {
+            if to_offset == from_offset {
                 return Some(to_value.clone());
             }
+            if progress == *to_offset && index + 2 < resolved.len() {
+                continue;
+            }
             let position = (progress - *from_offset) / (*to_offset - *from_offset);
+            let position = pair[0].2.map_or(position, |curve| curve.sample(position));
             return Some(interpolate_animation_value(from_value, to_value, position));
         }
     }
@@ -4920,57 +5784,116 @@ fn animation_value_from_style(
     style: &LayoutStyle,
 ) -> Option<AnimationValue> {
     use AnimatedProperty::*;
+    let length = |px, text: Option<&str>| AnimationValue::Length(text.map_or_else(
+        || AnimatedLength::Dimension(crate::Dimension::Px(px)), |s| AnimatedLength::Expression(s.into())));
     match property {
-        Transform => Some(AnimationValue::Transform(style.transform_ops.clone())),
-        Translate => {
-            let (x, y) = style
-                .individual_translate
-                .unwrap_or((crate::Dimension::Px(0.0), crate::Dimension::Px(0.0)));
-            Some(AnimationValue::Translate(
-                crate::TransformLength {
-                    value: x,
-                    expression: style.individual_translate_expressions[0].clone(),
-                },
-                crate::TransformLength {
-                    value: y,
-                    expression: style.individual_translate_expressions[1].clone(),
-                },
-            ))
+        AspectRatio => Some(AnimationValue::AspectRatio(style.preferred_ratio)),
+        IntrinsicSize(i) => Some(AnimationValue::IntrinsicSize(crate::style::intrinsic_size::read(style,i))),
+        Font(name) => font_animation::value(style, name),
+        Decoration(name) => Some(AnimationValue::Decoration(name, composition::decoration::read(style, name))),
+        ContentVisibility => Some(AnimationValue::ContentVisibility(crate::style::containment::visibility(style))),
+        Display => Some(AnimationValue::Display(crate::style::computed_display(style))),
+        SvgProperty(name) => composition::svg_value(style, name),
+        SvgGeometry(name) => crate::svg_style::underlying_length(style, name).map(AnimationValue::SvgLength),
+        BorderSpacing(axis) => {
+            let (x, y) = style.border_spacing.unwrap_or_default();
+            Some(length(if axis == 0 { x } else { y }, crate::style::border_lengths::spacing(style, axis)))
         }
-        Rotate => Some(AnimationValue::Rotate(
-            style.individual_rotate.unwrap_or(0.0),
-        )),
-        Scale => {
-            let (x, y) = style.individual_scale.unwrap_or((1.0, 1.0));
-            Some(AnimationValue::Scale(x, y))
-        }
-        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight => {
-            let index = match property {
-                Width => 0,
-                Height => 1,
-                MinWidth => 2,
-                MinHeight => 3,
-                MaxWidth => 4,
-                MaxHeight => 5,
-                _ => unreachable!(),
+        Length("perspective") => Some(style.perspective.as_ref().map_or_else(
+            || AnimationValue::Keyword(Some("none".into())),
+            |length| AnimationValue::Length(length_with_expression(length.value, &length.expression)))),
+        Length(name) => {
+            let (pixels, raw, expression) = if name == "letter-spacing" {
+                (style.letter_spacing, style.letter_spacing_raw, &style.letter_spacing_expression)
+            } else {
+                (style.word_spacing, style.word_spacing_raw, &style.word_spacing_expression)
             };
-            if matches!(property, Width) && style.width_fit_content {
-                return None;
+            Some(AnimationValue::Length(length_with_expression(raw.unwrap_or(crate::Dimension::Px(pixels.unwrap_or_default())), expression)))
+        }
+        Scalar(name) if name.starts_with("border-") => Some(length(
+            composition::scalar(style, name)?, crate::style::border_lengths::width(style, name))),
+        LineHeight => {
+            let value = if let Some(expression) = &style.line_height_expression {
+                AnimationValue::Length(AnimatedLength::Expression(expression.clone()))
+            } else {
+                match style.line_height.unwrap_or(crate::LineHeight::Normal) {
+                    crate::LineHeight::Normal => AnimationValue::Keyword(Some("normal".into())),
+                    crate::LineHeight::Ratio(n) => AnimationValue::Number(n),
+                    crate::LineHeight::Px(n) => AnimationValue::Length(AnimatedLength::Dimension(crate::Dimension::Px(n))),
+                    crate::LineHeight::Relative(d) => AnimationValue::Length(AnimatedLength::Dimension(d)),
+                }
+            };
+            Some(value)
+        }
+        Longhand(name) => {
+            let text = crate::style::longhands::raw(style, name);
+            let keyword = || AnimationValue::Keyword(Some(text.to_string()));
+            Some(match name {
+                "accent-color" => crate::style::longhands::accent_color(style).map_or_else(keyword, AnimationValue::Color),
+                "text-emphasis-color" | "text-decoration-color" if text.eq_ignore_ascii_case("currentcolor") => AnimationValue::CurrentColor,
+                "text-emphasis-color" | "text-decoration-color" => crate::color::CssColor::parse(text, style.color_scheme_dark,
+                    style.color.unwrap_or(crate::color::BLACK)).map_or_else(keyword, AnimationValue::Color),
+                "caret-color" => line_ink_value(crate::color::computed_line_ink(style, 0)),
+                "column-rule-color" => line_ink_value(crate::color::computed_line_ink(style, 1)),
+                "text-decoration-thickness" | "text-underline-offset" if !matches!(text, "auto" | "from-font") =>
+                    AnimationValue::Length(crate::style::parse_spacing_length(text).map_or_else(
+                        || AnimatedLength::Expression(text.into()), AnimatedLength::Dimension)),
+                "column-width" | "column-height" | "column-rule-width" if text != "auto" =>
+                    AnimationValue::Length(AnimatedLength::Expression(crate::style::longhands::length_keyword(text).into())),
+                _ => keyword(),
+            })
+        }
+        Discrete("isolation") => Some(AnimationValue::Keyword(Some(if style.isolation_isolate { "isolate" } else { "auto" }.into()))),
+        Discrete("mix-blend-mode") => Some(AnimationValue::Keyword(Some(style.mix_blend_mode.unwrap_or("normal").into()))),
+        Discrete("background-blend-mode") => Some(AnimationValue::Keyword(Some(
+            style.image_longhands.as_ref().and_then(|map| map.get("background-blend-mode"))
+                .cloned().unwrap_or_else(|| "normal".into())))),
+        Discrete(name) => Some(AnimationValue::Keyword(crate::style::transform_inheritance::discrete(style, name)
+            .map(str::to_owned).or_else(|| crate::style::grid_serialization::sampled(style, name)))),
+        Scalar(name) => Some(composition::scalar(style,name).map_or(AnimationValue::Keyword(None),AnimationValue::Number)),
+        ColumnCount => Some(AnimationValue::Count(style.column_count)),
+        Filter | BackdropFilter => {
+            let mut filters = if property == Filter { composition::filters(style) } else {
+                style.backdrop_filter.as_deref().unwrap_or_default().to_vec()
+            };
+            for filter in &mut filters {
+                if let crate::FilterOperation::DropShadow(shadow) = filter {
+                    shadow.color = shadow.color.or(style.color);
+                }
             }
-            let dimension = match property {
-                Width => style.width,
-                Height => style.height,
-                MinWidth => style.min_width,
-                MinHeight => style.min_height,
-                MaxWidth => style.max_width,
-                MaxHeight => style.max_height,
-                _ => unreachable!(),
-            };
-            Some(AnimationValue::Length(length_with_expression(
-                dimension,
-                &style.size_expressions[index],
-            )))
+            Some(AnimationValue::Filters(filters))
         }
+        BoxShadow => Some(AnimationValue::BoxShadows(composition::shadow::read(style))),
+        TextShadow => Some(AnimationValue::TextShadows(style.text_shadow.as_deref().unwrap_or_default().to_vec())),
+        Transform => Some(AnimationValue::Transform(style.transform_ops.clone())),
+        TransformOrigin | PerspectiveOrigin => {
+            let center = crate::Dimension::Percent(0.5);
+            let (x, y) = style.transform_origin.unwrap_or((center, center));
+            let mut axes = [x, y].map(|value| crate::TransformLength { value, expression: None });
+            let mut depth = crate::TransformLength::px(0.);
+            if property == PerspectiveOrigin {
+                axes = style.perspective_origin.as_deref().cloned().unwrap_or_else(||
+                    std::array::from_fn(|_| crate::TransformLength { value: center, expression: None }));
+            } else {
+                if let Some(expressions) = &style.transform_origin_expressions {
+                    for (axis, expr) in axes.iter_mut().zip(expressions.iter()) { axis.expression = expr.clone(); }
+                }
+                if let Some(z) = &style.transform_origin_z { depth = z.clone(); }
+            }
+            let [x, y] = axes;
+            Some(AnimationValue::Translate(Some([x, y, depth])))
+        }
+        Translate => Some(AnimationValue::Translate(style.individual_translate.map(|(x, y)| [
+            crate::TransformLength { value: x, expression: style.individual_translate_expressions[0].clone() },
+            crate::TransformLength { value: y, expression: style.individual_translate_expressions[1].clone() },
+            style.individual_translate_z.as_deref().cloned().unwrap_or_else(|| crate::TransformLength::px(0.)),
+        ]))),
+        Rotate => Some(AnimationValue::Rotate(
+            style.individual_rotate.map(|degrees| (style.individual_rotate_axis.unwrap_or(crate::style::rotation::Z), degrees)),
+        )),
+        Scale => Some(AnimationValue::Scale(style.individual_scale.map(|(x, y)| [x, y, style.individual_scale_z.unwrap_or(1.)]))),
+        Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight | LogicalSize(_) =>
+            Some(size_interpolation::read(property, style)),
         Top | Right | Bottom | Left => {
             let index = physical_side_index(property);
             Some(AnimationValue::Length(
@@ -5003,15 +5926,17 @@ fn animation_value_from_style(
                     .unwrap_or(AnimatedLength::Auto),
             }))
         }
-        FlexBasis => Some(AnimationValue::Length(AnimatedLength::Dimension(
-            style.flex_basis,
+        FlexBasis => Some(AnimationValue::Length(style.flex_basis_calc.as_ref().map_or(
+            AnimatedLength::Dimension(style.flex_basis), |calc| AnimatedLength::Expression(calc.expression.clone()),
         ))),
         Opacity => Some(AnimationValue::Number(
             style.opacity.unwrap_or(1.0).clamp(0.0, 1.0),
         )),
-        Color => Some(AnimationValue::Color(style.color.unwrap_or([0, 0, 0, 255]))),
+        Color => Some(AnimationValue::Color(style.color.unwrap_or(crate::color::BLACK))),
+        OutlineStyle => Some(AnimationValue::Keyword(Some(style.outline.style.css_name().into()))),
+        OutlineColor => Some(style.outline.color.map_or(AnimationValue::CurrentColor, AnimationValue::Color)),
         BackgroundColor => Some(AnimationValue::Color(
-            style.background_color.unwrap_or([0, 0, 0, 0]),
+            style.background_color.unwrap_or(crate::color::CssColor::Rgba([0; 4])),
         )),
         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
             let colors = style.border_model.colors;
@@ -5021,14 +5946,9 @@ fn animation_value_from_style(
                 BorderBottomColor => colors.bottom,
                 BorderLeftColor => colors.left,
                 _ => unreachable!(),
-            }
-            .or(style.color)
-            .unwrap_or([0, 0, 0, 255]);
-            Some(AnimationValue::Color(color))
+            };
+            Some(color.map_or(AnimationValue::CurrentColor, AnimationValue::Color))
         }
-        BackgroundPosition => Some(AnimationValue::BackgroundPosition(
-            style.background_position,
-        )),
         Visibility => Some(AnimationValue::Visibility(
             !style.visibility_hidden.unwrap_or(false),
         )),
@@ -5041,7 +5961,68 @@ fn apply_animation_value(
     value: AnimationValue,
 ) {
     use AnimatedProperty::*;
+    if style.late_transform_inheritance != 0 {
+        crate::style::transform_inheritance::clear_late(style, property.css_name());
+    }
     match (property, value) {
+        (AspectRatio, AnimationValue::AspectRatio(ratio)) => ratio.apply(style),
+        (IntrinsicSize(i), AnimationValue::IntrinsicSize(size)) => crate::style::intrinsic_size::set_sample(style,i,size),
+        (Font(name), value) => font_animation::apply(style, name, value),
+        (Decoration(name), AnimationValue::Decoration(_, value)) => composition::decoration::apply(style, name, &value),
+        (ContentVisibility, AnimationValue::ContentVisibility(value)) => crate::style::apply_animation_property_value(style, "content-visibility", value),
+        (Display, AnimationValue::Display(value)) => crate::style::apply_animation_property_value(style, "display", value),
+        (SvgProperty(name), value) => {
+            if let Some(css) = composition::value_css(name, value) {
+                style.svg_paint.get_or_insert_with(Default::default).insert(name, css);
+            }
+        }
+        (SvgGeometry(name), AnimationValue::SvgLength(value)) => crate::svg_style::set_geometry(style, name, value),
+        (BorderSpacing(axis), AnimationValue::Length(value)) => {
+            if let Some(text) = composition::length_text(&value) {
+                if let Some(n) = crate::style::resolve_contextual_length(&text, 16., 16., 1., 1., 0.) {
+                    crate::style::border_lengths::set_spacing(style, axis, &text, n.max(0.));
+                }
+            }
+        }
+        (Scalar(name), AnimationValue::Length(value)) => {
+            if let Some(text) = composition::length_text(&value) {
+                crate::style::apply_animation_property_value(style, name, &text);
+            }
+        }
+        (LineHeight, value) => {
+            if let Some(css) = composition::value_css("line-height", value) {
+                crate::style::apply_animation_property_value(style, "line-height", &css);
+            }
+        }
+        (Length("perspective"), AnimationValue::Length(value)) => {
+            if let Some(text) = composition::length_text(&value) {
+                let bounded = match value {
+                    AnimatedLength::Dimension(crate::Dimension::Px(px)) => format!("{}px", px.max(0.)),
+                    _ => format!("max(0px, {text})"),
+                };
+                crate::style::apply_animation_property_value(style, "perspective", &bounded);
+            }
+        }
+        (Longhand(name), AnimationValue::LineInk(ink)) => {
+            if let Some(index) = crate::color::line_ink_index(name) { crate::color::store_line_ink(style, index, ink); }
+        }
+        (Longhand(name) | Length(name), value) => {
+            if let Some(css) = composition::value_css(name, value) {
+                crate::style::apply_animation_property_value(style, name, &css);
+            }
+        }
+        (Discrete(name), AnimationValue::Keyword(Some(value))) =>
+            crate::style::apply_animation_property_value(style,name,&value),
+        (Scalar(name), AnimationValue::Number(value)) => composition::set_scalar(style,name,value),
+        (Scalar("z-index"), AnimationValue::Keyword(None)) => style.z_index = None,
+        (ColumnCount, AnimationValue::Count(value)) => style.column_count = value,
+        (Filter, AnimationValue::Filters(ops)) => composition::set_filters(style, ops),
+        (BackdropFilter, AnimationValue::Filters(ops)) => {
+            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_BACKDROP_FILTER, !ops.is_empty());
+            style.backdrop_filter = (!ops.is_empty()).then(|| ops.into_boxed_slice());
+        }
+        (BoxShadow, AnimationValue::BoxShadows(shadows)) => composition::shadow::apply(style, &shadows),
+        (TextShadow, AnimationValue::TextShadows(list)) => style.text_shadow = (!list.is_empty()).then(|| list.into()),
         (Transform, AnimationValue::Transform(operations)) => {
             style.transform_ops = operations;
             set_animation_containing_block_trigger(
@@ -5050,24 +6031,47 @@ fn apply_animation_value(
                 !style.transform_ops.is_empty(),
             );
         }
-        (Translate, AnimationValue::Translate(x, y)) => {
-            style.individual_translate = Some((x.value, y.value));
-            style.individual_translate_expressions = [x.expression, y.expression];
-            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, true);
+        (TransformOrigin, AnimationValue::Translate(Some([x, y, z]))) => {
+            style.transform_origin = Some((x.value, y.value));
+            style.transform_origin_expressions = (x.expression.is_some() || y.expression.is_some())
+                .then(|| Box::new([x.expression, y.expression]));
+            style.transform_origin_z = (z != crate::TransformLength::px(0.)).then_some(z);
+        }
+        (PerspectiveOrigin, AnimationValue::Translate(Some([x, y, _]))) => {
+            style.perspective_origin = Some(Box::new([x, y]));
+        }
+        (Translate, AnimationValue::Translate(components)) => {
+            let active = components.is_some();
+            style.individual_translate = components.as_ref().map(|[x, y, _]| (x.value, y.value));
+            style.individual_translate_z = None;
+            style.individual_translate_expressions = components.map_or([None, None], |[x, y, z]| {
+                style.individual_translate_z = (z != crate::TransformLength::px(0.)).then(|| Box::new(z));
+                [x.expression, y.expression]
+            });
+            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, active);
         }
         (Rotate, AnimationValue::Rotate(value)) => {
-            style.individual_rotate = Some(value);
-            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_ROTATE, true);
+            style.individual_rotate = value.map(|(_, degrees)| degrees);
+            style.individual_rotate_axis = value.map(|(axis, _)| axis).filter(|a| *a != crate::style::rotation::Z);
+            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_ROTATE, value.is_some());
         }
-        (Scale, AnimationValue::Scale(x, y)) => {
-            style.individual_scale = Some((x, y));
-            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_SCALE, true);
+        (Scale, AnimationValue::Scale(components)) => {
+            style.individual_scale = components.map(|[x, y, _]| (x, y));
+            style.individual_scale_z = components.map(|s| s[2]).filter(|z| *z != 1.);
+            set_animation_containing_block_trigger(style, crate::CB_TRIGGER_SCALE, components.is_some());
         }
         (
             Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight,
             AnimationValue::Length(value),
         ) => {
             set_size_animation_value(style, property, value);
+        }
+        (Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight, AnimationValue::SizeKeyword { css: value, .. }) =>
+            crate::style::apply_animation_property_value(style, property.css_name(), &value),
+        (LogicalSize(index), value) => {
+            if let Some(css) = composition::value_css(property.css_name(), value) {
+                crate::style::flow_size::apply(style, index, true, &css);
+            }
         }
         (Top | Right | Bottom | Left, AnimationValue::Length(value)) => {
             let index = physical_side_index(property);
@@ -5087,14 +6091,25 @@ fn apply_animation_value(
         (RowGap | ColumnGap, AnimationValue::Length(value)) => {
             set_gap_animation_value(style, property == RowGap, value);
         }
-        (FlexBasis, AnimationValue::Length(AnimatedLength::Dimension(value))) => {
-            style.flex_basis = value;
+        (FlexBasis, AnimationValue::Length(value)) => {
+            match value {
+                AnimatedLength::Dimension(basis) => { style.flex_basis = basis; style.flex_basis_calc = None; }
+                AnimatedLength::Expression(css) => crate::style::apply_animation_property_value(style, "flex-basis", &css),
+                AnimatedLength::Auto => { style.flex_basis = crate::Dimension::Auto; style.flex_basis_calc = None; }
+            }
         }
         (Opacity, AnimationValue::Number(value)) => {
             style.opacity = Some(value.clamp(0.0, 1.0));
         }
-        (Color, AnimationValue::Color(value)) => style.color = Some(value),
-        (BackgroundColor, AnimationValue::Color(value)) => style.background_color = Some(value),
+        (Color, AnimationValue::Color(value)) => { style.foreground_source = None; style.color = Some(value); }
+        (OutlineStyle, AnimationValue::Keyword(Some(value))) => crate::style::apply_animation_property_value(style, "outline-style", &value),
+        (OutlineColor, AnimationValue::Color(value)) => style.outline.color = Some(value),
+        (OutlineColor, AnimationValue::CurrentColor) => style.outline.color = None,
+        (BorderTopColor, AnimationValue::CurrentColor) => style.border_model.colors.top = None,
+        (BorderRightColor, AnimationValue::CurrentColor) => style.border_model.colors.right = None,
+        (BorderBottomColor, AnimationValue::CurrentColor) => style.border_model.colors.bottom = None,
+        (BorderLeftColor, AnimationValue::CurrentColor) => style.border_model.colors.left = None,
+        (BackgroundColor, AnimationValue::Color(value)) => { style.background_ink_source = None; style.background_color = Some(value); }
         (BorderTopColor, AnimationValue::Color(value)) => {
             style.border_model.colors.top = Some(value)
         }
@@ -5106,9 +6121,6 @@ fn apply_animation_value(
         }
         (BorderLeftColor, AnimationValue::Color(value)) => {
             style.border_model.colors.left = Some(value)
-        }
-        (BackgroundPosition, AnimationValue::BackgroundPosition(value)) => {
-            style.background_position = value
         }
         (Visibility, AnimationValue::Visibility(visible)) => {
             style.visibility_hidden = Some(!visible)
@@ -5127,40 +6139,59 @@ fn interpolate_animation_value(
     to: &AnimationValue,
     position: f32,
 ) -> AnimationValue {
+    if let Some(value) = size_interpolation::combine_keywords(from, 1. - position, to, position) {
+        return value;
+    }
     match (from, to) {
+        (AnimationValue::RegisteredList(a), AnimationValue::RegisteredList(b)) if a.compatible(b) =>
+            AnimationValue::RegisteredList(a.combine(b, |left, right| interpolate_animation_value(left, right, position))),
+        (AnimationValue::AspectRatio(a), AnimationValue::AspectRatio(b)) => AnimationValue::AspectRatio(a.interpolate(*b, position)),
+        (AnimationValue::IntrinsicSize(a), AnimationValue::IntrinsicSize(b)) => AnimationValue::IntrinsicSize(
+            a.interpolate(b,position).unwrap_or_else(|| if position < 0.5 { a.clone() } else { b.clone() })),
+        (AnimationValue::FontAxes(a), AnimationValue::FontAxes(b)) =>
+            composition::mix_axes(a, b, 1. - position, position).unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() }),
+        (AnimationValue::ContentVisibility("hidden"), AnimationValue::ContentVisibility(_)) if position > 0.0 => to.clone(),
+        (AnimationValue::ContentVisibility(_), AnimationValue::ContentVisibility("hidden")) if position < 1.0 => from.clone(),
+        (AnimationValue::Display("none"), AnimationValue::Display(_)) if position > 0.0 => to.clone(),
+        (AnimationValue::Display(_), AnimationValue::Display("none")) if position < 1.0 => from.clone(),
+        (AnimationValue::Decoration(name, a), AnimationValue::Decoration(_, b)) =>
+            composition::decoration::combine(name, a, b, 1.0 - position, position)
+                .map(|v| AnimationValue::Decoration(name, v))
+                .unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() }),
+        (AnimationValue::SvgLength(a), AnimationValue::SvgLength(b)) => composition::mix_svg_length(*a, *b, position),
+        (AnimationValue::Count(Some(a)), AnimationValue::Count(Some(b))) =>
+            AnimationValue::Count(Some((f64::from(*a) + (f64::from(*b) - f64::from(*a)) * f64::from(position)).round().max(1.) as i32)),
+        (AnimationValue::Filters(a), AnimationValue::Filters(b)) =>
+            composition::mix_filters(a, b, position).map(AnimationValue::Filters)
+                .unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() }),
+        (AnimationValue::TextShadows(a), AnimationValue::TextShadows(b)) =>
+            composition::mix_text_shadows(a, b, position).map(AnimationValue::TextShadows)
+                .unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() }),
+        (AnimationValue::BoxShadows(a), AnimationValue::BoxShadows(b)) =>
+            composition::shadow::combine(a, b, position, false).map(AnimationValue::BoxShadows)
+                .unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() }),
         (AnimationValue::Length(from), AnimationValue::Length(to)) => {
             AnimationValue::Length(interpolate_animated_length(from, to, position))
         }
         (AnimationValue::Number(from), AnimationValue::Number(to)) => {
             AnimationValue::Number(from + (to - from) * position)
         }
+        (AnimationValue::LineInk(a), AnimationValue::LineInk(b)) =>
+            AnimationValue::LineInk(a.combine(b, crate::color::InkOperation::Interpolate(position))),
         (AnimationValue::Color(from), AnimationValue::Color(to)) => {
-            AnimationValue::Color(interpolate_color(*from, *to, position))
+            AnimationValue::Color(from.interpolate_default(*to, position))
         }
         (AnimationValue::Transform(from), AnimationValue::Transform(to)) => {
             AnimationValue::Transform(interpolate_transform_list(from, to, position))
         }
-        (AnimationValue::Translate(from_x, from_y), AnimationValue::Translate(to_x, to_y)) => {
-            let x = interpolate_transform_length(from_x, to_x, position);
-            let y = interpolate_transform_length(from_y, to_y, position);
-            match (x, y) {
-                (Some(x), Some(y)) => AnimationValue::Translate(x, y),
-                _ if position < 0.5 => from.clone(),
-                _ => to.clone(),
-            }
+        (AnimationValue::Translate(a), AnimationValue::Translate(b)) => {
+            AnimationValue::Translate(composition::translation(a, b, |x, y| interpolate_transform_length(x, y, position)))
         }
         (AnimationValue::Rotate(from), AnimationValue::Rotate(to)) => {
-            AnimationValue::Rotate(from + (to - from) * position)
+            AnimationValue::Rotate(transform_interpolation::mix_rotation(*from, *to, position))
         }
-        (AnimationValue::Scale(from_x, from_y), AnimationValue::Scale(to_x, to_y)) => {
-            AnimationValue::Scale(
-                from_x + (to_x - from_x) * position,
-                from_y + (to_y - from_y) * position,
-            )
-        }
-        (AnimationValue::BackgroundPosition(from), AnimationValue::BackgroundPosition(to)) => {
-            AnimationValue::BackgroundPosition(from.interpolate(*to, position))
-        }
+        (AnimationValue::Scale(a), AnimationValue::Scale(b)) =>
+            AnimationValue::Scale(composition::scale(*a, *b, |x, y| x + (y - x) * position)),
         (AnimationValue::Visibility(from), AnimationValue::Visibility(to)) => {
             // visibility has a special discrete interpolation: if either end
             // is visible, every interior value is visible.
@@ -5262,12 +6293,17 @@ fn set_size_animation_value(
         AnimatedLength::Dimension(value) => (value, None),
         AnimatedLength::Expression(value) => (crate::Dimension::Auto, Some(value)),
     };
+    let dimension = match dimension {
+        crate::Dimension::Px(n) => crate::Dimension::Px(n.max(0.)),
+        crate::Dimension::Percent(n) => crate::Dimension::Percent(n.max(0.)),
+        value => value,
+    };
     style.size_expressions[index] = expression;
+    crate::style::size_keyword::set(style, index, None);
     match property {
         Width => {
             style.width = dimension;
             style.width_set = true;
-            style.width_fit_content = false;
         }
         Height => {
             style.height = dimension;
@@ -5279,6 +6315,7 @@ fn set_size_animation_value(
         MaxHeight => style.max_height = dimension,
         _ => unreachable!(),
     }
+    crate::style::flow_size::record(style,index,false);
 }
 
 fn set_inset_animation_value(style: &mut LayoutStyle, index: usize, value: AnimatedLength) {
@@ -5326,10 +6363,10 @@ fn set_padding_animation_value(style: &mut LayoutStyle, index: usize, value: Ani
     match value {
         AnimatedLength::Auto | AnimatedLength::Dimension(crate::Dimension::Auto) => {}
         AnimatedLength::Dimension(crate::Dimension::Px(value)) => {
-            *edge_value_mut(&mut style.padding, index) = value
+            *edge_value_mut(&mut style.padding, index) = value.max(0.)
         }
         AnimatedLength::Dimension(crate::Dimension::Percent(value)) => {
-            style.padding_percent[index] = Some(value)
+            style.padding_percent[index] = Some(value.max(0.))
         }
         AnimatedLength::Dimension(value) => style.padding_relative[index] = Some(value),
         AnimatedLength::Expression(value) => style.padding_expressions[index] = Some(value),
@@ -5362,12 +6399,13 @@ fn set_gap_animation_value(style: &mut LayoutStyle, row: bool, value: AnimatedLe
     }
 }
 
-fn dimension_to_css(value: crate::Dimension) -> String {
+pub(crate) fn dimension_to_css(value: crate::Dimension) -> String {
     match value {
         crate::Dimension::Auto => "auto".to_string(),
         crate::Dimension::Px(value) => format!("{value}px"),
         crate::Dimension::Percent(value) => format!("{}%", value * 100.0),
         crate::Dimension::Em(value) => format!("{value}em"),
+        crate::Dimension::Ch(value) => format!("{value}ch"),
         crate::Dimension::Ex(value) => format!("{value}ex"),
         crate::Dimension::Rem(value) => format!("{value}rem"),
         crate::Dimension::Vw(value) => format!("{value}vw"),
@@ -5382,24 +6420,23 @@ fn interpolate_animated_length(
     to: &AnimatedLength,
     position: f32,
 ) -> AnimatedLength {
-    match (from, to) {
-        (AnimatedLength::Dimension(from), AnimatedLength::Dimension(to)) => {
-            interpolate_dimension(*from, *to, position)
-                .map(AnimatedLength::Dimension)
-                .unwrap_or_else(|| {
-                    AnimatedLength::Dimension(if position < 0.5 { *from } else { *to })
-                })
+    if position == 0.0 || from == to { return from.clone(); }
+    if position == 1.0 { return to.clone(); }
+    if let (AnimatedLength::Dimension(a), AnimatedLength::Dimension(b)) = (from, to) {
+        if let Some(value) = interpolate_dimension(*a, *b, position) {
+            return AnimatedLength::Dimension(value);
         }
-        (AnimatedLength::Auto, AnimatedLength::Auto) => AnimatedLength::Auto,
-        (AnimatedLength::Expression(from), AnimatedLength::Expression(to)) if from == to => {
-            AnimatedLength::Expression(from.clone())
-        }
-        _ if position < 0.5 => from.clone(),
-        _ => to.clone(),
     }
+    if let (Some(a), Some(b)) = (composition::length_text(from), composition::length_text(to)) {
+        if let Some(value) = crate::style::math::combine_intrinsic(&a, 1.0 - position, &b, position) {
+            return value.map(AnimatedLength::Expression).unwrap_or_else(|| if position < 0.5 { from.clone() } else { to.clone() });
+        }
+        return AnimatedLength::Expression(format!("calc({a} * {} + {b} * {position})", 1.0 - position));
+    }
+    if position < 0.5 { from.clone() } else { to.clone() }
 }
 
-fn interpolate_dimension(
+pub(crate) fn interpolate_dimension(
     from: crate::Dimension,
     to: crate::Dimension,
     position: f32,
@@ -5421,37 +6458,41 @@ fn interpolate_dimension(
     })
 }
 
-fn interpolate_color(from: [u8; 4], to: [u8; 4], position: f32) -> [u8; 4] {
-    let channel = |from: u8, to: u8| {
-        (f32::from(from) + (f32::from(to) - f32::from(from)) * position)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        channel(from[0], to[0]),
-        channel(from[1], to[1]),
-        channel(from[2], to[2]),
-        channel(from[3], to[3]),
-    ]
+fn zero_of(dimension: crate::Dimension) -> crate::Dimension {
+    use crate::Dimension::*;
+    match dimension {
+        Px(_) => Px(0.), Percent(_) => Percent(0.), Em(_) => Em(0.), Ex(_) => Ex(0.), Ch(_) => Ch(0.), Rem(_) => Rem(0.),
+        Vw(_) => Vw(0.), Vh(_) => Vh(0.), Vmin(_) => Vmin(0.), Vmax(_) => Vmax(0.), other => other,
+    }
 }
 
 fn interpolate_transform_length(
     from: &crate::TransformLength,
     to: &crate::TransformLength,
     position: f32,
-) -> Option<crate::TransformLength> {
-    match (&from.expression, &to.expression) {
-        (None, None) => Some(crate::TransformLength {
-            value: interpolate_dimension(from.value, to.value, position)?,
-            expression: None,
-        }),
-        (Some(from_expression), Some(to_expression)) if from_expression == to_expression => {
-            Some(crate::TransformLength {
-                value: interpolate_dimension(from.value, to.value, position).unwrap_or(from.value),
-                expression: Some(from_expression.clone()),
-            })
+) -> crate::TransformLength {
+    if from == to { return from.clone(); }
+    if from.expression.is_none() && to.expression.is_none() {
+        if let Some(value) = interpolate_dimension(from.value, to.value, position) {
+            return crate::TransformLength { value, expression: None };
         }
-        _ => None,
+    }
+    let text = |v: &crate::TransformLength| v.expression.clone().unwrap_or_else(|| dimension_to_css(v.value));
+    crate::TransformLength { value: crate::Dimension::Px(0.0), expression: Some(format!(
+        "calc({} * {} + {} * {})", text(from), 1.0 - position, text(to), position
+    )) }
+}
+
+// Chromium's Length::Blend for transform functions: two zeros give the end value, one zero takes the other's unit.
+fn blend_function_length(from: &crate::TransformLength, to: &crate::TransformLength, position: f32) -> crate::TransformLength {
+    if position == 0. { return from.clone(); }
+    if position == 1. { return to.clone(); }
+    let zero = |v: &crate::TransformLength| v.expression.is_none() && v.value != crate::Dimension::Auto && zero_of(v.value) == v.value;
+    match (zero(from), zero(to)) {
+        (true, true) => to.clone(),
+        (true, false) => interpolate_transform_length(&crate::TransformLength { value: zero_of(to.value), expression: None }, to, position),
+        (false, true) => interpolate_transform_length(from, &crate::TransformLength { value: zero_of(from.value), expression: None }, position),
+        (false, false) => interpolate_transform_length(from, to, position),
     }
 }
 
@@ -5460,41 +6501,52 @@ fn interpolate_transform_list(
     to: &[crate::TransformOp],
     position: f32,
 ) -> Vec<crate::TransformOp> {
-    let from_list = if from.is_empty() && !to.is_empty() {
-        to.iter()
-            .map(identity_transform_operation)
-            .collect::<Vec<_>>()
-    } else {
-        from.to_vec()
-    };
-    let to_list = if to.is_empty() && !from.is_empty() {
-        from.iter()
-            .map(identity_transform_operation)
-            .collect::<Vec<_>>()
-    } else {
-        to.to_vec()
-    };
-    if from_list.len() != to_list.len() {
-        return if position < 0.5 { from_list } else { to_list };
+    try_interpolate_transform_list(from, to, position)
+        .unwrap_or_else(|| if position < 0.5 { from.to_vec() } else { to.to_vec() })
+}
+
+fn try_interpolate_transform_list(
+    from: &[crate::TransformOp],
+    to: &[crate::TransformOp],
+    position: f32,
+) -> Option<Vec<crate::TransformOp>> {
+    use crate::TransformOp::{Matrix, Matrix3d, Perspective};
+    let mut left = from.to_vec();
+    let mut right = to.to_vec();
+    left.extend(to.iter().skip(from.len()).map(identity_transform_operation));
+    right.extend(from.iter().skip(to.len()).map(identity_transform_operation));
+    let mut result = Vec::with_capacity(left.len());
+    for (index, (l, r)) in left.iter().zip(&right).enumerate() {
+        if let Some(operation) = interpolate_transform_operation(l, r, position) {
+            result.push(operation);
+            continue;
+        }
+        let pair = matches!((l, r), (Matrix(_) | Matrix3d(_), Matrix(_) | Matrix3d(_)) | (Perspective(_), Perspective(_)));
+        let end = if pair { index + 1 } else { left.len() };
+        result.push(transform_interpolation::matrix_operation(&left[index..end], &right[index..end], position)?);
+        if !pair { break; }
     }
-    let mut result = Vec::with_capacity(from_list.len());
-    for (from, to) in from_list.iter().zip(&to_list) {
-        let Some(operation) = interpolate_transform_operation(from, to, position) else {
-            return if position < 0.5 { from_list } else { to_list };
-        };
-        result.push(operation);
-    }
-    result
+    Some(result)
 }
 
 fn identity_transform_operation(operation: &crate::TransformOp) -> crate::TransformOp {
     match operation {
+        crate::TransformOp::TranslateAxis(axis, length) => crate::TransformOp::TranslateAxis(*axis, zero_transform_length(length)),
+        crate::TransformOp::ScaleAxis(axis, _) => crate::TransformOp::ScaleAxis(*axis, 1.),
+        crate::TransformOp::RotateAxis(axis, _) => crate::TransformOp::RotateAxis(*axis, 0.),
         crate::TransformOp::Translate(x, y) => {
             crate::TransformOp::Translate(zero_transform_length(x), zero_transform_length(y))
         }
+        crate::TransformOp::Translate3d(v) => crate::TransformOp::Translate3d(std::array::from_fn(|i| zero_transform_length(&v[i]))),
+        crate::TransformOp::Rotate3d(axis, _) => crate::TransformOp::Rotate3d(*axis, 0.),
+        crate::TransformOp::Scale3d(_) => crate::TransformOp::Scale3d([1.;3]),
+        crate::TransformOp::Perspective(_) => crate::TransformOp::Perspective(crate::TransformLength::px(f32::INFINITY)),
+        crate::TransformOp::InterpolatedMatrix { .. } | crate::TransformOp::AccumulatedMatrix { .. } | crate::TransformOp::Matrix3d(_) => crate::TransformOp::Matrix3d(crate::Matrix4::IDENTITY),
         crate::TransformOp::Scale(_, _) => crate::TransformOp::Scale(1.0, 1.0),
         crate::TransformOp::Rotate(_) => crate::TransformOp::Rotate(0.0),
         crate::TransformOp::Skew(_, _) => crate::TransformOp::Skew(0.0, 0.0),
+        crate::TransformOp::SkewX(_) => crate::TransformOp::SkewX(0.0),
+        crate::TransformOp::SkewY(_) => crate::TransformOp::SkewY(0.0),
         crate::TransformOp::Matrix(_) => crate::TransformOp::Matrix(crate::Affine2::IDENTITY),
     }
 }
@@ -5504,6 +6556,7 @@ fn zero_transform_length(value: &crate::TransformLength) -> crate::TransformLeng
         value: match value.value {
             crate::Dimension::Percent(_) => crate::Dimension::Percent(0.0),
             crate::Dimension::Em(_) => crate::Dimension::Em(0.0),
+            crate::Dimension::Ch(_) => crate::Dimension::Ch(0.0),
             crate::Dimension::Ex(_) => crate::Dimension::Ex(0.0),
             crate::Dimension::Rem(_) => crate::Dimension::Rem(0.0),
             crate::Dimension::Vw(_) => crate::Dimension::Vw(0.0),
@@ -5522,32 +6575,61 @@ fn interpolate_transform_operation(
     position: f32,
 ) -> Option<crate::TransformOp> {
     let lerp = |from: f32, to: f32| from + (to - from) * position;
+    let angle = |from: f64, to: f64| from + (to - from) * f64::from(position);
+    use crate::TransformOp::{TranslateAxis, ScaleAxis, RotateAxis};
+    match (from, to) {
+        (TranslateAxis(a, x), TranslateAxis(b, y)) if a == b =>
+            return Some(TranslateAxis(*a, blend_function_length(x, y, position))),
+        (ScaleAxis(a, x), ScaleAxis(b, y)) if a == b => return Some(ScaleAxis(*a, lerp(*x, *y))),
+        (RotateAxis(a, x), RotateAxis(b, y)) if a == b => return Some(RotateAxis(*a, lerp(*x, *y))),
+        _ => {}
+    }
+    let (left, right) = (from.primitive(), to.primitive());
+    let (from, to) = (left.as_ref().unwrap_or(from), right.as_ref().unwrap_or(to));
     Some(match (from, to) {
         (
             crate::TransformOp::Translate(from_x, from_y),
             crate::TransformOp::Translate(to_x, to_y),
         ) => crate::TransformOp::Translate(
-            interpolate_transform_length(from_x, to_x, position)?,
-            interpolate_transform_length(from_y, to_y, position)?,
+            blend_function_length(from_x, to_x, position),
+            blend_function_length(from_y, to_y, position),
         ),
+        (crate::TransformOp::Translate3d(a), crate::TransformOp::Translate3d(b)) => crate::TransformOp::Translate3d([
+            blend_function_length(&a[0], &b[0], position), blend_function_length(&a[1], &b[1], position),
+            blend_function_length(&a[2], &b[2], position),
+        ]),
+        (crate::TransformOp::Scale3d(a), crate::TransformOp::Scale3d(b)) =>
+            crate::TransformOp::Scale3d(std::array::from_fn(|i| lerp(a[i], b[i]))),
+        (crate::TransformOp::Translate(x, y), crate::TransformOp::Translate3d(_)) =>
+            return interpolate_transform_operation(&crate::TransformOp::Translate3d([x.clone(), y.clone(), crate::TransformLength::px(0.0)]), to, position),
+        (crate::TransformOp::Translate3d(_), crate::TransformOp::Translate(x, y)) =>
+            return interpolate_transform_operation(from, &crate::TransformOp::Translate3d([x.clone(), y.clone(), crate::TransformLength::px(0.0)]), position),
+        (crate::TransformOp::Scale(x, y), crate::TransformOp::Scale3d(b)) =>
+            crate::TransformOp::Scale3d([lerp(*x,b[0]), lerp(*y,b[1]), lerp(1.0,b[2])]),
+        (crate::TransformOp::Scale3d(a), crate::TransformOp::Scale(x, y)) =>
+            crate::TransformOp::Scale3d([lerp(a[0],*x), lerp(a[1],*y), lerp(a[2],1.0)]),
+        (crate::TransformOp::Rotate3d(a,x), crate::TransformOp::Rotate3d(b,y)) =>
+            transform_interpolation::rotate(*a, *x, *b, *y, position),
+        (crate::TransformOp::Rotate(x), crate::TransformOp::Rotate3d(b,y)) =>
+            transform_interpolation::rotate([0.0, 0.0, 1.0], *x, *b, *y, position),
+        (crate::TransformOp::Rotate3d(a,x), crate::TransformOp::Rotate(y)) =>
+            transform_interpolation::rotate(*a, *x, [0.0, 0.0, 1.0], *y, position),
+        (crate::TransformOp::Perspective(a), crate::TransformOp::Perspective(b))
+            if a.expression.is_none() && b.expression.is_none() && matches!((a.value, b.value), (crate::Dimension::Px(_), crate::Dimension::Px(_))) => {
+                let (crate::Dimension::Px(a), crate::Dimension::Px(b)) = (a.value, b.value) else { unreachable!() };
+                let reciprocal = lerp(a.max(1.).recip(), b.max(1.).recip()).clamp(0., 1.);
+                crate::TransformOp::Perspective(crate::TransformLength::px(reciprocal.recip()))
+            }
         (crate::TransformOp::Scale(from_x, from_y), crate::TransformOp::Scale(to_x, to_y)) => {
             crate::TransformOp::Scale(lerp(*from_x, *to_x), lerp(*from_y, *to_y))
         }
         (crate::TransformOp::Rotate(from), crate::TransformOp::Rotate(to)) => {
             crate::TransformOp::Rotate(lerp(*from, *to))
         }
+        (crate::TransformOp::SkewX(a), crate::TransformOp::SkewX(b)) => crate::TransformOp::SkewX(angle(*a, *b)),
+        (crate::TransformOp::SkewY(a), crate::TransformOp::SkewY(b)) => crate::TransformOp::SkewY(angle(*a, *b)),
         (crate::TransformOp::Skew(from_x, from_y), crate::TransformOp::Skew(to_x, to_y)) => {
-            crate::TransformOp::Skew(lerp(*from_x, *to_x), lerp(*from_y, *to_y))
-        }
-        (crate::TransformOp::Matrix(from), crate::TransformOp::Matrix(to)) => {
-            crate::TransformOp::Matrix(crate::Affine2 {
-                a: lerp(from.a, to.a),
-                b: lerp(from.b, to.b),
-                c: lerp(from.c, to.c),
-                d: lerp(from.d, to.d),
-                e: lerp(from.e, to.e),
-                f: lerp(from.f, to.f),
-            })
+            crate::TransformOp::Skew(angle(*from_x, *to_x), angle(*from_y, *to_y))
         }
         _ => return None,
     })
@@ -5564,7 +6646,17 @@ fn set_animation_containing_block_trigger(style: &mut LayoutStyle, trigger: u16,
 fn animation_directed_progress(
     timing: &crate::AnimationTiming,
     sample_time: crate::AnimationSampleTime,
+    backwards: bool,
 ) -> Option<f32> {
+    animation_effect_progress(timing, sample_time, 0.0, 0.0, backwards, (false, false)).map(|p| p.progress)
+}
+
+struct EffectPosition { progress: f32, iteration: f32, before: bool }
+
+fn animation_effect_progress(
+    timing: &crate::AnimationTiming, sample_time: crate::AnimationSampleTime,
+    iteration_start: f32, end_delay: f32, backwards: bool, aligned: (bool, bool),
+) -> Option<EffectPosition> {
     let duration = timing.duration_ms.max(0.0);
     let iterations = timing.iteration_count.max(0.0);
     let active_duration = if duration == 0.0 || iterations == 0.0 {
@@ -5579,12 +6671,12 @@ fn animation_directed_progress(
     if !local_time.is_finite() {
         return None;
     }
-    let end_time = (timing.delay_ms + active_duration).max(0.0);
+    let end_time = (timing.delay_ms + active_duration + end_delay).max(0.0);
     let before_boundary = timing.delay_ms.clamp(0.0, end_time);
     let after_boundary = (timing.delay_ms + active_duration).min(end_time).max(0.0);
-    let phase = if local_time < before_boundary {
+    let phase = if local_time < before_boundary || backwards && local_time == before_boundary && !aligned.0 {
         AnimationPhase::Before
-    } else if local_time >= after_boundary {
+    } else if local_time > after_boundary || !backwards && local_time == after_boundary && !aligned.1 {
         AnimationPhase::After
     } else {
         AnimationPhase::Active
@@ -5611,7 +6703,7 @@ fn animation_directed_progress(
         }
     };
 
-    let overall_progress = if duration == 0.0 {
+    let overall_progress = iteration_start + if duration == 0.0 {
         if phase == AnimationPhase::Before {
             0.0
         } else {
@@ -5620,29 +6712,22 @@ fn animation_directed_progress(
     } else {
         active_time / duration
     };
-    if !overall_progress.is_finite() {
-        return Some(match timing.direction {
-            crate::AnimationDirection::Reverse | crate::AnimationDirection::AlternateReverse => 1.0,
-            _ => 0.0,
-        });
-    }
-    let mut current_iteration = overall_progress.floor().max(0.0);
-    let mut simple_progress = overall_progress.rem_euclid(1.0);
-    if phase == AnimationPhase::After && iterations > 0.0 && simple_progress == 0.0 {
+    let mut current_iteration = overall_progress.floor();
+    let mut simple_progress = if overall_progress.is_infinite() { iteration_start } else { overall_progress }.rem_euclid(1.0);
+    if phase != AnimationPhase::Before && active_time == active_duration && iterations != 0.0 && simple_progress == 0.0 {
         simple_progress = 1.0;
-        current_iteration = (current_iteration - 1.0).max(0.0);
+        current_iteration -= 1.0;
     }
+    if phase == AnimationPhase::After && iterations.is_infinite() { current_iteration = f32::INFINITY; }
+    let odd = current_iteration.rem_euclid(2.0) >= 1.0;
     let reverse = match timing.direction {
         crate::AnimationDirection::Normal => false,
         crate::AnimationDirection::Reverse => true,
-        crate::AnimationDirection::Alternate => current_iteration.rem_euclid(2.0) >= 1.0,
-        crate::AnimationDirection::AlternateReverse => current_iteration.rem_euclid(2.0) < 1.0,
+        crate::AnimationDirection::Alternate => odd,
+        crate::AnimationDirection::AlternateReverse => !odd,
     };
-    Some(if reverse {
-        1.0 - simple_progress
-    } else {
-        simple_progress
-    })
+    Some(EffectPosition { iteration:current_iteration, before:if reverse { phase == AnimationPhase::After } else { phase == AnimationPhase::Before },
+        progress:if reverse { 1.0 - simple_progress } else { simple_progress } })
 }
 
 fn normalized_keyframe_offsets(stops: &[KeyframeStop]) -> Vec<(f32, &KeyframeStop)> {
@@ -5694,9 +6779,10 @@ fn substitute_declarations<'a>(
     css: &'a str,
     props: &HashMap<String, String>,
     has_var: bool,
+    origin: Option<(&DomTree, NodeId)>,
 ) -> Cow<'a, str> {
     // Partitioned rule streams are already normalized declaration blocks. If
-    // no value contains var(), applying them directly is both equivalent and
+    // no value needs substitution, applying them directly is equivalent and
     // avoids a String plus one split/serialize pass for every matched rule.
     if !has_var {
         return Cow::Borrowed(css);
@@ -5706,9 +6792,20 @@ fn substitute_declarations<'a>(
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
-        let Some(value) = substitute_var_value(value.trim(), props, 0) else {
-            continue;
-        };
+        let specified = value.trim();
+        let mut value = Cow::Borrowed(specified);
+        let variable = variables::may_substitute(specified);
+        if variable {
+            value = substitute_var_value(specified, props, 0).map(Cow::Owned).unwrap_or(Cow::Borrowed("unset"));
+        }
+        let attr = attributes::referenced(&value) && !name.trim().starts_with("--");
+        if attr {
+            value = origin.and_then(|(tree, nid)| tree.with_node(nid, |node| attributes::resolve(&value, node)).flatten())
+                .map(Cow::Owned).unwrap_or(Cow::Borrowed("unset"));
+        }
+        if (variable || attr) && !name.trim().starts_with("--") && !crate::style::supports_declaration(name, &value) {
+            value = Cow::Borrowed("unset");
+        }
         expanded.push_str(name.trim());
         expanded.push(':');
         expanded.push_str(&value);
@@ -5726,77 +6823,7 @@ pub(crate) fn substitute_var_value(
     props: &HashMap<String, String>,
     depth: u8,
 ) -> Option<String> {
-    if depth > 16 {
-        return None;
-    }
-    if !input.contains("var(") {
-        return Some(input.to_string());
-    }
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some(pos) = rest.find("var(") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 4..];
-        // Matching close paren, respecting nesting.
-        let mut d = 1i32;
-        let mut end = None;
-        for (i, ch) in after.char_indices() {
-            match ch {
-                '(' => d += 1,
-                ')' => {
-                    d -= 1;
-                    if d == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(end) = end else {
-            return None;
-        };
-        let inner = &after[..end];
-        let (name, fallback) = match inner.split_once(',') {
-            Some((n, f)) => (n.trim(), Some(f.trim())),
-            None => (inner.trim(), None),
-        };
-        let resolved = props
-            .get(name)
-            .and_then(|value| substitute_var_value(value, props, depth + 1));
-        let replacement = match resolved {
-            Some(value) => value,
-            None => {
-                let fallback = fallback?;
-                substitute_var_value(fallback, props, depth + 1)?
-            }
-        };
-        // `var()` substitutes a token sequence, not source text. Insert a
-        // separator only where reparsing would merge boundary tokens:
-        // `2px` + `solid` must not become the dimension `2pxsolid`, and `10`
-        // + `%` must not become a percentage. Do not add unconditional
-        // whitespace: it is significant around calc()'s `+` and `-`.
-        if out
-            .chars()
-            .next_back()
-            .zip(replacement.chars().next())
-            .is_some_and(|(left, right)| css_substitution_boundary_merges(left, right))
-        {
-            out.push(' ');
-        }
-        out.push_str(&replacement);
-        if replacement
-            .chars()
-            .next_back()
-            .zip(after[end + 1..].chars().next())
-            .is_some_and(|(left, right)| css_substitution_boundary_merges(left, right))
-        {
-            out.push(' ');
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Some(out)
+    variables::expand(input, props, depth)
 }
 
 fn css_substitution_boundary_merges(left: char, right: char) -> bool {
@@ -5823,263 +6850,69 @@ fn css_substitution_boundary_merges(left: char, right: char) -> bool {
 /// pseudo-element is handled: `li::before` strips to `li`, but a selector
 /// that uses `::before` as anything other than the final component (not
 /// valid CSS in the first place) is left alone.
-fn strip_pseudo_element<'a>(selector: &'a str, which: &str) -> Option<&'a str> {
+fn named_pseudo_selector(selector: &str) -> Option<(std::borrow::Cow<'_, str>, String)> {
+    let (host, pseudo) = pseudo_style::split_selector(selector)?;
+    Some((host, pseudo.strip_prefix("::")?.to_owned()))
+}
+
+fn strip_pseudo_element<'a>(selector: &'a str, which: &str) -> Option<std::borrow::Cow<'a, str>> {
     for prefix in ["::", ":"] {
         let suffix = format!("{prefix}{which}");
         if let Some(base) = selector.strip_suffix(&suffix) {
-            if !base.is_empty() {
-                return Some(base.trim());
-            }
+            return Some(if base.is_empty() || base.ends_with(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~')) {
+                std::borrow::Cow::Owned(format!("{}*", base.trim_start()))
+            } else {
+                std::borrow::Cow::Borrowed(base.trim())
+            });
         }
     }
     None
-}
-
-/// Return the final valid `content` declaration in a declaration list.
-///
-/// The outer option says whether a declaration was found; the inner option is
-/// the generated text (`none`/`normal` suppress the pseudo). Along with quoted
-/// strings, support the common `attr(name)` form used by component-library
-/// buttons and badges. The attribute is resolved against the originating
-/// element, as CSS generated content requires.
-fn extract_content(
-    decls: &str,
-    tree: &DomTree,
-    nid: NodeId,
-) -> Option<Option<Vec<crate::GeneratedContentItem>>> {
-    let mut result = None;
-    for raw in crate::style::split_declarations(decls) {
-        let Some((name, value)) = raw.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("content") {
-            continue;
-        }
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("normal") {
-            result = Some(None);
-            continue;
-        }
-        let parsed = parse_generated_content_items(value, tree, nid);
-        if let Some(parsed) = parsed {
-            result = Some(Some(parsed));
-        } else if value
-            .trim_start()
-            .get(..4)
-            .map_or(false, |prefix| prefix.eq_ignore_ascii_case("url("))
-        {
-            // An image-valued content declaration supersedes any earlier
-            // string declaration. The image itself is retained on
-            // LayoutStyle::content_image by apply_declarations; clearing the
-            // text here keeps the two views of the winning declaration in
-            // sync and, importantly, keeps the pseudo alive.
-            result = Some(None);
-        }
-    }
-    result
 }
 
 fn generated_content_with_zero_counters(items: &[crate::GeneratedContentItem]) -> String {
     let mut text = String::new();
     for item in items {
         match item {
+            crate::GeneratedContentItem::Quote { .. } => (),
             crate::GeneratedContentItem::Text(value) => text.push_str(value),
             crate::GeneratedContentItem::Counter { style, .. } => {
-                text.push_str(&format_counter_value(0, *style));
+                text.push_str(&format_counter_value(0, style.clone()));
             }
             crate::GeneratedContentItem::Counters {
                 style,
                 separator: _,
                 ..
-            } => text.push_str(&format_counter_value(0, *style)),
+            } => text.push_str(&format_counter_value(0, style.clone())),
         }
     }
     text
 }
 
-fn parse_generated_content_items(
-    value: &str,
-    tree: &DomTree,
-    nid: NodeId,
-) -> Option<Vec<crate::GeneratedContentItem>> {
-    let mut items = Vec::new();
-    let mut rest = value.trim();
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        let first = rest.chars().next()?;
-        if matches!(first, '"' | '\'') {
-            let (raw, tail) = take_css_quoted(rest)?;
-            items.push(crate::GeneratedContentItem::Text(unescape_css_string(raw)));
-            rest = tail;
-            continue;
+fn generated_content_items(value: &str) -> Option<Vec<crate::GeneratedContentItem>> {
+    use crate::{GeneratedContentItem as Generated, style::content::{Item, List}};
+    if value == "normal" || value == "none" { return None; }
+    List::specified(value)?.visual.into_iter().map(|item| Some(match item {
+        Item::Text(text) => Generated::Text(text),
+        Item::Quote(keyword) => Generated::Quote {
+            opening: keyword.ends_with("open-quote"),
+            visible: !keyword.starts_with("no-"),
+        },
+        Item::Counter { name, separator, style } => {
+            let style = parse_generated_counter_style(&style)?;
+            match separator {
+                Some(separator) => Generated::Counters { name, separator, style },
+                None => Generated::Counter { name, style },
+            }
         }
-
-        let name_end = rest
-            .char_indices()
-            .find_map(|(index, ch)| (!is_css_ident_char(ch)).then_some(index))
-            .unwrap_or(rest.len());
-        let name = &rest[..name_end];
-        let after_name = rest[name_end..].trim_start();
-        if !after_name.starts_with('(') {
-            // Quote-control keywords are valid generated-content items, but
-            // they do not contribute text in the current renderer.
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
-            ) {
-                rest = after_name;
-                continue;
-            }
-            return None;
-        }
-        let (arguments, tail) = take_css_function_arguments(after_name)?;
-        match name.to_ascii_lowercase().as_str() {
-            "attr" => {
-                let attribute = arguments
-                    .split_whitespace()
-                    .next()
-                    .filter(|name| !name.is_empty())?;
-                let value = tree
-                    .borrow_node(nid)
-                    .and_then(|node| node.get_attribute(attribute).map(str::to_owned))
-                    .unwrap_or_default();
-                items.push(crate::GeneratedContentItem::Text(value));
-            }
-            "counter" => {
-                let arguments = split_function_arguments(arguments);
-                let name = arguments.first()?.trim();
-                if !valid_generated_counter_name(name) || arguments.len() > 2 {
-                    return None;
-                }
-                let style = match arguments.get(1) {
-                    Some(style) => parse_generated_counter_style(style.trim())?,
-                    None => crate::GeneratedCounterStyle::default(),
-                };
-                items.push(crate::GeneratedContentItem::Counter {
-                    name: name.to_string(),
-                    style,
-                });
-            }
-            "counters" => {
-                let arguments = split_function_arguments(arguments);
-                if !(2..=3).contains(&arguments.len()) {
-                    return None;
-                }
-                let name = arguments[0].trim();
-                if !valid_generated_counter_name(name) {
-                    return None;
-                }
-                let (separator, separator_tail) = take_css_quoted(arguments[1].trim())?;
-                if !separator_tail.trim().is_empty() {
-                    return None;
-                }
-                let style = match arguments.get(2) {
-                    Some(style) => parse_generated_counter_style(style.trim())?,
-                    None => crate::GeneratedCounterStyle::default(),
-                };
-                items.push(crate::GeneratedContentItem::Counters {
-                    name: name.to_string(),
-                    separator: unescape_css_string(separator),
-                    style,
-                });
-            }
-            _ => return None,
-        }
-        rest = tail;
-    }
-    (!items.is_empty()).then_some(items)
+        Item::Image(_) | Item::Attribute(_) => return None,
+    })).collect()
 }
 
-fn is_css_ident_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\')
+pub(crate) fn parse_generated_counter_style(value: &str) -> Option<crate::GeneratedCounterStyle> {
+    predefined_counter(value).or_else(|| counter_style::type_name(value).filter(|name| !name.starts_with('"')).map(crate::GeneratedCounterStyle::Named))
 }
 
-fn take_css_quoted(value: &str) -> Option<(&str, &str)> {
-    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
-    let mut escaped = false;
-    for (offset, ch) in value[quote.len_utf8()..].char_indices() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == quote {
-            let end = quote.len_utf8() + offset;
-            return Some((
-                &value[quote.len_utf8()..end],
-                &value[end + quote.len_utf8()..],
-            ));
-        }
-    }
-    None
-}
-
-fn take_css_function_arguments(value: &str) -> Option<(&str, &str)> {
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for (offset, ch) in value.char_indices() {
-        if let Some(open) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == open {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some((&value[1..offset], &value[offset + 1..]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_function_arguments(value: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut start = 0;
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-    for (offset, ch) in value.char_indices() {
-        if let Some(open) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == open {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                result.push(value[start..offset].trim());
-                start = offset + 1;
-            }
-            _ => {}
-        }
-    }
-    result.push(value[start..].trim());
-    result
-}
-
-fn valid_generated_counter_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(is_css_ident_char)
-}
-
-fn parse_generated_counter_style(value: &str) -> Option<crate::GeneratedCounterStyle> {
+pub(crate) fn predefined_counter(value: &str) -> Option<crate::GeneratedCounterStyle> {
     Some(match value.to_ascii_lowercase().as_str() {
         "decimal" => crate::GeneratedCounterStyle::Decimal,
         "decimal-leading-zero" => crate::GeneratedCounterStyle::DecimalLeadingZero,
@@ -6093,7 +6926,7 @@ fn parse_generated_counter_style(value: &str) -> Option<crate::GeneratedCounterS
 
 pub(crate) fn format_counter_value(value: i32, style: crate::GeneratedCounterStyle) -> String {
     match style {
-        crate::GeneratedCounterStyle::Decimal => value.to_string(),
+        crate::GeneratedCounterStyle::Decimal | crate::GeneratedCounterStyle::Named(_) => value.to_string(),
         crate::GeneratedCounterStyle::DecimalLeadingZero if (-9..=9).contains(&value) => {
             if value < 0 {
                 format!("-{:02}", value.unsigned_abs())
@@ -6162,47 +6995,6 @@ fn roman_counter(value: i32, uppercase: bool) -> String {
     }
 }
 
-/// Decode CSS string escapes: `\` followed by 1-6 hex digits is a Unicode
-/// code point (`\200B` -> U+200B ZERO WIDTH SPACE, ubiquitous in generated
-/// `content` for accessible section-edit-link brackets and similar), with a
-/// single trailing whitespace character consumed as the escape's own
-/// terminator per the CSS spec rather than treated as literal content;
-/// anything else after a backslash (`\"`, `\\`) is a literal escaped
-/// character. Without this, a hex escape prints as its own literal digits.
-fn unescape_css_string(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6 {
-            match chars.peek() {
-                Some(h) if h.is_ascii_hexdigit() => {
-                    hex.push(*h);
-                    chars.next();
-                }
-                _ => break,
-            }
-        }
-        if !hex.is_empty() {
-            if matches!(chars.peek(), Some(next) if next.is_whitespace()) {
-                chars.next();
-            }
-            if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                out.push(ch);
-                continue;
-            }
-        }
-        if let Some(next) = chars.next() {
-            out.push(next);
-        }
-    }
-    out
-}
-
 /// Split a stylesheet into `(selector, declarations)` rules. Handles nested
 /// braces, `/* comments */`, and the at-rules that carry ordinary rules inside
 /// (`@media`, `@supports`, `@layer`); other at-rules (`@font-face`, `@keyframes`, ...) are
@@ -6231,6 +7023,7 @@ fn parse_stylesheet_for_viewport(css: &str, viewport: (f32, f32)) -> Vec<(String
             && !rule
                 .selector
                 .starts_with(PROPERTY_REGISTRATION_SELECTOR_PREFIX)
+            && !rule.selector.starts_with(COUNTER_STYLE_SELECTOR_PREFIX)
     })
     .map(|rule| (rule.selector, rule.declarations))
     .collect()
@@ -6269,9 +7062,19 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
     let mut current_decls = String::new();
     let mut block_depth = 0;
     let mut in_comment = false;
+    let mut quote = None;
+    let mut parens = 0usize;
     let mut chars = css.chars().peekable();
 
-    while let Some(c) = chars.next() {
+    loop {
+        let c = match chars.next() {
+            Some(c) => c,
+            None if block_depth == 0 => break,
+            None => {
+                in_comment = false;
+                quote.unwrap_or(if parens > 0 { ')' } else { '}' })
+            }
+        };
         if in_comment {
             if c == '*' && chars.peek() == Some(&'/') {
                 chars.next();
@@ -6279,8 +7082,29 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
             }
             continue;
         }
+        let target = if block_depth > 0 { &mut current_decls } else { &mut current_selector };
+        if c == '\\' {
+            target.push(c);
+            if let Some(escaped) = chars.next() { target.push(escaped); }
+            else if quote.is_some() { target.pop(); }
+            else { target.push(char::REPLACEMENT_CHARACTER); }
+            continue;
+        }
+        if let Some(end) = quote {
+            target.push(c);
+            if end == c { quote = None; }
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            target.push(c);
+            quote = Some(c);
+            continue;
+        }
+        if c == '(' { parens += 1; }
+        if c == ')' { parens = parens.saturating_sub(1); }
         if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            if parens > 0 { target.push_str("/**/"); }
             in_comment = true;
             continue;
         }
@@ -6355,6 +7179,16 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
     rules
 }
 
+fn apply_style_scope(rules: &mut [ParsedRule], scope: obscura_dom::selector::StyleScope) {
+    let shared: std::sync::Arc<[_]> = vec![scope].into();
+    for rule in rules {
+        rule.scopes = Some(match &rule.scopes {
+            Some(nested) => shared.iter().chain(nested.iter()).cloned().collect(),
+            None => shared.clone(),
+        });
+    }
+}
+
 /// Handle the at-rules whose bodies contain ordinary rules. For `@media`, apply
 /// the inner rules only when the query holds for a desktop 1280px viewport.
 fn flush_at_rule(
@@ -6369,6 +7203,21 @@ fn flush_at_rule(
     layers: &mut LayerRegistry,
     current_layer: Option<&LayerOrder>,
 ) {
+    if let Some(prelude) = at_rule_prelude(at, "scope") {
+        if let Some(scope) = obscura_dom::selector::StyleScope::parse(prelude) {
+            let offset = rules.len();
+            denest("", inner, rules, viewport, media_type, container_conditions, container_condition_id, layers, current_layer);
+            apply_style_scope(&mut rules[offset..], scope);
+        }
+        return;
+    }
+    if at.trim().eq_ignore_ascii_case("starting-style") {
+        let mut inner = parse_stylesheet_for_viewport_preserving_containers_in_layer(
+            inner, viewport, media_type, container_conditions, container_condition_id, layers, current_layer.cloned());
+        for rule in &mut inner { rule.starting = true; }
+        rules.extend(inner);
+        return;
+    }
     if let Some(prelude) = at_rule_prelude(at, "media") {
         if media_query_applies_for_viewport_and_type(prelude, viewport, media_type) {
             rules.extend(
@@ -6423,9 +7272,10 @@ fn flush_at_rule(
         .map(|name| (name, false))
         .or_else(|| at_rule_prelude(at, "-webkit-keyframes").map(|name| (name, true)))
     {
-        let name = name.trim();
-        if !name.is_empty() {
+        if let Some(name) = crate::style::keyframe_name(name) {
             rules.push(ParsedRule {
+                scopes: None,
+                starting: false,
                 selector: format!(
                     "{}{name}",
                     if prefixed {
@@ -6439,9 +7289,24 @@ fn flush_at_rule(
                 layer: current_layer.cloned(),
             });
         }
-    } else if let Some(name) = at_rule_prelude(at, "property") {
+    } else if let Some(prelude) = at_rule_prelude(at, "counter-style") {
+        if let Some(name) = counter_style::name(prelude) {
+            rules.push(ParsedRule { scopes: None, starting: false, selector: format!("{COUNTER_STYLE_SELECTOR_PREFIX}{name}"),
+                declarations: inner.to_owned(), container_condition_id: ContainerConditionId::NONE, layer: current_layer.cloned() });
+        }
+    } else if let Some(families) = at_rule_prelude(at, "font-feature-values") {
+        rules.push(ParsedRule { scopes: None, starting: false, selector: format!("@font-feature-values {families}"), declarations: inner.into(),
+            container_condition_id: ContainerConditionId::NONE, layer: current_layer.cloned() });
+    } else if let Some(name) = at_rule_prelude(at, "font-palette-values") {
         if name.starts_with("--") {
+            rules.push(ParsedRule { scopes: None, starting: false, selector: format!("@font-palette-values {name}"), declarations: inner.into(),
+                container_condition_id: ContainerConditionId::NONE, layer: current_layer.cloned() });
+        }
+    } else if let Some(prelude) = at_rule_prelude(at, "property") {
+        if let Some(name) = registration::identifier(prelude).filter(|name| name.starts_with("--") && name.len() > 2) {
             rules.push(ParsedRule {
+                scopes: None,
+                starting: false,
                 selector: format!("{PROPERTY_REGISTRATION_SELECTOR_PREFIX}{name}"),
                 declarations: inner.to_string(),
                 // Registrations are global name-defining rules. CSS
@@ -6475,6 +7340,25 @@ fn flush_at_rule(
     // layout-relevant rules for us, so drop them.
 }
 
+pub fn script_property_registration(name: &str, syntax: &str, inherits: bool, initial: Option<&str>) -> Option<String> {
+    if !crate::style::supports_declaration(name, "initial") || !name.starts_with("--") { return None; }
+    let mut ident = String::new();
+    cssparser::serialize_identifier(name, &mut ident).ok()?;
+    let mut grammar = String::new();
+    cssparser::serialize_string(syntax, &mut grammar).ok()?;
+    let mut descriptors = format!("syntax: {grammar}; inherits: {inherits}");
+    if let Some(initial) = initial {
+        if !crate::style::supports_declaration(name, initial)
+            || crate::style::has_top_level_variable_forbidden_token(initial) != Some(false) { return None; }
+        if syntax != "*" && (initial.contains("var(") || initial.eq_ignore_ascii_case("currentcolor")
+            || ["em", "ex", "ch", "lh", "vw", "vh", "vmin", "vmax"].iter().any(|unit| initial.ends_with(unit))) { return None; }
+        descriptors.push_str("; initial-value: ");
+        descriptors.push_str(initial);
+    }
+    parse_property_registration(&descriptors)?;
+    Some(format!("@property {ident} {{ {descriptors} }}"))
+}
+
 fn parse_property_registration(descriptors: &str) -> Option<RegisteredCustomProperty> {
     let mut syntax = None;
     let mut inherits = None;
@@ -6486,16 +7370,10 @@ fn parse_property_registration(descriptors: &str) -> Option<RegisteredCustomProp
         let value = value.trim();
         match name.trim().to_ascii_lowercase().as_str() {
             "syntax" => {
-                let unquoted = value
-                    .strip_prefix('"')
-                    .and_then(|value| value.strip_suffix('"'))
-                    .or_else(|| {
-                        value
-                            .strip_prefix('\'')
-                            .and_then(|value| value.strip_suffix('\''))
-                    })?;
-                if !unquoted.is_empty() {
-                    syntax = Some(unquoted.to_string());
+                let mut input = cssparser::ParserInput::new(value);
+                let mut parser = cssparser::Parser::new(&mut input);
+                if let Ok(text) = parser.expect_string_cloned() {
+                    if parser.is_exhausted() { syntax = Some(text.to_string()); }
                 }
             }
             "inherits" => {
@@ -6509,64 +7387,25 @@ fn parse_property_registration(descriptors: &str) -> Option<RegisteredCustomProp
             _ => {}
         }
     }
-    let syntax = syntax?;
-    if !matches!(
-        syntax.as_str(),
-        "*" | "<percentage>" | "<length>" | "<number>" | "<color>"
-    ) {
-        return None;
-    }
-    if initial_value.is_none() && syntax != "*" {
-        return None;
-    }
-    let registration = RegisteredCustomProperty {
-        syntax,
-        inherits: inherits?,
-        initial_value,
-    };
-    if registration
-        .initial_value
-        .as_deref()
-        .is_some_and(|value| !registered_value_matches(&registration, value))
-    {
-        return None;
-    }
-    Some(registration)
+    registration::descriptors(&syntax?, inherits?, initial_value.as_deref())
 }
 
-fn registered_value_matches(registration: &RegisteredCustomProperty, value: &str) -> bool {
-    let value = value.trim();
-    match registration.syntax.as_str() {
-        "*" => !value.is_empty(),
-        "<percentage>" => value
-            .strip_suffix('%')
-            .and_then(|number| number.trim().parse::<f32>().ok())
-            .is_some_and(f32::is_finite),
-        "<number>" => value.parse::<f32>().ok().is_some_and(f32::is_finite),
-        "<color>" => crate::style::parse_color(value).is_some(),
-        "<length>" => {
-            if value
-                .parse::<f32>()
-                .ok()
-                .is_some_and(|number| number == 0.0)
-            {
-                return true;
-            }
-            let lower = value.to_ascii_lowercase();
-            [
-                "rem", "em", "ex", "vmin", "vmax", "dvw", "svw", "lvw", "dvh", "svh", "lvh", "vw",
-                "vh", "px", "pt",
-            ]
-            .iter()
-            .any(|unit| {
-                lower
-                    .strip_suffix(unit)
-                    .and_then(|number| number.trim().parse::<f32>().ok())
-                    .is_some_and(f32::is_finite)
-            })
-        }
-        _ => false,
+pub fn css_property_rule(prelude: &str, body: &str) -> Option<(String, String, bool, Option<String>, String)> {
+    let name = registration::identifier(prelude)?;
+    if !name.starts_with("--") || name.len() == 2 { return None; }
+    let registration = parse_property_registration(body)?;
+    let mut text = String::from("@property ");
+    cssparser::serialize_identifier(&name, &mut text).unwrap();
+    text.push_str(" { syntax: ");
+    cssparser::serialize_string(&registration.syntax, &mut text).unwrap();
+    text.push_str(if registration.inherits { "; inherits: true;" } else { "; inherits: false;" });
+    if let Some(initial) = &registration.initial_value {
+        text.push_str(" initial-value: ");
+        text.push_str(initial);
+        text.push(';');
     }
+    text.push_str(" }");
+    Some((name, registration.syntax, registration.inherits, registration.initial_value, text))
 }
 
 /// Return the prelude after an exact ASCII-insensitive at-rule name.
@@ -6604,7 +7443,7 @@ fn parse_container_query_list(prelude: &str) -> Option<Vec<ContainerQuery>> {
     (!queries.is_empty()).then_some(queries)
 }
 
-fn parse_container_query(input: &str) -> Option<ContainerQuery> {
+fn container_query_parts(input: &str) -> Option<(Option<String>, Option<&str>)> {
     let input = input.trim();
     if input.is_empty() {
         return None;
@@ -6621,6 +7460,24 @@ fn parse_container_query(input: &str) -> Option<ContainerQuery> {
     } else {
         (Some(parse_container_query_name(input)?), None)
     };
+    Some((name, condition))
+}
+
+pub fn container_rule_conditions(prelude: &str) -> Option<Vec<(String, String)>> {
+    split_media_query_list(prelude).into_iter().map(|part| {
+        let (name, condition) = container_query_parts(part)?;
+        let query = if let Some(text) = condition {
+            parse_container_query_expr(text)?;
+            if text.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("style(")) {
+                format!("style{}", &text[5..])
+            } else { text.to_string() }
+        } else { String::new() };
+        Some((name.unwrap_or_default(), query))
+    }).collect()
+}
+
+fn parse_container_query(input: &str) -> Option<ContainerQuery> {
+    let (name, condition) = container_query_parts(input)?;
     let condition = match condition {
         Some(condition) => Some(parse_container_query_expr(condition)?),
         None => None,
@@ -6642,7 +7499,7 @@ fn parse_container_query_name(input: &str) -> Option<String> {
     Some(ident.to_string())
 }
 
-fn is_reserved_container_custom_ident(lower: &str) -> bool {
+pub(crate) fn is_reserved_container_custom_ident(lower: &str) -> bool {
     matches!(
         lower,
         "none"
@@ -6655,6 +7512,7 @@ fn is_reserved_container_custom_ident(lower: &str) -> bool {
             | "unset"
             | "revert"
             | "revert-layer"
+            | "revert-rule"
     )
 }
 
@@ -6670,6 +7528,9 @@ fn parse_container_query_expr_at_depth(input: &str, depth: usize, style: bool) -
     }
     let input = input.trim();
     if style {
+        if input.contains(['<', '>', '=']) {
+            if let Some(range) = style_range::Range::parse(input) { return Some(ContainerQueryExpr::StyleRange(range)); }
+        }
         if let Some(feature) = parse_container_style_feature(input) {
             return Some(feature);
         }
@@ -6721,7 +7582,7 @@ fn parse_container_query_in_parens(input: &str, depth: usize, style: bool) -> Op
         }
     }
     parse_container_query_expr_at_depth(inner, depth + 1, style).or_else(|| {
-        is_general_enclosed_container_query(inner).then_some(ContainerQueryExpr::Unknown)
+        is_general_enclosed_container_query(inner, depth).then_some(ContainerQueryExpr::Unknown)
     })
 }
 
@@ -6760,13 +7621,26 @@ fn parse_container_style_feature(input: &str) -> Option<ContainerQueryExpr> {
     Some(ContainerQueryExpr::Style { name, value: Some(parser.slice(start..end).trim().to_string()) })
 }
 
-fn is_general_enclosed_container_query(input: &str) -> bool {
-    let mut input = cssparser::ParserInput::new(input.trim());
-    let mut parser = cssparser::Parser::new(&mut input);
-    matches!(
-        parser.next(),
-        Ok(cssparser::Token::Ident(_)) | Ok(cssparser::Token::Function(_))
-    )
+fn is_general_enclosed_container_query(input: &str, depth: usize) -> bool {
+    use cssparser::Token;
+    fn any_value(parser: &mut cssparser::Parser, depth: usize) -> bool {
+        while let Ok(token) = parser.next_including_whitespace_and_comments() {
+            match token {
+                Token::BadString(_) | Token::BadUrl(_) | Token::CloseParenthesis
+                    | Token::CloseSquareBracket | Token::CloseCurlyBracket => return false,
+                Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+                    if depth + 1 >= MAX_CONTAINER_QUERY_DEPTH || parser.parse_nested_block(|inner|
+                        Ok::<_, cssparser::ParseError<'_, ()>>(any_value(inner, depth + 1))) != Ok(true) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    let mut input = cssparser::ParserInput::new(input);
+    any_value(&mut cssparser::Parser::new(&mut input), depth)
 }
 
 fn strip_ascii_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
@@ -6781,157 +7655,51 @@ fn strip_ascii_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
 }
 
 fn parse_container_size_feature(input: &str) -> Option<ContainerQueryExpr> {
-    if let Some(axis) = parse_container_query_axis(input) {
-        return Some(ContainerQueryExpr::Feature(ContainerSizeFeature {
-            axis,
-            comparison: ContainerQueryComparison::GreaterThan,
-            length: ContainerQueryLength::Px(0.0),
-        }));
-    }
-    if let Some((name, value)) = input.split_once(':') {
-        let (comparison, axis) = match name.trim().to_ascii_lowercase().as_str() {
-            "min-width" => (ContainerQueryComparison::Min, ContainerQueryAxis::Width),
-            "max-width" => (ContainerQueryComparison::Max, ContainerQueryAxis::Width),
-            "width" => (ContainerQueryComparison::Equal, ContainerQueryAxis::Width),
-            "min-height" => (ContainerQueryComparison::Min, ContainerQueryAxis::Height),
-            "max-height" => (ContainerQueryComparison::Max, ContainerQueryAxis::Height),
-            "height" => (ContainerQueryComparison::Equal, ContainerQueryAxis::Height),
-            "min-inline-size" => (
-                ContainerQueryComparison::Min,
-                ContainerQueryAxis::InlineSize,
-            ),
-            "max-inline-size" => (
-                ContainerQueryComparison::Max,
-                ContainerQueryAxis::InlineSize,
-            ),
-            "inline-size" => (
-                ContainerQueryComparison::Equal,
-                ContainerQueryAxis::InlineSize,
-            ),
-            "min-block-size" => (ContainerQueryComparison::Min, ContainerQueryAxis::BlockSize),
-            "max-block-size" => (ContainerQueryComparison::Max, ContainerQueryAxis::BlockSize),
-            "block-size" => (
-                ContainerQueryComparison::Equal,
-                ContainerQueryAxis::BlockSize,
-            ),
-            _ => return None,
-        };
-        return Some(ContainerQueryExpr::Feature(ContainerSizeFeature {
-            axis,
-            comparison,
-            length: parse_container_query_length(value)?,
-        }));
-    }
-
-    let (operands, operators) = split_container_range(input)?;
-    let make_feature =
-        |axis: ContainerQueryAxis, operator: &str, value: &str, axis_on_left: bool| {
-            let comparison = match (operator, axis_on_left) {
-                (">=", true) | ("<=", false) => ContainerQueryComparison::Min,
-                ("<=", true) | (">=", false) => ContainerQueryComparison::Max,
-                (">", true) | ("<", false) => ContainerQueryComparison::GreaterThan,
-                ("<", true) | (">", false) => ContainerQueryComparison::LessThan,
-                ("=", _) => ContainerQueryComparison::Equal,
-                _ => return None,
-            };
-            Some(ContainerQueryExpr::Feature(ContainerSizeFeature {
-                axis,
-                comparison,
-                length: parse_container_query_length(value)?,
-            }))
-        };
-    match (operands.as_slice(), operators.as_slice()) {
-        ([left, right], [operator]) => {
-            if let Some(axis) = parse_container_query_axis(left) {
-                make_feature(axis, operator, right, true)
-            } else {
-                let axis = parse_container_query_axis(right)?;
-                make_feature(axis, operator, left, false)
-            }
-        }
-        ([lower, middle, upper], [lower_operator, upper_operator]) => {
-            // Chained ranges must point consistently through the feature:
-            // `10px < width <= 20px` or the fully reversed equivalent.
-            // Equality is valid only in a single comparison, and a mixed
-            // direction such as `10px < width > 20px` is not a range.
-            let forward =
-                matches!(*lower_operator, "<" | "<=") && matches!(*upper_operator, "<" | "<=");
-            let reverse =
-                matches!(*lower_operator, ">" | ">=") && matches!(*upper_operator, ">" | ">=");
-            if !forward && !reverse {
-                return None;
-            }
-            let axis = parse_container_query_axis(middle)?;
-            Some(ContainerQueryExpr::And(vec![
-                make_feature(axis, lower_operator, lower, false)?,
-                make_feature(axis, upper_operator, upper, true)?,
-            ]))
-        }
-        _ => None,
-    }
-}
-
-fn parse_container_query_axis(input: &str) -> Option<ContainerQueryAxis> {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "width" => Some(ContainerQueryAxis::Width),
-        "height" => Some(ContainerQueryAxis::Height),
-        "inline-size" => Some(ContainerQueryAxis::InlineSize),
-        "block-size" => Some(ContainerQueryAxis::BlockSize),
-        _ => None,
-    }
+    let environment = query_feature::Environment::container((0., 0.), 16., 16., (0., 0.));
+    let name = query_feature::evaluate(input, environment)?.name?;
+    let (inline, block) = match name.as_str() {
+        "width" | "inline-size" => (true, false),
+        "height" | "block-size" => (false, true),
+        _ => (true, true),
+    };
+    Some(ContainerQueryExpr::Feature(ContainerSizeFeature { text: input.to_owned(), inline, block }))
 }
 
 fn split_container_range(input: &str) -> Option<(Vec<&str>, Vec<&str>)> {
+    use cssparser::{Parser, ParserInput, Token};
+    let mut tokens = ParserInput::new(input);
+    let mut parser = Parser::new(&mut tokens);
     let mut operands = Vec::new();
     let mut operators = Vec::new();
-    let mut start = 0usize;
-    let bytes = input.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if matches!(bytes[index], b'<' | b'>' | b'=') {
-            let end = if bytes.get(index + 1) == Some(&b'=') {
-                index + 2
-            } else {
-                index + 1
-            };
-            let operand = input[start..index].trim();
-            if operand.is_empty() {
-                return None;
+    let mut start = 0;
+    loop {
+        let op = parser.position().byte_index();
+        match parser.next_including_whitespace_and_comments() {
+            Ok(Token::Delim('<' | '>' | '=')) => {}
+            Ok(Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock) => {
+                parser.parse_nested_block(|p| {
+                    while p.next().is_ok() {}
+                    Ok::<_, cssparser::ParseError<'_, ()>>(())
+                }).ok()?;
+                continue;
             }
-            operands.push(operand);
-            operators.push(&input[index..end]);
-            start = end;
-            index = end;
-            continue;
+            Ok(_) => continue,
+            Err(_) => break,
         }
-        index += 1;
-    }
-    if operators.is_empty() || operators.len() > 2 {
-        return None;
+        let operand = input[start..op].trim();
+        if operand.is_empty() || operators.len() == 2 { return None; }
+        operands.push(operand);
+        if &input[op..parser.position().byte_index()] != "=" {
+            let state = parser.state();
+            if !matches!(parser.next_including_whitespace_and_comments(), Ok(Token::Delim('='))) { parser.reset(&state); }
+        }
+        start = parser.position().byte_index();
+        operators.push(&input[op..start]);
     }
     let operand = input[start..].trim();
-    if operand.is_empty() {
-        return None;
-    }
+    if operand.is_empty() || operators.is_empty() { return None; }
     operands.push(operand);
     Some((operands, operators))
-}
-
-fn parse_container_query_length(input: &str) -> Option<ContainerQueryLength> {
-    let input = input.trim().to_ascii_lowercase();
-    let number = |value: &str| value.parse::<f32>().ok().filter(|value| value.is_finite());
-    if let Some(value) = input.strip_suffix("rem").and_then(number) {
-        return Some(ContainerQueryLength::Rem(value));
-    }
-    if let Some(value) = input.strip_suffix("em").and_then(number) {
-        return Some(ContainerQueryLength::Em(value));
-    }
-    if let Some(value) = input.strip_suffix("px").and_then(number) {
-        return Some(ContainerQueryLength::Px(value));
-    }
-    number(&input)
-        .filter(|value| *value == 0.0)
-        .map(ContainerQueryLength::Px)
 }
 
 /// Evaluate the boolean subset of CSS Conditional Rules used by modern
@@ -6992,7 +7760,7 @@ fn eval_supports_condition(condition: &str) -> Option<bool> {
     let lower = condition.to_ascii_lowercase();
     if lower.starts_with("selector(") && condition.ends_with(')') {
         let inner = &condition["selector(".len()..condition.len() - 1];
-        return Some(obscura_dom::selector::parse_selector(inner.trim()).is_ok());
+        return Some(obscura_dom::selector::supports_selector(inner.trim()));
     }
     let Some((name, value)) = condition.split_once(':') else {
         // A syntactically balanced unknown functional condition is a valid
@@ -7133,224 +7901,56 @@ fn split_supports_operator<'a>(condition: &'a str, operator: &str) -> Option<Vec
     Some(parts)
 }
 
-/// Coarse `@media` evaluation against the live layout viewport.
-///
-/// Real stylesheets format media features inconsistently
-/// (`max-width:750px`, `max-width: 750px`, even `max-width : 750px`), so this
-/// strips whitespace before scanning: CSS gives no semantic meaning to spaces
-/// inside `(feature: value)`, so it's safe to discard them wholesale rather
-/// than special-case every formatting variant a site might use.
 pub(crate) fn media_query_applies_for_viewport(query: &str, viewport: (f32, f32)) -> bool {
     media_query_applies_for_viewport_and_type(query, viewport, CssMediaType::Screen)
 }
 
-pub(crate) fn media_query_applies_for_viewport_and_type(
-    query: &str,
-    viewport: (f32, f32),
-    media_type: CssMediaType,
-) -> bool {
-    // A media-query list is an OR, not an AND. Evaluate each top-level comma
-    // arm independently (commas inside functions such as rgb() / calc() are
-    // not list separators). This also keeps an inapplicable `print` arm from
-    // suppressing a later screen/feature arm.
-    split_media_query_list(query)
-        .into_iter()
-        .any(|query| single_media_query_applies_for_viewport(query, viewport, media_type))
+pub(crate) fn media_query_applies_for_viewport_and_type(query: &str, viewport: (f32, f32), media: CssMediaType) -> bool {
+    let query = query.trim().strip_prefix("@media").unwrap_or(query);
+    media_query_matches(query, viewport, media, 1.)
 }
 
-fn single_media_query_applies_for_viewport(
-    query: &str,
-    viewport: (f32, f32),
-    media_type: CssMediaType,
-) -> bool {
-    let viewport_w = viewport.0;
-    let viewport_h = viewport.1;
-    let query = query.trim().strip_prefix("@media").unwrap_or(query).trim();
-    let compact: String = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-
-    // A leading `not` negates the complete media query. This covers both
-    // Tailwind's `not all and (...)` breakpoints and ordinary `not print` /
-    // `not screen` selection without treating a word inside a feature as a
-    // media type.
-    if let Some(inner) = compact.strip_prefix("not") {
-        return !single_media_query_applies_for_viewport(inner, viewport, media_type);
-    }
-    let compact = compact.strip_prefix("only").unwrap_or(&compact);
-
-    let medium = compact.split_once("and").map_or(compact, |(medium, _)| medium);
-    let medium_matches = match medium {
-        "all" => true,
-        "screen" => !media_type.is_print(),
-        "print" => media_type.is_print(),
-        medium if medium.starts_with('(') => true,
-        // Unknown named media such as `speech` do not match either visual
-        // rendering mode.
-        _ => false,
-    };
-    if !medium_matches {
-        return false;
-    }
-
-    for feature in compact.split('(') {
-        if let Some(value) = feature.strip_prefix("prefers-color-scheme:") {
-            let value = value.split(')').next().unwrap_or(value);
-            let expected = if media_type.dark_color_scheme() { "dark" } else { "light" };
-            if value != expected {
-                return false;
-            }
-        }
-    }
-    // Reduced-motion / high-contrast / inverted: default (no preference).
-    if (compact.contains("prefers-reduced-motion:reduce") && !media_type.reduced_motion())
-        || (compact.contains("prefers-reduced-motion:no-preference") && media_type.reduced_motion())
-        || compact.contains("prefers-contrast:more")
-        || compact.contains("prefers-contrast:less")
-        || compact.contains("inverted-colors:inverted")
-        || compact.contains("forced-colors:active")
-    {
-        return false;
-    }
-
-    // Width constraints, both `min-width:`/`max-width:` and the modern range
-    // forms `width>=Npx` / `(Npx<=width)`.
-    if let Some(px) = extract_length(&compact, "max-width:", viewport, LengthAxis::Width) {
-        if viewport_w > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "min-width:", viewport, LengthAxis::Width) {
-        if viewport_w < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "width<=", viewport, LengthAxis::Width) {
-        if viewport_w > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "width>=", viewport, LengthAxis::Width) {
-        if viewport_w < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "width>", viewport, LengthAxis::Width) {
-        if viewport_w <= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "width<", viewport, LengthAxis::Width) {
-        if viewport_w >= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, "<=width", viewport, LengthAxis::Width) {
-        if viewport_w < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, "<width", viewport, LengthAxis::Width) {
-        if viewport_w <= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, ">=width", viewport, LengthAxis::Width) {
-        if viewport_w > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, ">width", viewport, LengthAxis::Width) {
-        if viewport_w >= px {
-            return false;
-        }
-    }
-
-    if let Some(px) = extract_length(&compact, "max-height:", viewport, LengthAxis::Height) {
-        if viewport_h > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "min-height:", viewport, LengthAxis::Height) {
-        if viewport_h < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "height<=", viewport, LengthAxis::Height) {
-        if viewport_h > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "height>=", viewport, LengthAxis::Height) {
-        if viewport_h < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "height>", viewport, LengthAxis::Height) {
-        if viewport_h <= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length(&compact, "height<", viewport, LengthAxis::Height) {
-        if viewport_h >= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, "<=height", viewport, LengthAxis::Height) {
-        if viewport_h < px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, "<height", viewport, LengthAxis::Height) {
-        if viewport_h <= px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, ">=height", viewport, LengthAxis::Height) {
-        if viewport_h > px {
-            return false;
-        }
-    }
-    if let Some(px) = extract_length_before(&compact, ">height", viewport, LengthAxis::Height) {
-        if viewport_h >= px {
-            return false;
-        }
-    }
-    if compact.contains("orientation:portrait") && viewport_w > viewport_h {
-        return false;
-    }
-    if compact.contains("orientation:landscape") && viewport_h > viewport_w {
-        return false;
-    }
-    true
+pub fn media_query_matches(query: &str, viewport: (f32, f32), media: CssMediaType, resolution: f64) -> bool {
+    media_queries::list(query, query_feature::Environment::media(viewport, media, resolution)).1
 }
 
-/// Combine a nested selector `child` with its enclosing `parent` (CSS Nesting).
-/// `&` in the child is replaced by the parent; a child with no `&` becomes a
-/// descendant (`parent child`). Both may be comma lists, so the result is the
-/// cartesian product. `parent` is None only at the stylesheet top level, where
-/// the child is returned unchanged.
+pub fn serialize_media_queries(query: &str) -> Vec<String> {
+    media_queries::list(query, query_feature::Environment::media((0., 0.), CssMediaType::Screen, 1.)).0
+}
+
 fn combine_selectors(parent: &str, child: &str) -> String {
-    let pparts = split_selector_list(parent);
-    let cparts = split_selector_list(child);
-    let mut out: Vec<String> = Vec::new();
-    for c in &cparts {
-        let c = c.trim();
-        if c.is_empty() {
-            continue;
-        }
-        for p in &pparts {
-            let p = p.trim();
-            if c.contains('&') {
-                out.push(c.replace('&', p));
-            } else {
-                out.push(format!("{} {}", p, c));
+    let parents = split_selector_list(parent);
+    let parent = if parents.len() == 1 && parent.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'#')) {
+        Cow::Borrowed(parent.trim())
+    } else { Cow::Owned(format!(":is({parent})")) };
+    split_selector_list(child).iter().map(|child| {
+        let mut input = cssparser::ParserInput::new(child.trim());
+        let mut parser = cssparser::Parser::new(&mut input);
+        let mut offsets = Vec::new();
+        nesting_positions(&mut parser, &mut offsets, 0);
+        if offsets.is_empty() { return format!("{parent} {}", child.trim()); }
+        let mut expanded = child.trim().to_owned();
+        for position in offsets.into_iter().rev() { expanded.replace_range(position..position + 1, &parent); }
+        expanded
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn nesting_positions(p: &mut cssparser::Parser, offsets: &mut Vec<usize>, depth: usize) {
+    if depth >= 64 { return; }
+    loop {
+        let position = p.position().byte_index();
+        match p.next_including_whitespace_and_comments() {
+            Ok(cssparser::Token::Delim('&')) => offsets.push(position),
+            Ok(cssparser::Token::Function(_)) => {
+                let _ = p.parse_nested_block(|q| {
+                    nesting_positions(q, offsets, depth + 1);
+                    Ok::<_, cssparser::ParseError<'_, ()>>(())
+                });
             }
+            Ok(_) => (),
+            Err(_) => break,
         }
     }
-    out.join(", ")
 }
 
 /// Flatten a rule body that may contain nested rules (CSS Nesting) into flat
@@ -7441,9 +8041,23 @@ fn denest(
                     .iter()
                     .collect();
                 let pre = prelude.trim();
+                emit_declarations(sel, &own, rules, container_condition_id, current_layer);
+                own.clear();
                 if let Some(at) = pre.strip_prefix('@') {
                     // A nested at-rule keeps the enclosing selector for its body.
-                    if let Some(prelude) = at_rule_prelude(at, "media") {
+                    if at.trim().eq_ignore_ascii_case("starting-style") {
+                        let first = rules.len();
+                        denest(sel, &inner, rules, viewport, media_type, container_conditions, container_condition_id, layers, current_layer);
+                        for rule in &mut rules[first..] { rule.starting = true; }
+                    } else if let Some(prelude) = at_rule_prelude(at, "scope") {
+                        let parent = (!sel.is_empty()).then_some(sel);
+                        if let Some(scope) = obscura_dom::selector::StyleScope::nested(prelude, parent) {
+                            let offset = rules.len();
+                            denest("", &inner, rules, viewport, media_type, container_conditions, container_condition_id,
+                                layers, current_layer);
+                            apply_style_scope(&mut rules[offset..], scope);
+                        }
+                    } else if let Some(prelude) = at_rule_prelude(at, "media") {
                         if media_query_applies_for_viewport_and_type(
                             prelude,
                             viewport,
@@ -7515,9 +8129,12 @@ fn denest(
                                 Some(&layer),
                             );
                         }
+                    } else if sel.is_empty() {
+                        flush_at_rule(at, pre, &inner, rules, viewport, media_type, container_conditions,
+                            container_condition_id, layers, current_layer);
                     }
                 } else if !pre.is_empty() {
-                    let full = combine_selectors(sel, pre);
+                    let full = if sel.is_empty() { pre.to_owned() } else { combine_selectors(sel, pre) };
                     denest(
                         &full,
                         &inner,
@@ -7538,7 +8155,7 @@ fn denest(
                 let d: String = chars[seg..i].iter().collect();
                 let d = d.trim();
                 if let Some(at) = d.strip_prefix('@') {
-                    if let Some(prelude) = at_rule_prelude(at, "layer") {
+                    if let Some(prelude) = at_rule_prelude(at, "layer").filter(|_| sel.is_empty()) {
                         layers.register_statement(current_layer, prelude);
                     }
                 } else if !d.is_empty() {
@@ -7559,13 +8176,21 @@ fn denest(
         own.push_str(tail);
         own.push(';');
     }
+    emit_declarations(sel, &own, rules, container_condition_id, current_layer);
+}
+
+fn emit_declarations(sel: &str, own: &str, rules: &mut Vec<ParsedRule>, container_condition_id: ContainerConditionId,
+    current_layer: Option<&LayerOrder>) {
+    let sel = if sel.is_empty() { ":where(:scope)" } else { sel };
     if !own.trim().is_empty() {
         for s in split_selector_list(sel) {
             let s = s.trim();
             if !s.is_empty() {
                 rules.push(ParsedRule {
+                scopes: None,
+                    starting: false,
                     selector: s.to_string(),
-                    declarations: own.clone(),
+                    declarations: own.to_owned(),
                     container_condition_id,
                     layer: current_layer.cloned(),
                 });
@@ -7625,127 +8250,6 @@ fn split_selector_list(sel: &str) -> Vec<String> {
     }
     out.push(cur);
     out
-}
-
-#[derive(Clone, Copy)]
-enum LengthAxis {
-    Width,
-    Height,
-}
-
-/// Read a CSS length immediately following `prop`. Media-query `em` and `rem`
-/// units resolve against the initial font size (16 CSS px), not an element's
-/// computed font. Modern utility frameworks deliberately use those units for
-/// breakpoints, so treating only `px` as typed made every `min-width:64rem`
-/// desktop rule unconditional.
-fn extract_length(s: &str, prop: &str, viewport: (f32, f32), axis: LengthAxis) -> Option<f32> {
-    let start = s.find(prop)? + prop.len();
-    let rest = &s[start..];
-    if let Some(inner) = rest.strip_prefix("calc(") {
-        let end = matching_paren_end(inner)?;
-        return eval_length_sum(&inner[..end], viewport, axis);
-    }
-    parse_length_prefix(rest, viewport, axis)
-}
-
-/// Find the closing parenthesis paired with an opening parenthesis immediately
-/// before `input`. Nested CSS math groups must not terminate the outer calc.
-fn matching_paren_end(input: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, character) in input.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some(index),
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Read the length immediately before a range marker (`64rem<=width`).
-fn extract_length_before(
-    s: &str,
-    marker: &str,
-    viewport: (f32, f32),
-    axis: LengthAxis,
-) -> Option<f32> {
-    let end = s.find(marker)?;
-    let prefix = &s[..end];
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (index, character) in prefix.char_indices().rev() {
-        match character {
-            ')' => depth += 1,
-            '(' if depth > 0 => depth -= 1,
-            '(' | ':' | ',' if depth == 0 => {
-                start = index + character.len_utf8();
-                break;
-            }
-            _ => {}
-        }
-    }
-    let value = prefix[start..].trim();
-    if let Some(inner) = value.strip_prefix("calc(") {
-        let end = matching_paren_end(inner)?;
-        return eval_length_sum(&inner[..end], viewport, axis);
-    }
-    parse_length_prefix(value, viewport, axis)
-}
-
-fn parse_length_prefix(input: &str, viewport: (f32, f32), axis: LengthAxis) -> Option<f32> {
-    let numeric_len = input
-        .char_indices()
-        .take_while(|(_, c)| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))
-        .last()
-        .map_or(0, |(idx, c)| idx + c.len_utf8());
-    if numeric_len == 0 {
-        return None;
-    }
-    let value = input[..numeric_len].parse::<f32>().ok()?;
-    let unit: String = input[numeric_len..]
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic() || *c == '%')
-        .collect();
-    let px = match unit.as_str() {
-        "" | "px" => value,
-        "em" | "rem" => value * 16.0,
-        "vw" => value * viewport.0 / 100.0,
-        "vh" => value * viewport.1 / 100.0,
-        "vmin" => value * viewport.0.min(viewport.1) / 100.0,
-        "vmax" => value * viewport.0.max(viewport.1) / 100.0,
-        "in" => value * 96.0,
-        "cm" => value * 96.0 / 2.54,
-        "mm" => value * 96.0 / 25.4,
-        "q" => value * 96.0 / 101.6,
-        "pt" => value * 96.0 / 72.0,
-        "pc" => value * 16.0,
-        "%" => match axis {
-            LengthAxis::Width => value * viewport.0 / 100.0,
-            LengthAxis::Height => value * viewport.1 / 100.0,
-        },
-        _ => return None,
-    };
-    px.is_finite().then_some(px)
-}
-
-/// Resolve media-query `calc()` lengths with the same typed CSS math used by
-/// layout. Real responsive breakpoints combine grouping and scalar arithmetic
-/// (for example `calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem)`), so a flat
-/// plus/minus scanner silently turns those queries into unconditional rules.
-fn eval_length_sum(expr: &str, viewport: (f32, f32), axis: LengthAxis) -> Option<f32> {
-    let percent_base = match axis {
-        LengthAxis::Width => viewport.0,
-        LengthAxis::Height => viewport.1,
-    };
-    crate::style::resolve_contextual_length(
-        &format!("calc({expr})"),
-        16.0,
-        16.0,
-        viewport.0 / 100.0,
-        viewport.1 / 100.0,
-        percent_base,
-    )
 }
 
 fn split_media_query_list(query: &str) -> Vec<&str> {
@@ -8201,7 +8705,7 @@ mod tests {
         let plain_flags = declaration_stream_flags(plain);
         assert_eq!(plain_flags, DeclarationStreamFlags::default());
         assert!(matches!(
-            substitute_declarations(plain, &HashMap::new(), plain_flags.has_var),
+            substitute_declarations(plain, &HashMap::new(), plain_flags.has_var, None),
             Cow::Borrowed(value) if value == plain
         ));
 
@@ -8212,7 +8716,7 @@ mod tests {
         assert!(flags.has_color_scheme);
         assert!(flags.has_animation);
         let props = HashMap::from([("--tone".to_string(), "rebeccapurple".to_string())]);
-        let expanded = substitute_declarations(dynamic, &props, flags.has_var);
+        let expanded = substitute_declarations(dynamic, &props, flags.has_var, None);
         assert!(matches!(&expanded, Cow::Owned(_)));
         assert!(expanded.contains("color:rebeccapurple;"));
 
@@ -8567,6 +9071,12 @@ mod tests {
         assert_eq!(style.width, crate::Dimension::Px(320.0));
     }
 
+    fn extract_content(decls: &str, tree: &DomTree, nid: NodeId) -> Option<Option<Vec<crate::GeneratedContentItem>>> {
+        let expanded = substitute_declarations(decls, &HashMap::new(), true, Some((tree, nid)));
+        let style = crate::style::compute_style("span", Some(&expanded));
+        style.longhands.as_deref()?.get("content").map(|css| generated_content_items(css))
+    }
+
     #[test]
     fn generated_content_resolves_host_attributes_and_resets() {
         let tree =
@@ -8737,6 +9247,7 @@ mod tests {
             "padding:1px",
             "gap:1px",
             "flex-basis:20px",
+            "--basis:20px",
         ] {
             assert_eq!(
                 sampled(declarations),
@@ -8745,7 +9256,7 @@ mod tests {
             );
         }
         assert_eq!(
-            sampled("--unsupported:1"),
+            sampled("unsupported-property:1"),
             crate::AnimationEffectImpact::None,
         );
     }
@@ -8790,17 +9301,15 @@ mod tests {
         assert_eq!(style.row_gap, Some(13.0));
         assert_eq!(style.column_gap, Some(14.0));
         assert_eq!(style.flex_basis, crate::Dimension::Px(150.0));
-        assert_eq!(style.color, Some([10, 20, 30, 255]));
-        assert_eq!(style.background_color, Some([255, 0, 0, 255]));
-        assert_eq!(style.border_model.colors.top, Some([0, 0, 255, 255]));
-        assert_eq!(style.border_model.colors.right, Some([0, 128, 0, 255]));
+        assert_eq!(style.foreground_rgba(), Some([10, 20, 30, 255]));
+        assert_eq!(style.background_rgba(), Some([255, 0, 0, 255]));
+        assert_eq!(style.border_model.colors.top.map(crate::color::CssColor::to_rgba8), Some([0, 0, 255, 255]));
+        assert_eq!(style.border_model.colors.right.map(crate::color::CssColor::to_rgba8), Some([0, 128, 0, 255]));
         assert_eq!(style.visibility_hidden, Some(true));
         assert_opacity(style.opacity.unwrap(), 0.25);
         assert!(matches!(
             style.transform_ops.as_slice(),
-            [crate::TransformOp::Translate(x, y)]
-                if x.value == crate::Dimension::Px(100.0)
-                    && y.value == crate::Dimension::Px(0.0)
+            [crate::TransformOp::TranslateAxis(crate::TransformAxis::X, x)] if x.value == crate::Dimension::Px(100.0)
         ));
         assert_eq!(
             style.individual_translate,
@@ -8848,7 +9357,7 @@ mod tests {
         let style = sampled_animation_style(css, 500.0, "target");
         assert_eq!(style.width, crate::Dimension::Px(200.0));
         assert_opacity(style.opacity.unwrap(), 1.0);
-        assert_eq!(style.background_color, Some([128, 0, 128, 255]));
+        assert_eq!(style.background_rgba(), Some([128, 0, 128, 255]));
 
         let implicit = r#"
             @keyframes middle { 50% { width:150px } }
@@ -8875,7 +9384,7 @@ mod tests {
         "#;
         let style = sampled_animation_style(css, 0.0, "target");
         assert_eq!(style.width, crate::Dimension::Px(100.0));
-        assert_eq!(style.color, Some([255, 0, 0, 255]));
+        assert_eq!(style.foreground_rgba(), Some([255, 0, 0, 255]));
         assert_opacity(style.opacity.unwrap(), 0.8);
     }
 
@@ -8891,7 +9400,7 @@ mod tests {
         "#;
         let style = sampled_animation_style(css, 0.0, "target");
         assert_eq!(style.width, crate::Dimension::Px(80.0));
-        assert_eq!(style.background_color, Some([0, 0, 255, 255]));
+        assert_eq!(style.background_rgba(), Some([0, 0, 255, 255]));
     }
 
     #[test]
@@ -8937,7 +9446,7 @@ mod tests {
         );
         assert_opacity(style.opacity.unwrap(), 0.6);
         assert!(matches!(style.transform_ops.as_slice(),
-            [crate::TransformOp::Translate(x, _)] if x.value == crate::Dimension::Px(50.0)));
+            [crate::TransformOp::TranslateAxis(crate::TransformAxis::X, x)] if x.value == crate::Dimension::Px(50.0)));
 
         let important_tree = obscura_dom::parse_html(
             r#"<div id="target" style="opacity:.2 !important"></div>"#,
@@ -9446,9 +9955,9 @@ mod tests {
         assert_eq!(
             conditions[1].alternatives[0].condition,
             Some(ContainerQueryExpr::Feature(ContainerSizeFeature {
-                axis: ContainerQueryAxis::Width,
-                comparison: ContainerQueryComparison::Min,
-                length: ContainerQueryLength::Rem(28.0),
+                text: "min-width: 28rem".into(),
+                inline: true,
+                block: false,
             }))
         );
         assert_eq!(conditions[2].alternatives[0].name.as_deref(), Some("main"));
@@ -9785,7 +10294,7 @@ mod tests {
                 left: 2.0,
             }
         );
-        assert_eq!(style.border_color, Some([0x12, 0x34, 0x56, 0xff]));
+        assert_eq!(style.border_color.map(crate::color::CssColor::to_rgba8), Some([0x12, 0x34, 0x56, 0xff]));
         assert_eq!(style.height, crate::Dimension::Px(6.0));
     }
 
@@ -9805,10 +10314,15 @@ mod tests {
                 syntax:"<number>";
                 initial-value:9;
             }
-            @property --unsupported {
+            @property --angle {
                 syntax:"<angle>";
                 inherits:false;
                 initial-value:30deg;
+            }
+            @property --unsupported {
+                syntax:"<unknown>";
+                inherits:false;
+                initial-value:1;
             }
             @property --last {
                 syntax:"<number>";
@@ -9851,6 +10365,7 @@ mod tests {
             Some("3"),
             "the last valid registration wins"
         );
+        assert_eq!(typed_props.get("--angle").map(String::as_str), Some("30deg"));
         assert!(!typed_props.contains_key("--unsupported"));
     }
 
@@ -10265,18 +10780,15 @@ mod tests {
     #[test]
     fn container_query_boolean_evaluation_uses_kleene_truth_tables() {
         let container = container_box(crate::ContainerType::InlineSize, &[], 200.0, 16.0);
-        let min_width = |threshold| {
-            ContainerQueryExpr::Feature(ContainerSizeFeature {
-                axis: ContainerQueryAxis::Width,
-                comparison: ContainerQueryComparison::Min,
-                length: ContainerQueryLength::Px(threshold),
-            })
+        let min_width = |threshold: f32| {
+            parse_container_query_expr(&format!("(min-width: {threshold}px)")).expect("size feature")
         };
         assert_eq!(
             evaluate_container_query_expr(
                 &ContainerQueryExpr::Or(vec![min_width(100.0), ContainerQueryExpr::Unknown,]),
                 Some(&container),
                 16.0,
+                (800.0, 600.0),
                 None,
             ),
             ContainerQueryTruth::True
@@ -10286,6 +10798,7 @@ mod tests {
                 &ContainerQueryExpr::And(vec![min_width(300.0), ContainerQueryExpr::Unknown,]),
                 Some(&container),
                 16.0,
+                (800.0, 600.0),
                 None,
             ),
             ContainerQueryTruth::False
@@ -10295,6 +10808,7 @@ mod tests {
                 &ContainerQueryExpr::Or(vec![min_width(300.0), ContainerQueryExpr::Unknown,]),
                 Some(&container),
                 16.0,
+                (800.0, 600.0),
                 None,
             ),
             ContainerQueryTruth::Unknown
@@ -10304,10 +10818,34 @@ mod tests {
                 &ContainerQueryExpr::Not(Box::new(ContainerQueryExpr::Unknown)),
                 Some(&container),
                 16.0,
+                (800.0, 600.0),
                 None,
             ),
             ContainerQueryTruth::Unknown
         );
+    }
+
+    #[test]
+    fn container_size_features_share_the_media_feature_grammar() {
+        let container = container_box(crate::ContainerType::Size, &[], 200.0, 20.0);
+        let truth = |query: &str| parse_container_query_expr(query).map(|expression|
+            evaluate_container_query_expr(&expression, Some(&container), 16.0, (1000.0, 600.0), None));
+        for query in [
+            "(aspect-ratio)", "(min-aspect-ratio: 3/2)", "(aspect-ratio: 2 / 1)", "(orientation: landscape)",
+            "(width: calc(10em))", "(width < calc(10px + 10em))", "(max(10px, 9em) < width < 21vw)",
+            "(inline-size >= 12.5rem)", "(block-size: 5em)", "(height > 0)",
+        ] {
+            assert_eq!(truth(query), Some(ContainerQueryTruth::True), "{query}");
+        }
+        for query in ["(orientation: portrait)", "(max-aspect-ratio: 1/1)", "(width < max(10px, 10em))"] {
+            assert_eq!(truth(query), Some(ContainerQueryTruth::False), "{query}");
+        }
+        for query in ["(color)", "(100px == width)", "(100px < width > 200px)", "(100px : width : 200px)", "(orientation: round)"] {
+            assert_eq!(truth(query), Some(ContainerQueryTruth::Unknown), "{query}");
+        }
+        let axes = |query: &str| container_query_required_axes(&parse_container_query_expr(query).unwrap());
+        assert_eq!((axes("(inline-size > 0)").inline, axes("(inline-size > 0)").block), (true, false));
+        assert_eq!((axes("(orientation: portrait)").inline, axes("(aspect-ratio)").block), (true, true));
     }
 
     #[test]
@@ -10321,10 +10859,12 @@ mod tests {
             "(199px < width <= 200px)",
             "(height = 100px)",
             "(block-size >= 100px)",
+            "(width /* > */ >= 200px)",
+            "(199px < /* = */ width)",
         ] {
             let expression = parse_container_query_expr(query).expect("valid range query");
             assert_eq!(
-                evaluate_container_query_expr(&expression, Some(&container), 16.0, None),
+                evaluate_container_query_expr(&expression, Some(&container), 16.0, (800.0, 600.0), None),
                 ContainerQueryTruth::True,
                 "{query}"
             );
@@ -10337,20 +10877,21 @@ mod tests {
         ] {
             let expression = parse_container_query_expr(query).expect("valid range query");
             assert_eq!(
-                evaluate_container_query_expr(&expression, Some(&container), 16.0, None),
+                evaluate_container_query_expr(&expression, Some(&container), 16.0, (800.0, 600.0), None),
                 ContainerQueryTruth::False,
                 "{query}"
             );
         }
-        for invalid in [
+        for general_enclosed in [
             "(100px < width > 200px)",
             "(200px > width < 100px)",
             "(100px = width = 100px)",
             "(100px < width = 200px)",
         ] {
-            assert!(
-                parse_container_query_expr(invalid).is_none(),
-                "invalid mixed/equality chain parsed: {invalid}"
+            assert_eq!(
+                parse_container_query_expr(general_enclosed),
+                Some(ContainerQueryExpr::Unknown),
+                "mixed/equality chain is not a size feature: {general_enclosed}"
             );
         }
     }
@@ -10533,7 +11074,7 @@ mod tests {
         let css = "@supports (clip-path:polygon(0 0,100% 0,50% 100%)){\
                        .transition{height:90px}\
                    }\
-                   @supports (clip-path:polygon(0 0,100% 0,50% 100%) content-box){\
+                   @supports (clip-path:polygon(0 0,100% 0,50% 100%) unknown-box){\
                        .unsupported{height:999px}\
                    }";
         let rules = parse_stylesheet_for_viewport(css, (1280.0, 720.0));
@@ -10545,7 +11086,7 @@ mod tests {
         );
         assert!(
             !rules.iter().any(|(selector, _)| selector == ".unsupported"),
-            "an unpainted geometry-box variant must not pass @supports: {rules:?}"
+            "an invalid geometry-box must not pass @supports: {rules:?}"
         );
     }
 
@@ -10680,6 +11221,31 @@ mod tests {
         assert!(desktop
             .iter()
             .any(|(selector, _)| selector == r".xl\:inline"));
+    }
+
+    #[test]
+    fn unsupported_media_features_remain_unknown_under_negation() {
+        let css = r#"
+            @custom-media --flag true;
+            @media (--flag) { .positive { order: 1 } }
+            @media not (--flag) { .negative { order: 1 } }
+            @media (--flag), (width > 0px) { .alternative { order: 1 } }
+        "#;
+        let selectors: Vec<_> = parse_stylesheet_for_viewport(css, (800., 600.))
+            .into_iter().map(|(selector, _)| selector).collect();
+        assert_eq!(selectors, [".alternative"]);
+    }
+
+    #[test]
+    fn media_feature_thresholds_resolve_degenerate_ratios_relative_numbers_and_viewport_lengths() {
+        for viewport in [(1280.0, 720.0), (1366.0, 768.0), (333.0, 777.0)] {
+            let matches = |query| media_query_matches(query, viewport, CssMediaType::Screen, 1.0);
+            assert!(matches("(max-aspect-ratio: 0/0)"), "{viewport:?}");
+            assert!(!matches("(min-aspect-ratio: 0/0)"), "{viewport:?}");
+            assert!(matches("(width = 100vw) and (height = 100vh)"), "{viewport:?}");
+            assert!(matches("(aspect-ratio > calc(sign(17px - 1rem) * 1) / calc(1000 * sign(17px - 1rem)))"), "{viewport:?}");
+            assert!(!matches("(aspect-ratio < calc(sign(15px - 1rem) * -1) / 1000)"), "{viewport:?}");
+        }
     }
 
     #[test]

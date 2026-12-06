@@ -126,7 +126,7 @@ impl BorderStyle {
 pub struct BorderModel {
     pub specified_widths: Sides<f32>,
     pub styles: Sides<BorderStyle>,
-    pub colors: Sides<Option<[u8; 4]>>,
+    pub colors: Sides<Option<crate::color::CssColor>>,
     pub radii: BorderRadii,
 }
 
@@ -155,9 +155,20 @@ impl BorderModel {
 
 fn used_width(specified: f32, style: BorderStyle) -> f32 {
     if style.is_visible() {
-        specified.max(0.0)
+        snap_as_border_width(specified)
     } else {
         0.0
+    }
+}
+
+/// CSS Values 4 "snap as a border width", with one device pixel per CSS pixel.
+fn snap_as_border_width(width: f32) -> f32 {
+    if width <= 0. {
+        0.
+    } else if width < 1. {
+        1.
+    } else {
+        width.floor()
     }
 }
 
@@ -168,7 +179,7 @@ pub struct OutlineModel {
     pub specified_width: f32,
     pub style: BorderStyle,
     /// `None` is CSS `currentcolor`.
-    pub color: Option<[u8; 4]>,
+    pub color: Option<crate::color::CssColor>,
     pub offset: f32,
 }
 
@@ -183,9 +194,24 @@ impl Default for OutlineModel {
     }
 }
 
+pub(crate) fn border_stripe(width: f32) -> f32 {
+    (width / 3.).round()
+}
+
 impl OutlineModel {
     pub fn used_width(self) -> f32 {
         used_width(self.specified_width, self.style)
+    }
+
+    pub(crate) fn paint_bands(self, mut band: impl FnMut(f32, f32)) {
+        let width = self.used_width();
+        if self.style == BorderStyle::Double && width >= 3.0 {
+            let stripe = border_stripe(width);
+            band(0.0, stripe);
+            band(width - stripe, width);
+        } else {
+            band(0.0, width);
+        }
     }
 }
 
@@ -244,6 +270,14 @@ pub struct BorderRadii {
 }
 
 impl BorderRadii {
+    pub(crate) fn corners(self) -> [CornerRadius; 4] {
+        [self.top_left, self.top_right, self.bottom_right, self.bottom_left]
+    }
+
+    pub(crate) fn corners_mut(&mut self) -> [&mut CornerRadius; 4] {
+        [&mut self.top_left, &mut self.top_right, &mut self.bottom_right, &mut self.bottom_left]
+    }
+
     pub const fn all(radius: CornerRadius) -> Self {
         Self {
             top_left: radius,
@@ -337,6 +371,13 @@ impl ResolvedBorderRadii {
             && self.bottom_right == self.bottom_left
     }
 
+    /// Whether these radii make a box of this size an ellipse: every corner curved on both axes
+    /// with radii of half the box. A box without extent on an axis has square corners and is not one.
+    pub fn is_ellipse_for(self, width: f32, height: f32) -> bool {
+        let (x, y) = self.top_left;
+        self.is_uniform() && x > 0.0 && y > 0.0 && x == width * 0.5 && y == height * 0.5
+    }
+
     /// Inner radii after removing the used border widths on each axis.
     pub fn inset(self, widths: Sides<f32>) -> Self {
         Self {
@@ -388,6 +429,32 @@ fn grow_corner((x, y): (f32, f32), horizontal: f32, vertical: f32) -> (f32, f32)
         (0.0, 0.0)
     } else {
         (x, y)
+    }
+}
+
+impl crate::LayoutStyle {
+    pub(crate) fn used_border_radii(&self, width: f32, height: f32) -> BorderRadii {
+        if self.square_table_corners { return BorderRadii::default(); }
+        let mut radii = self.border_model.radii;
+        if let Some(corners) = &self.computed_corners {
+            let mut all = radii.corners_mut();
+            for c in corners.iter() {
+                let corner = &mut all[c.index];
+                for (i, (radius, axis)) in [(&mut corner.x, width), (&mut corner.y, height)].into_iter().enumerate() {
+                    if c.needs_basis[i] {
+                        let pixels = crate::style::resolve_contextual_length(&c.css[i], 0., 0., 0., 0., axis).unwrap_or(0.);
+                        *radius = RadiusValue::pixels(pixels.max(0.));
+                    }
+                }
+            }
+        }
+        radii
+    }
+
+    pub(crate) fn apply_table_corners(&mut self, containing_table: Option<bool>) {
+        let collapsed = if self.is_table_box { self.border_collapse } else { containing_table.or(self.border_collapse) };
+        self.square_table_corners = collapsed == Some(true)
+            && (self.is_table_box || self.is_table_cell_box || self.table_row_display.is_some());
     }
 }
 

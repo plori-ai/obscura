@@ -119,6 +119,10 @@ pub struct FontSystem {
 
     /// List of fallbacks
     pub(crate) fallbacks: Fallbacks,
+
+    #[cfg(feature = "std")]
+    glyph_rendering: Option<Arc<crate::GlyphRenderingFn>>,
+    glyph_rendering_cache: HashMap<(fontdb::ID, u32), crate::GlyphRendering>,
 }
 
 impl fmt::Debug for FontSystem {
@@ -219,6 +223,37 @@ impl FontSystem {
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
+            #[cfg(feature = "std")]
+            glyph_rendering: None,
+            glyph_rendering_cache: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn set_glyph_rendering(&mut self, rendering: Arc<crate::GlyphRenderingFn>) {
+        self.glyph_rendering = Some(rendering);
+        self.glyph_rendering_cache.clear();
+        #[cfg(feature = "shape-run-cache")]
+        {
+            self.shape_run_cache = crate::ShapeRunCache::default();
+        }
+    }
+
+    pub fn glyph_rendering(&mut self, id: fontdb::ID, size: f32) -> crate::GlyphRendering {
+        #[cfg(feature = "std")]
+        {
+            let Some(resolve) = self.glyph_rendering.as_ref() else { return crate::GlyphRendering::default() };
+            if let Some(&rendering) = self.glyph_rendering_cache.get(&(id, size.to_bits())) {
+                return rendering;
+            }
+            let rendering = self.db.face(id).map_or_else(crate::GlyphRendering::default, |face| resolve(face, size));
+            self.glyph_rendering_cache.insert((id, size.to_bits()), rendering);
+            rendering
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (id, size);
+            crate::GlyphRendering::default()
         }
     }
 

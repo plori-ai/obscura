@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Size containment and grid alignment</title>
+<style>
+body { margin: 0 }
+main { display: grid; width: 150px; height: 120px; grid: 80px / 100px; place-content: end center; place-items: end center }
+section { display: inline-block; contain: size; contain-intrinsic-size: 40px 30px; background: #378461 }
+</style>
+<main><section></section></main>

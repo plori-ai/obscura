@@ -1008,49 +1008,39 @@ pub fn emit_navigation_events(
             tracing::warn!("could not produce navigation screencast frame: {error}");
         }
     }
-    let failed = ctx.get_page(page_id).is_some_and(|page| page.lifecycle == obscura_browser::LifecycleState::Failed);
+    let (failed, pending_load) = ctx.get_page(page_id).map_or((false, false), |page| {
+        (page.lifecycle == obscura_browser::LifecycleState::Failed, page.document_load_pending())
+    });
+    ctx.pending_navigation_loads.remove(page_id);
     let mut lifecycle_timestamps = [Some(ts), None, None, None, None];
     if !failed {
         lifecycle_timestamps[1] = Some(ts);
-        lifecycle_timestamps[2] = Some(ts);
+        ctx.pending_events.extend([
+            CdpEvent {
+                method: "Page.lifecycleEvent".into(),
+                params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
+                session_id: es.clone(),
+            },
+            CdpEvent {
+                method: "Page.domContentEventFired".into(),
+                params: json!({"timestamp": ts}),
+                session_id: es.clone(),
+            },
+        ]);
     }
-    let mut phase3 = if failed {
-        Vec::new()
-    } else { vec![
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.domContentEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.loadEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
-    ] };
-    if !phase3.is_empty() && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
-        let idle_ts = timestamp();
-        lifecycle_timestamps[3] = Some(idle_ts);
-        lifecycle_timestamps[4] = Some(idle_ts);
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": idle_ts}), session_id: es.clone() });
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": idle_ts}), session_id: es.clone() });
+    let emit_idle = reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded);
+    if failed {
+        ctx.pending_events.push(CdpEvent {
+            method: "Page.frameStoppedLoading".into(),
+            params: json!({"frameId": frame_id}),
+            session_id: es,
+        });
+    } else if pending_load {
+        ctx.pending_navigation_loads.insert(page_id.to_string(), (es, emit_idle));
+    } else {
+        emit_navigation_load(&mut ctx.pending_events, &mut lifecycle_timestamps,
+            es, frame_id, loader_id, ts, emit_idle);
     }
-    phase3.push(CdpEvent {
-        method: "Page.frameStoppedLoading".into(),
-        params: json!({"frameId": frame_id}),
-        session_id: es,
-    });
-    ctx.pending_events.extend(phase3);
     ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
 
     // Target.targetInfoChanged: strict CDP clients (browser-use, and
@@ -1077,6 +1067,55 @@ pub fn emit_navigation_events(
         }),
     ));
     fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+fn emit_navigation_load(
+    events: &mut Vec<CdpEvent>, timings: &mut [Option<f64>; 5], session_id: Option<String>,
+    frame_id: &str, loader_id: &str, ts: f64, emit_idle: bool,
+) {
+    timings[2] = Some(ts);
+    events.extend([
+        CdpEvent {
+            method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
+            session_id: session_id.clone(),
+        },
+        CdpEvent {
+            method: "Page.loadEventFired".into(),
+            params: json!({"timestamp": ts}),
+            session_id: session_id.clone(),
+        },
+    ]);
+    if emit_idle {
+        let idle_ts = timestamp();
+        timings[3] = Some(idle_ts);
+        timings[4] = Some(idle_ts);
+        for name in ["networkAlmostIdle", "networkIdle"] {
+            events.push(CdpEvent {
+                method: "Page.lifecycleEvent".into(),
+                params: json!({"frameId": frame_id, "loaderId": loader_id, "name": name, "timestamp": idle_ts}),
+                session_id: session_id.clone(),
+            });
+        }
+    }
+    events.push(CdpEvent {
+        method: "Page.frameStoppedLoading".into(),
+        params: json!({"frameId": frame_id}),
+        session_id,
+    });
+}
+
+pub(crate) fn drain_navigation_loads(ctx: &mut CdpContext) {
+    if ctx.pending_navigation_loads.is_empty() { return; }
+    for page in &ctx.pages {
+        if page.document_load_pending() { continue; }
+        let Some((session_id, emit_idle)) = ctx.pending_navigation_loads.remove(&page.id) else { continue; };
+        let (Some(timings), Some(loader_id)) =
+            (ctx.lifecycle_timestamps.get_mut(&page.id), ctx.current_loader_ids.get(&page.id))
+        else { continue; };
+        emit_navigation_load(&mut ctx.pending_events, timings, session_id, &page.frame_id,
+            loader_id, timestamp(), emit_idle);
+    }
 }
 
 pub(crate) fn cdp_resource_type(resource_type: &str) -> &str {

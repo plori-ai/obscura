@@ -19,7 +19,7 @@ pub(in super::super) struct GridItem {
     ///
     /// We sort the list of grid items during track sizing. This field allows us to sort back the original order
     /// for final positioning
-    pub source_order: u16,
+    pub source_order: u32,
 
     /// The item's definite row-start and row-end, as resolved by the placement algorithm
     /// (in origin-zero coordinates)
@@ -44,7 +44,7 @@ pub(in super::super) struct GridItem {
     /// The item's max_size style
     pub max_size: Size<Dimension>,
     /// The item's aspect_ratio style
-    pub aspect_ratio: Option<f32>,
+    pub aspect_ratio: Option<f64>,
     /// Intrinsic ratios apply to the content box even under border-box sizing.
     pub aspect_ratio_uses_content_box: bool,
     /// The item's padding style
@@ -65,10 +65,10 @@ pub(in super::super) struct GridItem {
 
     /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
     /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-    pub row_indexes: Line<u16>,
+    pub row_indexes: Line<u32>,
     /// The items definite column-start and column-end (same as `column` field, except in a different coordinate system)
     /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-    pub column_indexes: Line<u16>,
+    pub column_indexes: Line<u32>,
 
     /// Whether the item crosses a flexible row
     pub crosses_flexible_row: bool,
@@ -104,7 +104,7 @@ impl GridItem {
         style: S,
         parent_align_items: AlignItems,
         parent_justify_items: AlignItems,
-        source_order: u16,
+        source_order: u32,
     ) -> Self {
         let is_compressible_replaced = style.is_compressible_replaced();
         GridItem {
@@ -119,7 +119,7 @@ impl GridItem {
             size: style.size(),
             min_size: style.min_size(),
             max_size: style.max_size(),
-            aspect_ratio: style.aspect_ratio(),
+            aspect_ratio: style.layout_aspect_ratio(),
             aspect_ratio_uses_content_box: style.aspect_ratio_uses_content_box(),
             padding: style.padding(),
             border: style.border(),
@@ -152,7 +152,7 @@ impl GridItem {
     }
 
     /// This item's placement in the specified axis as GridTrackVec indices
-    pub fn placement_indexes(&self, axis: AbstractAxis) -> Line<u16> {
+    pub fn placement_indexes(&self, axis: AbstractAxis) -> Line<u32> {
         match axis {
             AbstractAxis::Block => self.row_indexes,
             AbstractAxis::Inline => self.column_indexes,
@@ -168,7 +168,7 @@ impl GridItem {
     }
 
     /// Returns the number of tracks that this item spans in the specified axis
-    pub fn span(&self, axis: AbstractAxis) -> u16 {
+    pub fn span(&self, axis: AbstractAxis) -> u32 {
         match axis {
             AbstractAxis::Block => self.row.span(),
             AbstractAxis::Inline => self.column.span(),
@@ -210,7 +210,7 @@ impl GridItem {
             let limit: f32 = spanned_tracks
                 .iter()
                 .map(|track| {
-                    track.max_track_sizing_function.definite_limit(axis_parent_size, resolve_calc_value).unwrap()
+                    track.max_track_sizing_function.definite_limit(axis_parent_size, resolve_calc_value).unwrap() * track.repetitions as f32
                 })
                 .sum();
             Some(limit)
@@ -236,7 +236,7 @@ impl GridItem {
             let limit: f32 = spanned_tracks
                 .iter()
                 .map(|track| {
-                    track.max_track_sizing_function.definite_value(axis_parent_size, resolve_calc_value).unwrap()
+                    track.max_track_sizing_function.definite_value(axis_parent_size, resolve_calc_value).unwrap() * track.repetitions as f32
                 })
                 .sum();
             Some(limit)
@@ -279,13 +279,13 @@ impl GridItem {
         let min_size = self
             .min_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
         let max_size = self
             .max_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+            .maybe_add(box_sizing_adjustment)
+            .transfer_ratio(aspect_ratio, aspect_ratio_adjustment);
 
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins);
         let alignment = super::super::resolve_item_alignment(
@@ -325,7 +325,7 @@ impl GridItem {
 
             None
         });
-        let Size { width, height } = super::super::apply_preferred_aspect_ratio(
+        let Size { width, height } = Size::transfer_ratio(
             Size { width, height },
             aspect_ratio,
             aspect_ratio_adjustment,
@@ -448,11 +448,9 @@ impl GridItem {
     ) -> f32 {
         let known_dimensions = self.known_dimensions(tree, grid_area_size);
         if self.intrinsic_size_containment.get(axis) {
-            let padding =
-                self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-            let border =
-                self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-            return known_dimensions.get(axis).unwrap_or((padding + border).sum_axes().get(axis));
+            let style = tree.get_core_container_style(self.node);
+            return crate::compute::contained_dimensions(&style, known_dimensions, grid_area_size,
+                tree.contained_inner_size(self.node), |ptr, basis| tree.resolve_calc_value(ptr, basis)).get(axis);
         }
         // The child sees the grid area as its containing block during intrinsic measurement, so
         // percentage box properties resolve against the grid area when that size is definite.
@@ -499,11 +497,9 @@ impl GridItem {
     ) -> f32 {
         let known_dimensions = self.known_dimensions(tree, grid_area_size);
         if self.intrinsic_size_containment.get(axis) {
-            let padding =
-                self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-            let border =
-                self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-            return known_dimensions.get(axis).unwrap_or((padding + border).sum_axes().get(axis));
+            let style = tree.get_core_container_style(self.node);
+            return crate::compute::contained_dimensions(&style, known_dimensions, grid_area_size,
+                tree.contained_inner_size(self.node), |ptr, basis| tree.resolve_calc_value(ptr, basis)).get(axis);
         }
         // See the min-content path above. Max-content measurement uses the same containing-block
         // basis so percentage-dependent item geometry is measured from the grid area rather than
@@ -553,24 +549,41 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        is_inline_axis: bool,
     ) -> f32 {
         let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
         let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-        let size = self
-            .size
+        let aspect_ratio_adjustment =
+            if self.aspect_ratio_uses_content_box { padding_border_size } else { box_sizing_adjustment };
+        // CSS Grid §6.6 resolves indefinite percentages in compression caps against zero.
+        let compression_caps = if self.is_compressible_replaced {
+            let basis = grid_area_size.get(axis).or(Some(0.0));
+            [self.size.get(axis), self.max_size.get(axis)].map(|dimension| {
+                dimension.maybe_resolve(basis, |value, basis| tree.calc(value, basis))
+                    .maybe_add(box_sizing_adjustment.get(axis))
+            })
+        } else {
+            [None; 2]
+        };
+        let preferred = self.size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(self.aspect_ratio)
-            .maybe_add(box_sizing_adjustment)
-            .get(axis)
+            .maybe_add(box_sizing_adjustment);
+        let cap = |suggestion: Option<f32>| suggestion.maybe_min(compression_caps[0]).maybe_min(compression_caps[1]);
+        let aspect_ratio = self.aspect_ratio;
+        let transferred_minimum = |size: Size<Option<f32>>| {
+            let suggestion = size.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).get(axis);
+            if is_inline_axis { cap(suggestion) } else { suggestion }
+        };
+        let size = preferred.get(axis)
+            .or_else(|| transferred_minimum(preferred))
             .or_else(|| {
-                self.min_size
+                let minimum = self.min_size
                     .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(self.aspect_ratio)
-                    .maybe_add(box_sizing_adjustment)
-                    .get(axis)
+                    .maybe_add(box_sizing_adjustment);
+                minimum.get(axis).or_else(|| transferred_minimum(minimum))
             })
             .or_else(|| self.overflow.get(axis).maybe_into_automatic_min_size())
             .unwrap_or_else(|| {
@@ -584,46 +597,36 @@ impl GridItem {
                 // TODO: support overflow property
 
                 // it spans at least one track in that axis whose min track sizing function is auto
-                let spans_auto_min_track = axis_tracks
+                let spans_auto_min_track = item_axis_tracks
                     .iter()
                     // TODO: should this be 'behaves as auto' rather than just literal auto?
                     .any(|track| track.min_track_sizing_function.is_auto());
 
                 // if it spans more than one track in that axis, none of those tracks are flexible
                 let only_span_one_track = item_axis_tracks.len() == 1;
-                let spans_a_flexible_track = axis_tracks.iter().any(|track| track.max_track_sizing_function.is_fr());
+                let spans_a_flexible_track = item_axis_tracks.iter().any(|track| track.max_track_sizing_function.is_fr());
 
                 let use_content_based_minimum =
                     spans_auto_min_track && (only_span_one_track || !spans_a_flexible_track);
 
                 // Otherwise, the automatic minimum size is zero, as usual.
                 if use_content_based_minimum {
-                    let mut minimum_contribution =
-                        self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size);
-
-                    // If the item is a compressible replaced element, and has a definite preferred size or maximum size in the
-                    // relevant axis, the size suggestion is capped by those sizes; for this purpose, any indefinite percentages
-                    // in these sizes are resolved against zero (and considered definite).
-                    if self.is_compressible_replaced {
-                        let size = self.size.get(axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-                        let max_size =
-                            self.max_size.get(axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-                        minimum_contribution = minimum_contribution.maybe_min(size).maybe_min(max_size);
-                    }
-
-                    minimum_contribution
+                    let minimum_contribution = self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size)
+                        .maybe_min(compression_caps[0]).maybe_min(compression_caps[1]);
+                    let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
+                        tree.resolve_calc_value(val, basis)
+                    });
+                    minimum_contribution.maybe_min(limit)
                 } else {
                     0.0
                 }
             });
 
-        // In all cases, the size suggestion is additionally clamped by the maximum size in the affected axis, if it’s definite.
-        // Note: The argument to fit-content() does not clamp the content-based minimum size in the same way as a fixed max track
-        // sizing function.
-        let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
-            tree.resolve_calc_value(val, basis)
-        });
-        size.maybe_min(limit)
+        let maximum = self.max_size.get(axis).maybe_resolve(grid_area_size.get(axis), |v, basis| tree.calc(v, basis))
+            .maybe_add(box_sizing_adjustment.get(axis));
+        let minimum = self.min_size.get(axis).maybe_resolve(grid_area_size.get(axis), |v, basis| tree.calc(v, basis))
+            .maybe_add(box_sizing_adjustment.get(axis));
+        size.maybe_min(maximum).maybe_max(minimum).max(padding_border_size.get(axis))
     }
 
     /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters
@@ -635,9 +638,10 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        is_inline_axis: bool,
     ) -> f32 {
         self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
+            let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size, is_inline_axis);
             self.minimum_contribution_cache.set(axis, Some(size));
             size
         })

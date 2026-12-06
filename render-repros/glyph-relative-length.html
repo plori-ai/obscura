@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A zero glyph sets the width of a ch and the font size of its descendants</title>
+<style>
+body { font: 13px/1 monospace }
+section { background: teal; width: max-content }
+aside { width: 12ch; height: 1em; background: teal }
+footer { font-size: calc(1em + 2ch); color: navy }
+</style>
+<section>000000000000</section>
+<aside></aside>
+<footer>Font-relative size</footer>

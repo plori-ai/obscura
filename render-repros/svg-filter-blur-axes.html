@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG blur and drop shadow with separate horizontal and vertical deviations</title>
+<style>
+  body { margin: 0; background: white }
+  .tile { position: absolute; top: 30px; width: 20px; height: 20px; background: black }
+</style>
+<svg width="0" height="0">
+  <filter id="horizontal" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="4 0"/></filter>
+  <filter id="mixed" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="1.5 5"/></filter>
+  <filter id="negative" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="-2 3"/></filter>
+  <filter id="shadow" x="-100%" y="-100%" width="300%" height="300%"><feDropShadow dx="8" dy="0" stdDeviation="0 3" flood-color="blue"/></filter>
+</svg>
+<div class="tile" style="left: 30px; filter: url(#horizontal)"></div>
+<div class="tile" style="left: 110px; filter: url(#mixed)"></div>
+<div class="tile" style="left: 190px; filter: url(#negative)"></div>
+<div class="tile" style="left: 270px; filter: url(#shadow)"></div>

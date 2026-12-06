@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; background: #f4f1e8; color: #303b55 }
+section { position: absolute; top: 16px; left: 24px }
+section + section { left: 458px }
+h2 { font: 700 18px Arial, sans-serif; margin: 0 0 12px }
+svg { display: block; overflow: visible; fill: currentColor }
+.copy { font: 700 30px sans-serif }
+.copy div { height: 54px; line-height: 54px }
+.named { font-family: "Liberation Serif", Arial, sans-serif }
+.explicit { font-family: "Liberation Sans", "DejaVu Sans", sans-serif }
+</style>
+<section>
+  <h2>SVG text</h2>
+  <svg width="400" height="330" class="copy">
+    <text x="0" y="37">一张纸，折成四个小方块</text>
+    <text x="0" y="91" lang="ja">かな カタカナ あア</text>
+    <text x="0" y="145" lang="ko">한글 시험 간격</text>
+    <text x="0" y="199" lang="ar">Az نص عربي Z</text>
+    <text x="0" y="253" class="named">Az 字 あ 한 نص 😀 Z</text>
+    <text x="0" y="307" class="explicit">Az 字 あ 한 نص 😀 Z</text>
+  </svg>
+</section>
+<section>
+  <h2>HTML text</h2>
+  <div class="copy">
+    <div>一张纸，折成四个小方块</div>
+    <div lang="ja">かな カタカナ あア</div>
+    <div lang="ko">한글 시험 간격</div>
+    <div lang="ar">Az نص عربي Z</div>
+    <div class="named">Az 字 あ 한 نص 😀 Z</div>
+    <div class="explicit">Az 字 あ 한 نص 😀 Z</div>
+  </div>
+</section>

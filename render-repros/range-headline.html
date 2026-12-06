@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>Headline positioned from text ranges</title>
+<style>
+@font-face { font-family: Headline; src: url("../crates/obscura-render/assets/liberation-mono.ttf"); }
+body { margin: 0; background: white; font: 32px/42px Headline, monospace; }
+#source { position: absolute; left: 24px; top: 12px; visibility: hidden; width: 170px; }
+#letters span { position: absolute; white-space: pre; }
+</style>
+<div id="source">FRAME BY FRAME</div><div id="letters"></div>
+<script>
+window.DUR = 1;
+window.FPS = 24;
+window.seek = function(t) {
+  const text = document.getElementById('source').firstChild;
+  const letters = document.getElementById('letters');
+  letters.replaceChildren();
+  const range = document.createRange();
+  for (let i = 0; i < text.length; ++i) {
+    if (text.data[i] === ' ') continue;
+    range.setStart(text, i);
+    range.setEnd(text, i + 1);
+    const rect = range.getBoundingClientRect();
+    const span = document.createElement('span');
+    span.textContent = text.data[i];
+    span.style.left = rect.left + 'px';
+    span.style.top = rect.top + Math.round(t * (i % 3) * 5) + 'px';
+    letters.appendChild(span);
+  }
+};
+window.READY = document.fonts.ready.then(() => window.seek(0));
+</script>

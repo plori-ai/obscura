@@ -16,7 +16,14 @@ use taffy::prelude::*;
 pub mod css;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
+mod svg_style;
+mod svg_animation;
 pub mod style;
+pub mod color;
+mod white_space;
+mod fonts;
+mod font_palette;
+mod font_feature_values;
 pub use style::compute_style;
 
 pub mod border;
@@ -24,6 +31,10 @@ pub use border::{
     BorderModel, BorderRadii, BorderStyle, CornerRadius, OutlineModel, RadiusValue,
     ResolvedBorderRadii, Sides,
 };
+
+mod projection;
+pub use projection::Matrix4;
+pub use style::transform_axis::Axis as TransformAxis;
 
 pub mod dom;
 pub use dom::{
@@ -93,13 +104,55 @@ mod image_capability_tests {
     }
 }
 
+/// Font readiness requires a parseable face within the renderer’s input and decoded size limits.
+#[cfg(feature = "paint")]
+pub fn usable_font_source(bytes: &[u8]) -> bool {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    let decoded;
+    let data = match bytes.get(..4) {
+        Some(b"wOFF" | b"wOF2") => {
+            let Some(size) = bytes.get(16..20).and_then(|size| size.try_into().ok()) else {
+                return false;
+            };
+            if u32::from_be_bytes(size) > 32 * 1024 * 1024 {
+                return false;
+            }
+            let result = if bytes.starts_with(b"wOFF") {
+                wuff::decompress_woff1(bytes)
+            } else {
+                wuff::decompress_woff2(bytes)
+            };
+            let Ok(font) = result else { return false };
+            decoded = font;
+            decoded.as_slice()
+        }
+        Some(b"\0\x01\0\0" | b"OTTO" | b"ttcf") => bytes,
+        _ => return false,
+    };
+    data.len() <= 32 * 1024 * 1024 && cosmic_text::ttf_parser::Face::parse(data, 0).is_ok()
+}
+
+#[cfg(feature = "paint")]
+pub mod canvas;
+#[cfg(feature = "paint")]
+pub mod frame_change;
+#[cfg(feature = "paint")]
+pub mod damage;
+#[cfg(feature = "paint")]
+mod capture_resample;
 #[cfg(feature = "paint")]
 mod paint;
+#[cfg(feature = "paint")]
+pub use paint::{frame_stats, set_image_user_agent};
 #[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    image_intrinsic_dimensions, paint_dom, paint_dom_scrolled,
+    VideoLayers, paint_video_region,
+    ViewSnapshot,
+    visit_linked_font_faces, LinkedFontFaceRule, image_intrinsic_dimensions, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
     paint_dom_scrolled_at_animation_time_with_surface_color, paint_prepared,
@@ -144,11 +197,13 @@ pub use inline::configure_font_directories;
 
 #[cfg(not(feature = "paint"))]
 pub mod inline {
+    pub(crate) mod fragments;
     use obscura_dom::tree::{DomTree, NodeId};
     use std::collections::HashMap;
 
     #[derive(Clone)]
     pub(crate) struct WebFont {
+        pub ranges: crate::fonts::UnicodeRanges,
         pub data: std::sync::Arc<Vec<u8>>,
         pub family: Option<String>,
         pub weight: Option<(u16, u16)>,
@@ -158,6 +213,21 @@ pub mod inline {
     #[derive(Default)]
     pub struct TextEngine {
         controls: Vec<(taffy::Size<f32>, bool)>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum TextFillOwner {
+        Element(NodeId),
+        Before(NodeId),
+        After(NodeId),
+    }
+
+    pub(crate) fn paints_text_clip(_style: &crate::LayoutStyle) -> bool {
+        false
+    }
+
+    pub(crate) fn text_clip_owner(_tree: &DomTree, _styles: &HashMap<NodeId, crate::LayoutStyle>, _id: NodeId) -> Option<NodeId> {
+        None
     }
 
     pub(crate) fn text_may_need_emoji_font(_text: &str) -> bool {
@@ -251,6 +321,14 @@ pub mod inline {
             style.font_size.unwrap_or(16.0)
         }
 
+        pub(crate) fn x_height(&self, style: &crate::LayoutStyle) -> f32 {
+            style.font_size.unwrap_or(16.) * 0.5
+        }
+
+        pub(crate) fn zero_advance(&self, style: &crate::LayoutStyle) -> f32 {
+            style.font_size.unwrap_or(16.) * 0.5
+        }
+
         pub(crate) fn selected_line_height(&self, style: &crate::LayoutStyle) -> f32 {
             match style.line_height.unwrap_or(crate::LineHeight::Normal) {
                 crate::LineHeight::Normal => style.font_size.unwrap_or(16.0) * 1.2,
@@ -268,6 +346,7 @@ pub mod inline {
             &mut self,
             _text: &str,
             _style: &crate::LayoutStyle,
+            _fill: Option<TextFillOwner>,
         ) -> Option<usize> {
             None
         }
@@ -333,35 +412,36 @@ pub mod inline {
     }
 
     pub(crate) fn constrained_auto_replaced_size(
-        width: f32,
-        height: f32,
+        intrinsic: crate::ReplacedIntrinsic,
         style: &crate::LayoutStyle,
     ) -> taffy::Size<f32> {
-        let px = |dimension| match dimension {
-            crate::Dimension::Px(value) => Some(value.max(0.0)),
+        let (width, height) = intrinsic.natural_size().unwrap_or((300., 150.));
+        let edges = style.replaced_box_adjustment();
+        let px = |dimension, edge: f32| match dimension {
+            crate::Dimension::Px(value) => Some((value - edge).max(0.0)),
             _ => None,
         };
         let ratio = style
             .aspect_ratio
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
-            .unwrap_or_else(|| {
-                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
-                    width / height
-                } else {
-                    2.0
-                }
-            });
-        let preferred_width = px(style.width);
-        let preferred_height = px(style.height);
-        let min_width = px(style.min_width).unwrap_or(0.0);
-        let min_height = px(style.min_height).unwrap_or(0.0);
-        let max_width = px(style.max_width)
+            .or(intrinsic.ratio);
+        let preferred_width = px(style.width, edges.width);
+        let preferred_height = px(style.height, edges.height);
+        let min_width = px(style.min_width, edges.width).unwrap_or(0.0);
+        let min_height = px(style.min_height, edges.height).unwrap_or(0.0);
+        let max_width = px(style.max_width, edges.width)
             .unwrap_or(f32::INFINITY)
             .max(min_width);
-        let max_height = px(style.max_height)
+        let max_height = px(style.max_height, edges.height)
             .unwrap_or(f32::INFINITY)
             .max(min_height);
 
+        let Some(ratio) = ratio else {
+            return taffy::Size {
+                width: preferred_width.unwrap_or(width).clamp(min_width, max_width),
+                height: preferred_height.unwrap_or(height).clamp(min_height, max_height),
+            } + edges;
+        };
         let (width, height) = match (preferred_width, preferred_height) {
             (Some(width), Some(height)) => (
                 width.min(max_width).max(min_width),
@@ -410,7 +490,7 @@ pub mod inline {
             }
         };
 
-        taffy::Size { width, height }
+        taffy::Size { width, height } + edges
     }
 }
 
@@ -457,14 +537,9 @@ impl Affine2 {
 
     /// Compose `self(other(point))`.
     pub fn then(self, other: Self) -> Self {
-        Self {
-            a: self.a * other.a + self.c * other.b,
-            b: self.b * other.a + self.d * other.b,
-            c: self.a * other.c + self.c * other.d,
-            d: self.b * other.c + self.d * other.d,
-            e: self.a * other.e + self.c * other.f + self.e,
-            f: self.b * other.e + self.d * other.f + self.f,
-        }
+        let components = |m: Self| [m.a,m.b,m.c,m.d,m.e,m.f];
+        let [a,b,c,d,e,f] = obscura_dom::matrix::multiply_affine(components(self), components(other));
+        Self { a,b,c,d,e,f }
     }
 
     pub fn translate(x: f32, y: f32) -> Self {
@@ -484,7 +559,8 @@ impl Affine2 {
     }
 
     pub fn rotate(degrees: f32) -> Self {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let m = obscura_dom::matrix::rotation([0., 0., 1.], degrees.into());
+        let (sin, cos) = (m[1] as f32, m[0] as f32);
         Self {
             a: cos,
             b: sin,
@@ -495,11 +571,11 @@ impl Affine2 {
         }
     }
 
-    pub fn skew(x_degrees: f32, y_degrees: f32) -> Self {
+    pub fn skew(x_degrees: impl Into<f64>, y_degrees: impl Into<f64>) -> Self {
         Self {
             a: 1.0,
-            b: y_degrees.to_radians().tan(),
-            c: x_degrees.to_radians().tan(),
+            b: obscura_dom::matrix::tan_degrees(y_degrees.into()) as f32,
+            c: obscura_dom::matrix::tan_degrees(x_degrees.into()) as f32,
             d: 1.0,
             e: 0.0,
             f: 0.0,
@@ -551,19 +627,7 @@ impl Affine2 {
     }
 
     pub fn inverse(self) -> Option<Self> {
-        let determinant = self.a * self.d - self.b * self.c;
-        if !determinant.is_finite() || determinant.abs() < 1.0e-8 {
-            return None;
-        }
-        let inverse = 1.0 / determinant;
-        Some(Self {
-            a: self.d * inverse,
-            b: -self.b * inverse,
-            c: -self.c * inverse,
-            d: self.a * inverse,
-            e: (self.c * self.f - self.d * self.e) * inverse,
-            f: (self.b * self.e - self.a * self.f) * inverse,
-        })
+        Matrix4::from(self).inverse()?.planar_affine()
     }
 
     pub fn is_identity(self) -> bool {
@@ -583,7 +647,7 @@ impl Affine2 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransformLength {
     pub value: Dimension,
     pub expression: Option<String>,
@@ -601,13 +665,25 @@ impl TransformLength {
 /// One authored operation in a `transform` function list. Source order is
 /// significant and is intentionally retained until the final reference box
 /// resolves percentage translations.
-#[derive(Clone, Debug)]
-pub enum TransformOp {
-    Translate(TransformLength, TransformLength),
-    Scale(f32, f32),
-    Rotate(f32),
-    Skew(f32, f32),
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformOp<L = TransformLength, N = f32> {
+    TranslateAxis(TransformAxis, L),
+    ScaleAxis(TransformAxis, N),
+    RotateAxis(TransformAxis, N),
+    Translate(L, L),
+    Scale(N, N),
+    Rotate(N),
+    Skew(f64, f64),
+    SkewX(f64),
+    SkewY(f64),
     Matrix(Affine2),
+    Translate3d([L; 3]),
+    Rotate3d([N; 3], N),
+    Scale3d([N; 3]),
+    Matrix3d(Matrix4),
+    Perspective(L),
+    AccumulatedMatrix { base: Vec<Self>, delta: Vec<Self>, count: f32 },
+    InterpolatedMatrix { from: Vec<Self>, to: Vec<Self>, progress: f32 },
 }
 
 impl Rect {
@@ -695,6 +771,22 @@ pub enum Display {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RubyDisplay { #[default] None, Container, Block, Annotation }
+
+impl RubyDisplay {
+    pub(crate) fn css(self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => return None, Self::Container => "ruby", Self::Block => "block ruby", Self::Annotation => "ruby-text",
+        })
+    }
+
+    pub(crate) fn parse(css: &str) -> Option<Self> {
+        [Self::Container, Self::Block, Self::Annotation]
+            .into_iter().find(|role| role.css() == Some(css))
+    }
+}
+
 /// Computed `container-type` value. Stage A carries it through the cascade;
 /// the layout convergence stage will use it for query eligibility.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -720,6 +812,7 @@ pub enum Dimension {
     /// parse time (the old behavior) silently corrupted every relative length.
     Em(f32),
     Ex(f32),
+    Ch(f32),
     Rem(f32),
     Vw(f32),
     Vh(f32),
@@ -735,10 +828,8 @@ impl Dimension {
     pub fn resolve(self, em_px: f32, rem_px: f32, vw: f32, vh: f32) -> Dimension {
         match self {
             Dimension::Em(v) => Dimension::Px(v * em_px),
-            // Liberation Sans is the deterministic generic sans face used by
-            // the renderer. This is its x-height as a fraction of the em,
-            // matching Chromium's generic sans face on the capture host.
-            Dimension::Ex(v) => Dimension::Px(v * em_px * 0.528_320_3),
+            Dimension::Ex(v) => Dimension::Px(v * em_px * 0.5),
+            Dimension::Ch(v) => Dimension::Px(v * em_px * 0.5),
             Dimension::Rem(v) => Dimension::Px(v * rem_px),
             Dimension::Vw(v) => Dimension::Px(v * vw),
             Dimension::Vh(v) => Dimension::Px(v * vh),
@@ -812,12 +903,7 @@ impl BackgroundPositionAxis {
         self.length + self.percentage * leftover_space
     }
 
-    pub(crate) fn interpolate(self, other: Self, position: f32) -> Self {
-        Self {
-            length: self.length + (other.length - self.length) * position,
-            percentage: self.percentage + (other.percentage - self.percentage) * position,
-        }
-    }
+
 }
 
 /// The two axes of CSS `background-position`.
@@ -854,12 +940,7 @@ impl BackgroundPosition {
         Self { x, y }
     }
 
-    pub(crate) fn interpolate(self, other: Self, position: f32) -> Self {
-        Self {
-            x: self.x.interpolate(other.x, position),
-            y: self.y.interpolate(other.y, position),
-        }
-    }
+
 }
 
 /// Fill rule for a CSS `clip-path: polygon(...)`.
@@ -916,7 +997,7 @@ pub enum BackgroundGradientLayer {
 /// This is kept alongside `BackgroundGradientLayer` rather than adding fields
 /// to its public `Radial` variant, preserving the existing construction API for
 /// embedders while allowing authored circle/ellipse sizing to survive to paint.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RadialGradientGeometry {
     pub shape: RadialGradientShape,
     pub size: RadialGradientSize,
@@ -937,7 +1018,7 @@ pub(crate) enum RadialGradientShape {
     Ellipse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RadialGradientSize {
     ClosestSide,
     ClosestCorner,
@@ -946,6 +1027,7 @@ pub(crate) enum RadialGradientSize {
     /// Horizontal and vertical radii. Percentages resolve against the
     /// corresponding axis of the gradient box, per CSS Images.
     Explicit(Dimension, Dimension),
+    Calculated(std::sync::Arc<[String; 2]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -964,8 +1046,9 @@ pub struct CounterDirective {
 }
 
 /// Counter styles supported in generated text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum GeneratedCounterStyle {
+    Named(String),
     #[default]
     Decimal,
     DecimalLeadingZero,
@@ -978,6 +1061,7 @@ pub enum GeneratedCounterStyle {
 /// One item in a computed `content` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeneratedContentItem {
+    Quote { opening: bool, visible: bool },
     Text(String),
     Counter {
         name: String,
@@ -993,7 +1077,7 @@ pub enum GeneratedContentItem {
 /// Sparse retained provenance for direct transform-only WAAPI sampling.
 /// Kept behind one pointer so ordinary, non-animated elements do not pay for
 /// another `Vec` in every `LayoutStyle`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WaapiSampleState {
     pub underlying_transform_ops: Vec<TransformOp>,
     pub underlying_opacity: Option<f32>,
@@ -1002,12 +1086,59 @@ pub(crate) struct WaapiSampleState {
 }
 
 /// The subset of CSS that influences box layout. Expanded in later phases.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+    SidewaysRl,
+    SidewaysLr,
+}
+
+impl WritingMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "horizontal-tb" => Some(Self::HorizontalTb), "vertical-rl" => Some(Self::VerticalRl),
+            "vertical-lr" => Some(Self::VerticalLr), "sideways-rl" => Some(Self::SidewaysRl),
+            "sideways-lr" => Some(Self::SidewaysLr), _ => None,
+        }
+    }
+
+    pub(crate) fn css(self) -> &'static str {
+        match self {
+            Self::HorizontalTb => "horizontal-tb", Self::VerticalRl => "vertical-rl",
+            Self::VerticalLr => "vertical-lr", Self::SidewaysRl => "sideways-rl",
+            Self::SidewaysLr => "sideways-lr",
+        }
+    }
+
+    pub(crate) fn reversed_axes(self, rtl: bool) -> (bool, bool) {
+        match self {
+            Self::HorizontalTb => (rtl, false),
+            Self::VerticalRl | Self::SidewaysRl => (true, rtl),
+            Self::VerticalLr => (false, rtl),
+            Self::SidewaysLr => (false, !rtl),
+        }
+    }
+}
+
+pub fn clamp_scroll_axis(value: f32, limit: f32) -> f32 {
+    if value.is_finite() { quantize_scroll_value(value, 1.).clamp(limit.min(0.), limit.max(0.)) } else { 0. }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayoutStyle {
+    pub(crate) ancestor_display_none: bool,
+    pub(crate) content_hidden: bool,
+    pub(crate) motion: Option<std::sync::Arc<style::motion::Motion>>,
     pub display: Display,
+    pub(crate) ruby_display: RubyDisplay,
+    pub(crate) inlinify_children: bool,
     /// Computed inline base direction. `None` is the inherited specified
     /// state before the DOM top-down pass resolves it.
     pub direction: Option<taffy::Direction>,
+    pub writing_mode: Option<WritingMode>,
     /// The specified `display` value was the CSS-wide `inherit` keyword.
     ///
     /// `display` is normally non-inherited, so the cascade cannot resolve this
@@ -1072,6 +1203,11 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    pub(crate) flow_cascade: Option<Box<style::logical_flow::FlowCascade>>,
+    pub(crate) flow_sizes: Option<Box<style::flow_size::Declarations>>,
+    pub(crate) inherited_sizing: style::flow_size::Inherited,
+    pub(crate) grid_item_vertical: bool,
+    pub(crate) size_keywords: Option<Box<[Option<style::size_keyword::Keyword>; 6]>>,
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.
@@ -1083,6 +1219,7 @@ pub struct LayoutStyle {
     /// the element keeps its aspect-ratio size instead of the intrinsic one.
     pub width_set: bool,
     pub height_set: bool,
+    pub(crate) indefinite_height_percentage: Option<f32>,
     pub min_width: Dimension,
     pub min_height: Dimension,
     pub max_width: Dimension,
@@ -1097,6 +1234,7 @@ pub struct LayoutStyle {
     /// missing dimension from the given one, so a `width:100%` image gets a
     /// real height instead of collapsing to zero.
     pub aspect_ratio: Option<f32>,
+    pub(crate) preferred_ratio: style::aspect_ratio::AspectRatio,
     /// Whether the preferred ratio came from decoded intrinsic media and
     /// therefore applies to the content box regardless of `box-sizing`.
     pub aspect_ratio_is_intrinsic: bool,
@@ -1181,8 +1319,20 @@ pub struct LayoutStyle {
     /// `clip-path: polygon(...)`, resolved against the final border box at
     /// paint time. `None` is the computed `none` value.
     pub clip_path: Option<ClipPathPolygon>,
-    /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
-    pub background_color: Option<[u8; 4]>,
+    pub(crate) clip_reference: Option<std::sync::Arc<style::shape::ClipReference>>,
+    pub(crate) legacy_clip: Option<[Option<f32>; 4]>,
+    #[cfg(feature = "paint")]
+    pub(crate) overflow_shape: Option<std::sync::Arc<paint::border_shape::OverflowShape>>,
+    pub(crate) corner_shapes: Option<std::sync::Arc<[f32; 4]>>,
+    pub(crate) corner_declarations: Option<std::sync::Arc<style::border_shape::CornerDeclarations>>,
+    pub(crate) border_shape: Option<std::sync::Arc<style::border_shape::BorderShape>>,
+    pub(crate) clip_shape: Option<std::sync::Arc<style::shape::Shape>>,
+    pub background_color: Option<color::CssColor>,
+    pub(crate) line_inks: color::LineInks,
+    pub(crate) pseudo_important: Option<std::sync::Arc<str>>,
+    pub(crate) named_font_features: font_feature_values::Features,
+    pub(crate) glyph_palette: Option<std::sync::Arc<font_palette::Palette>>,
+    pub(crate) background_ink_source: Option<std::sync::Arc<str>>,
     /// `linear-gradient(...)` background: (angle in degrees clockwise from 12
     /// o'clock per CSS, list of (rgba, optional 0..1 stop position)). Modern
     /// hero sections use gradients heavily; without this they paint white.
@@ -1202,6 +1352,18 @@ pub struct LayoutStyle {
     /// Every parsed gradient in authored background-layer order. The legacy
     /// single-kind fields above remain populated for mask/text fast paths.
     pub background_gradient_layers: Vec<BackgroundGradientLayer>,
+    pub(crate) background_images: Option<std::sync::Arc<[style::image_values::ImageSource]>>,
+    pub(crate) mask_images: Option<std::sync::Arc<[style::image_values::ImageSource]>>,
+    pub(crate) border_image: Option<std::sync::Arc<[style::image_values::ImageSource]>>,
+    pub(crate) border_image_css: Option<std::sync::Arc<str>>,
+    pub(crate) background_image_css: Option<std::sync::Arc<str>>,
+    pub(crate) inherited_image_sources: u8,
+    pub(crate) image_uses_line_units: bool,
+    pub(crate) image_container_bases: Option<[f32; 4]>,
+    pub(crate) image_ch: Option<f32>,
+    pub(crate) mask_image_css: Option<std::sync::Arc<str>>,
+    pub(crate) image_longhands: Option<std::sync::Arc<std::collections::BTreeMap<&'static str, String>>>,
+    pub(crate) box_shadow_css: Option<std::sync::Arc<str>>,
     /// One entry per `background_gradient_layers` item. Radial entries carry
     /// their authored ending shape; non-radial entries are `None`.
     pub(crate) background_gradient_layer_radial_geometries: Vec<Option<RadialGradientGeometry>>,
@@ -1251,7 +1413,8 @@ pub struct LayoutStyle {
     /// preserving the legacy fill-box fallback for unsized icon masks.
     pub mask_repeat: Option<(bool, bool)>,
     /// Foreground (text) color for the paint step.
-    pub color: Option<[u8; 4]>,
+    pub color: Option<color::CssColor>,
+    pub(crate) foreground_source: Option<Box<str>>,
     /// Computed SVG presentation properties supplied by author CSS. Inline
     /// SVG is serialized into a standalone document for resvg; without
     /// carrying these values across that boundary, stylesheet-driven icons
@@ -1259,15 +1422,18 @@ pub struct LayoutStyle {
     pub svg_fill: Option<String>,
     pub svg_stroke: Option<String>,
     pub svg_stroke_width: Option<String>,
+    pub(crate) svg_animated: Option<Box<std::collections::BTreeMap<String, String>>>,
+    pub(crate) svg_paint: Option<Box<svg_style::Declarations>>,
     /// Compatibility mirror for uniform border colors. New code should use
     /// `border_model.colors`; this remains for programmatic LayoutStyle users.
-    pub border_color: Option<[u8; 4]>,
+    pub border_color: Option<color::CssColor>,
     /// Used color scheme for CSS Color 5 `light-dark()`. The renderer's
     /// current user preference is light; an inherited `color-scheme: dark`
     /// subtree switches this to true, while `normal`, `light`, or a list that
     /// permits light keeps the light scheme.
     pub color_scheme_dark: bool,
     pub font_size: Option<f32>,
+    pub(crate) animation_root_font_size: Option<f32>,
     /// `font-size` given in a font/viewport-relative unit, resolved to
     /// `font_size` (px) during the inheritance pass against the parent and
     /// root font-sizes. `None` when font-size was absolute or unset.
@@ -1277,6 +1443,7 @@ pub struct LayoutStyle {
     /// eagerly treating `9vw` as the number 9 made responsive headings pin to
     /// the minimum arm of their clamp.
     pub font_size_expression: Option<String>,
+    pub(crate) local_font_size: bool,
     /// Computed `letter-spacing` in CSS pixels. This inherited property is
     /// resolved top-down because `em` is relative to the element's own
     /// computed font size while `rem` and viewport units need live context.
@@ -1285,19 +1452,24 @@ pub struct LayoutStyle {
     pub letter_spacing_raw: Option<Dimension>,
     /// Deferred functional `letter-spacing` (`calc()`, `min()`, `clamp()`).
     pub letter_spacing_expression: Option<String>,
+    pub(crate) letter_spacing_fraction: f32,
     /// Whether the computed value came from a non-`normal` declaration.
     /// Keeping this provenance distinguishes an explicit zero from the
     /// `normal` initial value while resolving the inherited property.
     pub letter_spacing_non_normal: Option<bool>,
-    /// Additional advance per word separator, resolved to CSS pixels before inheritance.
+    pub(crate) geometric_text_rendering: Option<bool>,
+    /// Additional used advance per word separator in CSS pixels.
     pub word_spacing: Option<f32>,
     /// Relative length retained until the element's font size is resolved.
     pub word_spacing_raw: Option<Dimension>,
+    pub(crate) word_spacing_expression: Option<String>,
+    pub(crate) word_spacing_fraction: f32,
+    pub(crate) local_text_spacing: [bool; 2],
     /// Specified CSS font weight during cascade (`1..1000`, `bolder`, or
     /// `lighter`), normalized to its numeric computed value by the inheritance
     /// pass before layout and shaping.
     pub font_weight: Option<String>,
-    /// The computed `font-family` list, lowercased. Inherited. The text engine
+    /// The computed `font-family` list. Inherited. The text engine
     /// resolves it to a bundled face (Liberation Sans/Serif/Mono) the way
     /// Chromium picks a generic family on this host.
     pub font_family: Option<String>,
@@ -1307,16 +1479,21 @@ pub struct LayoutStyle {
     /// Computed inherited `font-variation-settings`. `None` during cascade
     /// means inherit, while `Some(Vec::new())` is the `normal` initial value.
     pub font_variation_settings: Option<Vec<FontVariationSetting>>,
+    pub(crate) variation_source: Option<Box<str>>,
     /// Inherited `text-align`, represented with the matching horizontal
     /// alignment keywords. Kept separate from flex/grid `align-items`: using
     /// one field for both made `text-align:left` shrink-wrap flex children.
     pub text_align: Option<taffy::AlignItems>,
+    pub(crate) text_align_last: Option<LastLineAlign>,
+    pub(crate) text_language: TextLanguage,
     /// Computed inherited `text-indent`. Font/viewport-relative lengths are
     /// resolved to pixels during the top-down inheritance pass; percentages
     /// remain typed until the final inline-formatting-context width is known.
     /// `None` during cascade means inherit, while the root resolves to the
     /// initial zero length.
     pub text_indent: Option<Dimension>,
+    pub(crate) alignment_values: [style::alignment::Value; 6],
+    pub(crate) contain_intrinsic_sizes: Option<Box<Vec<style::intrinsic_size::Declaration>>>,
     pub align_items: Option<taffy::AlignItems>,
     pub justify_items: Option<taffy::JustifyItems>,
     pub align_self: Option<taffy::AlignSelf>,
@@ -1366,13 +1543,12 @@ pub struct LayoutStyle {
     pub grid_area_name: Option<String>,
     pub grid_column: Option<taffy::Line<taffy::GridPlacement>>,
     pub grid_row: Option<taffy::Line<taffy::GridPlacement>>,
-    /// `[line-name]` -> 1-based grid line number, parsed from
-    /// `grid-template-columns`/`-rows`. taffy has no native named-line support,
-    /// so children placed by name (`grid-column: content-start / content-end`,
-    /// widely used by the Guardian and other editorial grids) are resolved to
-    /// numeric lines against these maps in `dom::resolve_grid_areas`.
-    pub grid_col_line_names: Option<std::collections::HashMap<String, i16>>,
-    pub grid_row_line_names: Option<std::collections::HashMap<String, i16>>,
+    /// Every `[line-name]` of `grid-template-columns`/`-rows` with its 1-based
+    /// line number among the template's components (an automatic repetition is
+    /// one component and keeps its own names). Taffy resolves named placements
+    /// against them (CSS Grid 2 section 8.3.1).
+    pub grid_col_line_names: Option<Vec<(String, i16)>>,
+    pub grid_row_line_names: Option<Vec<(String, i16)>>,
     /// Raw `grid-column`/`grid-row` value when it references a named line (so it
     /// cannot be resolved to a `taffy::Line` until the parent's line-name map is
     /// known). Resolved in the same later pass; numeric/`span` values still fill
@@ -1393,7 +1569,7 @@ pub struct LayoutStyle {
     // pass measures the in-flow child boxes at their real column width and a
     // bounded balancing pass then distributes them in column-major order.
     // `None` is the initial `auto` column count.
-    pub column_count: Option<u16>,
+    pub column_count: Option<i32>,
     /// `break-inside: avoid` makes this box an atomic balancing unit. The
     /// current box-level multicol implementation cannot fragment the inside
     /// of a child yet, but retaining the computed value makes that limitation
@@ -1412,6 +1588,8 @@ pub struct LayoutStyle {
     /// is still approximate, but collapsed tables must at minimum contribute
     /// no border-spacing to their geometry.
     pub border_collapse: Option<bool>,
+    pub(crate) square_table_corners: bool,
+    pub(crate) computed_corners: style::decoration::CornerValues,
 
     // Positioning. `position: absolute|fixed` takes the box out of normal flow.
     pub position: Option<taffy::Position>,
@@ -1474,20 +1652,36 @@ pub struct LayoutStyle {
     /// Computed `pointer-events: none|auto`. The property is inherited, so
     /// `None` means the top-down style pass still needs the parent's value.
     pub pointer_events_none: Option<bool>,
+    pub(crate) svg_pointer_events: Option<u8>,
     /// `opacity`, own (non-inherited) value in 0.0-1.0. `None` means the
     /// default of 1.0.
     pub opacity: Option<f32>,
+    pub(crate) inherit_opacity: bool,
+    pub(crate) mix_blend_mode: Option<&'static str>,
+    pub(crate) isolation_isolate: bool,
+    pub(crate) inherited_layout_properties: u8,
+    pub(crate) inherit_mix_blend_mode: bool,
+    pub(crate) inherit_isolation: bool,
     /// First CSS animation name and its timing contract. The stylesheet
     /// sampler contributes animated opacity after normal declarations and
     /// before author `!important`, matching the animation cascade origin.
     pub animation_name: Option<String>,
     pub animation_timing: AnimationTiming,
     /// Additional list state is allocated only for comma-separated controls.
+    pub(crate) inherit_animation: u8,
+    pub(crate) animation_range: Option<Box<css::animation_range::AnimationRange>>,
+    pub(crate) animation_composite: css::composition::Composite,
+    pub(crate) animation_curve: Option<Box<css::easing::Easing>>,
+    pub(crate) animation_curve_text: Option<String>,
+    pub(crate) transitions: Option<Box<css::transitions::TransitionList>>,
+    pub(crate) transition_active: bool,
     pub(crate) animation_lists: Option<Box<AnimationLists>>,
     /// True when the selected keyframes contain at least one property this
     /// renderer can sample. Unsupported custom-property-only animations must
     /// not keep layout or screencast damage active forever.
     pub animation_has_render_effect: bool,
+    pub(crate) css_animation_active: bool,
+    pub(crate) custom_animation_active: bool,
     /// Strongest effect of the selected CSS keyframes. Geometry consumers use
     /// this to retain an older sampled layout only when every live effect is
     /// known to be paint-only.
@@ -1499,6 +1693,7 @@ pub struct LayoutStyle {
     /// cells inherit it); obscura applies it as main-axis alignment of the
     /// cell's flex-column stand-in. `None` on non-cell elements.
     pub vertical_align: Option<VerticalAlign>,
+    pub(crate) inline_baseline_shift: Option<Dimension>,
     /// `z-index` on a positioned element. `None` is `auto` (tree order). A
     /// non-zero value lifts the element's whole subtree into a separate paint
     /// layer: negatives under the normal flow, positives above it, sorted.
@@ -1523,6 +1718,8 @@ pub struct LayoutStyle {
     /// the element's image source and contributes intrinsic dimensions just
     /// like an HTML `src`.
     pub content_image: Option<String>,
+    pub(crate) content_image_density: style::image_values::Resolution,
+    pub(crate) image_device_scale: style::image_values::Resolution,
     /// Literal text injected by a `::before`/`::after` rule with a plain
     /// string-literal `content` (see `css::Stylesheet::pseudo_content`).
     /// Rendered as an extra word-run at the start/end of this element's
@@ -1536,6 +1733,8 @@ pub struct LayoutStyle {
     /// continue through `before_content`/`after_content`; these styles retain
     /// positioned decorative boxes for layout-independent painting.
     pub before_pseudo: Option<Box<LayoutStyle>>,
+    pub(crate) first_letter_style: Option<Box<LayoutStyle>>,
+    pub(crate) first_line_style: Option<Box<LayoutStyle>>,
     pub after_pseudo: Option<Box<LayoutStyle>>,
     /// Computed author style for the native text-control `::placeholder`
     /// pseudo-element. Its anonymous glyphs are painted by the control.
@@ -1570,6 +1769,9 @@ pub struct LayoutStyle {
     /// inherits (a `list-style: none` on a `<ul>` must reach its `<li>`
     /// children, which is how nav menus suppress bullets).
     pub list_style: Option<ListStyle>,
+    pub(crate) is_list_item: bool,
+    pub(crate) display_role: Option<&'static str>,
+    pub(crate) marker: Option<Box<ListMarker>>,
 
     /// `line-height`. Inherited. `None` means "not set, inherit"; resolved to
     /// a concrete value in the inheritance pass. Drives the vertical rhythm of
@@ -1580,6 +1782,8 @@ pub struct LayoutStyle {
     /// value (or the initial `normal`). The inline shaper uses this to retain
     /// author/source newlines in code blocks and to select wrapping behavior.
     pub white_space: Option<WhiteSpace>,
+    pub(crate) wrap_override: Option<Option<bool>>,
+    pub(crate) collapse_override: Option<Option<WhiteSpace>>,
     /// Non-inherited `text-overflow`. This first implementation deliberately
     /// models Chromium's single-value `clip|ellipsis` syntax; bidi/two-sided
     /// markers remain a separate extension.
@@ -1601,6 +1805,7 @@ pub struct LayoutStyle {
     /// retaining UAX#14 punctuation constraints, whereas `keep-all`
     /// suppresses eligible letter/number boundaries without altering text.
     pub word_break: Option<WordBreak>,
+    pub line_break: Option<LineBreak>,
     /// `text-wrap-style`. Inherited; `None` means inherit the nearest
     /// ancestor's value (or the initial `auto`). `Balance` keeps the natural
     /// line count but tightens the effective line-breaking width during the
@@ -1620,12 +1825,17 @@ pub struct LayoutStyle {
     pub underline: Option<bool>,
     pub overline: Option<bool>,
     pub line_through: Option<bool>,
+    pub decoration_parent: Option<obscura_dom::tree::NodeId>,
 
     /// `font-style: italic|oblique`. Inherited. Selects an available oblique
     /// face when shaping; the bundled Linux `system-ui` face synthesizes its
     /// slant from DejaVu Sans regular/bold to match Chromium. `None` means
     /// inherit.
     pub font_style_italic: Option<bool>,
+    pub(crate) font_properties: fonts::Properties,
+    pub(crate) longhands: style::longhands::Values,
+    pub(crate) uses_sibling_math: bool,
+    pub(crate) pending_math: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 
     /// `object-fit` for a replaced element (`<img>`). Controls how the decoded
     /// image is scaled into the element's box when their aspect ratios differ;
@@ -1639,6 +1849,20 @@ pub struct LayoutStyle {
     /// Ordered operations in the non-inherited `transform` property. Length
     /// percentages remain unresolved until the final border box is known.
     pub transform_ops: Vec<TransformOp>,
+    pub(crate) transform_declared: bool,
+    pub(crate) inherited_transforms: u16,
+    pub(crate) late_transform_inheritance: u16,
+    pub perspective: Option<TransformLength>,
+    pub perspective_origin: Option<Box<[TransformLength;2]>>,
+    pub transform_origin_expressions: Option<Box<[Option<String>;2]>>,
+    pub transform_origin_z: Option<TransformLength>,
+    pub transform_box: style::transform_box::TransformBox,
+    pub(crate) svg_transform_reference: Option<Box<svg_style::TransformReference>>,
+    pub preserve_3d: bool,
+    pub backface_hidden: bool,
+    pub backdrop_filter: Option<Box<[FilterOperation]>>,
+    pub(crate) will_change_backdrop_root: bool,
+    pub(crate) will_change_transform: bool,
     /// Transform value immediately below the Web Animations cascade origin.
     /// A retained compositor-style sample restores this value before replaying
     /// the registered effects, so sparse keyframes never compound on the
@@ -1650,12 +1874,15 @@ pub struct LayoutStyle {
     /// is known because percentages resolve against that box's own axes.
     pub individual_translate: Option<(Dimension, Dimension)>,
     pub individual_translate_expressions: [Option<String>; 2],
+    pub(crate) individual_translate_z: Option<Box<TransformLength>>,
     /// Individual CSS `rotate` property, in degrees. It composes after
     /// individual translate and before individual scale and `transform`.
     pub individual_rotate: Option<f32>,
+    pub(crate) individual_rotate_axis: Option<[f32; 3]>,
     /// Individual CSS `scale` property. Kept separate from `transform` so
     /// declaration order cannot accidentally overwrite either property.
     pub individual_scale: Option<(f32, f32)>,
+    pub(crate) individual_scale_z: Option<f32>,
     /// Independent CSS-property triggers that establish containing blocks for
     /// absolute and fixed descendants. Kept as a bitset so `filter:none`
     /// cannot clear a transform/containment trigger from another property.
@@ -1663,17 +1890,20 @@ pub struct LayoutStyle {
     /// Authored `transform-origin`, unresolved so percentages use the final
     /// border-box dimensions. `None` is the CSS initial value, 50% 50%.
     pub transform_origin: Option<(Dimension, Dimension)>,
-    /// `box-shadow` (first layer only). Painted behind the element's own
+    /// First `box-shadow` layer. Painted behind the element's own
     /// background/border box: cards, buttons, menus, and modals across the
     /// modern web rely on it for depth, and without it those elements paint
     /// flat. See [`BoxShadow`] and `paint::paint_box_shadow`.
     pub box_shadow: Option<BoxShadow>,
+    pub(crate) box_shadow_tail: Option<std::sync::Arc<[BoxShadow]>>,
     /// Inherited text shadows. An empty list represents the explicit `none`.
     pub text_shadow: Option<std::sync::Arc<[TextShadow]>>,
     /// Gaussian standard deviations for a supported filter list. Relative
     /// lengths resolve against the element font and viewport at paint time.
     /// `Some` with zero radii still establishes a stacking context.
     pub filter_blur: Option<Box<[Dimension]>>,
+    pub(crate) inherit_filter: bool,
+    pub(crate) inherit_backdrop_filter: bool,
     /// Ordered operations when a filter list includes a color adjustment.
     pub filter_color_ops: Option<Box<[FilterOperation]>>,
 }
@@ -1693,14 +1923,15 @@ pub(crate) enum BorderCascadeSide {
     All,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BorderCascadeOp {
     pub side: BorderCascadeSide,
     pub width: Option<f32>,
+    pub width_expression: Option<std::sync::Arc<str>>,
     pub style: Option<BorderStyle>,
     /// Outer `None` means this operation leaves color unchanged; inner `None`
     /// is the valid computed `currentcolor` value.
-    pub color: Option<Option<[u8; 4]>>,
+    pub color: Option<Option<color::CssColor>>,
 }
 
 /// Intrinsic metadata exposed by a decoded replaced resource.
@@ -1729,10 +1960,10 @@ impl ReplacedIntrinsic {
     /// object size. A definite authored layout axis still overrides this
     /// fallback and transfers through the intrinsic ratio.
     pub fn natural_size(self) -> Option<(f32, f32)> {
-        let width = self.width.filter(|value| value.is_finite() && *value > 0.0);
+        let width = self.width.filter(|value| value.is_finite() && *value >= 0.0);
         let height = self
             .height
-            .filter(|value| value.is_finite() && *value > 0.0);
+            .filter(|value| value.is_finite() && *value >= 0.0);
         let ratio = self.ratio.filter(|value| value.is_finite() && *value > 0.0);
         match (width, height, ratio) {
             (Some(width), Some(height), _) => Some((width, height)),
@@ -1789,9 +2020,56 @@ pub(crate) const CB_TRIGGER_WILL_CHANGE: u16 = 1 << 5;
 pub(crate) const CB_TRIGGER_CONTENT_VISIBILITY: u16 = 1 << 6;
 pub(crate) const CB_TRIGGER_TRANSLATE: u16 = 1 << 7;
 pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
+pub(crate) const CB_TRIGGER_MOTION: u16 = 1 << 11;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
+pub(crate) const CB_TRIGGER_PRESERVE_3D: u16 = 1 << 10;
 
 impl LayoutStyle {
+    pub(crate) fn replaced_box_adjustment(&self) -> taffy::Size<f32> {
+        if self.box_sizing == BoxSizing::BorderBox {
+            taffy::Size {
+                width: self.padding.left + self.padding.right + self.border.left + self.border.right,
+                height: self.padding.top + self.padding.bottom + self.border.top + self.border.bottom,
+            }
+        } else {
+            taffy::Size::ZERO
+        }
+    }
+
+    pub(crate) fn box_shadows(&self) -> impl DoubleEndedIterator<Item=&BoxShadow> {
+        self.box_shadow.iter().chain(self.box_shadow_tail.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn set_box_shadows(&mut self, shadows: &[BoxShadow]) {
+        self.box_shadow = shadows.first().copied();
+        self.box_shadow_tail = shadows.get(1..).filter(|s| !s.is_empty()).map(Into::into);
+    }
+
+    pub(crate) fn clones_box_decoration(&self) -> bool {
+        self.image_longhands.as_ref().and_then(|v| v.get("box-decoration-break")).is_some_and(|v| v == "clone")
+    }
+
+    pub(crate) fn has_css_mask_or_clip(&self) -> bool {
+        self.mask_images.is_some() || self.clip_reference.is_some() || self.clip_shape.is_some()
+            || self.clip_path.is_some() || self.mask_image.is_some()
+    }
+
+    pub(crate) fn foreground_rgba(&self) -> Option<[u8; 4]> {
+        self.color.map(color::CssColor::to_rgba8)
+    }
+
+    pub(crate) fn background_rgba(&self) -> Option<[u8; 4]> {
+        self.background_color.map(color::CssColor::to_rgba8)
+    }
+
+    pub(crate) fn used_preserve_3d(&self) -> bool {
+        self.preserve_3d && self.accepts_box_transforms() && !self.overflow_scroll_container && self.opacity.unwrap_or(1.) >= 1.
+            && self.filter_blur.is_none() && self.filter_color_ops.is_none() && self.backdrop_filter.is_none()
+            && self.legacy_clip.is_none() && !self.has_css_mask_or_clip() && !self.content_hidden
+            && !self.isolation_isolate && self.mix_blend_mode.is_none()
+            && self.containment & CONTAIN_PAINT == 0
+    }
+
     /// Whether CSS box sizes compute normally but do not apply to this box's
     /// used geometry. The display value here is post-blockification, so roots,
     /// flex/grid items, floats, and out-of-flow boxes retain applicable sizes.
@@ -1799,8 +2077,52 @@ impl LayoutStyle {
         self.display == Display::Inline && !self.is_inline_block && !self.is_replaced_box
     }
 
+    pub(crate) fn has_individual_transform(&self) -> bool {
+        self.individual_translate.is_some() || self.individual_rotate.is_some() || self.individual_scale.is_some()
+    }
+
+    pub(crate) fn has_authored_transform(&self) -> bool {
+        self.accepts_box_transforms() && self.has_transform_values()
+    }
+
+    pub(crate) fn has_transform_values(&self) -> bool {
+        !self.transform_ops.is_empty() || self.has_individual_transform()
+            || self.motion.as_ref().is_some_and(|m| m.path.is_some())
+    }
+
+    pub(crate) fn owns_transform_backface(&self) -> bool {
+        self.accepts_box_transforms() && (!self.transform_ops.is_empty() || self.used_preserve_3d()
+            || self.backface_hidden || self.will_change_transform)
+    }
+
+    pub(crate) fn accepts_box_transforms(&self) -> bool {
+        !self.display_contents && self.display != Display::None && !self.ignores_used_box_sizes()
+    }
+
+    pub(crate) fn box_float(&self) -> Option<Float> {
+        if self.display_contents || self.display == Display::None { None } else { self.float }
+    }
+
+    pub(crate) fn permits_body_propagation(&self) -> bool {
+        self.display != Display::None && !self.display_contents && self.containment == 0 && self.container_type == ContainerType::Normal
+            && self.containing_block_triggers & CB_TRIGGER_CONTENT_VISIBILITY == 0
+    }
+
     pub(crate) fn establishes_positioning_containing_block(&self) -> bool {
-        self.containing_block_triggers != 0
+        let transforms = CB_TRIGGER_TRANSFORM | CB_TRIGGER_TRANSLATE | CB_TRIGGER_ROTATE
+            | CB_TRIGGER_SCALE | CB_TRIGGER_PERSPECTIVE | CB_TRIGGER_PRESERVE_3D | CB_TRIGGER_MOTION;
+        self.containing_block_triggers & !transforms != 0
+            || self.containing_block_triggers != 0 && self.accepts_box_transforms()
+    }
+
+    pub(crate) fn has_paint_containment(&self) -> bool {
+        (self.containment & CONTAIN_PAINT != 0 || self.containing_block_triggers & CB_TRIGGER_CONTENT_VISIBILITY != 0)
+            && !self.display_contents && self.display != Display::None
+            && self.table_row_display.is_none() && !self.ignores_used_box_sizes()
+    }
+
+    pub(crate) fn clips_descendant_paint(&self) -> bool {
+        (self.overflow_hidden && !self.overflow_propagated_to_viewport) || self.has_paint_containment()
     }
 
     pub(crate) fn clips_overflow_x(&self) -> bool {
@@ -1837,17 +2159,16 @@ pub enum BoxSizing {
 }
 
 /// One `box-shadow` layer. Offsets, blur, and spread are in CSS px; `color` is
-/// the resolved RGBA (falling back to the element's text color, per CSS
+/// the resolved color (falling back to the element's text color, per CSS
 /// `currentColor`, when the value omits a color); `inset` distinguishes an
-/// inner shadow from the default outer (drop) shadow. Only the first layer of a
-/// comma-separated list is modeled.
+/// inner shadow from the default outer (drop) shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: f32,
     pub offset_y: f32,
     pub blur: f32,
     pub spread: f32,
-    pub color: [u8; 4],
+    pub color: color::CssColor,
     pub inset: bool,
 }
 
@@ -1857,16 +2178,23 @@ pub struct TextShadow {
     pub offset_x: Dimension,
     pub offset_y: Dimension,
     pub blur: Dimension,
-    pub color: Option<[u8; 4]>,
+    pub color: Option<color::CssColor>,
 }
 
 /// Supported operations in an ordered CSS filter list.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FilterOperation {
+    Url(std::sync::Arc<str>),
+    Math(std::sync::Arc<style::filter_math::FilterExpression>),
     Blur(Dimension),
+    DropShadow(TextShadow),
     Brightness(f32),
     Contrast(f32),
     Grayscale(f32),
+    Invert(f32),
+    Sepia(f32),
+    Saturate(f32),
+    HueRotate(f32),
     Opacity(f32),
 }
 
@@ -1955,6 +2283,8 @@ pub enum WhiteSpace {
     Pre,
     PreWrap,
     PreLine,
+    PreLineNoWrap,
+    BreakSpacesNoWrap,
     BreakSpaces,
 }
 
@@ -1987,6 +2317,63 @@ pub enum WordBreak {
     BreakAll,
     KeepAll,
     BreakWord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+impl LineBreak {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "auto" => Self::Auto,
+            "loose" => Self::Loose,
+            "normal" => Self::Normal,
+            "strict" => Self::Strict,
+            "anywhere" => Self::Anywhere,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn css(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::Loose => "loose", Self::Normal => "normal",
+            Self::Strict => "strict", Self::Anywhere => "anywhere",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum TextLanguage { #[default] Other, Japanese, Chinese, Turkic }
+
+impl TextLanguage {
+    pub(crate) fn parse(tag: &str) -> Self {
+        match tag.split('-').next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "ja" => Self::Japanese, "zh" => Self::Chinese, "tr" | "az" => Self::Turkic, _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LastLineAlign { Auto, Start, End, Left, Right, Center, Justify }
+
+impl LastLineAlign {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "auto" | "initial" => Self::Auto, "start" => Self::Start, "end" => Self::End, "left" => Self::Left,
+            "right" => Self::Right, "center" => Self::Center, "justify" => Self::Justify, _ => return None,
+        })
+    }
+    pub(crate) fn css(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Start => "start", Self::End => "end", Self::Left => "left",
+            Self::Right => "right", Self::Center => "center", Self::Justify => "justify" }
+    }
 }
 
 /// CSS animation sample time relative to the document timeline origin.
@@ -2070,7 +2457,7 @@ pub enum AnimationPlayState {
     Paused,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AnimationLists {
     pub names: Vec<Option<String>>,
     pub durations: Vec<f32>,
@@ -2079,6 +2466,16 @@ pub(crate) struct AnimationLists {
     pub directions: Vec<AnimationDirection>,
     pub fills: Vec<AnimationFillMode>,
     pub states: Vec<AnimationPlayState>,
+    pub curves: Vec<(Option<Box<css::easing::Easing>>, Option<String>)>,
+}
+
+impl LayoutStyle {
+    pub(crate) fn easing_for_index(&self, index: usize) -> Option<&css::easing::Easing> {
+        match &self.animation_lists {
+            Some(lists) => lists.curves[index % lists.curves.len()].0.as_deref(),
+            None => self.animation_curve.as_deref(),
+        }
+    }
 }
 
 impl AnimationLists {
@@ -2086,7 +2483,8 @@ impl AnimationLists {
         let timing = style.animation_timing;
         Self { names: vec![style.animation_name.clone()], durations: vec![timing.duration_ms],
             delays: vec![timing.delay_ms], iterations: vec![timing.iteration_count],
-            directions: vec![timing.direction], fills: vec![timing.fill_mode], states: vec![timing.play_state] }
+            directions: vec![timing.direction], fills: vec![timing.fill_mode], states: vec![timing.play_state],
+            curves: vec![(style.animation_curve.clone(), style.animation_curve_text.clone())] }
     }
     pub(crate) fn timing(&self, index: usize) -> AnimationTiming {
         AnimationTiming { duration_ms: self.durations[index % self.durations.len()],
@@ -2137,6 +2535,9 @@ struct AnimationInstance {
     start_ms: f32,
     hold_time_ms: Option<f32>,
     was_paused: bool,
+    playback_rate: f32,
+    controlled: bool,
+    canceled: bool,
     timing: AnimationTiming,
 }
 
@@ -2175,19 +2576,84 @@ pub struct WaapiAnimation {
     pub play_state: WaapiPlayState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EffectClock {
+    Document,
+    Progress(Option<f32>),
+}
+
+impl EffectClock {
+    fn sample(self, document: f32) -> Option<f32> {
+        match self {
+            Self::Document => Some(document),
+            Self::Progress(time) => time,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RegisteredAnimation {
+    pub(crate) keyframe_curve: Option<css::easing::Easing>,
+    clock: EffectClock,
+    pub(crate) aligned_edges: (bool, bool),
+    pub(crate) accumulate_iterations: bool,
+    pub(crate) pseudo: Option<String>,
+    animation: WaapiAnimation,
+    pub(crate) curve: Option<css::easing::Easing>,
+    pub(crate) tracks: css::Keyframes,
+    playback_rate: f32,
+    pub(crate) iteration_start: f32,
+    pub(crate) end_delay: f32,
+}
+
+impl RegisteredAnimation {
+    fn local_time(&self, document: f32) -> Option<f32> {
+        self.animation.hold_time_ms.or_else(||
+            self.clock.sample(document).map(|now| (now - self.animation.start_time_ms) * self.playback_rate))
+    }
+
+    fn seek(&mut self, document: f32, local: f32) {
+        let Some(now) = self.clock.sample(document) else {
+            self.animation.hold_time_ms = Some(local);
+            return;
+        };
+        if self.animation.play_state == WaapiPlayState::Running && self.playback_rate != 0.0 {
+            self.animation.start_time_ms = now - local / self.playback_rate;
+            self.animation.hold_time_ms = None;
+        } else {
+            self.animation.hold_time_ms = Some(local);
+        }
+    }
+}
+
 /// Page-owned CSS animation instance history retained across layout rebuilds.
 /// Node ids are document-scoped, so navigation must replace this value.
 #[derive(Debug, Clone, Default)]
 pub struct AnimationTimelineState {
+    pub svg: svg_animation::SvgTimeline,
+    transitions: std::collections::HashMap<(obscura_dom::tree::NodeId, Option<bool>), css::transitions::TransitionState>,
+    queried_before: std::collections::HashMap<obscura_dom::tree::NodeId, LayoutStyle>,
     display_suppressed: std::collections::HashSet<obscura_dom::tree::NodeId>,
-    instances: std::collections::HashMap<obscura_dom::tree::NodeId, Vec<Option<AnimationInstance>>>,
+    instances: std::collections::HashMap<(obscura_dom::tree::NodeId, Option<bool>), Vec<Option<AnimationInstance>>>,
     next_css_animation_id: u64,
     start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
     subtree_start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
-    waapi: std::collections::BTreeMap<u64, WaapiAnimation>,
+    waapi: std::collections::BTreeMap<u64, RegisteredAnimation>,
 }
 
 impl AnimationTimelineState {
+    pub fn begin_frame_clock(&mut self) {
+        for state in self.transitions.values_mut() { state.begin_frame_clock(); }
+        for slots in self.instances.values_mut() {
+            for animation in slots.iter_mut().flatten() {
+                animation.start_ms = 0.0;
+            }
+        }
+        self.start_candidates.clear();
+        self.subtree_start_candidates.clear();
+        self.svg.set_document_loaded(true);
+    }
+
     pub fn note_start_candidate(
         &mut self,
         node: obscura_dom::tree::NodeId,
@@ -2229,23 +2695,38 @@ impl AnimationTimelineState {
         nodes: impl IntoIterator<Item = &'a obscura_dom::tree::NodeId>,
     ) {
         for node in nodes {
-            self.instances.remove(node);
+            for pseudo in [None,Some(true),Some(false)] { self.instances.remove(&(*node,pseudo)); }
+            for pseudo in [None,Some(true),Some(false)] { self.transitions.remove(&(*node,pseudo)); }
+            self.queried_before.remove(node);
             self.display_suppressed.remove(node);
             self.start_candidates.remove(node);
             self.subtree_start_candidates.remove(node);
-            self.waapi.retain(|_, animation| animation.node != *node);
         }
     }
 
     pub fn register_waapi(&mut self, animation: WaapiAnimation) {
-        self.waapi.insert(animation.id, animation);
+        self.register_waapi_properties(animation, Vec::new(), 0.0, 0.0, "", None, false);
+    }
+
+    pub fn register_waapi_with_easing(&mut self, animation: WaapiAnimation, easing: Option<&str>) {
+        self.register_waapi_properties(animation, Vec::new(), 0.0, 0.0, easing.unwrap_or(""), None, false);
+    }
+
+    pub fn register_waapi_properties(&mut self, animation: WaapiAnimation,
+        frames: Vec<(f32, String, String, std::collections::BTreeMap<String, String>)>, iteration_start: f32, end_delay: f32, easing: &str, pseudo: Option<String>, accumulate_iterations: bool,
+    ) {
+        self.waapi.insert(animation.id, RegisteredAnimation {
+            clock: EffectClock::Document, aligned_edges: (false, false),
+            animation, pseudo, accumulate_iterations, keyframe_curve: None, curve: css::easing::parse(easing), tracks: css::Keyframes::from_waapi(frames), playback_rate: 1.0,
+            iteration_start, end_delay,
+        });
     }
 
     /// Target node for a registered Web Animation. Control operations use
     /// this before mutating/removing the record so retained style damage can
     /// stay scoped to the affected element.
     pub fn waapi_node(&self, id: u64) -> Option<obscura_dom::tree::NodeId> {
-        self.waapi.get(&id).map(|animation| animation.node)
+        self.waapi.get(&id).map(|animation| animation.animation.node)
     }
 
     /// Exact set of nodes currently targeted by registered Web Animations.
@@ -2254,7 +2735,7 @@ impl AnimationTimelineState {
     pub fn waapi_nodes(
         &self,
     ) -> std::collections::HashSet<obscura_dom::tree::NodeId> {
-        self.waapi.values().map(|animation| animation.node).collect()
+        self.waapi.values().map(|animation| animation.animation.node).collect()
     }
 
     /// New animation instance epochs must reach a style flush. Retained
@@ -2264,15 +2745,64 @@ impl AnimationTimelineState {
         !self.start_candidates.is_empty() || !self.subtree_start_candidates.is_empty()
     }
 
+    pub fn through_waapi_effect(&self, id: u64, time: f32) -> Option<(Self, Vec<String>)> {
+        let target = self.waapi.get(&id)?;
+        let mut snapshot = self.clone();
+        snapshot.waapi.retain(|key, e| *key <= id || e.animation.node != target.animation.node || e.pseudo != target.pseudo);
+        let effect = snapshot.waapi.get_mut(&id)?;
+        let animation = &mut effect.animation;
+        animation.hold_time_ms = Some(time);
+        animation.play_state = WaapiPlayState::Paused;
+        let timing = &mut animation.timing;
+        let end = timing.delay_ms + timing.duration_ms * timing.iteration_count;
+        if time == end || time == timing.delay_ms { timing.fill_mode = AnimationFillMode::Both; }
+        let mut names: Vec<_> = effect.tracks.property_names().map(str::to_owned).collect();
+        if animation.keyframes.iter().any(|f| f.opacity.is_some()) { names.push("opacity".into()); }
+        if animation.keyframes.iter().any(|f| f.transform.is_some()) { names.push("transform".into()); }
+        Some((snapshot, names))
+    }
+
+    pub fn set_waapi_keyframe_easing(&mut self, id: u64, easing: &str) {
+        if let Some(effect) = self.waapi.get_mut(&id) {
+            effect.keyframe_curve = css::easing::parse(easing);
+        }
+    }
+
     pub fn cancel_waapi(&mut self, id: u64) -> bool {
         self.waapi.remove(&id).is_some()
     }
 
+    pub fn set_progress_sample(&mut self, id: u64, time: Option<f32>, alignment: Option<(f32, f32)>,
+        edges: (bool, bool), normalized: (f32, f32, f32)) -> bool {
+        let Some(effect) = self.waapi.get_mut(&id) else { return false; };
+        let animation = &mut effect.animation;
+        let edges = if effect.playback_rate.abs() == 1.0 { edges } else { (false, false) };
+        let mut changed = effect.clock != EffectClock::Progress(time) || effect.aligned_edges != edges;
+        effect.aligned_edges = edges;
+        effect.clock = EffectClock::Progress(time);
+        if let Some((start, end)) = alignment.filter(|_| animation.play_state == WaapiPlayState::Running) {
+            let anchor = if effect.playback_rate < 0.0 { end } else { start };
+            changed |= animation.start_time_ms != anchor || animation.hold_time_ms.is_some();
+            animation.start_time_ms = anchor;
+            animation.hold_time_ms = None;
+        }
+        let timing = &mut animation.timing;
+        changed |= (timing.duration_ms, timing.delay_ms, effect.end_delay) != normalized;
+        (timing.duration_ms, timing.delay_ms, effect.end_delay) = normalized;
+        changed
+    }
+
     pub fn set_waapi_current_time(&mut self, id: u64, document_time_ms: f32, local_time_ms: f32) -> bool {
         let Some(animation) = self.waapi.get_mut(&id) else { return false; };
-        let local = local_time_ms.max(0.0);
-        animation.hold_time_ms = Some(local);
-        animation.start_time_ms = document_time_ms - local;
+        animation.seek(document_time_ms, local_time_ms);
+        true
+    }
+
+    pub fn set_waapi_playback_rate(&mut self, id: u64, now: f32, rate: f32) -> bool {
+        let Some(animation) = self.waapi.get_mut(&id) else { return false; };
+        let local = animation.local_time(now);
+        animation.playback_rate = rate;
+        if let Some(local) = local { animation.seek(now, local); }
         true
     }
 
@@ -2283,28 +2813,18 @@ impl AnimationTimelineState {
         document_time_ms: f32,
     ) -> bool {
         let Some(animation) = self.waapi.get_mut(&id) else { return false; };
-        let current = animation
-            .hold_time_ms
-            .unwrap_or_else(|| (document_time_ms - animation.start_time_ms).max(0.0));
-        match state {
-            WaapiPlayState::Running => {
-                animation.start_time_ms = document_time_ms - current;
-                animation.hold_time_ms = None;
-            }
-            WaapiPlayState::Paused | WaapiPlayState::Finished => {
-                animation.hold_time_ms = Some(current);
-            }
-        }
-        animation.play_state = state;
+        let current = animation.local_time(document_time_ms);
+        animation.animation.play_state = state;
+        if let Some(local) = current { animation.seek(document_time_ms, local); }
         true
     }
 
     pub fn finish_waapi(&mut self, id: u64) -> bool {
         let Some(animation) = self.waapi.get_mut(&id) else { return false; };
-        let end = animation.timing.delay_ms
-            + animation.timing.duration_ms * animation.timing.iteration_count.max(0.0);
-        animation.hold_time_ms = Some(end.max(0.0));
-        animation.play_state = WaapiPlayState::Finished;
+        let end = animation.end_delay + animation.animation.timing.delay_ms
+            + animation.animation.timing.duration_ms * animation.animation.timing.iteration_count.max(0.0);
+        animation.animation.hold_time_ms = Some(if animation.playback_rate < 0.0 { 0.0 } else { end.max(0.0) });
+        animation.animation.play_state = WaapiPlayState::Finished;
         true
     }
 
@@ -2312,14 +2832,12 @@ impl AnimationTimelineState {
         &self,
         node: obscura_dom::tree::NodeId,
         document_time: AnimationSampleTime,
-    ) -> impl Iterator<Item = (&WaapiAnimation, AnimationSampleTime)> {
+    ) -> impl Iterator<Item = (&RegisteredAnimation, AnimationSampleTime)> {
         self.waapi.values().filter_map(move |animation| {
-            if animation.node != node {
+            if animation.animation.node != node {
                 return None;
             }
-            let local = animation.hold_time_ms.unwrap_or_else(|| {
-                (document_time.milliseconds - animation.start_time_ms).max(0.0)
-            });
+            let local = animation.local_time(document_time.milliseconds)?;
             Some((animation, AnimationSampleTime { milliseconds: local }))
         })
     }
@@ -2338,7 +2856,9 @@ impl AnimationTimelineState {
             .values()
             .filter(|animation| waapi_is_active(animation, document_time))
             .map(|animation| {
-                if animation
+                if !animation.tracks.is_empty() {
+                    animation.tracks.impact().max(if animation.animation.keyframes.iter().any(|f| f.transform.is_some()) { AnimationEffectImpact::Geometry } else { AnimationEffectImpact::Paint })
+                } else if animation.animation
                     .keyframes
                     .iter()
                     .any(|frame| frame.transform.is_some())
@@ -2346,7 +2866,7 @@ impl AnimationTimelineState {
                     // A specified WAAPI transform remains geometry-affecting
                     // even when this renderer cannot parse its value.
                     AnimationEffectImpact::Geometry
-                } else if animation
+                } else if animation.animation
                     .keyframes
                     .iter()
                     .any(|frame| frame.opacity.is_some())
@@ -2367,9 +2887,14 @@ impl AnimationTimelineState {
         key: AnimationInstanceKey,
         timing: AnimationTiming,
         sample: AnimationSample,
-    ) -> AnimationSampleTime {
+    ) -> Option<(AnimationSampleTime, bool, bool)> {
+        self.sample_css_target(node, None, index, key, timing, sample)
+    }
+
+    pub(crate) fn sample_css_target(&mut self, node: obscura_dom::tree::NodeId, pseudo: Option<bool>,
+        index: usize, key: AnimationInstanceKey, timing: AnimationTiming, sample: AnimationSample) -> Option<(AnimationSampleTime, bool, bool)> {
         if sample.mode == AnimationSampleMode::LocalOverride {
-            return sample.time;
+            return Some((sample.time, timing.play_state == AnimationPlayState::Running, false));
         }
         let document_time_ms = sample.time.milliseconds;
         let was_suppressed = self.display_suppressed.remove(&node);
@@ -2378,7 +2903,7 @@ impl AnimationTimelineState {
         } else {
             self.start_candidates.get(&node).copied()
         };
-        let slots = self.instances.entry(node).or_default();
+        let slots = self.instances.entry((node,pseudo)).or_default();
         if slots.len() <= index { slots.resize_with(index + 1, || None); }
         if slots[index].as_ref().is_none_or(|instance| instance.key != key) {
             let candidate = transition_time_ms.unwrap_or(0.0);
@@ -2388,38 +2913,119 @@ impl AnimationTimelineState {
                 id: self.next_css_animation_id,
                 key,
                 start_ms: if paused { document_time_ms } else { candidate },
-                hold_time_ms: paused.then_some(0.0), was_paused: paused, timing,
+                hold_time_ms: paused.then_some(0.0), was_paused: paused, timing, playback_rate: 1.0, controlled: false, canceled: false,
             });
         }
-        let Some(instance) = slots[index].as_mut() else { return sample.time; };
+        let instance = slots[index].as_mut()?;
+        if instance.canceled { return None; }
 
         let paused = timing.play_state == AnimationPlayState::Paused;
-        if paused && !instance.was_paused {
+        if !instance.controlled && paused && !instance.was_paused {
             let paused_at = transition_time_ms.unwrap_or(document_time_ms);
             instance.hold_time_ms = Some((paused_at - instance.start_ms).max(0.0));
-        } else if !paused && instance.was_paused {
+        } else if !instance.controlled && !paused && instance.was_paused {
             let held = instance.hold_time_ms.take().unwrap_or(0.0);
             let resumed_at = transition_time_ms.unwrap_or(document_time_ms);
             instance.start_ms = resumed_at - held;
         }
         instance.was_paused = paused;
         instance.timing = timing;
-        AnimationSampleTime {
-            milliseconds: instance
-                .hold_time_ms
-                .unwrap_or_else(|| (document_time_ms - instance.start_ms).max(0.0)),
+        let local = instance.hold_time_ms.unwrap_or_else(|| {
+            let time = (document_time_ms - instance.start_ms) * instance.playback_rate;
+            if instance.controlled { time } else { time.max(0.0) }
+        });
+        let duration = if timing.duration_ms == 0.0 { 0.0 } else { timing.duration_ms * timing.iteration_count };
+        let active = instance.hold_time_ms.is_none() && if instance.playback_rate > 0.0 {
+            local < timing.delay_ms + duration
+        } else {
+            instance.playback_rate < 0.0 && local >= timing.delay_ms
+        };
+        Some((AnimationSampleTime { milliseconds: local }, active, instance.playback_rate < 0.0))
+    }
+
+    pub fn control_css_animation(&mut self, node: obscura_dom::tree::NodeId, id: u64,
+        now: f32, action: &str, value: f32) -> bool {
+        let Some(target) = [None,Some(true),Some(false)].map(|p| (node,p)).into_iter()
+            .find(|key| self.instances.get(key).is_some_and(|slots| slots.iter().flatten().any(|a| a.id == id)))
+            else { return false; };
+        let Some(instance) = self.instances.get_mut(&target).and_then(|slots|
+            slots.iter_mut().flatten().find(|item| item.id == id)) else { return false; };
+        let current = instance.hold_time_ms.unwrap_or((now - instance.start_ms) * instance.playback_rate);
+        if matches!(action, "play" | "pause" | "finish" | "currentTime") { instance.canceled = false; }
+        match action {
+            "cancel" => { instance.canceled = true; instance.hold_time_ms = Some(0.0); }
+            "pause" | "finish" => instance.hold_time_ms = Some(current),
+            "currentTime" if instance.hold_time_ms.is_some() || instance.playback_rate == 0.0 =>
+                instance.hold_time_ms = Some(value),
+            "currentTime" => instance.start_ms = now - value / instance.playback_rate,
+            "play" if instance.playback_rate != 0.0 => {
+                instance.start_ms = now - current / instance.playback_rate;
+                instance.hold_time_ms = None;
+            }
+            "playbackRate" => {
+                instance.playback_rate = value;
+                if value == 0.0 { instance.hold_time_ms = Some(current); }
+                else if instance.hold_time_ms.is_none() { instance.start_ms = now - current / value; }
+            }
+            _ => return false,
         }
+        instance.controlled = true;
+        true
+    }
+
+    pub fn css_transition_instances(&self, now: f32) -> Vec<(u32, u64, &'static str, f32, f32, f32)> {
+        self.css_transition_targets(now).into_iter().filter(|row| row.6.is_none())
+            .map(|(n,id,name,t,duration,delay,_)| (n,id,name,t,duration,delay)).collect()
+    }
+
+    pub fn has_transition_styles(&self) -> bool {
+        !self.transitions.is_empty()
+    }
+
+    pub fn css_transition_targets(&self, now: f32) -> Vec<(u32, u64, &'static str, f32, f32, f32, Option<&'static str>)> {
+        self.css_transition_generations(now).into_iter().map(|(node, id, name, local, duration, delay, pseudo, _)|
+            (node, id, name, local, duration, delay, pseudo)).collect()
+    }
+
+    pub fn css_transition_generations(&self, now: f32) -> Vec<(u32, u64, &'static str, f32, f32, f32, Option<&'static str>, u64)> {
+        let mut samples = self.css_transition_event_samples(now);
+        samples.retain(|row| row.3 < row.4 + row.5);
+        samples
+    }
+
+    pub fn css_transition_event_samples(&self, now: f32) -> Vec<(u32, u64, &'static str, f32, f32, f32, Option<&'static str>, u64)> {
+        let mut result: Vec<_> = self.transitions.iter().flat_map(|((node,pseudo), state)| state.instances(now)
+            .map(move |(id, name, local, duration, delay, generation)| (node.raw(), id, name, local, duration, delay,
+                pseudo.map(|before| if before { "::before" } else { "::after" }), generation))).collect();
+        result.sort_unstable_by_key(|row| (row.0, row.6, row.2));
+        result
+    }
+
+    pub fn control_transition(&mut self, node: obscura_dom::tree::NodeId, id: u64,
+        now: f32, action: &str, value: f32) -> bool {
+        self.control_transition_target(node,None,id,now,action,value)
+    }
+
+    pub fn control_transition_target(&mut self, node: obscura_dom::tree::NodeId, pseudo: Option<bool>, id: u64,
+        now: f32, action: &str, value: f32) -> bool {
+        self.transitions.get_mut(&(node,pseudo)).is_some_and(|state| state.control(id, now, action, value))
     }
 
     /// Animation instances whose names resolve to keyframes in the current style.
     pub fn css_animation_instances(&self, now_ms: f32) -> Vec<(u32, u64, String, f32, AnimationTiming)> {
+        self.css_animation_targets(now_ms).into_iter().map(|(node,id,name,local,timing,_,_)|
+            (node,id,name,local,timing)).collect()
+    }
+
+    pub fn css_animation_targets(&self, now_ms: f32) -> Vec<(u32, u64, String, f32, AnimationTiming, Option<bool>, usize)> {
         let mut result = Vec::new();
-        for (node, slots) in &self.instances {
-            for instance in slots {
+        for ((node,pseudo), slots) in &self.instances {
+            for (index, instance) in slots.iter().enumerate() {
                 if let Some(instance) = instance {
+                    if instance.canceled { continue; }
                     result.push((node.raw(), instance.id, instance.key.name.clone(),
-                        instance.hold_time_ms.unwrap_or_else(|| (now_ms - instance.start_ms).max(0.0)),
-                        instance.timing));
+                        instance.hold_time_ms.unwrap_or_else(|| (now_ms - instance.start_ms) * instance.playback_rate),
+                        instance.timing,*pseudo,index));
                 }
             }
         }
@@ -2427,10 +3033,11 @@ impl AnimationTimelineState {
         result
     }
 
-    pub(crate) fn retain_css_animation_indices(&mut self, node: obscura_dom::tree::NodeId,
+    pub(crate) fn retain_css_animation_indices(&mut self, node: obscura_dom::tree::NodeId, pseudo: Option<bool>,
         names: &[Option<&str>], sample: AnimationSample) {
         if sample.mode != AnimationSampleMode::DocumentTime { return; }
-        if let Some(slots) = self.instances.get_mut(&node) {
+        if names.is_empty() { self.instances.remove(&(node,pseudo)); return; }
+        if let Some(slots) = self.instances.get_mut(&(node,pseudo)) {
             // CSS matches animations by name from the end of each list, so
             // reordering names does not restart an existing animation.
             let mut previous = std::mem::take(slots);
@@ -2453,7 +3060,7 @@ impl AnimationTimelineState {
 
     pub(crate) fn clear_animation(&mut self, node: obscura_dom::tree::NodeId, sample: AnimationSample) {
         if sample.mode == AnimationSampleMode::DocumentTime {
-            self.instances.remove(&node);
+            self.instances.remove(&(node,None));
             self.display_suppressed.remove(&node);
         }
     }
@@ -2462,7 +3069,7 @@ impl AnimationTimelineState {
     /// so revealing an ancestor starts a new instance at the next style flush.
     pub(crate) fn suppress_css_animation(&mut self, node: obscura_dom::tree::NodeId, sample: AnimationSample) {
         if sample.mode == AnimationSampleMode::DocumentTime {
-            self.instances.remove(&node);
+            for pseudo in [None,Some(true),Some(false)] { self.instances.remove(&(node,pseudo)); }
             self.display_suppressed.insert(node);
         }
     }
@@ -2471,11 +3078,13 @@ impl AnimationTimelineState {
         &mut self,
         mut keep: impl FnMut(obscura_dom::tree::NodeId) -> bool,
     ) {
+        self.svg.retain_nodes(&mut keep);
+        self.transitions.retain(|(node,_), _| keep(*node));
+        self.queried_before.retain(|node, _| keep(*node));
         self.display_suppressed.retain(|node| keep(*node));
-        self.instances.retain(|node, _| keep(*node));
+        self.instances.retain(|(node,_), _| keep(*node));
         self.start_candidates.retain(|node, _| keep(*node));
         self.subtree_start_candidates.retain(|node, _| keep(*node));
-        self.waapi.retain(|_, animation| keep(animation.node));
     }
 
     pub fn clear_start_candidates(&mut self) {
@@ -2484,19 +3093,16 @@ impl AnimationTimelineState {
     }
 }
 
-fn waapi_is_active(animation: &WaapiAnimation, document_time: AnimationSampleTime) -> bool {
-    if animation.play_state != WaapiPlayState::Running
-        || animation.timing.duration_ms <= 0.0
-        || animation.timing.iteration_count <= 0.0
-    {
+fn waapi_is_active(effect: &RegisteredAnimation, document_time: AnimationSampleTime) -> bool {
+    let animation = &effect.animation;
+    if animation.play_state != WaapiPlayState::Running || effect.playback_rate == 0.0 {
         return false;
     }
-    let local = animation.hold_time_ms.unwrap_or_else(|| {
-        (document_time.milliseconds - animation.start_time_ms).max(0.0)
-    });
-    let end = animation.timing.delay_ms
+    if effect.clock != EffectClock::Document { return false; }
+    let Some(local) = effect.local_time(document_time.milliseconds) else { return false; };
+    let end = animation.timing.delay_ms + effect.end_delay
         + animation.timing.duration_ms * animation.timing.iteration_count;
-    local < end.max(0.0)
+    if effect.playback_rate < 0.0 { local > 0.0 } else { local < end.max(0.0) }
 }
 
 /// The implemented `text-wrap-style` values. Other line-breaking strategies
@@ -2507,6 +3113,8 @@ pub enum TextWrapStyle {
     #[default]
     Auto,
     Balance,
+    Stable,
+    Pretty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2526,6 +3134,16 @@ pub enum ListStyle {
     Circle,
     Square,
     Decimal,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ListMarker {
+    pub(crate) image: Option<Box<style::image_values::ImageSource>>,
+    pub(crate) text: String,
+    pub(crate) inside: bool,
+    /// A predefined symbol (disc, circle, square, disclosure-open, disclosure-closed) without authored content.
+    pub(crate) symbol: bool,
+    pub(crate) pseudo: Option<Box<LayoutStyle>>,
 }
 
 /// A node in the input layout tree. `text` is carried for the paint phase; it
@@ -2593,11 +3211,26 @@ fn initialize_grid_calc_contexts(
     }
 }
 
+// Box geometry is represented in units of 1/64 CSS px.
+pub(crate) fn box_layout_unit(value: f32) -> f32 {
+    (value * 64.).trunc() / 64.
+}
+
+fn local_border_box(layout: &taffy::Layout) -> Rect {
+    Rect {
+        x: box_layout_unit(layout.location.x),
+        y: box_layout_unit(layout.location.y),
+        width: box_layout_unit(layout.size.width),
+        height: box_layout_unit(layout.size.height),
+    }
+}
+
 pub(crate) fn new_taffy_tree<NodeContext>() -> TaffyTree<NodeContext> {
     let mut tree = TaffyTree::new();
     // Every opaque handle is backed by an Arc retained in the LayoutStyle
     // map/input tree, which outlives all computations on `tree`.
     tree.set_calc_resolver(crate::style::resolve_grid_calc);
+    tree.disable_rounding();
     tree
 }
 
@@ -2615,12 +3248,7 @@ fn build_node(tree: &mut TaffyTree, node: &LayoutNode) -> NodeId {
 fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
     let layout = tree.layout(id).expect("taffy layout");
     NodeRect {
-        border_box: Rect {
-            x: layout.location.x,
-            y: layout.location.y,
-            width: layout.size.width,
-            height: layout.size.height,
-        },
+        border_box: local_border_box(layout),
         children: tree
             .children(id)
             .unwrap_or_default()
@@ -2630,11 +3258,68 @@ fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
     }
 }
 
+/// CSS Grid 2, section 7.1: tracks that grid-template-areas defines beyond the sized template take grid-auto sizes, and the implicit tracks after them continue the same pattern.
+/// One name list per line of the template components, the form taffy reads.
+fn grid_line_name_lists(names: Option<&[(String, i16)]>, template: &[taffy::GridTemplateComponent<String>]) -> Vec<Vec<String>> {
+    let repeats = template.iter().any(|component| matches!(component, taffy::GridTemplateComponent::Repeat(_)));
+    if names.is_none() && !repeats { return Vec::new(); }
+    let mut lines = vec![Vec::new(); template.len() + 1];
+    for (name, line) in names.unwrap_or_default() {
+        if let Some(slot) = usize::try_from(line - 1).ok().and_then(|index| lines.get_mut(index)) {
+            slot.push(name.clone());
+        }
+    }
+    lines
+}
+
+/// Each named area of `grid-template-areas` as the rectangle of lines it spans.
+fn grid_template_areas(rows: &[Vec<String>]) -> Vec<taffy::GridTemplateArea<String>> {
+    let mut areas: Vec<taffy::GridTemplateArea<String>> = Vec::new();
+    for (row, cells) in rows.iter().enumerate() {
+        for (column, name) in cells.iter().enumerate() {
+            if name == "." { continue; }
+            let (row, column) = (row as u32 + 1, column as u32 + 1);
+            match areas.iter_mut().find(|area| &area.name == name) {
+                Some(area) => {
+                    area.row_start = area.row_start.min(row);
+                    area.row_end = area.row_end.max(row + 1);
+                    area.column_start = area.column_start.min(column);
+                    area.column_end = area.column_end.max(column + 1);
+                }
+                None => areas.push(taffy::GridTemplateArea { name: name.clone(), row_start: row, row_end: row + 1,
+                    column_start: column, column_end: column + 1 }),
+            }
+        }
+    }
+    areas
+}
+
+fn extend_explicit_tracks(template: &mut Vec<taffy::GridTemplateComponent<String>>, auto: &mut Vec<taffy::TrackSizingFunction>, count: usize) {
+    use taffy::{GridTemplateComponent, RepetitionCount};
+    let mut sized = 0;
+    for component in template.iter() {
+        sized += match component {
+            GridTemplateComponent::Single(_) => 1,
+            GridTemplateComponent::Repeat(repeat) => match repeat.count {
+                RepetitionCount::Count(times) => usize::from(times) * repeat.tracks.len(),
+                _ => return,
+            },
+        };
+    }
+    let added = count.saturating_sub(sized);
+    if added == 0 { return; }
+    if auto.is_empty() { auto.push(<taffy::TrackSizingFunction as taffy::style_helpers::TaffyAuto>::AUTO); }
+    template.extend((0..added).map(|index| GridTemplateComponent::Single(auto[index % auto.len()])));
+    let next = added % auto.len();
+    auto.rotate_left(next);
+}
+
 pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let mut s = Style::DEFAULT;
     s.direction = style.direction.unwrap_or(taffy::Direction::Ltr);
     s.item_is_replaced = style.has_replaced_sizing;
-    s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic;
+    s.item_has_no_last_baseline = style.is_table_box && style.display != Display::Inline;
+    s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic || style.preferred_ratio.auto;
     s.box_sizing = match style.box_sizing {
         BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
         BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
@@ -2722,6 +3407,10 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         if let Some(ar) = style.aspect_ratio {
             if ar.is_finite() && ar > 0.0 {
                 s.aspect_ratio = Some(ar);
+                let natural = style.replaced_intrinsic.and_then(|size| size.width.zip(size.height));
+                s.aspect_ratio_dimensions = natural.filter(|&(w, h)| w / h == ar)
+                    .or(style.preferred_ratio.pair)
+                    .map(|(width, height)| taffy::Size { width, height });
             }
         }
     }
@@ -2800,6 +3489,13 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         if let Some(flow) = style.grid_auto_flow {
             s.grid_auto_flow = flow;
         }
+        s.grid_template_column_names = grid_line_name_lists(style.grid_col_line_names.as_deref(), &style.grid_template_columns);
+        s.grid_template_row_names = grid_line_name_lists(style.grid_row_line_names.as_deref(), &style.grid_template_rows);
+        if let Some(areas) = style.grid_areas.as_ref().filter(|areas| !areas.is_empty()) {
+            s.grid_template_areas = grid_template_areas(areas);
+            extend_explicit_tracks(&mut s.grid_template_rows, &mut s.grid_auto_rows, areas.len());
+            if !style.grid_template_columns_subgrid { extend_explicit_tracks(&mut s.grid_template_columns, &mut s.grid_auto_columns, areas[0].len()); }
+        }
     }
     let cg = style.column_gap.unwrap_or(0.0);
     let rg = style.row_gap.unwrap_or(0.0);
@@ -2834,7 +3530,7 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     s.margin = rect_auto(style.margin, style.margin_auto);
     s.padding = rect_lp_percent(style.padding, style.padding_percent);
     s.border = rect_lp(style.border);
-    if style.ignores_used_box_sizes() {
+    if style.ignores_used_box_sizes() && style.ruby_display != RubyDisplay::Annotation {
         // Block-axis margins on an ordinary non-replaced inline neither move
         // nor size its fragment. Padding and border do paint around the raw
         // font box, but they protrude outside the CSS line-height rather than
@@ -2847,12 +3543,20 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         s.border.top = taffy::LengthPercentage::length(0.0);
         s.border.bottom = taffy::LengthPercentage::length(0.0);
     }
+    let contextual = |axis| match style::size_keyword::get(style, axis) {
+        Some(style::size_keyword::Keyword::Stretch) => Some(taffy::ContextualSize::Stretch),
+        Some(style::size_keyword::Keyword::FitContent) => Some(taffy::ContextualSize::FitContent),
+        _ => None,
+    };
+    s.contextual_size = taffy::Size { width: contextual(0), height: contextual(1) };
+    s.contextual_limits = [taffy::Size { width: contextual(2), height: contextual(3) }, taffy::Size { width: contextual(4), height: contextual(5) }];
+    style::flow_size::map_layout_axes(style, &mut s);
     s
 }
 
 fn inset_lpa(v: Option<Dimension>) -> taffy::style::LengthPercentageAuto {
     match v {
-        Some(Dimension::Px(px)) => taffy::style::LengthPercentageAuto::length(px),
+        Some(Dimension::Px(px)) => taffy::style::LengthPercentageAuto::length(box_layout_unit(px)),
         Some(Dimension::Percent(p)) => taffy::style::LengthPercentageAuto::percent(p),
         // Relative units are resolved to Px before layout; unresolved leftovers
         // and `auto`/absent both map to Auto.
@@ -2862,14 +3566,15 @@ fn inset_lpa(v: Option<Dimension>) -> taffy::style::LengthPercentageAuto {
 
 fn dimension(v: Dimension) -> taffy::style::Dimension {
     match v {
-        Dimension::Px(px) => taffy::style::Dimension::length(px),
+        Dimension::Px(px) => taffy::style::Dimension::length(box_layout_unit(px)),
         Dimension::Percent(p) => taffy::style::Dimension::percent(p),
         Dimension::Auto => taffy::style::Dimension::auto(),
         // Relative units are resolved to Px before layout; if one slips
         // through unresolved, fall back to its raw magnitude (em/rem ~16px)
         // rather than panicking.
         Dimension::Em(v) | Dimension::Rem(v) => taffy::style::Dimension::length(v * 16.0),
-        Dimension::Ex(v) => taffy::style::Dimension::length(v * 16.0 * 0.528_320_3),
+        Dimension::Ch(v) => taffy::style::Dimension::length(v * 8.),
+        Dimension::Ex(v) => taffy::style::Dimension::length(v * 16.0 * 0.5),
         Dimension::Vw(v) | Dimension::Vh(v) | Dimension::Vmin(v) | Dimension::Vmax(v) => {
             taffy::style::Dimension::length(v)
         }
@@ -2891,7 +3596,7 @@ fn rect_lp_percent(
 ) -> taffy::Rect<taffy::style::LengthPercentage> {
     let side = |value, percent| match percent {
         Some(percent) => taffy::style::LengthPercentage::percent(percent),
-        None => taffy::style::LengthPercentage::length(value),
+        None => taffy::style::LengthPercentage::length(box_layout_unit(value)),
     };
     taffy::Rect {
         top: side(e.top, percent[0]),
@@ -2906,7 +3611,7 @@ fn rect_auto(e: Edges, auto: [bool; 4]) -> taffy::Rect<taffy::style::LengthPerce
         if is_auto {
             taffy::style::LengthPercentageAuto::auto()
         } else {
-            taffy::style::LengthPercentageAuto::length(value)
+            taffy::style::LengthPercentageAuto::length(box_layout_unit(value))
         }
     };
     taffy::Rect {

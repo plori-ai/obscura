@@ -1,0 +1,22 @@
+<!doctype html>
+<html><meta charset="utf-8">
+<style>
+body { margin: 0; background: #233; color: #eee; font: 13px sans-serif }
+#group { position: static; left: 68px; top: 41px; width: 19px; font-size: 11px }
+#shadowed { position: absolute; left: 77px; top: 23px; height: 47px; background: #2a8;
+    filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .8)) }
+#mover { position: relative; top: 56px; font-size: 1.4em }
+</style>
+<span id="group"><span id="shadowed">Wave</span><h1 id="mover">a</h1></span>
+<script>
+const group = document.getElementById('group'), mover = document.getElementById('mover');
+window.DUR = .4;
+window.FPS = 30;
+window.READY = Promise.resolve();
+window.seek = t => {
+    const frame = Math.round(t * 30);
+    group.style.filter = frame % 2 ? 'drop-shadow(0 0 3px #092035)' : 'none';
+    mover.style.left = (106 + frame % 2 * 32) + 'px';
+};
+</script>
+</html>

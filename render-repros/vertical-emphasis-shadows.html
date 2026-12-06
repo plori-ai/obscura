@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Upright emphasis marks and offset shadows on vertical text</title>
+<style>
+  main { display: flex; gap: 25px; margin: 24px; }
+  p { margin: 0; height: 130px; writing-mode: vertical-rl; text-orientation: upright;
+    font: 26px/42px sans-serif; color: #18324a; text-emphasis: "é" #b24935;
+    text-shadow: -6px 3px #2f907d, 7px -4px 2px #6489d5; }
+  p + p { writing-mode: sideways-lr; text-emphasis: open sesame #b24935; }
+</style>
+<main><p>冬Q春</p><p>Rose</p></main>

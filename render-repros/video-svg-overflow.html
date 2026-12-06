@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: white }
+  svg { position: absolute; left: 4px; top: 4px; width: 36px; height: 36px; overflow: visible }
+  #cover { position: absolute; left: 64px; top: 12px; width: 12px; height: 12px }
+</style>
+<svg><rect id="ink" x="53" y="4" width="24" height="24" fill="red"/></svg>
+<div id="cover"></div>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.READY = Promise.resolve();
+  window.seek = t => {
+    const frame = Math.round(t * 30);
+    document.querySelector('#cover').style.background = frame === 0 ? 'black' : 'transparent';
+    document.querySelector('#ink').setAttribute('fill', frame < 2 ? 'red' : 'blue');
+  };
+</script>

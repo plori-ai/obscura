@@ -27,7 +27,7 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
     auto_fit_strategy: AutoRepeatStrategy,
     resolve_calc_value: impl Fn(*const (), f32) -> f32,
     axis: AbsoluteAxis,
-) -> (u16, u16) {
+) -> (u32, u32) {
     let template = match axis {
         AbsoluteAxis::Horizontal => style.grid_template_columns(),
         AbsoluteAxis::Vertical => style.grid_template_rows(),
@@ -58,13 +58,13 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
         .map(|track_def| match track_def {
             GenericGridTemplateComponent::Single(_) => 1,
             GenericGridTemplateComponent::Repeat(repeat) => match repeat.count() {
-                RepetitionCount::Count(count) => count * repeat.track_count(),
+                RepetitionCount::Count(count) => u32::from(count) * repeat.track_count(),
                 RepetitionCount::AutoFit | RepetitionCount::AutoFill => 0,
             },
         })
-        .sum::<u16>();
+        .sum::<u32>();
 
-    let auto_repetition_count: u16 = template.clone().filter(|track_def| track_def.is_auto_repetition()).count() as u16;
+    let auto_repetition_count: u32 = template.clone().filter(|track_def| track_def.is_auto_repetition()).count() as u32;
     let all_track_defs_have_fixed_component = template.clone().all(|track_def| match track_def {
         GenericGridTemplateComponent::Single(sizing_function) => sizing_function.has_fixed_component(),
         GenericGridTemplateComponent::Repeat(repeat) => {
@@ -98,10 +98,10 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
         })
         .unwrap();
     let repetition_definition_iter = repetition_definition.tracks();
-    let repetition_track_count = repetition_definition_iter.len() as u16;
+    let repetition_track_count = repetition_definition_iter.len() as u32;
 
     // Determine the number of repetitions
-    let num_repetitions: u16 = match auto_fit_container_size {
+    let num_repetitions: u32 = match auto_fit_container_size {
         None => 1,
         Some(inner_container_size) => {
             let parent_size = Some(inner_container_size);
@@ -154,7 +154,7 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
             // If a single repetition already overflows the container then we return 1 as the repetition count
             // (the number of repetitions is floored at 1)
             if first_repetition_and_non_repeating_tracks_used_space > inner_container_size {
-                1u16
+                1u32
             } else {
                 let per_repetition_gap_used_space = (repetition_track_count as f32) * gap_size;
                 let per_repetition_used_space = per_repetition_track_used_space + per_repetition_gap_used_space;
@@ -169,13 +169,15 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
                 //
                 // In all cases we add the additional repetition that was already accounted for in the special-case computation above
                 match auto_fit_strategy {
-                    AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow => (floor(num_repetition_that_fit) as u16) + 1,
-                    AutoRepeatStrategy::MinRepetitionsThatDoOverflow => (ceil(num_repetition_that_fit) as u16) + 1,
+                    AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow => (floor(num_repetition_that_fit) as u32).saturating_add(1),
+                    AutoRepeatStrategy::MinRepetitionsThatDoOverflow => (ceil(num_repetition_that_fit) as u32).saturating_add(1),
                 }
             }
         }
     };
 
+    let available = (u16::MAX as u32).saturating_sub(non_auto_repeating_track_count);
+    let num_repetitions = num_repetitions.min(available / repetition_track_count);
     let grid_template_track_count = non_auto_repeating_track_count + (repetition_track_count * num_repetitions);
     (num_repetitions, grid_template_track_count)
 }
@@ -185,6 +187,7 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
 pub(super) fn initialize_grid_tracks(
     tracks: &mut Vec<GridTrack>,
     counts: TrackCounts,
+    projection: Option<&super::TrackProjection>,
     style: &impl GridContainerStyle,
     axis: AbsoluteAxis,
     track_has_items: impl Fn(usize) -> bool,
@@ -209,7 +212,8 @@ pub(super) fn initialize_grid_tracks(
     // Clear vector (in case this is a re-layout), reserve space for all tracks ahead of time to reduce allocations,
     // and push the initial gutter
     tracks.clear();
-    tracks.reserve((counts.len() * 2) + 1);
+    let projection = projection.filter(|p| p.compressed());
+    tracks.reserve(2 * projection.map_or(counts.len(), |p| p.physical.len()) + 1);
     tracks.push(GridTrack::gutter(gap));
 
     let auto_track_count = auto_tracks.len();
@@ -220,16 +224,33 @@ pub(super) fn initialize_grid_tracks(
                 .map(|track_def| match track_def {
                     GenericGridTemplateComponent::Single(_) => 1,
                     GenericGridTemplateComponent::Repeat(repeat) => match repeat.count() {
-                        RepetitionCount::Count(count) => count * repeat.track_count(),
+                        RepetitionCount::Count(count) => u32::from(count) * repeat.track_count(),
                         RepetitionCount::AutoFit | RepetitionCount::AutoFill => 0,
                     },
                 })
-                .sum::<u16>()
+                .sum::<u32>()
         })
         .unwrap_or(0);
 
     // Create negative implicit tracks
-    if counts.negative_implicit > 0 {
+    let append_groups = |tracks: &mut Vec<GridTrack>, groups: &[super::track_projection::TrackGroup], shift: usize| {
+        let pattern: Vec<_> = auto_tracks.clone().collect();
+        for group in groups {
+            let def = if pattern.is_empty() {
+                TrackSizingFunction::AUTO
+            } else {
+                pattern[(group.pattern_index + shift) % pattern.len()]
+            };
+            let mut track = GridTrack::new(def.min_sizing_function(), def.max_sizing_function());
+            let mut gutter = GridTrack::gutter(gap);
+            track.repetitions = group.count;
+            gutter.repetitions = group.count;
+            tracks.extend([track, gutter]);
+        }
+    };
+    if let Some(projection) = projection {
+        append_groups(tracks, &projection.before, 0);
+    } else if counts.negative_implicit > 0 {
         if auto_track_count == 0 {
             let iter = core::iter::repeat(TrackSizingFunction::AUTO);
             create_implicit_tracks(tracks, counts.negative_implicit, iter, gap)
@@ -318,16 +339,19 @@ pub(super) fn initialize_grid_tracks(
         }
     }
 
-    let grid_area_tracks = (counts.negative_implicit + counts.explicit) - current_track_index as u16;
+    let grid_area_tracks = (counts.negative_implicit + counts.explicit) - current_track_index as u32;
 
+    let positive_tracks = grid_area_tracks + if projection.is_none() { counts.positive_implicit } else { 0 };
     // Create positive implicit tracks
     if auto_track_count == 0 {
         let iter = core::iter::repeat(TrackSizingFunction::AUTO);
-        create_implicit_tracks(tracks, counts.positive_implicit + grid_area_tracks, iter, gap)
+        create_implicit_tracks(tracks, positive_tracks, iter, gap)
     } else {
         let iter = auto_tracks.clone().cycle();
-        create_implicit_tracks(tracks, counts.positive_implicit + grid_area_tracks, iter, gap)
+        create_implicit_tracks(tracks, positive_tracks, iter, gap)
     }
+
+    if let Some(projection) = projection { append_groups(tracks, &projection.after, grid_area_tracks as usize); }
 
     // Mark first and last grid lines as collapsed
     tracks.first_mut().unwrap().collapse();
@@ -337,7 +361,7 @@ pub(super) fn initialize_grid_tracks(
 /// Utility function for repeating logic of creating implicit tracks
 fn create_implicit_tracks(
     tracks: &mut Vec<GridTrack>,
-    count: u16,
+    count: u32,
     mut auto_tracks_iter: impl Iterator<Item = TrackSizingFunction>,
     gap: LengthPercentage,
 ) {
@@ -686,13 +710,13 @@ mod test {
         };
         let track_counts = TrackCounts {
             negative_implicit: 3,
-            explicit: grid_style.grid_template_columns.len() as u16,
+            explicit: grid_style.grid_template_columns.len() as u32,
             positive_implicit: 3,
         };
 
         // Call function
         let mut tracks = Vec::new();
-        initialize_grid_tracks(&mut tracks, track_counts, &grid_style, AbsoluteAxis::Horizontal, |_| false);
+        initialize_grid_tracks(&mut tracks, track_counts, None, &grid_style, AbsoluteAxis::Horizontal, |_| false);
 
         // Assertions
         let expected = vec![

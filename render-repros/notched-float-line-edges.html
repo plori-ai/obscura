@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Line edges beside a notched right float</title>
+<style>
+  body { margin: 0; }
+  main { direction: rtl; width: 100px; line-height: 0; }
+  aside {
+    float: right;
+    width: 60px;
+    height: 60px;
+    margin: 10px;
+    border-radius: 50%;
+    corner-shape: notch;
+    shape-outside: border-box;
+  }
+  span { display: inline-block; width: 30px; vertical-align: top; }
+  .strip { width: 100px; height: 10px; background: #304050; }
+  .first { height: 12px; background: #387840; }
+  .second { height: 18px; background: #c45130; }
+  .third { height: 18px; background: #3360ad; }
+  .fourth { height: 12px; background: #906030; }
+</style>
+<main>
+  <aside></aside>
+  <span class="strip"></span>
+  <span class="first"></span>
+  <span class="second"></span>
+  <span class="third"></span>
+  <span class="fourth"></span>
+  <span class="strip"></span>
+</main>

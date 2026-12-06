@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Physical lengths in CSS math</title>
+<style>
+html, body { margin: 0; background: white }
+div { background: navy; margin-left: max(1in, 5pc); width: calc(3in - 12pc); height: 50.8mm }
+</style>
+<div></div>
+<script>
+window.DUR = 2;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = t => document.querySelector('div').style.marginLeft = t < 1 ? 'max(1in, 5pc)' : 'min(12pc, 3in)';
+</script>
