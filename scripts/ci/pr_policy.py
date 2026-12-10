@@ -33,8 +33,13 @@ UNTRUSTED_CONTEXT_RE = re.compile(
     r"issue\.(?:title|body)|comment\.body|head_commit\.message)"
 )
 BLOCKED_SUFFIXES = {".dll", ".dylib", ".exe", ".o", ".obj", ".pyc", ".so"}
-# Maintainer-reviewed compression backport; other snapshots still require review.
+# Maintainer-reviewed snapshots; other snapshots still require review. resvg, usvg,
+# tiny-skia and web-audio-api carry the render engine's patches (each crate's PATCHES.md).
 APPROVED_VENDOR_SNAPSHOTS = {
+    "vendor/resvg": "d624cc4e3504c43fc5fe0ace7c34ee552cdd418f",
+    "vendor/tiny-skia": "9ecb448eb8366d08b8541c3ec8dc23d541f7bfdd",
+    "vendor/usvg": "444eb462c20e47ebdc371a37248b1f8163a2b6b5",
+    "vendor/web-audio-api": "ff4b43900471381dc9833a48a9c9e44516b98f32",
     "vendor/wreq-util": "a72b11d7aca7750af2e30f09791e239ca6585536",
 }
 
