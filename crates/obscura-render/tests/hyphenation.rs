@@ -8,8 +8,12 @@ fn render(value: &str, text: &str) -> tiny_skia::Pixmap {
     paint_dom(&parse_html(&html), (160.0, 96.0), None).unwrap()
 }
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 #[test]
 fn soft_hyphens_are_invisible_when_breaks_are_disabled() {
+    if font_config::rerun("soft_hyphens_are_invisible_when_breaks_are_disabled", &["hintfull.conf"]) { return; }
     let actual = render("hyphens:none", "ab&shy;cd&shy;ef");
     let expected = render("", "abcdef");
     assert!(actual.data() == expected.data());
@@ -17,6 +21,7 @@ fn soft_hyphens_are_invisible_when_breaks_are_disabled() {
 
 #[test]
 fn a_chosen_discretionary_break_paints_its_hyphenate_character() {
+    if font_config::rerun("a_chosen_discretionary_break_paints_its_hyphenate_character", &["hintfull.conf"]) { return; }
     let actual = render("hyphens:manual;hyphenate-character:'='", "abc&shy;def");
     let expected = render("", "abc=<br>def");
     assert!(actual.data() == expected.data());
@@ -24,6 +29,7 @@ fn a_chosen_discretionary_break_paints_its_hyphenate_character() {
 
 #[test]
 fn wrapping_accounts_for_the_visible_marker_only_when_a_word_breaks() {
+    if font_config::rerun("wrapping_accounts_for_the_visible_marker_only_when_a_word_breaks", &["hintfull.conf"]) { return; }
     let css = "width:5.1ch;hyphenate-character:'-'";
     for (word, lines) in [("12 4&shy;xx", "12 4-<br>xx"),
         ("12 45&shy;xx", "12<br>45xx"), ("12345&shy;xx", "12345-<br>xx"),
@@ -34,6 +40,7 @@ fn wrapping_accounts_for_the_visible_marker_only_when_a_word_breaks() {
 
 #[test]
 fn preserved_spaces_hang_together_before_a_wrapped_word() {
+    if font_config::rerun("preserved_spaces_hang_together_before_a_wrapped_word", &["hintfull.conf"]) { return; }
     let expected = render("width:6ch", "XX<br>XX");
     let actual = render("width:6ch;white-space:pre-wrap", "XX        XX");
     assert!(actual.data() == expected.data());

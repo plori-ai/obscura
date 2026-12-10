@@ -140,7 +140,10 @@ mod shape_run_cache;
 #[cfg(feature = "swash")]
 mod glyph_raster;
 #[cfg(feature = "swash")]
-pub use self::glyph_raster::GlyphRasterizer;
+pub use self::glyph_raster::{embolden_outline, GlyphRasterizer};
+
+pub use self::rendering::*;
+mod rendering;
 
 #[cfg(feature = "swash")]
 pub use self::swash::*;

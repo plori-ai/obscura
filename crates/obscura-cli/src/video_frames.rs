@@ -69,6 +69,10 @@ pub async fn run(args: VideoArgs) -> Result<()> {
     let mut count = 0;
     for index in frames {
         let mut frame = session.frame(index).await?;
+        if let Some(report) = frame.oracle {
+            eprintln!("frame {index} paint damage {report}");
+            anyhow::ensure!(report.recorded_missed == 0, "recorded damage missed changed pixels on frame {index}");
+        }
         let writing = args.stats.then(StageClock::now);
         output
             .write_all(frame.premultiplied_rgba())
@@ -87,6 +91,8 @@ pub async fn run(args: VideoArgs) -> Result<()> {
             "frames {count}\nloop ms/frame {:.4}",
             start.elapsed().as_secs_f64() * 1000.0 / count as f64
         );
+        if totals.recording.frames > 0 { eprintln!("paint damage totals {}", totals.recording); }
+        eprint!("{}", totals.layer_totals());
         eprint!("{}", totals.mean_frame_times(count));
     }
     Ok(())

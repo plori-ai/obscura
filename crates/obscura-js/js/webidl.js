@@ -15,7 +15,6 @@ const _wiIdentifier = /^[A-Za-z][0-9A-Za-z_-]*$/;
 const _wiEngineName = /obscura/i;
 const _wiShaped = new WeakSet();
 const _wiRegistered = new WeakMap();
-const _wiGiven = new WeakMap();
 const _wiForwarders = new WeakMap();
 
 function _wiMatch(re, text) { return _wiApply(_wiExec, re, [text]) !== null; }
@@ -34,37 +33,37 @@ function _wiKeyName(key) {
   return typeof key === 'symbol' ? '[' + (key.description || '') + ']' : key;
 }
 
-function _wiForward(kind, key, impl, length) {
-  let fn;
-  if (kind === 'get') fn = _wiOwn({ get [key]() { return _wiApply(impl, this, []); } }, key).get;
-  else if (kind === 'set') fn = _wiOwn({ set [key](value) { _wiApply(impl, this, [value]); } }, key).set;
-  else fn = { [key](...args) { return _wiApply(impl, this, args); } }[key];
-  _wiDefine(fn, 'length', { value: length });
-  return fn;
+function _wiCallGetter(impl, unused, receiver) { return _wiApply(impl, receiver, []); }
+function _wiCallSetter(impl, unused, receiver, args) { _wiApply(impl, receiver, [args[0]]); }
+function _wiCallOperation(impl, unused, receiver, args) { return _wiApply(impl, receiver, args); }
+
+function _wiForward(kind, name, impl, length) {
+  return _shapedMethod(name, length, kind === 'get' ? _wiCallGetter : kind === 'set' ? _wiCallSetter : _wiCallOperation, impl);
 }
+
+function _wiMemberName(kind, key) { return kind === 'op' ? _wiKeyName(key) : kind + ' ' + _wiKeyName(key); }
+
+function _wiMemberLength(kind, fn) { return kind === 'get' ? 0 : kind === 'set' ? 1 : fn.length; }
 
 // An ordinary function's own `prototype` is non-configurable, so such a member gets a forwarder.
 function _wiFunction(fn, kind, key, replaceable) {
   if (typeof fn !== 'function' || !_wiIsScript(fn)) return fn;
-  const name = kind === 'op' ? _wiKeyName(key) : kind + ' ' + _wiKeyName(key);
-  const length = kind === 'get' ? 0 : kind === 'set' ? 1 : fn.length;
-  const given = _wiGiven.get(fn);
+  const name = _wiMemberName(kind, key);
+  const length = _wiMemberLength(kind, fn);
+  const given = _nativeNameGet(fn);
   let out = fn;
   if (replaceable && (_wiHas(fn, 'prototype') || (given !== undefined && given !== name))) {
     let byName = _wiForwarders.get(fn);
     if (!byName) _wiForwarders.set(fn, byName = new Map());
     out = byName.get(name);
-    if (!out) {
-      out = _wiForward(kind, key, fn, length);
-      byName.set(name, out);
-      _wiGiven.set(out, name);
-    }
-  } else if (given === undefined) {
+    if (!out) byName.set(name, out = _wiForward(kind, name, fn, length));
+  } else if (given !== undefined) {
+    return fn;
+  } else {
     if (fn.name !== name) _wiDefine(fn, 'name', { value: name });
     if (fn.length !== length) _wiDefine(fn, 'length', { value: length });
-    _wiGiven.set(fn, name);
   }
-  _nativeNameSet(out, _wiGiven.get(out));
+  _nativeNameSet(out, name);
   return out;
 }
 

@@ -40,7 +40,7 @@ struct FlexItem {
     /// The maximum allowable size of this item
     max_size: Size<Option<f32>>,
     /// The item's preferred aspect ratio.
-    aspect_ratio: Option<f32>,
+    aspect_ratio: Option<f64>,
     /// Insets excluded while transferring sizes through the preferred aspect ratio.
     aspect_ratio_adjustment: Size<f32>,
     /// Whether the authored cross-size is auto. The resolved `size` above may
@@ -194,7 +194,7 @@ pub fn compute_flexbox_layout(
     let style = tree.get_flexbox_container_style(node);
 
     // Pull these out earlier to avoid borrowing issues
-    let aspect_ratio = style.aspect_ratio();
+    let aspect_ratio = style.layout_aspect_ratio();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border_sum = padding.sum_axes() + border.sum_axes();
@@ -479,7 +479,7 @@ fn compute_constants(
     let is_wrap = matches!(style.flex_wrap(), FlexWrap::Wrap | FlexWrap::WrapReverse);
     let is_wrap_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
 
-    let aspect_ratio = style.aspect_ratio();
+    let aspect_ratio = style.layout_aspect_ratio();
     let margin = style.margin().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
@@ -568,7 +568,7 @@ fn generate_anonymous_flex_items(
         .filter(|(_, _, style)| style.position() != Position::Absolute)
         .filter(|(_, _, style)| style.box_generation_mode() != BoxGenerationMode::None)
         .map(|(index, child, child_style)| {
-            let aspect_ratio = child_style.aspect_ratio();
+            let aspect_ratio = child_style.layout_aspect_ratio();
             let raw_size = child_style.size();
             let padding = child_style
                 .padding()
@@ -982,7 +982,9 @@ fn collect_flex_lines<'a>(
                 let mut lines = new_vec_with_capacity(flex_items.len());
                 let mut items = &mut flex_items[..];
                 while !items.is_empty() {
-                    let (line_items, rest) = items.split_at_mut(1);
+                    let attached_break = !matches!(items[0].inline_box, InlineLineBox::Break { .. })
+                        && items.get(1).is_some_and(|item| matches!(item.inline_box, InlineLineBox::Break { .. }));
+                    let (line_items, rest) = items.split_at_mut(1 + usize::from(attached_break));
                     lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0, inline_baseline: None });
                     items = rest;
                 }
@@ -1006,6 +1008,7 @@ fn collect_flex_lines<'a>(
                             let gap_contribution = if idx == 0 { 0.0 } else { main_axis_gap };
                             line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
                             line_length > main_axis_available_space && idx != 0
+                                && !matches!(child.inline_box, InlineLineBox::Break { .. })
                         })
                         .map(|(idx, _)| idx)
                         .unwrap_or(flex_items.len());
@@ -1372,18 +1375,22 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
                 })
                 .sum::<f32>();
 
-        let mut unfrozen: Vec<&mut FlexItem> = line.items.iter_mut().filter(|child| !child.frozen).collect();
+        let mut total_weight = 0.0_f64;
+        let mut sum_flex_factor = 0.0;
+        let mut unfrozen: Vec<_> = line.items.iter_mut().filter(|child| !child.frozen).map(|child| {
+            let factor = if growing { child.flex_grow } else { child.flex_shrink };
+            sum_flex_factor += factor;
+            let weight = f64::from(factor) * if growing { 1.0 } else { f64::from(child.inner_flex_basis) };
+            total_weight += weight;
+            let share = if total_weight > 0.0 { weight / total_weight } else { 0.0 };
+            (child, share)
+        }).collect();
 
-        let (sum_flex_grow, sum_flex_shrink): (f32, f32) =
-            unfrozen.iter().fold((0.0, 0.0), |(flex_grow, flex_shrink), item| {
-                (flex_grow + item.flex_grow, flex_shrink + item.flex_shrink)
-            });
-
-        let free_space = if growing && sum_flex_grow < 1.0 {
-            (initial_free_space * sum_flex_grow - total_main_axis_gap)
+        let free_space = if growing && sum_flex_factor < 1.0 {
+            (initial_free_space * sum_flex_factor - total_main_axis_gap)
                 .maybe_min(constants.node_inner_size.main(constants.dir).maybe_sub(used_space))
-        } else if shrinking && sum_flex_shrink < 1.0 {
-            (initial_free_space * sum_flex_shrink - total_main_axis_gap)
+        } else if shrinking && sum_flex_factor < 1.0 {
+            (initial_free_space * sum_flex_factor - total_main_axis_gap)
                 .maybe_max(constants.node_inner_size.main(constants.dir).maybe_sub(used_space))
         } else {
             (constants.node_inner_size.main(constants.dir).maybe_sub(used_space))
@@ -1410,25 +1417,11 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //        Do Nothing
 
         if free_space.is_normal() {
-            if growing && sum_flex_grow > 0.0 {
-                for child in &mut unfrozen {
-                    child
-                        .target_size
-                        .set_main(constants.dir, child.flex_basis + free_space * (child.flex_grow / sum_flex_grow));
-                }
-            } else if shrinking && sum_flex_shrink > 0.0 {
-                let sum_scaled_shrink_factor: f32 =
-                    unfrozen.iter().map(|child| child.inner_flex_basis * child.flex_shrink).sum();
-
-                if sum_scaled_shrink_factor > 0.0 {
-                    for child in &mut unfrozen {
-                        let scaled_shrink_factor = child.inner_flex_basis * child.flex_shrink;
-                        child.target_size.set_main(
-                            constants.dir,
-                            child.flex_basis + free_space * (scaled_shrink_factor / sum_scaled_shrink_factor),
-                        )
-                    }
-                }
+            let mut remaining = crate::util::sys::round_away(f64::from(free_space) * 64.0);
+            for (child, share) in unfrozen.iter_mut().rev() {
+                let units = crate::util::sys::round_away(remaining * *share);
+                remaining -= units;
+                child.target_size.set_main(constants.dir, child.flex_basis + (units / 64.0) as f32);
             }
         }
 
@@ -1437,7 +1430,7 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //    item’s target main size was made smaller by this, it’s a max violation.
         //    If the item’s target main size was made larger by this, it’s a min violation.
 
-        let total_violation = unfrozen.iter_mut().fold(0.0, |acc, child| -> f32 {
+        let total_violation = unfrozen.iter_mut().fold(0.0, |acc, (child, _)| -> f32 {
             let resolved_min_main: Option<f32> = child.resolved_minimum_main_size.into();
             let max_main = child.max_size.main(constants.dir);
             let clamped = child.target_size.main(constants.dir).maybe_clamp(resolved_min_main, max_main).max(0.0);
@@ -1460,7 +1453,7 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
         //    - Negative
         //        Freeze all the items with max violations.
 
-        for child in &mut unfrozen {
+        for (child, _) in &mut unfrozen {
             match total_violation {
                 v if v > 0.0 => child.frozen = child.violation > 0.0,
                 v if v < 0.0 => child.frozen = child.violation < 0.0,
@@ -1503,7 +1496,8 @@ fn determine_hypothetical_cross_size(
                     let ratio_main = (child.target_size.main(constants.dir)
                         - child.aspect_ratio_adjustment.main(constants.dir))
                     .max(0.0);
-                    let ratio_cross = if constants.is_row { ratio_main / ratio } else { ratio_main * ratio };
+                    let ratio_main = f64::from(ratio_main);
+                    let ratio_cross = if constants.is_row { ratio_main / ratio } else { ratio_main * ratio } as f32;
                     Some(ratio_cross + child.aspect_ratio_adjustment.cross(constants.dir))
                 } else {
                     None
@@ -1726,6 +1720,26 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
     }
 }
 
+fn layout_space_share(space: f32, count: usize, index: usize) -> f32 {
+    let units = crate::util::sys::round_away(f64::from(space) * 64.0);
+    let boundary = |i| crate::util::sys::round_away(units * i as f64 / count as f64);
+    ((boundary(index + 1) - boundary(index)) / 64.0) as f32
+}
+
+fn flex_alignment_offset(space: f32, count: usize, gap: f32, mode: AlignContentKeyword, reverse: bool, index: usize) -> f32 {
+    if index == 0 {
+        let start = compute_alignment_offset(space, count, gap, mode, reverse, true);
+        return start - start % (1.0 / 64.0);
+    }
+    let shares = match mode {
+        AlignContentKeyword::SpaceBetween => count - 1,
+        AlignContentKeyword::SpaceAround => count,
+        AlignContentKeyword::SpaceEvenly => count + 1,
+        _ => return gap,
+    };
+    gap + layout_space_share(space.max(0.0), shares, index - 1)
+}
+
 /// Handle 'align-content: stretch'.
 ///
 /// # [9.4. Cross Size Determination](https://www.w3.org/TR/css-flexbox-1/#cross-sizing)
@@ -1752,8 +1766,11 @@ fn handle_align_content_stretch(flex_lines: &mut [FlexLine], node_size: Size<Opt
 
         if lines_total_cross < container_min_inner_cross {
             let remaining = container_min_inner_cross - lines_total_cross;
-            let addition = remaining / flex_lines.len() as f32;
-            flex_lines.iter_mut().for_each(|line| line.cross_size += addition);
+            let count = flex_lines.len();
+            for (i, line) in flex_lines.iter_mut().enumerate() {
+                let index = if constants.is_wrap_reverse { count - 1 - i } else { i };
+                line.cross_size += layout_space_share(remaining, count, index);
+            }
         }
     }
 }
@@ -1880,7 +1897,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 
         let justify_item = |(i, child): (usize, &mut FlexItem)| {
             child.offset_main =
-                compute_alignment_offset(free_space, num_items, gap, justify_content_mode, layout_reverse, i == 0);
+                flex_alignment_offset(free_space, num_items, gap, justify_content_mode, layout_reverse, i);
         };
 
         if layout_reverse {
@@ -2088,7 +2105,7 @@ fn align_flex_lines_per_align_content(flex_lines: &mut [FlexLine], constants: &A
 
     let align_line = |(i, line): (usize, &mut FlexLine)| {
         line.offset_cross =
-            compute_alignment_offset(free_space, num_lines, gap, align_content_mode, constants.is_wrap_reverse, i == 0);
+            flex_alignment_offset(free_space, num_lines, gap, align_content_mode, constants.is_wrap_reverse, i);
     };
 
     if constants.is_wrap_reverse {
@@ -2386,7 +2403,7 @@ fn perform_absolute_layout_on_absolute_children(
 
         let overflow = child_style.overflow();
         let scrollbar_width = child_style.scrollbar_width();
-        let aspect_ratio = child_style.aspect_ratio();
+        let aspect_ratio = child_style.layout_aspect_ratio();
         let align_self = resolve_flex_normal(child_style.align_self().unwrap_or(constants.align_items));
         let margin = child_style
             .margin()

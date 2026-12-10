@@ -4461,6 +4461,73 @@ mod tests {
         }).await;
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stalled_font_delays_load_without_failing_navigation() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let fixture = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut released = released.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 2048];
+                    let len = stream.read(&mut request).await.unwrap();
+                    if request[..len].starts_with(b"GET /font.ttf ") {
+                        let font = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\n\r\n", font.len());
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.write_all(&font[..font.len() / 2]).await.unwrap();
+                        let _ = released.wait_for(|released| *released).await;
+                        return;
+                    }
+                    let body = "<!doctype html><style>@font-face{font-family:Held;src:url(/font.ttf)} p{font-family:Held}</style><p>Text</p>
+                        <script>addEventListener('load', () => { window.atLoad = [...document.fonts][0].status; });</script>";
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                });
+            }
+        });
+
+        let context = obscura_browser::BrowserContext::with_storage_and_network(
+            "stalled-font".into(), None, false, None, None, true,
+        );
+        let mut ctx = crate::dispatch::CdpContext::new_with_shared_context(std::sync::Arc::new(context));
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id.clone());
+        ctx.get_session_page_mut(&session).unwrap().set_navigation_timeout(Duration::from_secs(5));
+        let response = crate::domains::page::handle("navigate", &json!({
+            "url": format!("http://{address}/")
+        }), &mut ctx, &session).await.expect("the font must not consume the navigation deadline");
+        assert!(response["loaderId"].is_string());
+        assert!(ctx.pending_events.iter().any(|event| event.method == "Page.domContentEventFired"));
+        assert!(!ctx.pending_events.iter().any(|event| event.method == "Page.loadEventFired"));
+
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        let state = "[document.readyState, [...document.fonts][0].status, window.atLoad]";
+        assert_eq!(page.evaluate(state), json!(["interactive", "loading", null]));
+        release.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while page.document_load_pending() {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(page.evaluate(state), json!(["complete", "error", "error"]));
+        fixture.abort();
+        let _ = fixture.await;
+
+        crate::dispatch::drain_runtime_events(&mut ctx);
+        crate::dispatch::drain_runtime_events(&mut ctx);
+        let mut load = ctx.pending_events.iter().filter(|event| event.method == "Page.loadEventFired");
+        assert_eq!(load.next().unwrap().session_id, session);
+        assert!(load.next().is_none());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn intercepted_request_bursts_and_script_navigation_keep_servicing_replies() {
         use std::time::Duration;

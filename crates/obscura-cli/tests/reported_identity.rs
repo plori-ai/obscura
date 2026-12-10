@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+#[path = "support/server_ready.rs"]
+mod server_ready;
 
 struct Server(Child, std::path::PathBuf);
 
@@ -24,15 +27,23 @@ impl Drop for Server {
 
 type Seen = Arc<Mutex<HashMap<String, HashMap<String, String>>>>;
 
+#[cfg(feature = "render")]
+const SUBRESOURCES: &[&str] = &["/pixel.gif", "/frame"];
+#[cfg(not(feature = "render"))]
+const SUBRESOURCES: &[&str] = &["/frame"];
+
 /// Serves the page, an image and a fetch target; records each request's headers.
-fn site() -> (u16, Seen) {
+fn site() -> (u16, Seen, Arc<tokio::sync::Notify>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Seen = Arc::default();
     let record = seen.clone();
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let notify = requested.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let record = record.clone();
+            let notify = notify.clone();
             std::thread::spawn(move || {
                 let mut stream = stream;
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -47,6 +58,7 @@ fn site() -> (u16, Seen) {
                     .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
                     .collect();
                 record.lock().unwrap().insert(path.clone(), headers);
+                notify.notify_one();
                 let (kind, body): (&str, &[u8]) = match path.as_str() {
                     "/page" => ("text/html", b"<!doctype html><title>p</title><img src=\"/pixel.gif\"><iframe src=\"/frame\"></iframe>"),
                     "/frame" => ("text/html", b"<!doctype html><title>f</title><p>frame</p>"),
@@ -61,7 +73,7 @@ fn site() -> (u16, Seen) {
             });
         }
     });
-    (port, seen)
+    (port, seen, requested)
 }
 
 fn affinity_cpu_count() -> u32 {
@@ -82,7 +94,7 @@ type Probe = (Value, Value, HashMap<String, HashMap<String, String>>);
 /// Starts the server with `extra` arguments, loads the page and returns the
 /// protocol's version answer, the page's values and the recorded requests.
 async fn probe(label: &str, extra: &[&str]) -> Probe {
-    let (site_port, seen) = site();
+    let (site_port, seen, requested) = site();
     let root = std::env::temp_dir().join(format!("obscura-reported-identity-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let ready = root.join("ready.json");
@@ -92,13 +104,7 @@ async fn probe(label: &str, extra: &[&str]) -> Probe {
         .env_remove("LANGUAGE").env_remove("LC_ALL").env_remove("LC_MESSAGES").env_remove("OBSCURA_TIMEZONE")
         .env("LANG", "pt_BR.UTF-8").env("TZ", "Asia/Tokyo")
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(), root);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let address: Value = loop {
-        if let Ok(bytes) = std::fs::read(&ready) { break serde_json::from_slice(&bytes).unwrap(); }
-        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
-        assert!(Instant::now() < deadline, "server readiness timeout");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let address: Value = server_ready::read(&mut server.0, &ready).await;
     let (socket, _) = connect_async(format!("ws://127.0.0.1:{}/devtools/browser", address["port"])).await.unwrap();
     let mut cdp = Cdp { socket, next_id: 0 };
 
@@ -108,11 +114,17 @@ async fn probe(label: &str, extra: &[&str]) -> Probe {
     let session = attached["sessionId"].as_str().unwrap().to_string();
     let page_url = format!("http://127.0.0.1:{site_port}/page");
     cdp.call(Some(&session), "Page.navigate", json!({"url": page_url})).await;
-    let wait_until = Instant::now() + Duration::from_secs(10);
-    while !(seen.lock().unwrap().contains_key("/pixel.gif") && seen.lock().unwrap().contains_key("/frame")) {
-        assert!(Instant::now() < wait_until, "the page did not load its image");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::time::timeout(server_ready::HANG_TIMEOUT, async {
+        loop {
+            {
+                let requests = seen.lock().unwrap();
+                if SUBRESOURCES.iter().all(|path| requests.contains_key(*path)) {
+                    break;
+                }
+            }
+            requested.notified().await;
+        }
+    }).await.expect("the page did not request its subresources");
     let evaluated = cdp.call(Some(&session), "Runtime.evaluate", json!({
         "expression": r#"(async () => {
             await fetch('/fetched');
@@ -169,7 +181,7 @@ async fn page_protocol_and_requests_report_the_same_host_identity() {
         .collect::<Vec<_>>().join(",");
     assert_eq!(page["frame"], json!([ua, page["platform"], serde_json::to_string(&page["brands"]).unwrap(),
         languages.join(","), page["cpus"], page["screen"][0], page["outer"][0]]));
-    for path in ["/page", "/pixel.gif", "/frame", "/fetched"] {
+    for &path in ["/page", "/fetched"].iter().chain(SUBRESOURCES) {
         let headers = &seen[path];
         assert_eq!(headers["user-agent"], ua, "{path}");
         assert_eq!(headers["sec-ch-ua"], brands, "{path}");
@@ -212,7 +224,7 @@ impl Cdp {
         }
         self.socket.send(Message::Text(message.to_string().into())).await.unwrap();
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(15), self.socket.next()).await
+            let frame = tokio::time::timeout(server_ready::HANG_TIMEOUT, self.socket.next()).await
                 .expect("CDP response timeout").expect("CDP stream").expect("CDP frame");
             let Message::Text(text) = frame else { continue };
             let value: Value = serde_json::from_str(&text).unwrap();
@@ -232,7 +244,7 @@ async fn command_line_user_agent_replaces_only_the_user_agent_string() {
     let (_, reference, reference_seen) = probe("switch-reference", &[]).await;
     assert_eq!((version["userAgent"].as_str(), page["userAgent"].as_str()), (Some(chosen), Some(chosen)));
     assert_eq!(page["brands"], reference["brands"]);
-    for path in ["/page", "/pixel.gif", "/frame", "/fetched"] {
+    for &path in ["/page", "/fetched"].iter().chain(SUBRESOURCES) {
         assert_eq!(seen[path]["user-agent"], chosen, "{path}");
         assert_eq!(seen[path]["sec-ch-ua"], reference_seen[path]["sec-ch-ua"], "{path}");
     }

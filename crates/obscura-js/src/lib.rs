@@ -1,4 +1,7 @@
 mod animation_properties;
+mod audio;
+#[cfg(feature = "render")]
+pub use audio::VideoAudio;
 pub mod cdp_watchdog;
 pub mod frame;
 mod import_map;
@@ -29,7 +32,7 @@ pub fn v8_version() -> &'static str {
 // render feature (which enables obscura-render/paint) is compiled in.
 #[cfg(feature = "render")]
 pub use obscura_render::{
-    damage, frame_stats, Pixmap, VideoLayers, configure_font_directories, screenshot_png, screenshot_png_scrolled,
+    damage, frame_stats, recording, Pixmap, VideoLayers, configure_font_directories, screenshot_png, screenshot_png_scrolled,
     screenshot_png_scrolled_at_animation_time,
     screenshot_png_scrolled_at_animation_time_with_surface_color,
     screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources,

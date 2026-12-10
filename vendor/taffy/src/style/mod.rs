@@ -182,6 +182,8 @@ pub trait CoreStyle {
     fn aspect_ratio(&self) -> Option<f32> {
         Style::<Self::CustomIdent>::DEFAULT.aspect_ratio
     }
+    /// Ratio used to transfer layout dimensions.
+    fn layout_aspect_ratio(&self) -> Option<f64> { self.aspect_ratio().map(f64::from) }
 
     // Spacing Properties
     /// How large should the margin be on each side?
@@ -527,6 +529,8 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     ///
     /// The ratio is calculated as width divided by height.
     pub aspect_ratio: Option<f32>,
+    /// Unreduced width and height of the preferred ratio in CSS pixels.
+    pub aspect_ratio_dimensions: Option<Size<f32>>,
 
     // Spacing Properties
     /// How large should the margin be on each side?
@@ -669,6 +673,7 @@ impl<S: CheapCloneStr> Style<S> {
         min_size: Size::auto(),
         max_size: Size::auto(),
         aspect_ratio: None,
+        aspect_ratio_dimensions: None,
         #[cfg(any(feature = "flexbox", feature = "grid"))]
         gap: Size::zero(),
         // Alignment
@@ -812,6 +817,13 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     fn aspect_ratio(&self) -> Option<f32> {
         self.aspect_ratio
     }
+    fn layout_aspect_ratio(&self) -> Option<f64> {
+        let ratio = self.aspect_ratio?;
+        Some(match self.aspect_ratio_dimensions {
+            Some(size) if size.width / size.height == ratio => f64::from(size.width) / f64::from(size.height),
+            _ => f64::from(ratio),
+        })
+    }
     #[inline(always)]
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         self.margin
@@ -902,6 +914,7 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     fn aspect_ratio(&self) -> Option<f32> {
         (*self).aspect_ratio()
     }
+    fn layout_aspect_ratio(&self) -> Option<f64> { (*self).layout_aspect_ratio() }
     #[inline(always)]
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         (*self).margin()
@@ -1408,6 +1421,7 @@ mod tests {
             min_size: Size::auto(),
             max_size: Size::auto(),
             aspect_ratio: Default::default(),
+            aspect_ratio_dimensions: Default::default(),
             #[cfg(feature = "grid")]
             grid_template_rows: Default::default(),
             #[cfg(feature = "grid")]

@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text in transformed children of an overflow clip</title>
+<style>
+  body { margin: 0; background: white }
+  section { position: absolute; left: 150px; width: 180px; height: 86px; overflow: hidden; background: #222 }
+  p { position: absolute; margin: 0; color: white; font: bold 18px/24px sans-serif; white-space: nowrap }
+  .camera { width: 180px; height: 120px; transform: translate(-48px, -32px) scale(2); transform-origin: 0 0 }
+  .camera p { left: 32px; top: 22px }
+  .camera p + p { top: 65px; color: magenta }
+  .press { top: 30px; left: 20px; transform: scale(.9); filter: brightness(.9); background: #444 }
+  .panel { position: absolute; left: 10px; top: 10px; width: 150px; height: 65px;
+    transform: translateY(3px) scale(.95); border-radius: 5px; opacity: .9; background: #444 }
+  .panel p { left: 8px; top: 31px }
+</style>
+<section style="top:110px"><div class="camera"><p>Camera label</p><p>Below clip</p></div></section>
+<section style="top:215px; left:370px; border-radius:8px"><p class="press">Pressed label</p></section>
+<section style="top:320px; left:590px; overflow:clip"><div class="panel"><p>Lower label</p></div></section>

@@ -584,15 +584,15 @@ impl Size<Option<f32>> {
     }
 
     #[inline]
-    pub(crate) fn transfer_ratio(self, aspect_ratio: Option<f32>, adjustment: Size<f32>) -> Self {
+    pub(crate) fn transfer_ratio(self, aspect_ratio: Option<f64>, adjustment: Size<f32>) -> Self {
         match aspect_ratio {
             Some(ratio) if ratio.is_finite() && ratio > 0.0 => match (self.width, self.height) {
                 (Some(width), None) => Size {
                     width: Some(width),
-                    height: Some((width - adjustment.width).max(0.0) / ratio + adjustment.height),
+                    height: Some((f64::from((width - adjustment.width).max(0.0)) / ratio) as f32 + adjustment.height),
                 },
                 (None, Some(height)) => Size {
-                    width: Some((height - adjustment.height).max(0.0) * ratio + adjustment.width),
+                    width: Some((f64::from((height - adjustment.height).max(0.0)) * ratio) as f32 + adjustment.width),
                     height: Some(height),
                 },
                 _ => self,

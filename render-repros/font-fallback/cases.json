@@ -1,0 +1,66 @@
+[
+  {
+    "id": "html-han-fallback-700",
+    "width": 540,
+    "height": 300,
+    "metric": "near_dark_pixels",
+    "chrome": 19983,
+    "baseline": 14316
+  },
+  {
+    "id": "html-han-no-synthesis",
+    "width": 540,
+    "height": 300,
+    "metric": "near_dark_pixels",
+    "chrome": 13830,
+    "baseline": 14316
+  },
+  {
+    "id": "svg-han-generic-800",
+    "width": 620,
+    "height": 160,
+    "metric": "near_dark_pixels",
+    "chrome": 7314,
+    "baseline": 4850
+  },
+  {
+    "id": "svg-han-no-synthesis",
+    "width": 620,
+    "height": 160,
+    "metric": "near_dark_pixels",
+    "chrome": 4986,
+    "baseline": 4850
+  },
+  {
+    "id": "arabic-fallback",
+    "width": 880,
+    "height": 126,
+    "metric": "range_width_px",
+    "chrome": 632.016,
+    "baseline": 751.047
+  },
+  {
+    "id": "arabic-explicit",
+    "width": 880,
+    "height": 126,
+    "metric": "range_width_px",
+    "chrome": 771.75,
+    "baseline": 771.75
+  },
+  {
+    "id": "flex-emoji",
+    "width": 480,
+    "height": 100,
+    "metric": "range_width_px",
+    "chrome": 8.047,
+    "baseline": 27.406
+  },
+  {
+    "id": "flex-no-emoji",
+    "width": 480,
+    "height": 100,
+    "metric": "label_x_px",
+    "chrome": 0,
+    "baseline": 0
+  }
+]

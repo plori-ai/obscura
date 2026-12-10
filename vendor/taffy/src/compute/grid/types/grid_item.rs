@@ -44,7 +44,7 @@ pub(in super::super) struct GridItem {
     /// The item's max_size style
     pub max_size: Size<Dimension>,
     /// The item's aspect_ratio style
-    pub aspect_ratio: Option<f32>,
+    pub aspect_ratio: Option<f64>,
     /// Intrinsic ratios apply to the content box even under border-box sizing.
     pub aspect_ratio_uses_content_box: bool,
     /// The item's padding style
@@ -119,7 +119,7 @@ impl GridItem {
             size: style.size(),
             min_size: style.min_size(),
             max_size: style.max_size(),
-            aspect_ratio: style.aspect_ratio(),
+            aspect_ratio: style.layout_aspect_ratio(),
             aspect_ratio_uses_content_box: style.aspect_ratio_uses_content_box(),
             padding: style.padding(),
             border: style.border(),
@@ -549,6 +549,7 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        is_inline_axis: bool,
     ) -> f32 {
         let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
         let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
@@ -557,18 +558,32 @@ impl GridItem {
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
         let aspect_ratio_adjustment =
             if self.aspect_ratio_uses_content_box { padding_border_size } else { box_sizing_adjustment };
-        let size = self
-            .size
+        // CSS Grid §6.6 resolves indefinite percentages in compression caps against zero.
+        let compression_caps = if self.is_compressible_replaced {
+            let basis = grid_area_size.get(axis).or(Some(0.0));
+            [self.size.get(axis), self.max_size.get(axis)].map(|dimension| {
+                dimension.maybe_resolve(basis, |value, basis| tree.calc(value, basis))
+                    .maybe_add(box_sizing_adjustment.get(axis))
+            })
+        } else {
+            [None; 2]
+        };
+        let preferred = self.size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_add(box_sizing_adjustment)
-            .transfer_ratio(self.aspect_ratio, aspect_ratio_adjustment)
-            .get(axis)
+            .maybe_add(box_sizing_adjustment);
+        let cap = |suggestion: Option<f32>| suggestion.maybe_min(compression_caps[0]).maybe_min(compression_caps[1]);
+        let aspect_ratio = self.aspect_ratio;
+        let transferred_minimum = |size: Size<Option<f32>>| {
+            let suggestion = size.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).get(axis);
+            if is_inline_axis { cap(suggestion) } else { suggestion }
+        };
+        let size = preferred.get(axis)
+            .or_else(|| transferred_minimum(preferred))
             .or_else(|| {
-                self.min_size
+                let minimum = self.min_size
                     .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-                    .maybe_add(box_sizing_adjustment)
-                    .transfer_ratio(self.aspect_ratio, aspect_ratio_adjustment)
-                    .get(axis)
+                    .maybe_add(box_sizing_adjustment);
+                minimum.get(axis).or_else(|| transferred_minimum(minimum))
             })
             .or_else(|| self.overflow.get(axis).maybe_into_automatic_min_size())
             .unwrap_or_else(|| {
@@ -596,19 +611,8 @@ impl GridItem {
 
                 // Otherwise, the automatic minimum size is zero, as usual.
                 if use_content_based_minimum {
-                    let mut minimum_contribution =
-                        self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size);
-
-                    // If the item is a compressible replaced element, and has a definite preferred size or maximum size in the
-                    // relevant axis, the size suggestion is capped by those sizes; for this purpose, any indefinite percentages
-                    // in these sizes are resolved against zero (and considered definite).
-                    if self.is_compressible_replaced {
-                        let size = self.size.get(axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-                        let max_size =
-                            self.max_size.get(axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-                        minimum_contribution = minimum_contribution.maybe_min(size).maybe_min(max_size);
-                    }
-
+                    let minimum_contribution = self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size)
+                        .maybe_min(compression_caps[0]).maybe_min(compression_caps[1]);
                     let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
                         tree.resolve_calc_value(val, basis)
                     });
@@ -634,9 +638,10 @@ impl GridItem {
         axis_tracks: &[GridTrack],
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
+        is_inline_axis: bool,
     ) -> f32 {
         self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
-            let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
+            let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size, is_inline_axis);
             self.minimum_contribution_cache.set(axis, Some(size));
             size
         })

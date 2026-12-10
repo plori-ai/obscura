@@ -52,6 +52,7 @@ const _adoptionView = {
   observe(observer) {
     if (!globalThis.__mutationObservers.includes(observer)) globalThis.__mutationObservers.push(observer);
   },
+  noteObservedDocument(node) { _documentsWithObservers.add(_nodeDocumentOf(node)); },
   unobserve(observer) {
     if (observer._targets.some(entry => entry.view === this)) return;
     const index = globalThis.__mutationObservers.indexOf(observer);
@@ -156,6 +157,32 @@ function _adoptAcrossFrames(node, document) {
   _adoptionView.receive(pairs, source, node, document, oldDocument);
 }
 
+function _routeAdoptionMember(key, fn, receiver, args) {
+  const binding = _getAdoptionBinding(receiver);
+  if (binding && binding.view !== _adoptionView) return binding.view.member(key, receiver, args);
+  return _applyAdoptionMember(fn, receiver, args);
+}
+
+// One shape per `length`: a redefined `name` or `length` would move each member to V8 dictionary mode in every realm.
+const _adoptionShapes = [
+  (name, key, fn) => ({[name]() { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+  (name, key, fn) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14) { return _hasAdoptionBindings ? _routeAdoptionMember(key, fn, this, arguments) : _applyAdoptionMember(fn, this, arguments); }})[name],
+];
+
 function _installAdoptionMembers() {
   const seen = new Set();
   for (const name of Object.getOwnPropertyNames(globalThis).sort()) {
@@ -173,15 +200,11 @@ function _installAdoptionMembers() {
         if (typeof fn !== 'function') continue;
         const key = name + '.' + property + '.' + field;
         _adoptionMembers.set(key, fn);
-        const routed = {invoke() {
-          if (_hasAdoptionBindings) {
-            const binding = _getAdoptionBinding(this);
-            if (binding && binding.view !== _adoptionView) return binding.view.member(key, this, arguments);
-          }
-          return _applyAdoptionMember(fn, this, arguments);
-        }}.invoke;
-        Object.defineProperties(routed, {name:{value:fn.name, configurable:true}, length:{value:fn.length, configurable:true}});
-        descriptor[field] = _markNative(routed);
+        const kind = field === 'value' ? 'op' : field;
+        const shaped = !_wiInternal(property);
+        const memberName = shaped ? _wiMemberName(kind, property) : fn.name;
+        const length = shaped ? _wiMemberLength(kind, fn) : fn.length;
+        descriptor[field] = _markNative(_adoptionShapes[length](memberName, key, fn));
       }
       Object.defineProperty(proto, property, descriptor);
     }

@@ -765,32 +765,42 @@ pub(crate) async fn fetch_file_url(
             "file:// access is disabled (requires --allow-file-access): {url}"
         )));
     }
-    use tokio::io::AsyncReadExt;
+    let url = url.clone();
+    let initiator = request.initiator.clone();
+    let max_response_bytes = request.max_response_bytes;
+    // Keep path validation, metadata and reads together on the filesystem
+    // worker. A small file can complete without a wake for each operation.
+    tokio::task::spawn_blocking(move || read_file_url(&url, initiator.as_ref(), max_response_bytes))
+        .await
+        .map_err(|error| ObscuraNetError::Network(format!("File reader failed: {error}")))?
+}
+
+fn read_file_url(url: &Url, document: Option<&Url>, max_response_bytes: usize) -> Result<Response, ObscuraNetError> {
+    use std::io::Read;
     let file_error = |error| ObscuraNetError::Network(format!("Failed to read file: {error}"));
     let path = url.to_file_path().map_err(|_| ObscuraNetError::Network("Invalid file URL".into()))?;
-    let path = tokio::fs::canonicalize(path).await.map_err(file_error)?;
-    if let Some(document) = &request.initiator {
+    let path = std::fs::canonicalize(path).map_err(file_error)?;
+    if let Some(document) = document {
         let document = document.to_file_path()
             .map_err(|_| ObscuraNetError::Network("Local resources require a file document".into()))?;
         let directory = document.parent()
             .ok_or_else(|| ObscuraNetError::Network("Missing document directory".into()))?;
-        let root = tokio::fs::canonicalize(directory).await.map_err(file_error)?;
+        let root = std::fs::canonicalize(directory).map_err(file_error)?;
         if !path.starts_with(root) {
             return Err(ObscuraNetError::Network("Local resource is outside the document directory".into()));
         }
     }
-    let max_response_bytes = request.max_response_bytes;
-    let metadata = tokio::fs::metadata(&path).await.map_err(file_error)?;
+    let metadata = std::fs::metadata(&path).map_err(file_error)?;
     if !metadata.is_file() {
         return Err(ObscuraNetError::Network("Expected a regular file".into()));
     }
     if metadata.len() > max_response_bytes as u64 {
         return Err(response_too_large(url, max_response_bytes));
     }
-    let file = tokio::fs::File::open(&path).await.map_err(file_error)?;
+    let file = std::fs::File::open(&path).map_err(file_error)?;
     let mut body = Vec::new();
     file.take((max_response_bytes as u64).saturating_add(1))
-        .read_to_end(&mut body).await.map_err(file_error)?;
+        .read_to_end(&mut body).map_err(file_error)?;
     if body.len() > max_response_bytes {
         return Err(response_too_large(url, max_response_bytes));
     }

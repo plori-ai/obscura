@@ -275,21 +275,21 @@ pub(crate) struct TransformReference {
     pub matrix: Option<crate::Affine2>,
 }
 
-pub(crate) fn resolve_transform(tree: &obscura_dom::DomTree, id: obscura_dom::tree::NodeId,
-    style: &mut crate::LayoutStyle, bounds: crate::Rect, rem: f32, viewport: (f32, f32)) {
-    let rect = crate::Rect::default();
+pub(crate) fn resolve_transform(
+    style: &mut crate::LayoutStyle,
+    bounds: crate::Rect,
+    rem: f32,
+    viewport: (f32, f32),
+) {
     style.svg_transform_reference.get_or_insert_with(Default::default).rect = bounds;
-    let property = if style.transform_declared || !style.transform_ops.is_empty() {
-        crate::dom::resolved_transform_property_matrix(style, &rect, rem, viewport)
-    } else {
-        tree.borrow_node(id)
-            .and_then(|node| style.svg_animated.as_deref().and_then(|m| m.get("transform")).cloned()
-                .or_else(|| node.get_attribute("transform").map(str::to_owned)))
-            .and_then(|s| s.parse::<svgtypes::Transform>().ok())
-            .map_or(crate::Matrix4::IDENTITY, |value| crate::Affine2 { a: value.a as f32, b: value.b as f32,
-                c: value.c as f32, d: value.d as f32, e: value.e as f32, f: value.f as f32 }.into())
-    };
-    let matrix = crate::dom::transform_matrix_with_property(style, &rect, rem, viewport, None, property);
+    let mut matrix = crate::dom::resolved_transform_matrix(style, &crate::Rect::default(), rem, viewport, None);
+    if let Some(motion) = style.svg_animated.as_deref().and_then(|values| values.get("#motion"))
+        .and_then(|value| value.parse::<svgtypes::Transform>().ok()) {
+        matrix = crate::Matrix4::from(crate::Affine2 {
+            a: motion.a as f32, b: motion.b as f32, c: motion.c as f32,
+            d: motion.d as f32, e: motion.e as f32, f: motion.f as f32,
+        }).then(matrix);
+    }
     style.svg_transform_reference.as_mut().unwrap().matrix = matrix.planar_affine();
 }
 

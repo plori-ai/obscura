@@ -3,7 +3,7 @@ use cssparser::{Parser, ParserInput};
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AspectRatio {
     pub(crate) auto: bool,
-    pair: Option<(f32, f32)>,
+    pub(crate) pair: Option<(f32, f32)>,
 }
 
 impl AspectRatio {

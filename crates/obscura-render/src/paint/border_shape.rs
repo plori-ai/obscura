@@ -33,14 +33,11 @@ impl OverflowShape {
         })
     }
 
-    pub(crate) fn fill(&self, mask: &mut Mask, x: f32, y: f32) {
-        let transform = Transform::from_translate(x, y);
+    pub(crate) fn fill(&self, mask: &mut Mask, transform: Transform) {
         if let Some((path, rule)) = &self.edge {
             mask.fill_path(path, *rule, true, transform);
             if let Some(stroke) = &self.inset {
-                mask.invert();
-                mask.fill_path(stroke, FillRule::Winding, true, transform);
-                mask.invert();
+                mask.clear_path(stroke, FillRule::Winding, true, transform);
             }
         }
     }
@@ -295,14 +292,10 @@ impl Contours {
                 transform,
                 scale,
             )?;
-            for (a, b) in mask.data_mut().iter_mut().zip(hole.data()) {
-                *a = a.saturating_sub(*b);
-            }
+            mask.subtract_mask(&hole);
         }
         if let Some(clip) = ancestor {
-            for (a, b) in mask.data_mut().iter_mut().zip(clip.data()) {
-                *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
-            }
+            mask.intersect_mask(clip);
         }
         Some(mask)
     }
@@ -419,9 +412,7 @@ impl Contours {
             scale,
         )?;
         if let Some(parent) = parent {
-            for (a, b) in mask.data_mut().iter_mut().zip(parent.data()) {
-                *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
-            }
+            mask.intersect_mask(parent);
         }
         Some(mask)
     }
@@ -439,25 +430,10 @@ impl Contours {
             return;
         }
         if let Some(rounded) = self.rounded_box(shadow.inset) {
-            let rect = rounded.rect;
-            let rect = crate::Rect {
-                x: rect.x * scale,
-                y: rect.y * scale,
-                width: rect.width * scale,
-                height: rect.height * scale,
-            };
-            if rect.width <= 0. || rect.height <= 0. {
+            if rounded.rect.width <= 0. || rounded.rect.height <= 0. {
                 return;
             }
-            let shadow = crate::BoxShadow {
-                offset_x: shadow.offset_x * scale,
-                offset_y: shadow.offset_y * scale,
-                blur: shadow.blur * scale,
-                spread: shadow.spread * scale,
-                ..*shadow
-            };
-            let radii = rounded.radii.scaled(scale);
-            raster_box_shadow(layers, pixmap, &shadow, &rect, radii, clip);
+            raster_box_shadow(layers, pixmap, shadow, &rounded.rect, rounded.radii, clip, scale);
             return;
         }
         let (edge, distance) = if shadow.inset {
@@ -554,9 +530,7 @@ impl Contours {
         let transform = Transform::from_row(scale, 0., 0., scale, -(x as f32), -(y as f32));
         let Some(mut mask) = edge.mask(crop.width(), crop.height(), transform) else { return };
         if let Some(hole) = inner.0.and_then(|_| edge_coverage(inner, crop.width(), crop.height(), transform, scale)) {
-            for (a, b) in mask.data_mut().iter_mut().zip(hole.data()) {
-                *a = a.saturating_sub(*b);
-            }
+            mask.subtract_mask(&hole);
         }
         let Some(mut tile) = Pixmap::new(crop.width(), crop.height()) else {
             return;
@@ -628,9 +602,11 @@ impl<'a> CoverageEdge<'a> {
         if let Some((path, rule)) = self.edge {
             mask.fill_path(path, *rule, true, transform);
             if let Some(stroke) = &self.stroke {
-                if self.distance < 0. { mask.invert(); }
-                mask.fill_path(stroke, FillRule::Winding, true, transform);
-                if self.distance < 0. { mask.invert(); }
+                if self.distance < 0. {
+                    mask.clear_path(stroke, FillRule::Winding, true, transform);
+                } else {
+                    mask.fill_path(stroke, FillRule::Winding, true, transform);
+                }
             }
         }
         Some(mask)

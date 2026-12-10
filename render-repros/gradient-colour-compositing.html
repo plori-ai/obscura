@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gradient colour and compositing</title>
+<style>
+html, body { margin: 0 }
+.ramp { width: 256px; height: 16px }
+.dark { background-color: #17130c }
+.group { width: 256px; height: 16px; background: #c83562 }
+.overlap { display: inline-block; width: 128px; height: 16px; background: rgb(30 100 180 / .53) }
+.noise { width: 256px; height: 20px; opacity: .06; background: repeating-conic-gradient(white 0% .0001%, black 0% .0002%) 0 0 / 5px 5px }
+svg { display: block }
+.query-pair { display: flex }
+.query-box { container-type: size; width: 152px; height: 88px; padding: 2px; border: 2px solid transparent }
+.query-box div { width: 144px; height: 80px }
+</style>
+<div class="ramp" style="background-image: linear-gradient(90deg, #38234e, #132839)"></div>
+<div class="ramp dark" style="background-image: linear-gradient(90deg, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div>
+<div class="ramp dark" style="background-image: linear-gradient(90deg in srgb, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div>
+<div class="ramp dark" style="background-image: linear-gradient(90deg, transparent, rgb(90 120 190 / .67))"></div>
+<div class="ramp dark" style="background-image: linear-gradient(90deg, transparent, rgb(90 120 190 / .67), transparent, rgb(190 100 35 / .67))"></div>
+<div class="ramp dark" style="background-image: radial-gradient(ellipse 256px 16px at 0 50%, transparent 27%, rgb(0 0 0 / .47))"></div>
+<div class="ramp dark" style="background-image: radial-gradient(ellipse 256px 16px at 0 50% in srgb, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div>
+<div class="ramp" style="background-image: linear-gradient(90deg, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div>
+<div class="ramp" style="background-image: linear-gradient(90deg, transparent, rgb(90 120 190 / .67))"></div>
+<div class="ramp" style="background-image: radial-gradient(ellipse 256px 16px at 0 50%, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div>
+<div class="dark">
+  <svg width="256" height="32" style="opacity: .76">
+    <defs>
+      <linearGradient id="varying">
+        <stop stop-color="#3c2d1e" stop-opacity=".28"/>
+        <stop offset="1" stop-color="#080a0e" stop-opacity=".9"/>
+      </linearGradient>
+      <linearGradient id="transparent">
+        <stop stop-color="#5a78be" stop-opacity="0"/>
+        <stop offset="1" stop-color="#5a78be" stop-opacity=".67"/>
+      </linearGradient>
+    </defs>
+    <rect width="256" height="32" fill="#101720"/>
+    <rect width="256" height="16" fill="url(#varying)"/>
+    <rect y="16" width="256" height="16" fill="url(#transparent)"/>
+  </svg>
+</div>
+<div class="dark"><div class="group" style="opacity: .06"><i class="overlap"></i></div></div>
+<div class="dark"><div class="group" style="opacity: .5"><i class="overlap"></i></div></div>
+<div class="dark"><div class="group" style="opacity: .76"><i class="overlap"></i></div></div>
+<div class="dark"><div class="group" style="opacity: .87"><i class="overlap"></i></div></div>
+<div class="dark"><div class="group" style="background-color: black; opacity: .87"></div></div>
+<div class="noise" style="opacity: 1"></div>
+<div style="background: #0a0b0e"><div class="noise"></div></div>
+<div class="dark"><div class="ramp" style="opacity: .76; background-image: linear-gradient(90deg, rgba(60,45,30,.28), rgba(8,10,14,.9))"></div></div>
+<div class="dark"><div class="ramp" style="opacity: .76; background-image: linear-gradient(90deg, rgb(60 45 30 / .28), rgb(8 10 14 / .9))"></div></div>
+<div class="dark"><div class="ramp" style="opacity: .5; background: linear-gradient(90deg, rgb(60 45 30 / .28), rgb(8 10 14 / .9)) 0 0 / 40px 16px"></div></div>
+<div class="query-pair">
+  <div class="query-box"><div style="background: radial-gradient(ellipse 38cqw 45cqh at calc(19cqw + 3px) 62cqb, #008000 3cqi, 12cqmin, blue 40cqh)"></div></div>
+  <div class="query-box"><div style="background: radial-gradient(ellipse 57.76px 39.6px at 31.88px 54.56px, #008000 4.56px, 10.56px, blue 35.2px)"></div></div>
+</div>
+<div style="height: 60px; font: 20px monospace; background: #008000 linear-gradient(red, red) 7ch 0 / 3ch 3ch no-repeat"></div>

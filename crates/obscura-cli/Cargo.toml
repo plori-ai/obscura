@@ -14,7 +14,8 @@ name = "obscura-worker"
 path = "src/worker.rs"
 
 [features]
-default = []
+default = ["skia"]
+skia = ["render", "obscura-render/skia"]
 stealth = ["obscura-browser/stealth", "obscura-cdp/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
 render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render", "dep:tempfile", "dep:regex", "dep:html5ever", "dep:cssparser", "dep:yuv", "dep:sha2", "dep:signal-hook-registry"]
 
@@ -30,6 +31,7 @@ obscura-mcp = { workspace = true }
 obscura-cdp = { workspace = true }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
+obscura-render = { workspace = true, optional = true }
 obscura-js = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

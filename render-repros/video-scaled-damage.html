@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #173048; }
+  i { position: absolute; width: 13px; height: 11px; background: #fff; }
+  #top { top: 0; left: 0; }
+  #bottom { bottom: 0; right: 0; background: #feb; }
+  #still { top: 34px; left: 68px; width: 18px; filter: blur(1px); }
+</style>
+<i id="top"></i><i id="bottom"></i><i id="still"></i>
+<script>
+  window.DUR = 0.3;
+  window.FPS = 30;
+  window.READY = Promise.resolve();
+  window.seek = t => {
+    const step = Math.round(t * 30);
+    if (step === 5) document.body.style.backgroundColor = '#6b482b';
+    if (step === 6) document.body.style.backgroundColor = '#173048';
+    const x = step * 4;
+    const y = step * 3;
+    document.querySelector('#top').style.transform = `translate(${x}px, ${y}px)`;
+    document.querySelector('#bottom').style.transform = `translate(${-x}px, ${-y}px)`;
+  };
+</script>

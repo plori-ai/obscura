@@ -338,9 +338,9 @@ function _installViewTransitions() {
   globalThis.ViewTransitionTypeSet = ViewTransitionTypeSet;
   for (const proto of [Document.prototype, _IframeDocument.prototype, Element.prototype]) {
     Object.defineProperty(proto, 'startViewTransition', {configurable:true, writable:true, value:_startViewTransition});
-    Object.defineProperty(proto, 'activeViewTransition', {configurable:true, get() {
+    Object.defineProperty(proto, 'activeViewTransition', Object.getOwnPropertyDescriptor({get activeViewTransition() {
       return _viewTransitions.get(this.nodeType === 9 ? this.documentElement : this) ?? null;
-    }});
+    }}, 'activeViewTransition'));
     _webIdlMember(proto, 'startViewTransition');
     _webIdlMember(proto, 'activeViewTransition');
   }

@@ -1339,29 +1339,21 @@ impl Buffer {
     ) where
         F: FnMut(i32, i32, u32, u32, Color),
     {
+        self.draw_glyphs(color, |physical, glyph_color| {
+            cache.with_pixels(font_system, physical.cache_key, glyph_color, |x, y, color| {
+                f(physical.x + x, physical.y + y, 1, 1, color);
+            });
+        });
+    }
+
+    /// Visit positioned glyphs in the same order and coordinates as draw.
+    #[cfg(feature = "swash")]
+    pub fn draw_glyphs(&self, color: Color, mut visit: impl FnMut(crate::PhysicalGlyph, Color)) {
         for run in self.layout_runs() {
             for glyph in run.glyphs.iter() {
-                let physical_glyph = glyph.physical((0., 0.), 1.0);
-
-                let glyph_color = match glyph.color_opt {
-                    Some(some) => some,
-                    None => color,
-                };
-
-                cache.with_pixels(
-                    font_system,
-                    physical_glyph.cache_key,
-                    glyph_color,
-                    |x, y, color| {
-                        f(
-                            physical_glyph.x + x,
-                            run.line_y as i32 + physical_glyph.y + y,
-                            1,
-                            1,
-                            color,
-                        );
-                    },
-                );
+                let mut physical = glyph.physical((0., 0.), 1.0);
+                physical.y += run.line_y as i32;
+                visit(physical, glyph.color_opt.unwrap_or(color));
             }
         }
     }

@@ -315,7 +315,7 @@ pub(crate) struct ColorRamp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GradientImage {
-    pub ramp: Option<ColorRamp>,
+    pub ramp: ColorRamp,
     pub layer: crate::BackgroundGradientLayer,
     pub radial: Option<crate::RadialGradientGeometry>,
     pub positions: Vec<Option<String>>,
@@ -438,6 +438,51 @@ pub(crate) fn resolve_line_units(style: &mut crate::LayoutStyle, line: f32, root
         (computed != text).then_some((name, computed))
     }).collect();
     for (name, text) in pending { super::apply_resolved_value(style, name, &text); }
+}
+
+fn may_use_container_units(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w.eq_ignore_ascii_case(b"cq")) || text.contains('\\')
+}
+
+pub(crate) fn needs_container_bases(style: &crate::LayoutStyle) -> bool {
+    [(style.background_images.is_some(), &style.background_image_css),
+        (style.mask_images.is_some(), &style.mask_image_css),
+        (style.border_image.is_some(), &style.border_image_css)]
+        .into_iter().any(|(has_image, css)| has_image && css.as_deref().is_some_and(may_use_container_units))
+}
+
+pub(crate) fn needs_image_ch(style: &crate::LayoutStyle) -> bool {
+    style.background_images.is_some() && style.image_longhands.as_deref().is_some_and(|values| {
+        ["background-size", "background-position-x", "background-position-y"].into_iter()
+            .filter_map(|name| values.get(name)).any(|value| value.split(|c: char| !c.is_ascii_alphabetic())
+                .any(|unit| unit.eq_ignore_ascii_case("ch")))
+    })
+}
+
+impl GradientImage {
+    pub(crate) fn with_container_lengths(&self, bases: Option<[f32; 4]>) -> std::borrow::Cow<'_, Self> {
+        use crate::{BackgroundGradientLayer, RadialGradientSize};
+        use std::borrow::Cow;
+
+        let Some(bases) = bases else { return Cow::Borrowed(self) };
+        let resolve = |value: &mut String| {
+            if may_use_container_units(value) {
+                if let Some(computed) = super::math::resolve_container_units(value, bases) { *value = computed; }
+            }
+        };
+        let mut gradient = self.clone();
+        resolve(&mut gradient.center);
+        let stops = match &mut gradient.layer {
+            BackgroundGradientLayer::Linear { stop_positions, .. } => stop_positions,
+            _ => &mut gradient.positions,
+        };
+        stops.iter_mut().flatten().for_each(resolve);
+        for (_, position) in &mut gradient.ramp.hints { resolve(position); }
+        if let Some(RadialGradientSize::Calculated(radii)) = gradient.radial.as_mut().map(|r| &mut r.size) {
+            std::sync::Arc::make_mut(radii).iter_mut().for_each(resolve);
+        }
+        Cow::Owned(gradient)
+    }
 }
 
 pub(crate) fn computed_properties(

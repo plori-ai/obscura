@@ -45,11 +45,11 @@ class TimelineTriggerRange {
   get timeline() { return _triggerRanges.get(this).timeline; }
 }
 for (const key of ['activationRangeStart','activationRangeEnd','activeRangeStart','activeRangeEnd']) {
-  Object.defineProperty(TimelineTriggerRange.prototype, key, {enumerable:true, configurable:true,
-    get() {
+  Object.defineProperty(TimelineTriggerRange.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() {
       const value = _triggerRanges.get(this).bounds[key].value;
       return typeof value === 'object' ? {...value} : value;
-    }});
+    }}, key));
 }
 
 class TimelineTriggerRangeList {

@@ -65,6 +65,16 @@ class RenderTests(unittest.TestCase):
         self.assertIn("Used by: btls-sys 0.5.6, serde 1.0.0, v8 1.2.3", output)
         self.assertLess(output.index("V8 licence text"), output.index("ICU licence text"))
 
+    def test_includes_skia_native_licences(self):
+        directory = self.root / notices.SKIA_LICENCES
+        directory.mkdir(parents=True)
+        for name in notices.SKIA_FILES:
+            (directory / f"{name}.txt").write_text(f"{name} licence text\n")
+        skia = crate("skia-bindings", "0.158.0", self.registry / "skia-bindings")
+        output = notices.render(self.about([skia]), self.root)
+        for name in notices.SKIA_FILES:
+            self.assertIn(f"{name} licence text", output)
+
     def test_leaves_out_the_workspace_crates(self):
         output = notices.render(self.about(), self.root)
         self.assertNotIn("obscura-render", output)

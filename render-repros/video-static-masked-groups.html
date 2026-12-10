@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #203044 }
+  div { position: absolute }
+  .masked { left: 22px; top: 10px; width: 34px; height: 24px; background: tomato;
+    mask-image: linear-gradient(45deg, black, transparent) }
+  .badge { left: 65px; top: 14px; width: 31px; height: 30px; background: blue; opacity: .75 }
+  .badge::after { content: ""; position: absolute; left: 4px; top: 2px; width: 8px; height: 12px; background: gold }
+  .mover { left: 12px; top: 19px; width: 12px; height: 9px; background: lime }
+</style>
+<div class="masked"></div><div class="badge"></div><div class="mover"></div>
+<script>
+  const mover = document.querySelector('.mover');
+  window.FPS = 30;
+  window.DUR = 12 / window.FPS;
+  window.seek = t => { mover.style.left = (12 + 7 * Math.round(t * window.FPS)) + 'px'; };
+  window.READY = Promise.resolve();
+</script>

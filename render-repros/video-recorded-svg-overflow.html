@@ -1,0 +1,149 @@
+<style>*{margin:0}div{width:8px;height:8px}</style><div id=tile></div><script>
+document.currentScript.remove();
+window.DUR=1; window.FPS=30; window.READY=Promise.resolve(); window.seek=()=>{};
+
+        let state = 262 >>> 0;
+        const random = () => { state = (state + 0x6d2b79f5) >>> 0; let t = state; t = Math.imul(t ^ t >>> 15, t | 1);
+            t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+        const pick = list => list[Math.floor(random() * list.length)];
+        const px = (low, high) => (low + random() * (high - low)).toFixed(2) + 'px';
+        const rule = document.createElement('style');
+        rule.textContent = `body{margin:0;background:linear-gradient(140deg,#102030,#304050);color:#eee;font:13px sans-serif}
+            .before::before{content:"> ";color:#fd7}.after::after{content:" !";position:relative;left:3px;text-shadow:0 0 2px red}
+            .chip::before{content:counter(item) attr(data-tag);counter-increment:item;display:inline-block;padding:1px 3px;background:var(--chip,#456);border:1px solid #9cf}
+            .pin::after{content:"";position:absolute;right:-4px;top:-4px;width:7px;height:7px;background:#f5a;box-shadow:0 0 4px #f5a}
+            section{counter-reset:item}.fixed{background:linear-gradient(#123,#456) fixed}
+            .ring{outline:2px solid #8af;outline-offset:3px}.edge{border:3px dashed #e95}.clip{overflow:hidden}
+            .bright{filter:brightness(1.4)}.lift{box-shadow:0 4px 9px rgba(0,0,0,.6)}`;
+        document.head.append(rule);
+        const words = ['', 'a', 'Wave', 'Two words', 'Longer label text', '12'];
+        const features = [
+            e => e.style.boxShadow = `${px(-4, 4)} ${px(-4, 4)} ${px(0, 14)} rgba(${Math.floor(random() * 255)},90,200,.7)`,
+            e => e.style.textShadow = `0 ${px(0, 3)} ${px(0, 6)} rgba(0,0,0,.8)`,
+            e => e.style.filter = `blur(${px(0.5, 4)})`,
+            e => e.style.maskImage = 'linear-gradient(to bottom, black, transparent)',
+            e => e.style.background = `radial-gradient(circle at 30% 40%, #e63, transparent ${Math.floor(30 + random() * 50)}%)`,
+            e => e.style.background = `linear-gradient(${Math.floor(random() * 360)}deg, #2a8, #a28)`,
+            e => e.style.backgroundColor = pick(['#335', '#a33', 'transparent', 'rgba(20,200,120,.5)']),
+            e => e.style.opacity = String((0.2 + random() * 0.8).toFixed(2)),
+            e => e.style.transform = pick([`translate(${px(-9, 9)},${px(-9, 9)})`, `rotate(${Math.floor(random() * 40) - 20}deg)`, `scale(${(0.7 + random() * 0.6).toFixed(2)})`]),
+            e => e.style.zIndex = String(Math.floor(random() * 5) - 2),
+            e => e.style.borderRadius = px(0, 14),
+            e => e.className = Array.from({length: 3}, () => pick(['before', 'after', 'chip', 'pin', 'ring', 'edge', 'clip', 'bright', 'lift', 'fixed', ''])).join(' '),
+            e => e.style.setProperty('--chip', pick(['#456', '#a50', 'rgba(90,200,90,.6)'])),
+            e => e.dataset.tag = pick(['', 'x', 'long tag']),
+            e => e.style.visibility = pick(['visible', 'hidden']),
+            e => e.style.mixBlendMode = pick(['normal', 'multiply', 'screen']),
+            e => e.style.backdropFilter = pick(['none', 'blur(2px)']),
+        ];
+        const nodes = [];
+        const build = (parent, depth) => {
+            for (let i = 0, n = 1 + Math.floor(random() * 3); i < n && nodes.length < 14; i++) {
+                const e = document.createElement(pick(['div', 'span', 'p', 'h1', 'section']));
+                e.style.position = pick(['absolute', 'relative', 'static']);
+                e.style.left = px(0, 150); e.style.top = px(0, 90);
+                e.style.width = pick(['auto', px(10, 90)]); e.style.height = pick(['auto', px(8, 60)]);
+                e.style.fontSize = pick(['11px', '14px', '1.4em']);
+                e.append(pick(words));
+                for (let f = 0, k = Math.floor(random() * 4); f < k; f++) pick(features)(e);
+                parent.append(e); nodes.push(e);
+                if (depth < 2 && random() < 0.5) build(e, depth + 1);
+            }
+        };
+        build(document.body, 0);
+        for (const [index, extra] of ['mask-image:linear-gradient(black,transparent)', 'opacity:.68'].entries()) {
+            const group = document.createElement('div');
+            group.style.cssText = 'position:absolute;width:18px;height:13px;background:#879;left:'
+                + ((262 * 7 + index * 31) % 175) + 'px;top:' + ((262 * 11 + 9) % 110) + 'px;' + extra;
+            if (index) group.className = 'pin';
+            document.body.append(group);
+        }
+        let filterState = (262 * 2654435761 + 12345) >>> 0;
+        const filterRand = n => { filterState = (Math.imul(filterState, 1664525) + 1013904223) >>> 0; return Math.floor(filterState / 4294967296 * n); };
+        const filterFunctions = [
+            n => `drop-shadow(${n % 13 - 6}px ${n % 7 - 3}px ${1 + n % 3}px #fd6)`,
+            n => `brightness(${.6 + n % 7 * .2})`, n => `contrast(${.6 + n % 11 * .1})`, n => `saturate(${.4 + n % 9 * .2})`,
+            n => `grayscale(${n % 7 / 6})`, n => `sepia(${n % 11 / 10})`, n => `invert(${n % 9 / 8})`,
+            n => `hue-rotate(${n % 17 * 23}deg)`, n => `opacity(${.4 + n % 7 / 10})`,
+            () => 'url(#tone)', n => `blur(${.5 + n % 5 * .5}px)`,
+        ];
+        const filterLists = filterRand(3) ? [] : Array.from({length: 1 + filterRand(2)}, (_, k) => {
+            const list = [(262 + k) % filterFunctions.length];
+            for (let i = filterRand(3); i > 0; i--) list.push(filterRand(filterFunctions.length));
+            return list;
+        });
+        const filterNodes = filterLists.map(() => {
+            let at = filterRand(nodes.length);
+            if (filterRand(2)) for (let i = 0; i < nodes.length && !nodes[at].firstElementChild; i++) at = (at + 1) % nodes.length;
+            const node = nodes[at];
+            if (filterRand(3) === 0) node.style.opacity = '.67';
+            return node;
+        });
+        const applyFilters = n => filterNodes.forEach((node, k) =>
+            node.style.filter = filterLists[k].map((index, i) => filterFunctions[index](n + 3 * i + k)).join(' '));
+        if (filterLists.some(list => list.includes(9)))
+            document.body.insertAdjacentHTML('beforeend', '<svg width=0 height=0 style=position:absolute><filter id=tone><feGaussianBlur stdDeviation=2 /></filter></svg>');
+        applyFilters(262);
+        const mutations = [
+            e => e.style.left = px(0, 150), e => e.style.top = px(0, 90), e => e.style.width = pick(['auto', px(10, 90)]),
+            e => e.style.height = pick(['auto', px(8, 60)]), e => { if (!e.firstElementChild) e.textContent = pick(words); },
+            e => e.style.color = pick(['#eee', '#fa0', '#0cf']),
+            e => e.style.display = pick(['block', 'inline', 'none', 'inline-block']), e => e.style.fontSize = pick(['11px', '14px', '1.4em']),
+            ...features,
+        ];
+        window.seek = t => {
+            for (let i = 0, n = 1 + Math.floor(random() * 3); i < n; i++) pick(mutations)(pick(nodes));
+            if (filterRand(3) === 0) applyFilters(262 + Math.round(t * 30));
+        };
+        (() => {
+            let svgState = Math.imul(262 ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+            const next = n => { svgState = (Math.imul(svgState, 1664525) + 1013904223) >>> 0; return Math.floor(svgState / 4294967296 * n); };
+            if (next(3) !== 0) return;
+            const overflow = ['visible', 'visible clip', 'clip visible'][next(3)];
+            const left = 30 + next(90), top = 22 + next(50), width = 28 + next(34), height = 22 + next(24);
+            const svg = document.createElement('div');
+            svg.innerHTML = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${width} ${height}'
+                style='position:absolute;left:${left}px;top:${top}px;width:${width}px;height:${height}px;overflow:${overflow}'>
+              <defs>
+                <marker id='tip' markerWidth='8' markerHeight='8' refX='2' refY='4' orient='auto' markerUnits='userSpaceOnUse'>
+                  <path d='M0 0L8 4L0 8Z' fill='#e95'/></marker>
+                <filter id='haze'><feGaussianBlur stdDeviation='${1 + next(3)}'/></filter>
+                <path id='stamp' d='M0 0h10v8H0z' fill='#c49'/>
+              </defs>
+              <rect id='left-top' x='-${6 + next(8)}' y='-${5 + next(8)}' width='10' height='13' fill='#5ec'/>
+              <rect id='wide-stroke' x='${width - 8}' y='${height - 6}' width='6' height='4' fill='#fa4' stroke='#35c' stroke-width='${8 + next(6)}'/>
+              <line id='arrow' x1='-3' y1='${next(height)}' x2='${width + 4 + next(10)}' y2='${next(height)}' stroke='#fe9'
+                stroke-width='${5 + next(5)}' marker-end='url(#tip)'/>
+              <text id='label' x='${next(width)}' y='${height + 8 + next(8)}' fill='#cef'>ab</text>
+              <g filter='url(#haze)'><circle id='dot' cx='${width}' cy='-2' r='${4 + next(4)}' fill='#f76'/></g>
+              <use id='copy' href='#stamp' x='-${4 + next(6)}' y='${height - 4}'/>
+            </svg>`;
+            const element = svg.firstElementChild;
+            document.body.append(element);
+            const sibling = document.createElement('div');
+            sibling.style.cssText = `position:absolute;left:${left + width + 2}px;top:${top + height - 6}px;width:9px;height:11px;background:purple`;
+            document.body.append(sibling);
+            const part = id => element.querySelector('#' + id);
+            const changes = [
+                i => part('arrow').setAttribute('stroke-width', String(5 + (i + next(3)) % 6 * 2)),
+                i => part('arrow').setAttribute('x2', String(width + 2 + (i * 3 + next(5)) % 14)),
+                i => part('label').setAttribute('x', String((i * 5 + next(7)) % (width + 6) - 3)),
+                i => part('copy').setAttribute('x', String(-3 - (i + next(5)) % 8)),
+                i => part('wide-stroke').setAttribute('stroke-width', String(6 + (i + next(4)) % 9)),
+                i => part('dot').setAttribute('r', String(3 + (i + next(4)) % 6)),
+                i => part('left-top').setAttribute('fill', 'hsl(' + (i * 37 + next(60)) % 360 + ',70%,55%)'),
+                i => { element.style.left = left + (i + next(4)) % 9 + .25 + 'px'; },
+                i => { element.style.top = top + (i + next(3)) % 7 + 'px'; },
+                i => { element.style.width = width + (i + next(5)) % 9 + .5 + 'px'; },
+                i => { element.style.height = height + (i + next(4)) % 7 + 'px'; },
+                i => { sibling.style.background = 'hsl(' + (i * 53 + next(40)) % 360 + ',60%,50%)'; },
+                i => { sibling.style.left = left + width + (i + next(3)) % 12 + 'px'; },
+            ];
+            const seek = window.seek;
+            window.seek = t => {
+                seek(t);
+                const i = Math.round(t * 30);
+                for (let k = 0, n = 1 + next(2); k < n; k++) changes[next(changes.length)](i);
+            };
+        })();
+</script>

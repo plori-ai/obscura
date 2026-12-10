@@ -5,9 +5,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         perl \
         make \
+        clang-19 \
+        libclang-19-dev \
+        libfontconfig1-dev \
+        git \
+        ninja-build \
+        python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
+ENV PATH="/usr/lib/llvm-19/bin:${PATH}" LIBCLANG_PATH=/usr/lib/llvm-19/lib
 
 # Cache dependency compilation by copying manifests first
 COPY Cargo.toml Cargo.lock ./
@@ -30,18 +37,20 @@ RUN for crate in obscura-dom obscura-net obscura-browser obscura-cdp obscura-js 
     echo "fn main() {}" > crates/obscura-cli/src/main.rs && \
     echo "fn main() {}" > crates/obscura-cli/src/worker.rs
 
-RUN cargo build --release --features render --bin obscura --bin obscura-worker 2>/dev/null || true
+RUN cargo fetch --locked
 
 ARG OBSCURA_VERSION
 
 # Copy real sources and build
+COPY scripts/ci/provision_skia.py scripts/ci/
 COPY crates/ crates/
 RUN echo "Building Obscura version ${OBSCURA_VERSION:-from Cargo.toml}" && \
-    touch crates/*/src/*.rs && cargo build --release --features render --bin obscura --bin obscura-worker
+    python3 scripts/ci/provision_skia.py /opt/obscura-native -- \
+        cargo build --locked --release -p obscura-cli --bins --features render
 
 # ---
 
-# distroless/cc: glibc + libgcc + CA certs only — no shell, no package manager.
+# distroless/cc supplies the dynamically linked GNU C and C++ runtimes.
 #
 # `:nonroot` runs as uid/gid 65532 instead of root. Obscura executes untrusted
 # page JavaScript in-process through V8, so a V8 exploit lands with the
@@ -57,6 +66,8 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 
 COPY --from=builder /build/target/release/obscura /obscura
 COPY --from=builder /build/target/release/obscura-worker /obscura-worker
+COPY LICENSE NOTICE /usr/share/obscura/
+COPY licenses/skia/ /usr/share/obscura/licenses/skia/
 
 EXPOSE 9222
 

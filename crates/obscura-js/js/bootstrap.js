@@ -241,6 +241,26 @@ function _markNative(fn) {
 // `text` is the whole source text, "function <name>() { [native code] }".
 function _markNativeAs(fn, text) { if (typeof fn === 'function') _nativeNameSet(fn, text.slice(9, text.length - 20)); return fn; }
 _markNative(_functionToString);
+// A redefined `name` or `length` moves a function to V8 dictionary mode (about 250 more bytes in every realm).
+const _methodShapes = [
+  (name, invoke, a, b) => ({[name]() { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14) { return invoke(a, b, this, arguments); }})[name],
+];
+function _shapedMethod(name, length, invoke, a, b) { return _methodShapes[length](name, invoke, a, b); }
 // The op functions are the only objects all realms of a page share and page script cannot reach.
 function _linkNativeTextRealms() {
   const anchor = __obscuraCore.ops.op_dom;
@@ -327,6 +347,8 @@ let __dynScriptBusy = false;
 let __dynClassicPending = 0;
 let __dynLoadDelayingPending = 0;
 const _loadDelayingImages = new Set();
+// Font faces that the document's text uses and that are loading delay the load event.
+let _documentFontLoadsPending = () => false;
 let _checkedParserImages = false;
 const _pendingImages = new Set();
 let _documentLoadDeferred = false;
@@ -412,7 +434,7 @@ function _focusDelegate(root) {
 }
 
 function _finishDocumentLoad() {
-  if (_loadDelayingImages.size) {
+  if (_loadDelayingImages.size || _documentFontLoadsPending()) {
     _documentLoadDeferred = true;
     return;
   }
@@ -465,7 +487,7 @@ Object.defineProperty(globalThis, '__obscura_hasPendingLoadDelayingScripts', {
         if (image.loading.toLowerCase() !== "lazy") image._queueImageRequest();
       }
     }
-    return __dynLoadDelayingPending > 0 || _loadDelayingImages.size > 0;
+    return __dynLoadDelayingPending > 0;
   },
   writable: false,
   enumerable: false,
@@ -1920,15 +1942,15 @@ const _fallbackStyleProperties = [
   "transitionTimingFunction","translate","unicodeBidi","userSelect","verticalAlign","visibility",
   "whiteSpace","whiteSpaceCollapse","textWrap","textWrapMode","textWrapStyle","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","x","y","zIndex","zoom",
 ];
-let _CSS_PROP_SET = new Set(_fallbackStyleProperties);
-let _computedPropertyNames = [];
-let _specifiedProperties = new Set();
-let _flowPropertyMaps = Object.create(null);
-let _computedPropertySurrogates = new Map();
-let _typedNumericDimensions = new Map();
-let _typedListProperties = new Set(), _shorthandProperties = new Set();
-function _initStyleProperties() {
-  if (typeof __obscuraCore.ops.op_css_property_names !== "function") return;
+const _fallbackStyleTables = {
+  attributes: new Set(_fallbackStyleProperties), enumerated: [], specified: new Set(), flow: Object.create(null),
+  surrogates: new Map(), numeric: new Map(), repeated: new Set(), shorthands: new Set(), longhands: null,
+};
+let _styleTables = null;
+// Built on first use in each realm: most frame and page realms never read them.
+function _styleProperties() {
+  if (_styleTables) return _styleTables;
+  if (typeof __obscuraCore.ops.op_css_property_names !== "function") return _fallbackStyleTables;
   const [names, longhands, repeated, flow, enumerated, specified, surrogates, numeric] = JSON.parse(__obscuraCore.ops.op_css_property_names());
   const attributes = new Set(["cssFloat"]);
   for (const name of names) {
@@ -1936,18 +1958,22 @@ function _initStyleProperties() {
     attributes.add(camel);
     if (name.startsWith("-webkit-")) attributes.add(camel[0].toLowerCase() + camel.slice(1));
   }
-  _CSS_PROP_SET = attributes;
-  _computedPropertyNames = enumerated;
-  _specifiedProperties = new Set(specified);
-  _computedPropertySurrogates = new Map(surrogates);
+  const flowMaps = Object.create(null);
   for (const [mode, pair] of Object.entries(flow)) {
-    _flowPropertyMaps[mode] = pair.map(entries => new Map(entries));
+    flowMaps[mode] = pair.map(entries => new Map(entries));
   }
   const canonicalLonghands = new Set(longhands);
-  _allLonghands = longhands.filter(name => name !== "direction" && name !== "unicode-bidi" && !name.startsWith("-"));
-  _shorthandProperties = new Set(names.filter(name => !canonicalLonghands.has(name)));
-  _typedListProperties = new Set(repeated);
-  _typedNumericDimensions = new Map(numeric);
+  return _styleTables = {
+    attributes,
+    enumerated,
+    specified: new Set(specified),
+    flow: flowMaps,
+    surrogates: new Map(surrogates),
+    numeric: new Map(numeric),
+    repeated: new Set(repeated),
+    shorthands: new Set(names.filter(name => !canonicalLonghands.has(name))),
+    longhands: longhands.filter(name => name !== "direction" && name !== "unicode-bidi" && !name.startsWith("-")),
+  };
 }
 const _webkitAlias = /^-webkit-(align-(?:content|items|self)|flex(?:-basis|-direction|-flow|-grow|-shrink|-wrap)?|justify-content|order|transform(?:-origin|-style)?|perspective(?:-origin)?|backface-visibility)$/;
 function _canonicalPropertyName(name) {
@@ -1958,7 +1984,7 @@ const _stylePropertyKey = (s) => {
   const lower = s.toLowerCase();
   if (s === "cssFloat") return "float";
   if (lower === "webkitborderradius") return "-webkit-border-radius";
-  const key = s.includes("-") || _CSS_PROP_SET.has(lower) ? lower : _cssCamelToKebab(s);
+  const key = s.includes("-") || _styleProperties().attributes.has(lower) ? lower : _cssCamelToKebab(s);
   return _canonicalPropertyName(key.startsWith("webkit-") ? "-" + key : key);
 };
 
@@ -2168,7 +2194,7 @@ function _validAnimationDeclaration(name, value) {
 }
 
 function _specifiedValue(name, value) {
-  return _specifiedProperties.has(name) && __obscuraCore.ops.op_css_specified_value
+  return _styleProperties().specified.has(name) && __obscuraCore.ops.op_css_specified_value
     ? __obscuraCore.ops.op_css_specified_value(name, value) : value;
 }
 const _templateTracks = ["grid-template-rows", "grid-template-columns", "grid-template-areas"];
@@ -2319,7 +2345,7 @@ function _specifiedStyleText(name, value) {
   if (!value.includes("(") || name.startsWith("--") || !__obscuraCore.ops.op_specified_declaration_value) return value;
   const css = __obscuraCore.ops.op_specified_declaration_value(name, value);
   if (css == null || css === value) return value;
-  if (_specifiedProperties.has(name)) return _specifiedValue(name, css) ?? css;
+  if (_styleProperties().specified.has(name)) return _specifiedValue(name, css) ?? css;
   if (_textPaintValues.has(name)) return __obscuraCore.ops.op_specified_text_paint_value?.(name, css) ?? css;
   return _specifiedImageValue(name, css) ?? css;
 }
@@ -2329,23 +2355,22 @@ function _keyframeAllows(name, important) {
     !(name === 'animation' || name.startsWith('animation-')));
 }
 function _supportedStyleProperty(key) {
-  return key.startsWith("--") ? key.length > 2 : _CSS_PROP_SET.has(_cssKebabToCamel(key)) || _cssSupportsDeclaration(key, "initial");
+  return key.startsWith("--") ? key.length > 2 : _styleProperties().attributes.has(_cssKebabToCamel(key)) || _cssSupportsDeclaration(key, "initial");
 }
 function _declaresSupportedProperty(style) {
   for (let i = 0; i < style.length; i++) if (_supportedStyleProperty(style[i])) return true;
   return false;
 }
 
-let _allLonghands = null;
 function _coveredByAll(name) {
-  return !!_allLonghands && name !== "all" && name !== "direction" && name !== "unicode-bidi"
-    && (name.startsWith("--") || _CSS_PROP_SET.has(_cssKebabToCamel(name)));
+  return !!_styleProperties().longhands && name !== "all" && name !== "direction" && name !== "unicode-bidi"
+    && (name.startsWith("--") || _styleProperties().attributes.has(_cssKebabToCamel(name)));
 }
 function _allExpansion(props, priorities) {
   const entries = [];
   for (const [key, text] of Object.entries(props)) {
     if (key !== "all") { entries.push([key, text, !!priorities[key]]); continue; }
-    for (const longhand of _allLonghands) {
+    for (const longhand of _styleProperties().longhands) {
       if (!Object.hasOwn(props, longhand)) entries.push([longhand, text, !!priorities.all]);
     }
   }
@@ -2353,7 +2378,7 @@ function _allExpansion(props, priorities) {
 }
 function _writeAll(props, priorities, value, important, cascade) {
   if (cascade && priorities.all && !important) return;
-  for (const key of _allLonghands) {
+  for (const key of _styleProperties().longhands) {
     if (cascade && priorities[key] && !important) continue;
     delete props[key]; delete priorities[key];
   }
@@ -2363,11 +2388,11 @@ function _writeAll(props, priorities, value, important, cascade) {
   else delete priorities.all;
 }
 function _allValue(props, priorities) {
-  if (Object.hasOwn(props, "all")) return _allLonghands.some(key => Object.hasOwn(props, key)) ? "" : props.all;
-  const first = _allLonghands && props[_allLonghands[0]];
+  if (Object.hasOwn(props, "all")) return _styleProperties().longhands.some(key => Object.hasOwn(props, key)) ? "" : props.all;
+  const first = _styleProperties().longhands && props[_styleProperties().longhands[0]];
   if (!first || !_cssWideImageKeyword.test(first)) return "";
-  const important = !!priorities[_allLonghands[0]];
-  return _allLonghands.every(key => props[key] === first && !!priorities[key] === important) ? first : "";
+  const important = !!priorities[_styleProperties().longhands[0]];
+  return _styleProperties().longhands.every(key => props[key] === first && !!priorities[key] === important) ? first : "";
 }
 
 function _parseCssInto(props, text, priorities, keyframe = false) {
@@ -2389,7 +2414,7 @@ function _parseCssInto(props, text, priorities, keyframe = false) {
       if (!name || name === "--" || (!value && !name.startsWith("--")) || (value.includes("!") && !_cssDeclarationValueSyntax(value))) return;
       let k = _stylePropertyKey(name);
       if (keyframe && !_keyframeAllows(k, important)) return;
-      if (k === "all" && _allLonghands) {
+      if (k === "all" && _styleProperties().longhands) {
         if (_cssWideImageKeyword.test(value)) _writeAll(props, priorities, value.toLowerCase(), important, true);
         else if (/var\(/i.test(value)) _writeAll(props, priorities, value, important, true);
         return;
@@ -2406,7 +2431,7 @@ function _parseCssInto(props, text, priorities, keyframe = false) {
         if (value == null) return;
       }
       const calculated = value !== source;
-      value = _specifiedProperties.has(k) ? _specifiedValue(k, value) : _specifiedImageValue(k, value);
+      value = _styleProperties().specified.has(k) ? _specifiedValue(k, value) : _specifiedImageValue(k, value);
       if (value == null || (!value && !k.startsWith("--"))) return;
       if (k === "-webkit-border-radius") k = "border-radius";
       if (_isExpandedShorthand(k)) { _setExpandedShorthand(props, priorities, k, value, important, true); return; }
@@ -2487,7 +2512,7 @@ function _escapeCssIdentifier(value) {
 function _serializeCss(props, priorities, preserveSources = false) {
   let e = Object.entries(props);
   const shorthandPriorities = {};
-  const all = _allLonghands;
+  const all = _styleProperties().longhands;
   if (all && !preserveSources && Object.hasOwn(props, "all") && all.some(key => Object.hasOwn(props, key))) {
     const expanded = _allExpansion(props, priorities);
     e = expanded.map(([key, text]) => [key, text]);
@@ -2613,11 +2638,11 @@ class CSSStyleDeclaration {
       if (value == null) return;
     }
     const removing = value === "" || value == null;
-    if (k === "all" && _allLonghands) {
+    if (k === "all" && _styleProperties().longhands) {
       if (removing) {
-        if (!Object.hasOwn(this._props, "all") && !_allLonghands.some(key => Object.hasOwn(this._props, key))) return;
+        if (!Object.hasOwn(this._props, "all") && !_styleProperties().longhands.some(key => Object.hasOwn(this._props, key))) return;
         delete this._props.all; delete this._priorities.all;
-        for (const key of _allLonghands) { delete this._props[key]; delete this._priorities[key]; }
+        for (const key of _styleProperties().longhands) { delete this._props[key]; delete this._priorities[key]; }
       } else {
         let text = String(value).trim();
         if (_cssWideImageKeyword.test(text)) text = text.toLowerCase();
@@ -2629,7 +2654,7 @@ class CSSStyleDeclaration {
       this._push();
       return;
     }
-    if (removing && Object.hasOwn(this._props, "all") && _allLonghands.includes(k) && !Object.hasOwn(this._props, k)) return;
+    if (removing && Object.hasOwn(this._props, "all") && _styleProperties().longhands.includes(k) && !Object.hasOwn(this._props, k)) return;
     if (removing && _imageFamily(k)) _expandImageForRemoval(this._props, this._priorities, k);
     const old = this._props[k];
     if (removing) {
@@ -2719,7 +2744,7 @@ class CSSStyleDeclaration {
     this._pull();
     const property = _stylePropertyKey(String(name));
     const k = property === "-webkit-border-radius" ? "border-radius" : property;
-    if (k === "all" && _allLonghands) return _allValue(this._props, this._priorities);
+    if (k === "all" && _styleProperties().longhands) return _allValue(this._props, this._priorities);
     if (_coveredByAll(k) && Object.hasOwn(this._props, "all") && !Object.hasOwn(this._props, k)) return this._props.all;
     if (_isExpandedShorthand(k)) return _expandedShorthandValue(this._props, this._priorities, k);
     if (k.startsWith('animation-') && __obscuraCore.ops.op_animation_component) {
@@ -2750,7 +2775,7 @@ class CSSStyleDeclaration {
     this._pull();
     let k = _stylePropertyKey(String(name));
     if (k === "-webkit-border-radius") k = "border-radius";
-    if (k === "all" && _allLonghands) return _allValue(this._props, this._priorities) && (this._priorities.all || this._priorities[_allLonghands[0]]) ? "important" : "";
+    if (k === "all" && _styleProperties().longhands) return _allValue(this._props, this._priorities) && (this._priorities.all || this._priorities[_styleProperties().longhands[0]]) ? "important" : "";
     if (_coveredByAll(k) && Object.hasOwn(this._props, "all") && !Object.hasOwn(this._props, k)) return this._priorities.all ? "important" : "";
     if (_isExpandedShorthand(k)) {
       const important = this._priorities[k] || _expandedLonghands[k].every(key => this._priorities[key]);
@@ -2792,7 +2817,7 @@ const _styleProxyHandler = {
     if (p in Object.getPrototypeOf(t)) return true;
     t._pull();
     if (_stylePropertyKey(p) in t._props) return true;
-    if (_CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) return true;
+    if (_styleProperties().attributes.has(p) || _styleProperties().attributes.has(_cssKebabToCamel(p))) return true;
     return /^\d+$/.test(p) && +p < t.length;
   },
   ownKeys(t) {
@@ -2800,7 +2825,7 @@ const _styleProxyHandler = {
     const keys = [];
     const n = t.length;
     for (let i = 0; i < n; i++) keys.push(String(i));
-    const names = new Set(_CSS_PROP_SET);
+    const names = new Set(_styleProperties().attributes);
     for (const k of Object.keys(t._props)) names.add(k.startsWith("--") ? k : _cssKebabToCamel(k));
     for (const name of names) keys.push(name);
     return keys;
@@ -2809,7 +2834,7 @@ const _styleProxyHandler = {
     if (typeof p !== "string") return Reflect.getOwnPropertyDescriptor(t, p);
     t._pull();
     if (/^\d+$/.test(p) && +p < t.length) return { value: t.item(+p), writable: false, enumerable: true, configurable: true };
-    if (_stylePropertyKey(p) in t._props || _CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) {
+    if (_stylePropertyKey(p) in t._props || _styleProperties().attributes.has(p) || _styleProperties().attributes.has(_cssKebabToCamel(p))) {
       return { value: t.getPropertyValue(p), writable: true, enumerable: true, configurable: true };
     }
     return undefined;
@@ -3726,6 +3751,47 @@ function _hasMutationObservers() {
   const observers = globalThis.__mutationObservers;
   return !!(observers && observers.length);
 }
+// "String replace all". Removal keeps the old cheap per-child steps; the
+// record rules are the spec's: one record, and none when nothing changed.
+function _stringReplaceAll(node, value, oldChildren = _domParse("child_nodes", node._nid) || []) {
+  const observed = _hasMutationObservers();
+  const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
+  const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(node) : null;
+  if (_iterators.size) _iteratorRemoving(node, true);
+  _rangeReplaceChildren(node);
+  for (const c of oldChildren) {
+    const child = _wrap(c);
+    if (child) _detachStyleSheetsInSubtree(child);
+    _dom("remove_child", c);
+    if (child) {
+      _seedDetachedTreeState(child);
+      _stampNodeDocument(child, doc);
+    }
+  }
+  let addedNodes = [];
+  if (value !== "") {
+    const text = _nodeDocumentForInsertion(node).createTextNode(value);
+    _dom("append_child", node._nid, text._nid);
+    _seedInsertedTreeState(text, node, node.isConnected);
+    addedNodes = [text];
+  }
+  if (observed && (addedNodes.length || removedNodes.length)) {
+    _queueTreeMutationRecord(node, addedNodes, removedNodes, null, null);
+  }
+}
+// Documents that have had an observer registration, never cleared (Chromium's Document::HasMutationObservers).
+const _documentsWithObservers = new WeakSet();
+function _noteObservedNodesAdopted(node, doc) {
+  if (!doc || _documentsWithObservers.has(doc) || !_hasMutationObservers()) return;
+  for (const observer of globalThis.__mutationObservers) {
+    for (const {target} of observer._targets) {
+      if (target === node || node.contains(target)) {
+        _documentsWithObservers.add(doc);
+        return;
+      }
+    }
+  }
+}
 
 // "Remove": `suppress` skips the record, as replace/replace-all queue their own.
 function _removeNode(parent, child, suppress, method = "removeChild") {
@@ -3757,6 +3823,7 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   if (_nodeCacheGet(node._nid) !== node) _adoptAcrossFrames(node, _nodeDocumentForInsertion(parent));
+  if (_foreignDocumentCount) _noteObservedNodesAdopted(node, _nodeDocumentForInsertion(parent));
   const adoption = _sameRealmAdoptionReactions(node, parent);
   let leavingCustomElements = null;
   let previousParent = null;
@@ -3876,7 +3943,20 @@ function _attributePositionKey(node) {
   return _attributePositionOrder.get(node);
 }
 
-class Node {
+class EventTarget {
+  addEventListener(type, callback, options) {
+    _eventTargetAdd(this, type, callback, options);
+  }
+  removeEventListener(type, callback, options) {
+    _eventTargetRemove(this, type, callback, options);
+  }
+  dispatchEvent(event) {
+    return _eventTargetDispatch(this, event, true);
+  }
+}
+globalThis.EventTarget = EventTarget;
+
+class Node extends EventTarget {
   static ELEMENT_NODE = 1;
   static ATTRIBUTE_NODE = 2;
   static TEXT_NODE = 3;
@@ -3896,7 +3976,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
-  constructor(nid) { this._localId = nid; }
+  constructor(nid) { super(); this._localId = nid; }
   get _nid() {
     const binding = _localAddress(this);
     return binding ? binding.id : this._localId;
@@ -3926,33 +4006,13 @@ class Node {
       this.data = value;
       return;
     }
-    // "String replace all". Removal keeps the old cheap per-child steps; the
-    // record rules are the spec's: one record, and none when nothing changed.
     const oldChildren = _domParse("child_nodes", this._nid) || [];
-    const observed = _hasMutationObservers();
-    const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
-    const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(this) : null;
-    if (_iterators.size) _iteratorRemoving(this, true);
-    _rangeReplaceChildren(this);
-    for (const c of oldChildren) {
-      const child = _wrap(c);
-      if (child) _detachStyleSheetsInSubtree(child);
-      _dom("remove_child", c);
-      if (child) {
-        _seedDetachedTreeState(child);
-        _stampNodeDocument(child, doc);
-      }
+    // As Chromium's Node::setTextContent: an equal lone text child stays unless the document has had an observer.
+    if (oldChildren.length === 1 && value !== "" && !_documentsWithObservers.has(_nodeDocumentOf(this))) {
+      const type = +_dom("node_type", oldChildren[0]);
+      if ((type === 3 || type === 4) && _domParse("text_content", oldChildren[0]) === value) return;
     }
-    let addedNodes = [];
-    if (value !== "") {
-      const text = _nodeDocumentForInsertion(this).createTextNode(value);
-      _dom("append_child", this._nid, text._nid);
-      _seedInsertedTreeState(text, this, this.isConnected);
-      addedNodes = [text];
-    }
-    if (observed && (addedNodes.length || removedNodes.length)) {
-      _queueTreeMutationRecord(this, addedNodes, removedNodes, null, null);
-    }
+    _stringReplaceAll(this, value, oldChildren);
   }
   get nodeValue() {
     const t = this.nodeType;
@@ -5177,7 +5237,7 @@ function _keyframeAttributeName(property) {
 
 function _keyframeAttribute(name) {
   if (name.startsWith('--')) return name.length > 2 ? name : null;
-  if (name !== 'cssOffset' && !_CSS_PROP_SET.has(name)) return null;
+  if (name !== 'cssOffset' && !_styleProperties().attributes.has(name)) return null;
   if (_keyframeAttributes.has(name)) return _keyframeAttributes.get(name);
   const property = _keyframeCssProperty(name);
   const canonical = name === _keyframeAttributeName(property) && !property.startsWith('-')
@@ -6026,10 +6086,10 @@ class Animation {
 
 const _animationHandlers = new WeakMap();
 for (const type of ['finish','cancel','remove']) {
-  Object.defineProperty(Animation.prototype, 'on' + type, {
-    enumerable:true, configurable:true,
-    get() { return _animationHandlers.get(this)?.[type]?.callback ?? null; },
-    set(value) {
+  const key = 'on' + type;
+  Object.defineProperty(Animation.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _animationHandlers.get(this)?.[type]?.callback ?? null; },
+    set [key](value) {
       let handlers = _animationHandlers.get(this);
       if (!handlers) _animationHandlers.set(this, handlers = Object.create(null));
       const slot = handlers[type];
@@ -6042,7 +6102,7 @@ for (const type of ['finish','cancel','remove']) {
         this.addEventListener(type, entry.listener);
       }
     },
-  });
+  }, key));
 }
 
 class CSSAnimation extends Animation {
@@ -6830,7 +6890,7 @@ class Element extends Node {
       return;
     }
     const text = value === null ? '' : `${value}`;
-    if (!/[\r\n]/.test(text)) this.textContent = text;
+    if (!/[\r\n]/.test(text)) _stringReplaceAll(this, text);
     else this.replaceChildren(_renderedTextFragment(this.ownerDocument, text));
   }
   get outerText() { return this.innerText; }
@@ -8178,7 +8238,7 @@ class Element extends Node {
   }
   get offsetParent() {
     if (typeof __obscuraCore.ops.op_layout_offset_parent === 'function') {
-      const id = __obscuraCore.ops.op_layout_offset_parent(this._nid, _realmFrameId);
+      const id = __obscuraCore.ops.op_layout_offset_parent(this._nid, _realmFrameId, true);
       return id < 0 ? null : _wrapEl(id);
     }
     if (!this.isConnected || this._renderBoxGeometry() === null) return null;
@@ -8206,6 +8266,21 @@ class Element extends Node {
     if (!this.isConnected || this.tagName === "BODY") return 0;
     const key = horizontal ? "layoutX" : "layoutY";
     const rect = this._renderBoxMetrics();
+    const op = __obscuraCore.ops.op_layout_offset_parent;
+    if (rect && key in rect && typeof op === 'function') {
+      const trees = new Set();
+      for (let root = this.getRootNode(); root; root = root.host?.getRootNode()) trees.add(root);
+      let node = this, total = 0;
+      do {
+        const id = op(node._nid, _realmFrameId, false);
+        const next = id < 0 ? null : _wrapEl(id);
+        const box = node._renderBoxMetrics();
+        const origin = next && next !== this.ownerDocument.body ? next._renderBoxMetrics() : null;
+        total += (box?.[key] || 0) - (origin?.[key] || 0) - (origin ? (horizontal ? next.clientLeft : next.clientTop) : 0);
+        node = next;
+      } while (node && !trees.has(node.getRootNode()));
+      return Math.round(total);
+    }
     const parent = this.offsetParent;
     if (rect && key in rect) {
       const origin = parent && parent !== this.ownerDocument.body ? parent._renderBoxMetrics() : null;
@@ -10173,6 +10248,8 @@ function _imageEncodingError() {
 // layout/paint. The render-only native op owns responsive candidate selection,
 // fetching, and metadata sniffing; bootstrap owns only the observable request
 // state and event timing.
+const _imageBeforeSourceUpdate = new WeakMap();
+const _pageTransportImages = new WeakSet();
 class HTMLImageElement extends Element {
   get x() { return this._imagePosition("left", "scrollX"); }
   get y() { return this._imagePosition("top", "scrollY"); }
@@ -10207,7 +10284,8 @@ class HTMLImageElement extends Element {
   get currentSrc() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageCurrentSrc;
+    return _imageBeforeSourceUpdate.get(this)?.src
+      ?? (this._imageComplete || !_pageTransportImages.has(this) ? this._imageCurrentSrc : "");
   }
   get complete() {
     this._refreshImageFromCache();
@@ -10217,12 +10295,12 @@ class HTMLImageElement extends Element {
   get naturalWidth() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageNaturalWidth;
+    return _imageBeforeSourceUpdate.get(this)?.width ?? this._imageNaturalWidth;
   }
   get naturalHeight() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageNaturalHeight;
+    return _imageBeforeSourceUpdate.get(this)?.height ?? this._imageNaturalHeight;
   }
   get onload() { return _eventHandlerGet.call(this, 'onload', 'element'); }
   set onload(value) {
@@ -10241,12 +10319,14 @@ class HTMLImageElement extends Element {
 
   get width() {
     const value = Number.parseInt(this.getAttribute("width") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalWidth;
+    return Number.isFinite(value) && value >= 0 ? value
+      : (_imageBeforeSourceUpdate.get(this)?.width ?? this._imageNaturalWidth);
   }
 
   get height() {
     const value = Number.parseInt(this.getAttribute("height") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalHeight;
+    return Number.isFinite(value) && value >= 0 ? value
+      : (_imageBeforeSourceUpdate.get(this)?.height ?? this._imageNaturalHeight);
   }
 
 
@@ -10288,6 +10368,18 @@ class HTMLImageElement extends Element {
     // preserves the historical non-blocking Image lifecycle so preloaders do
     // not hang while rendering is disabled.
     const hasMetadataLoader = typeof __obscuraCore.ops.op_load_image_metadata === "function";
+    // The previous result remains visible through the source setter's task.
+    // The renderer can still display its pixels after the DOM starts reporting
+    // the pending request at the microtask checkpoint.
+    if (_pageTransportImages.has(this) && this._imageComplete && this._imageCurrentSrc
+        && !_imageBeforeSourceUpdate.has(this)) {
+      _imageBeforeSourceUpdate.set(this, {
+        src: this._imageCurrentSrc,
+        width: this._imageNaturalWidth,
+        height: this._imageNaturalHeight,
+      });
+      queueMicrotask(() => _imageBeforeSourceUpdate.delete(this));
+    }
     this._adoptImageCandidate(hasMetadataLoader ? "" : this.src);
     this._imageCompletionDeferred = true;
     this._refreshImageFromCache(true, true);
@@ -10311,7 +10403,7 @@ class HTMLImageElement extends Element {
     this._imageComplete = !this._imageCurrentSrc;
   }
 
-  _queueImageRequest(reportCachedCompletion = false) {
+  _queueImageRequest(reportCachedCompletion = false, retry = false) {
     if (this._imageComplete && !reportCachedCompletion && !this._imageQueued) return;
     if (_checkedParserImages && globalThis.__documentReadyState__ === "interactive"
         && this.isConnected && this.loading.toLowerCase() !== "lazy") _loadDelayingImages.add(this);
@@ -10320,22 +10412,26 @@ class HTMLImageElement extends Element {
     _pendingImages.add(this);
     if (_pendingImages.size === 1) _setImageQueueActive(true);
     const request = this._imageRequest;
-    setTimeout(() => {
+    const run = () => {
       if (request === this._imageRequest && (!this._imageComplete || reportCachedCompletion)) {
         this._runImageRequest(request);
       } else if (request === this._imageRequest) {
         _finishQueuedImage(this);
       }
-    }, 1);
+    };
+    // Standalone embedders can install a synchronous resource loader. Keep
+    // that callback on its task so lifecycle reads remain cache-only.
+    if (retry || !_pageTransportImages.has(this)) setTimeout(run, 1);
+    else queueMicrotask(run);
   }
 
   _runImageRequest(request) {
     const finish = (metadata) => {
       if (request !== this._imageRequest) return;
       _finishQueuedImage(this);
-      if (metadata && metadata.state === "stale") {
+      if (metadata && (metadata.state === "stale" || metadata.state === "pending")) {
         this._refreshImageFromCache(true);
-        this._queueImageRequest();
+        this._queueImageRequest(false, true);
         return;
       }
       this._applyImageMetadata(metadata, request, true);
@@ -10369,6 +10465,8 @@ class HTMLImageElement extends Element {
       if (typeof op !== "function") return;
       const metadata = JSON.parse(op(this._nid >>> 0, !sourceChanged, _realmFrameId));
       if (!metadata) return;
+      if (metadata.pageTransport) _pageTransportImages.add(this);
+      else _pageTransportImages.delete(this);
       const selected = metadata.currentSrc ? String(metadata.currentSrc) : "";
       if (selected !== this._imageCurrentSrc) {
         this._adoptImageCandidate(selected);
@@ -13049,6 +13147,10 @@ globalThis.__obscura_recompute_media_queries = (renderingUpdate = false) => {
 // several hundred properties for every wrapper dominated real-page startup.
 const _computedStyleSnapshotCache = new WeakMap();
 const _typedComputedSnapshotCache = new WeakMap();
+const _computedDimensionAxis = new Map([
+  ['width', 'width'], ['inline-size', 'width'], ['client-width', 'width'], ['offset-width', 'width'],
+  ['height', 'height'], ['block-size', 'height'], ['client-height', 'height'], ['offset-height', 'height'],
+]);
 globalThis.getComputedStyle = (el, pseudo = '') => _computedStyle(el, pseudo, false);
 function _computedStyle(el, pseudo, typed) {
   if (!el) el = document.body || {};
@@ -13095,16 +13197,16 @@ function _computedStyle(el, pseudo, typed) {
     }
     snapshot.names = null;
   };
-  const flowAliases = values => _flowPropertyMaps[values["writing-mode"] || "horizontal-tb"]?.[values.direction === "rtl" ? 1 : 0];
+  const flowAliases = values => _styleProperties().flow[values["writing-mode"] || "horizontal-tb"]?.[values.direction === "rtl" ? 1 : 0];
   const enumeratedNames = () => {
     refreshRendered();
     if (snapshot.names === null) {
       const values = snapshot.rendered;
       const aliases = values && flowAliases(values);
-      snapshot.names = values ? _computedPropertyNames.filter(name =>
+      snapshot.names = values ? _styleProperties().enumerated.filter(name =>
         Object.hasOwn(values, name) || Object.hasOwn(defaultsKebab, name) || name.startsWith("animation-")
         || (aliases?.has(name) && Object.hasOwn(values, aliases.get(name)))
-        || (_computedPropertySurrogates.has(name) && Object.hasOwn(values, _computedPropertySurrogates.get(name)))) : [];
+        || (_styleProperties().surrogates.has(name) && Object.hasOwn(values, _styleProperties().surrogates.get(name)))) : [];
       if (values) snapshot.names.push(...Object.keys(values).filter(name => name.startsWith("--")).sort());
     }
     return snapshot.names;
@@ -13116,19 +13218,11 @@ function _computedStyle(el, pseudo, typed) {
   // width/height from the synthesized bounding rect makes those libraries
   // actually render content.
   const dimensionFor = (name) => {
+    const axis = _computedDimensionAxis.get(name);
+    if (!axis) return null;
     try {
       const r = el.getBoundingClientRect && el.getBoundingClientRect();
-      if (!r) return null;
-      switch (name) {
-        case 'width': case 'inline-size':
-          return r.width != null ? `${r.width}px` : null;
-        case 'height': case 'block-size':
-          return r.height != null ? `${r.height}px` : null;
-        case 'client-width': case 'offset-width':
-          return r.width != null ? `${r.width}px` : null;
-        case 'client-height': case 'offset-height':
-          return r.height != null ? `${r.height}px` : null;
-      }
+      return r && r[axis] != null ? `${r[axis]}px` : null;
     } catch (e) {}
     return null;
   };
@@ -13172,7 +13266,7 @@ function _computedStyle(el, pseudo, typed) {
     // early ECMAScript). Naive camelCase splitting yields `css-float`, which
     // matches no property, so the getter returned ''.
     if (kebab === 'css-float') kebab = 'float';
-    kebab = _computedPropertySurrogates.get(kebab) ?? _canonicalPropertyName(kebab);
+    kebab = _styleProperties().surrogates.get(kebab) ?? _canonicalPropertyName(kebab);
     if (kebab === '-webkit-border-radius') kebab = 'border-radius';
     if (!pseudo && kebab === 'view-transition-scope' && _viewTransitions.has(el)) {
       return 'all';
@@ -13181,7 +13275,7 @@ function _computedStyle(el, pseudo, typed) {
     if (snapshot.rendered) {
       if (Object.hasOwn(snapshot.rendered, kebab)) return snapshot.rendered[kebab];
       if (snapshot.complete && kebab.startsWith('--')) return '';
-      if (pseudo.startsWith('::view-transition') && _shorthandProperties.has(kebab)) {
+      if (pseudo.startsWith('::view-transition') && _styleProperties().shorthands.has(kebab)) {
         const declaration = new CSSStyleDeclaration();
         declaration._props = snapshot.rendered;
         const shorthand = declaration.getPropertyValue(kebab);
@@ -13230,8 +13324,8 @@ function _computedStyle(el, pseudo, typed) {
       return Reflect.getOwnPropertyDescriptor(obj, prop);
     },
     set(_, prop, value, receiver) {
-      if (indexed(prop) || prop === 'cssText' || (typeof prop === 'string' && (_CSS_PROP_SET.has(prop)
-          || _CSS_PROP_SET.has(_cssKebabToCamel(_stylePropertyKey(prop)))))) readOnly();
+      if (indexed(prop) || prop === 'cssText' || (typeof prop === 'string' && (_styleProperties().attributes.has(prop)
+          || _styleProperties().attributes.has(_cssKebabToCamel(_stylePropertyKey(prop)))))) readOnly();
       return Reflect.defineProperty(receiver, prop, { value, writable: true, enumerable: true, configurable: true });
     },
     get(_, prop) {
@@ -13250,8 +13344,8 @@ function _computedStyle(el, pseudo, typed) {
       // returned the empty inline declaration for e.g. computed.display and
       // prevented every computed/default fallback below from running.
       if (typeof prop === 'string'
-          && (_CSS_PROP_SET.has(prop)
-              || _CSS_PROP_SET.has(_cssKebabToCamel(prop))
+          && (_styleProperties().attributes.has(prop)
+              || _styleProperties().attributes.has(_cssKebabToCamel(prop))
               || prop.includes('-'))) {
         return detachedLookup(prop);
       }
@@ -13744,16 +13838,15 @@ class CSSCounterStyleRule extends CSSRule {
 }
 for (const key of ["system","symbols","additive-symbols","negative","prefix","suffix","range","pad","fallback","speak-as"]) {
   const name = key.replace(/-([a-z])/g, (_,c) => c.toUpperCase());
-  Object.defineProperty(CSSCounterStyleRule.prototype,name,{
-    configurable: true, enumerable: true,
-    get() { return this._descriptors.get(key) || ""; },
-    set(value) {
+  Object.defineProperty(CSSCounterStyleRule.prototype,name,Object.getOwnPropertyDescriptor({
+    get [name]() { return this._descriptors.get(key) || ""; },
+    set [name](value) {
       const css = __obscuraCore.ops.op_counter_style_descriptor(key,String(value));
       if (css == null) return;
       this._descriptors.set(key,css);
       _groupingRuleChanged(this);
     },
-  });
+  },name));
 }
 
 function _ruleDeclaration(owner, text) {
@@ -14567,6 +14660,7 @@ globalThis.MutationObserver = class MutationObserver {
     }
     init.attributes = !!init.attributes;
     init.characterData = !!init.characterData;
+    (_adoptionAuthority(target) || _adoptionView).noteObservedDocument(target);
     const existing = this._targets.find(registration => registration.target === target);
     if (existing) existing.options = init;
     else this._targets.push({ target, options: init });
@@ -15051,16 +15145,15 @@ function _isShadowIncludingDescendant(node, ancestor) {
 }
 const _internalsAriaValues = new WeakMap();
 function _defineInternalsAria(name, convert) {
-  Object.defineProperty(ElementInternals.prototype, name, {
-    configurable:true, enumerable:true,
-    get() { return _internalsAriaValues.get(this)?.get(name) ?? null; },
-    set(value) {
+  Object.defineProperty(ElementInternals.prototype, name, Object.getOwnPropertyDescriptor({
+    get [name]() { return _internalsAriaValues.get(this)?.get(name) ?? null; },
+    set [name](value) {
       const converted = value == null ? null : convert(value);
       let values = _internalsAriaValues.get(this);
       if (!values) _internalsAriaValues.set(this, values = new Map());
       values.set(name, converted);
     },
-  });
+  }, name));
 }
 function _ariaElement(value) {
   if (!_isDomNode(value) || value.nodeType !== 1) throw new TypeError("Expected an Element");
@@ -18643,9 +18736,9 @@ SVGAnimatedString.prototype._read = function() {
   }
   return v == null ? '' : v;
 };
-Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
-  get() { return this._read(); },
-  set(v) {
+Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', Object.getOwnPropertyDescriptor({
+  get baseVal() { return this._read(); },
+  set baseVal(v) {
     if (!this._fallback) { this._el.setAttribute(this._attr,String(v)); return; }
     if (!this._el.hasAttributeNS(null,this._attr)) {
       const ns="http://www.w3.org/1999/xlink";
@@ -18654,12 +18747,10 @@ Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
     }
     this._el.setAttributeNS(null,this._attr,String(v));
   },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(SVGAnimatedString.prototype, 'animVal', {
-  get() { return _svgAnimatedValue(this._el, this._attr) ?? this._read(); },
-  configurable: true, enumerable: true,
-});
+}, 'baseVal'));
+Object.defineProperty(SVGAnimatedString.prototype, 'animVal', Object.getOwnPropertyDescriptor({
+  get animVal() { return _svgAnimatedValue(this._el, this._attr) ?? this._read(); },
+}, 'animVal'));
 Object.defineProperty(SVGAnimatedString.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
 _markNative(SVGAnimatedString);
 globalThis.SVGAnimatedString = SVGAnimatedString;
@@ -18680,7 +18771,7 @@ function _svgViewportSize(el) {
     const box = (_svgAnimatedValue(node, "viewBox") ?? node.getAttribute("viewBox") ?? "").trim().split(/[ ,]+/).map(Number);
     if (box.length === 4 && box[2] > 0 && box[3] > 0) return [box[2], box[3]];
     if (node.parentElement instanceof SVGElement) return [_svgUsedLength(node, "width"), _svgUsedLength(node, "height")];
-    const viewport = __obscuraCore.ops.op_layout_matrix?.(node._nid, _realmFrameId);
+    const viewport = __obscuraCore.ops.op_svg_viewport_matrix?.(node._nid, _realmFrameId);
     if (viewport) return [viewport[1], viewport[2]];
     const rect = node.getBoundingClientRect();
     return [rect.width, rect.height];
@@ -18701,12 +18792,16 @@ function _svgUsedLength(el, name) {
   return el[name]?.animVal?.value ?? (parseFloat(el.getAttribute(name)) || 0);
 }
 function _svgLocalMatrix(el, viewport) {
-  const css = el.parentElement instanceof SVGElement ? __obscuraCore.ops.op_svg_css_transform?.(el._nid, _realmFrameId) : null;
-  let matrix = new DOMMatrix(css ?? __obscuraCore.ops.op_svg_transform(_svgAnimatedValue(el, "transform") ?? el.getAttribute("transform") ?? ""));
-  const motion = _svgAnimatedValue(el, '#motion');
-  if (motion) matrix = matrix.multiply(new DOMMatrix(__obscuraCore.ops.op_svg_transform(motion)));
-  if (el.localName !== "svg") return matrix;
   const nested = el.parentElement instanceof SVGElement;
+  const root = el.localName === "svg" && !nested;
+  const css = nested ? __obscuraCore.ops.op_svg_css_transform?.(el._nid, _realmFrameId) : null;
+  const attribute = css == null && !root
+    ? __obscuraCore.ops.op_svg_transform(_svgAnimatedValue(el, "transform") ?? el.getAttribute("transform") ?? "")
+    : undefined;
+  let matrix = new DOMMatrix(css ?? attribute);
+  const motion = css == null && !root ? _svgAnimatedValue(el, "#motion") : null;
+  if (motion) matrix = new DOMMatrix(__obscuraCore.ops.op_svg_transform(motion)).multiply(matrix);
+  if (el.localName !== "svg") return matrix;
   if (nested) matrix = matrix.translate(_svgUsedLength(el, "x"), _svgUsedLength(el, "y"));
   if (!nested) {
     const scale = el.currentScale;
@@ -18868,10 +18963,13 @@ class SVGGraphicsElement extends SVGElement {
     let matrix = new DOMMatrix();
     for (let el = this; el instanceof SVGElement; el = el.parentElement) {
       const root = el.localName === 'svg' && !(el.parentElement instanceof SVGElement);
-      const viewport = root && __obscuraCore.ops.op_layout_matrix?.(el._nid, _realmFrameId);
+      const viewport = root && __obscuraCore.ops.op_svg_viewport_matrix?.(el._nid, _realmFrameId);
       matrix = _svgLocalMatrix(el, viewport).multiply(matrix);
       if (el.localName === "svg") {
-        if (!screen) break;
+        if (!screen) {
+          if (el !== this || root) break;
+          continue;
+        }
         if (viewport) {
           const [m, , , affine] = viewport;
           matrix = new DOMMatrix(affine ? [m[0],m[1],m[4],m[5],m[12],m[13]] : m).multiply(matrix);
@@ -19295,7 +19393,6 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
   _proto.prepend = Element.prototype.prepend;
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
-globalThis.EventTarget = Node;
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;
@@ -19472,7 +19569,7 @@ function _tableElementTag(value) {
 }
 function _defineTableGetter(iface, member, op, collection = false, element = false) {
   const cache = collection ? new WeakMap() : null;
-  const getter = function () {
+  const getter = Object.getOwnPropertyDescriptor({get [member]() {
     const foreign = _tableMemberReceiver(this, iface, member, 'get');
     if (foreign) return foreign.call(this);
     if (cache) {
@@ -19483,8 +19580,7 @@ function _defineTableGetter(iface, member, op, collection = false, element = fal
     }
     const value = _tableMemberValue(this, op);
     return element ? (value.length ? _wrapEl(value[0]) : null) : value;
-  };
-  Object.defineProperty(getter, 'name', {value: 'get ' + member, configurable: true});
+  }}, member).get;
   Object.defineProperty(globalThis[iface].prototype, member, {
     get: getter, enumerable: true, configurable: true,
   });
@@ -19502,7 +19598,7 @@ _defineTableGetter('HTMLTableCellElement', 'cellIndex', 'table_cell_index');
 const _tableAttributeGet = Element.prototype.getAttribute;
 const _tableAttributeSet = Element.prototype.setAttribute;
 function _defineTableSpan(member, attr, minimum, maximum) {
-  const getter = function () {
+  const {get: getter, set: setter} = Object.getOwnPropertyDescriptor({get [member]() {
     const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'get');
     if (foreign) return foreign.call(this);
     if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
@@ -19510,17 +19606,15 @@ function _defineTableSpan(member, attr, minimum, maximum) {
     if (!parsed) return 1;
     const value = +parsed[1];
     return value < 0 ? 1 : value <= minimum ? minimum : value > maximum ? maximum : value;
-  };
-  const setter = function (value) {
+  }, set [member](value) {
     const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'set');
     if (foreign) return foreign.call(this, value);
     if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
     // Reflection stores the unsigned value; only the getter applies span limits.
     const number = value >>> 0;
     _tableAttributeSet.call(this, attr, String(number <= 2147483647 ? number : 1));
-  };
+  }}, member);
   for (const [accessor, implementation] of [['get', getter], ['set', setter]]) {
-    Object.defineProperty(implementation, 'name', {value: accessor + ' ' + member, configurable: true});
     _markNative(implementation);
     _tableRealmMembers['HTMLTableCellElement.' + member + '.' + accessor] = implementation;
   }
@@ -19530,17 +19624,14 @@ function _defineTableSpan(member, attr, minimum, maximum) {
 }
 _defineTableSpan('colSpan', 'colspan', 1, 1000);
 _defineTableSpan('rowSpan', 'rowspan', 0, 65534);
+function _callTableMethod(entry, unused, receiver, args) {
+  const foreign = _tableMemberReceiver(receiver, entry.iface, entry.member);
+  if (foreign) return Reflect.apply(foreign, receiver, args);
+  if (_tableMemberValue(receiver, 'table_interface') !== entry.iface) throw new TypeError('Illegal invocation');
+  return Reflect.apply(entry.implementation, receiver, args);
+}
 function _defineTableMethod(iface, member, implementation) {
-  const method = function (...args) {
-    const foreign = _tableMemberReceiver(this, iface, member);
-    if (foreign) return foreign.apply(this, args);
-    if (_tableMemberValue(this, 'table_interface') !== iface) throw new TypeError('Illegal invocation');
-    return implementation.apply(this, args);
-  };
-  Object.defineProperty(method, 'name', {value: member, configurable: true});
-  Object.defineProperty(method, 'length', {
-    value: member.startsWith('delete') ? 1 : 0, configurable: true,
-  });
+  const method = _shapedMethod(member, member.startsWith('delete') ? 1 : 0, _callTableMethod, {iface, member, implementation});
   Object.defineProperty(globalThis[iface].prototype, member, {
     value: method, writable: true, enumerable: true, configurable: true,
   });
@@ -19617,7 +19708,7 @@ _defineTableMethod('HTMLTableRowElement', 'deleteCell', function (index) {
   _deleteTableMember(this.cells, index, 'deleteCell', 'HTMLTableRowElement');
 });
 for (const [member, tag, op] of [['tHead', 'thead', 'table_head'], ['tFoot', 'tfoot', 'table_foot']]) {
-  const setter = function (value) {
+  const setter = Object.getOwnPropertyDescriptor({set [member](value) {
     const foreign = _tableMemberReceiver(this, 'HTMLTableElement', member, 'set');
     if (foreign) return foreign.call(this, value);
     _tableMemberValue(this, op);
@@ -19635,8 +19726,7 @@ for (const [member, tag, op] of [['tHead', 'thead', 'table_head'], ['tFoot', 'tf
       }
       this.insertBefore(value, before);
     }
-  };
-  Object.defineProperty(setter, 'name', {value: 'set ' + member, configurable: true});
+  }}, member).set;
   Object.defineProperty(HTMLTableElement.prototype, member, {set: setter});
   _markNative(setter);
   _tableRealmMembers['HTMLTableElement.' + member + '.set'] = setter;
@@ -20672,10 +20762,8 @@ function _ensureInitialFrameRealm(element, srcdoc) {
   let opaque = element.hasAttribute('sandbox') &&
       !element.getAttribute('sandbox').toLowerCase().split(/\s+/).includes('allow-same-origin');
   if (opaque && srcdoc === undefined) return false;
-  const box = typeof __obscuraCore.ops.op_resize_frame === 'function' ? _roMeasurement(element).contentRect : {
-    width: parseInt(element.width, 10) || 300, height: parseInt(element.height, 10) || 150,
-  };
-  const width = Math.round(box.width), height = Math.round(box.height);
+  // Chromium sizes a frame at the embedder's next layout, which geometry reads in the frame force.
+  const width = parseInt(element.width, 10) || 300, height = parseInt(element.height, 10) || 150;
   const frameId = __obscuraCore.ops.op_initial_frame(_realmFrameId, (child, id, sandboxOpaque) => {
     opaque = sandboxOpaque;
     const core = child.__obscura_core_handoff;
@@ -20704,18 +20792,28 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     child.innerWidth = child.visualViewport.width = width;
     child.innerHeight = child.visualViewport.height = height;
     if (typeof __obscuraCore.ops.op_resize_frame === 'function') {
-      const viewport = { width, height, reported: [width, height] };
+      const viewport = { width, height, reported: [width, height], measured: false };
       const layout = () => {
         if (!element.isConnected) return;
         const box = _roMeasurement(element).contentRect;
         const w = Math.round(box.width), h = Math.round(box.height);
+        const initial = !viewport.measured;
+        if (initial) {
+          viewport.measured = true;
+          viewport.reported = [w, h];
+        }
         if ((w === viewport.width && h === viewport.height) || !__obscuraCore.ops.op_resize_frame(id, w, h)) return;
         viewport.width = child.visualViewport.width = w;
         viewport.height = child.visualViewport.height = h;
+        if (initial) child.__obscura_recompute_media_queries();
       };
       Object.defineProperties(child, {
         innerWidth: { get() { layout(); return viewport.width; }, set(value) { viewport.width = value; }, configurable: true, enumerable: true },
         innerHeight: { get() { layout(); return viewport.height; }, set(value) { viewport.height = value; }, configurable: true, enumerable: true },
+      });
+      Object.defineProperties(child.visualViewport, {
+        width: { get() { layout(); return viewport.width; }, set(value) { viewport.width = value; }, configurable: true, enumerable: true },
+        height: { get() { layout(); return viewport.height; }, set(value) { viewport.height = value; }, configurable: true, enumerable: true },
       });
       _webIdlMember(child, 'innerWidth', 'global');
       _webIdlMember(child, 'innerHeight', 'global');
@@ -21714,20 +21812,6 @@ if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'func
   _markNative(Document.parseHTMLUnsafe);
 }
 
-globalThis.AudioBuffer = class AudioBuffer {
-  constructor(opts) {
-    var o = (typeof opts === 'object' && opts !== null) ? opts : {};
-    this.numberOfChannels = o.numberOfChannels || 1;
-    this.length = o.length || 0;
-    this.sampleRate = o.sampleRate || 44100;
-    this.duration = this.length / (this.sampleRate || 44100);
-    this._chs = [];
-    for (var c = 0; c < this.numberOfChannels; c++) this._chs.push(new Float32Array(this.length));
-  }
-  getChannelData(c) { return this._chs[c] || this._chs[0] || new Float32Array(0); }
-  copyFromChannel(dst, ch, start) { var s=this._chs[ch]||this._chs[0]; start=start||0; for(var i=0;i<dst.length;i++) dst[i]=(s&&s[start+i])||0; }
-  copyToChannel(src, ch, start) { var d=this._chs[ch]||this._chs[0]; start=start||0; if(d) for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
-};
 globalThis.AudioContext = class AudioContext {
   constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
   addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
@@ -21746,54 +21830,10 @@ globalThis.AudioContext = class AudioContext {
   createBufferSource() { return {context:this,buffer:null,connect(){},start(){},stop(){},disconnect(){},loop:false}; }
   createBuffer(ch,len,rate) { return new globalThis.AudioBuffer({numberOfChannels:ch||1,length:len||0,sampleRate:rate||44100}); }
   createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  decodeAudioData(buf) { return Promise.resolve(this.createBuffer(2,44100,44100)); }
+  decodeAudioData(buf, success, failure) { return _decodeAudioData(this.sampleRate, buf, success, failure); }
   resume() { this.state='running'; return Promise.resolve(); }
   suspend() { this.state='suspended'; return Promise.resolve(); }
   close() { this.state='closed'; return Promise.resolve(); }
-};
-globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext {
-  constructor(ch,len,rate) {
-    super();
-    if (typeof ch === 'object' && ch !== null) {
-      this.length = ch.length || 44100;
-      this.sampleRate = ch.sampleRate || 44100;
-    } else {
-      this.length = len || 44100;
-      this.sampleRate = rate || 44100;
-    }
-    this.oncomplete = null;
-  }
-  startRendering() {
-    var self = this;
-    var buf = this.createBuffer(1, self.length, 44100);
-    var data = buf.getChannelData(0);
-    // Simulate compressed triangle wave at 10kHz.
-    // Target: sum(|data[4500..5000]|) matches Chrome Linux (~124.04347527516074).
-    var target = 124.04347527516074 + (_fpRand(9991) - 0.5) * 0.002;
-    var freq = 10000, sr = 44100;
-    for (var i = 0; i < self.length; i++) {
-      var phase = ((i * freq / sr) % 1 + 1) % 1;
-      data[i] = phase < 0.5 ? 4*phase - 1 : 3 - 4*phase;
-    }
-    var s = 0;
-    for (var i = 4500; i < 5000; i++) s += Math.abs(data[i]);
-    var scale = s > 0 ? target / s : 0;
-    for (var i = 0; i < self.length; i++) data[i] *= scale;
-    // Fire oncomplete + 'complete' listeners on next microtask so callers
-    // can register handlers synchronously after startRendering().
-    var p = Promise.resolve().then(function() {
-      var evt = {renderedBuffer: buf, target: self, type: 'complete'};
-      if (typeof self.oncomplete === 'function') {
-        try { self.oncomplete(evt); } catch(e) {}
-      }
-      var listeners = (self._listeners && self._listeners['complete']) || [];
-      for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](evt); } catch(e) {}
-      }
-      return buf;
-    });
-    return p;
-  }
 };
 globalThis.webkitAudioContext = globalThis.AudioContext;
 
@@ -22038,11 +22078,11 @@ globalThis.RTCPeerConnection = class RTCPeerConnection {
   getStats(){return Promise.resolve(new Map());}
 };
 for (const type of ['negotiationneeded','signalingstatechange','icegatheringstatechange','icecandidate','iceconnectionstatechange','connectionstatechange','datachannel']) {
-  Object.defineProperty(RTCPeerConnection.prototype, 'on' + type, {
-    configurable: true, enumerable: true,
-    get() { return _rtcStates.get(this).handlers[type] || null; },
-    set(value) { _rtcHandler(this, type, value); },
-  });
+  const key = 'on' + type;
+  Object.defineProperty(RTCPeerConnection.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _rtcStates.get(this).handlers[type] || null; },
+    set [key](value) { _rtcHandler(this, type, value); },
+  }, key));
 }
 const _rtcChannelHandlers = new WeakMap();
 function _rtcCloseChannel(channel, fromPeer = false) {
@@ -22071,16 +22111,16 @@ globalThis.RTCDataChannel = class RTCDataChannel {
   dispatchEvent(event) { return _eventTargetDispatch(this, event); }
 };
 for (const type of ['open', 'close', 'error', 'message', 'bufferedamountlow']) {
-  Object.defineProperty(RTCDataChannel.prototype, 'on' + type, {
-    configurable: true, enumerable: true,
-    get() { return _rtcChannelHandlers.get(this)[type] || null; },
-    set(value) {
+  const key = 'on' + type;
+  Object.defineProperty(RTCDataChannel.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _rtcChannelHandlers.get(this)[type] || null; },
+    set [key](value) {
       const handlers = _rtcChannelHandlers.get(this);
       if (handlers[type]) _eventTargetRemove(this, type, handlers[type]);
       handlers[type] = typeof value === 'function' ? value : null;
       if (handlers[type]) _eventTargetAdd(this, type, handlers[type]);
     },
-  });
+  }, key));
 }
 globalThis.RTCSessionDescription = class RTCSessionDescription {
   constructor(d = {}) { this.type = d.type; this.sdp = d.sdp || ''; }
@@ -22486,11 +22526,9 @@ for (const [name, offset] of [
   ['scrollX', 'scrollLeft'], ['pageXOffset', 'scrollLeft'],
   ['scrollY', 'scrollTop'], ['pageYOffset', 'scrollTop'],
 ]) {
-  Object.defineProperty(globalThis, name, {
-    configurable: true,
-    enumerable: true,
-    get() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
-  });
+  Object.defineProperty(globalThis, name, Object.getOwnPropertyDescriptor({
+    get [name]() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
+  }, name));
 }
 globalThis.focus = function() {}; _markNative(globalThis.focus);
 globalThis.blur = function() {}; _markNative(globalThis.blur);
@@ -23863,6 +23901,24 @@ if (typeof FontFace === 'undefined') {
     return matches.filter(face => _fontRangeContains(face.unicodeRange, text));
   };
 
+  // Start the faces the owner document's text uses, as layout would request them.
+  const _loadUsedFontFaces = set => {
+    set._discoverCssFaces();
+    const used = __obscuraCore.ops.op_document_text_fonts;
+    if (set._ownerDocument && typeof used === 'function' &&
+        Array.from(set._faces).some(face => face.status === 'unloaded')) {
+      const fonts = JSON.parse(used(_realmFrameId));
+      for (const [stack, weight, italic] of fonts) {
+        for (const name of _cssSplitTopLevel(stack, ',') || [stack]) {
+          const selection = _fontFaceSelection((italic ? 'italic ' : '') + weight + ' 16px ' + name);
+          const faces = _matchingFontFaces(set._faces, selection, null);
+          for (const face of faces) if (face.status === 'unloaded') face.load().catch(() => {});
+          if (faces.length) break;
+        }
+      }
+    }
+  };
+
   globalThis.FontFaceSet = class FontFaceSet extends EventTarget {
     constructor(initialFaces=[], ownerDocument=null) {
       super();
@@ -23881,20 +23937,7 @@ if (typeof FontFace === 'undefined') {
     }
     get status() { return this._status; }
     get ready() {
-      this._discoverCssFaces();
-      const used = __obscuraCore.ops.op_document_text_fonts;
-      if (this._ownerDocument && typeof used === 'function' &&
-          Array.from(this._faces).some(face => face.status === 'unloaded')) {
-        const fonts = JSON.parse(used(_realmFrameId));
-        for (const [stack, weight, italic] of fonts) {
-          for (const name of _cssSplitTopLevel(stack, ',') || [stack]) {
-            const selection = _fontFaceSelection((italic ? 'italic ' : '') + weight + ' 16px ' + name);
-            const faces = _matchingFontFaces(this._faces, selection, null);
-            for (const face of faces) if (face.status === 'unloaded') face.load().catch(() => {});
-            if (faces.length) break;
-          }
-        }
-      }
+      _loadUsedFontFaces(this);
       return this._readyPromise;
     }
     get size() { this._discoverCssFaces(); return this._faces.size; }
@@ -23958,6 +24001,9 @@ if (typeof FontFace === 'undefined') {
         if (face.status === 'error') this._failedFaces.push(face);
         if (this._loadingFaces.size === 0) {
           this._status = 'loaded';
+          if (_documentLoadDeferred && this._ownerDocument === _document) {
+            queueMicrotask(() => { if (_documentLoadDeferred) _finishDocumentLoad(); });
+          }
           this._resolveReady(this);
           const loaded = this._loadedFaces.splice(0);
           const failed = this._failedFaces.splice(0);
@@ -24016,6 +24062,12 @@ if (typeof FontFace === 'undefined') {
     keys() { this._discoverCssFaces(); return Array.from(this._faces).values(); }
     values() { this._discoverCssFaces(); return Array.from(this._faces).values(); }
     [Symbol.iterator]() { return this.values(); }
+  };
+  _documentFontLoadsPending = () => {
+    if (!_document) return false;
+    const fonts = _document.fonts;
+    _loadUsedFontFaces(fonts);
+    return fonts._loadingFaces.size > 0;
   };
   Object.defineProperty(Document.prototype, 'fonts', {
     get() {
@@ -24086,6 +24138,7 @@ function _deliverAdoptionReactions({elements, oldDocument, newDocument}) {
 }
 
 function _adoptDetachedNode(node, doc) {
+  _noteObservedNodesAdopted(node, doc);
   if (doc !== document && !_foreignDocumentCount) _registerForeignDocument();
   node._nodeDocument = doc === document ? undefined : doc;
 }
@@ -24499,7 +24552,6 @@ globalThis.__obscura_init_frames = function() {
 
 globalThis.__obscura_init = (function(skipFrames) {
   _linkNativeTextRealms();
-  _initStyleProperties();
   _installPropertyRegistration();
   _installViewTransitions();
   _frameClock = null;

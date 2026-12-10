@@ -20,7 +20,7 @@ use obscura_net::{
     SameSiteContext, same_site,
 };
 #[cfg(feature = "render")]
-use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
+use obscura_net::ResourceRequest;
 use tokio::sync::Mutex;
 
 #[cfg(feature = "render")]
@@ -359,6 +359,16 @@ impl Default for NavigationTiming {
 }
 
 impl NavigationTiming {
+    pub(crate) fn load_pending(&self) -> bool {
+        self.value("domContentLoadedEventEnd").is_some_and(|time| time != 0)
+            && self.value("loadEventStart") == Some(0)
+    }
+
+    fn value(&self, name: &str) -> Option<u64> {
+        NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == name)
+            .map(|index| self.values[index])
+    }
+
     pub fn record(&mut self, name: &str) {
         if let Some(index) = NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == name) {
             // document.open/close and synthetic events must not replace the
@@ -781,7 +791,15 @@ pub struct ObscuraState {
     #[cfg(feature = "render")]
     frame_paint_generation: u64,
     #[cfg(feature = "render")]
-    pub(crate) frame_paint_nodes: Option<Vec<NodeId>>,
+    pub(crate) frame_paint_nodes: Option<HashMap<NodeId, obscura_render::frame_change::RasterChange>>,
+    #[cfg(feature = "render")]
+    pub(crate) unscoped_raster_change: bool,
+    #[cfg(feature = "render")]
+    pub(crate) measure_video: bool,
+    #[cfg(feature = "render")]
+    pub(crate) unclassified_mutation: Option<String>,
+    #[cfg(feature = "render")]
+    pub(crate) dropped_paint_nodes: Option<String>,
     #[cfg(feature = "render")]
     pub(crate) frame_composite_generation: u64,
     #[cfg(feature = "render")]
@@ -828,15 +846,8 @@ pub struct ObscuraState {
     pub render_resources: obscura_render::RenderResourceCache,
     #[cfg(feature = "render")]
     embedded_svg_documents: HashMap<NodeId, EmbeddedSvgDocument>,
-    /// Cancellation handle and waiters sharing an HTMLImageElement request. The key keeps
-    /// navigation identity and request credentials separate so neither stale
-    /// pages nor incompatible CORS profiles share a completion.
-    #[cfg(feature = "render")]
-    pub render_image_in_flight:
-        HashMap<(u64, String, ImageRequestProfile, Option<u64>),
-            (tokio::sync::oneshot::Sender<()>, Vec<tokio::sync::oneshot::Sender<()>>)>,
-    /// Page-transport loads for resources that cache-only layout or paint
-    /// missed. The owning page fetches them and sends the outcome here; the
+    /// Page-transport loads requested by scripts and the renderer.
+    /// The owning page fetches them and sends the outcome here; the
     /// runtime applies results at its own event-loop turns and at every
     /// promise wait, so a script polling geometry sees them. `document_generation`
     /// in each result fences a previous document's late answer.
@@ -968,18 +979,40 @@ pub struct PendingFrameMessage {
 
 impl ObscuraState {
     #[cfg(feature = "render")]
-    fn add_frame_paint_node(&mut self, node: NodeId) {
+    fn drop_video_nodes(&mut self, reason: impl std::fmt::Display) {
+        if self.frame_paint_nodes.take().is_some() && self.measure_video {
+            self.dropped_paint_nodes = Some(reason.to_string());
+        }
+    }
+
+    #[cfg(feature = "render")]
+    fn note_unclassified_command(&mut self, cmd: &str, target: &str) {
+        if !self.measure_video || self.unclassified_mutation.is_some() { return; }
+        let detail = if matches!(cmd, "set_attribute" | "remove_attribute" | "set_attribute_ns" | "remove_attribute_ns") {
+            let html = target.parse().ok().and_then(|id| self.dom.as_ref()?.with_node(NodeId::new(id), |node|
+                node.as_element().is_some_and(|name| name.ns.as_ref() == "http://www.w3.org/1999/xhtml")));
+            match html { Some(true) => " (HTML)", Some(false) => " (non-HTML)", None => " (missing target)" }
+        } else { "" };
+        self.unclassified_mutation = Some(format!("op_dom_inner {cmd}{detail}"));
+    }
+
+    #[cfg(feature = "render")]
+    fn add_frame_paint_node(&mut self, node: NodeId, change: obscura_render::frame_change::RasterChange) {
         if let Some(nodes) = &mut self.frame_paint_nodes {
-            if !nodes.contains(&node) {
-                if nodes.len() == 128 { self.frame_paint_nodes = None; } else { nodes.push(node); }
-            }
+            let value = nodes.entry(node).or_insert(change);
+            *value = (*value).max(change);
         }
     }
 
     #[cfg(feature = "render")]
     pub(crate) fn note_video_paint(&mut self, node: Option<NodeId>) {
         if self.observing_video {
-            if let Some(node) = node { self.add_frame_paint_node(node); }
+            if let Some(node) = node {
+                self.add_frame_paint_node(node, obscura_render::frame_change::RasterChange::Content);
+            } else {
+                // A newly available resource can be used inside several groups.
+                self.unscoped_raster_change = true;
+            }
             self.frame_paint_generation = self.frame_paint_generation.wrapping_add(1);
             self.frame_classified_activity = self.frame_classified_activity.wrapping_add(1);
         }
@@ -1121,7 +1154,15 @@ impl ObscuraState {
             #[cfg(feature = "render")]
             frame_paint_generation: 0,
             #[cfg(feature = "render")]
-            frame_paint_nodes: Some(Vec::new()),
+            frame_paint_nodes: Some(HashMap::new()),
+            #[cfg(feature = "render")]
+            unscoped_raster_change: false,
+            #[cfg(feature = "render")]
+            measure_video: false,
+            #[cfg(feature = "render")]
+            unclassified_mutation: None,
+            #[cfg(feature = "render")]
+            dropped_paint_nodes: None,
             #[cfg(feature = "render")]
             frame_composite_generation: 0,
             #[cfg(feature = "render")]
@@ -1155,8 +1196,6 @@ impl ObscuraState {
             render_resources: obscura_render::RenderResourceCache::default(),
             #[cfg(feature = "render")]
             embedded_svg_documents: HashMap::new(),
-            #[cfg(feature = "render")]
-            render_image_in_flight: HashMap::new(),
             #[cfg(feature = "render")]
             render_resource_tx,
             #[cfg(feature = "render")]
@@ -1875,17 +1914,8 @@ impl RealmStates {
         self.cancel_inactive_frame_timers();
     }
 
-    fn frames_removed_by(&self, shared: &SharedState, cmd: &str, arg1: &str, arg2: &str)
-        -> Vec<(u32, u32, u32)>
-    {
+    fn frames_removed_by(&self, shared: &SharedState, root: &str, inclusive: bool) -> Vec<(u32, u32, u32)> {
         if self.frame_contexts.is_empty() { return Vec::new(); }
-        let (root, inclusive) = match cmd {
-            "append_child" => (arg2, true),
-            "insert_before" | "remove_child" => (arg1, true),
-            "set_inner_html" | "set_inner_html_context" | "set_fragment_html_executable"
-                | "set_text_content" => (arg1, false),
-            _ => return Vec::new(),
-        };
         let Ok(root) = root.parse::<u32>() else { return Vec::new() };
         let root = NodeId::new(root);
         let state = shared.borrow();
@@ -2234,6 +2264,8 @@ fn retained_style_mutation(
     arg1: &str,
     arg2: &str,
     keep_inline_style_values: bool,
+    removed_nodes: &HashSet<NodeId>,
+    observing_video: bool,
 ) -> Option<obscura_render::RetainedStyleMutation> {
     let node = NodeId::new(arg1.parse::<u32>().ok()?);
     // The retained planner and document stylesheet cache are intentionally
@@ -2243,6 +2275,12 @@ fn retained_style_mutation(
     if dom.containing_shadow_root(node).is_some() {
         return None;
     }
+    let removed_ids = || {
+        if !observing_video { return Vec::new(); }
+        removed_nodes.iter().filter_map(|&id| {
+            dom.borrow_node(id)?.get_attribute("id").map(str::to_owned)
+        }).collect()
+    };
     match cmd {
         "set_attribute" => {
             let (name, value) = arg2.split_once('\0')?;
@@ -2287,6 +2325,44 @@ fn retained_style_mutation(
                 .into(),
             )
         }
+        "set_attribute_ns" | "remove_attribute_ns" => {
+            let (namespace, attribute) = arg2.split_once('\0')?;
+            if !namespace.is_empty() {
+                return None;
+            }
+            let (name, value) = if cmd == "set_attribute_ns" {
+                let (qualified, value) = attribute.split_once('\0')?;
+                (qualified.split_once(':').map_or(qualified, |(_, local)| local), Some(value))
+            } else {
+                (attribute, None)
+            };
+            if obscura_render::dom::retained_attribute_mutation_kind(dom, node, name)
+                == obscura_render::dom::RetainedAttributeMutationKind::Full
+            {
+                return None;
+            }
+            let keep_value = keep_inline_style_values || !name.eq_ignore_ascii_case("style");
+            Some(obscura_render::AttributeStyleMutation {
+                node,
+                name: name.into(),
+                old_value: keep_value.then(|| dom.with_node(node, |node| {
+                    node.get_attribute_ns(namespace, name).map(str::to_owned)
+                }).flatten()).flatten(),
+                new_value: value.filter(|_| keep_value).map(str::to_owned),
+            }.into())
+        }
+        "set_inner_html" | "set_inner_html_context" => {
+            dom.borrow_node(node)?.as_element()?;
+            if removed_nodes.iter().any(|&id| dom.borrow_node(id).is_some_and(|node| {
+                node.as_element().is_some_and(|element| matches!(element.local.as_ref(), "style" | "link"))
+            })) {
+                return None;
+            }
+            Some(obscura_render::TreeStyleMutation::Replace {
+                parent: node,
+                removed_ids: removed_ids(),
+            }.into())
+        }
         "append_child" => {
             let child = NodeId::new(arg2.parse::<u32>().ok()?);
             dom.with_node(node, |_| ())?;
@@ -2302,7 +2378,11 @@ fn retained_style_mutation(
         }
         "remove_child" => {
             let old_parent = dom.with_node(node, |node| node.parent)??;
-            Some(obscura_render::TreeStyleMutation::Remove { node, old_parent }.into())
+            Some(obscura_render::TreeStyleMutation::Remove {
+                node,
+                old_parent,
+                removed_ids: removed_ids(),
+            }.into())
         }
         "insert_before" => {
             let reference = NodeId::new(arg2.parse::<u32>().ok()?);
@@ -3194,6 +3274,17 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+/// The subtree a DOM command can disconnect frames from: its root and whether the root itself is removed.
+fn structural_root<'a>(cmd: &str, arg1: &'a str, arg2: &'a str) -> Option<(&'a str, bool)> {
+    match cmd {
+        "append_child" => Some((arg2, true)),
+        "insert_before" | "remove_child" => Some((arg1, true)),
+        "set_inner_html" | "set_inner_html_context" | "set_fragment_html_executable"
+            | "set_text_content" => Some((arg1, false)),
+        _ => None,
+    }
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -3204,7 +3295,14 @@ fn op_dom(
     frame_id: u32,
     declarative: bool,
 ) -> String {
-    let Some(shared) = navigation_state(state, frame_id) else { return "null".into(); };
+    let frame;
+    let shared = if frame_id == 0 {
+        state.borrow::<SharedState>()
+    } else {
+        let Some(found) = navigation_state(state, frame_id) else { return "null".into(); };
+        frame = found;
+        &frame
+    };
     // Anti-panic boundary: a panic in a DOM op would unwind through deno_core
     // into V8's FFI frame, where V8_Fatal calls abort(3) and takes the whole
     // engine (and every CDP client) down. Catch it so one malformed selector or
@@ -3212,14 +3310,33 @@ fn op_dom(
     // No per-call clone: on the happy path this is just a landing pad, so the
     // hot DOM path (querySelector/getAttribute/...) pays nothing measurable.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let registry = state.borrow::<Rc<RefCell<RealmStates>>>();
+        let registry = || state.borrow::<Rc<RefCell<RealmStates>>>();
         if cmd == "retire_frame" {
-            if let Ok(id) = arg1.parse::<u32>() { registry.borrow_mut().retire_frame(id); }
+            if let Ok(id) = arg1.parse::<u32>() { registry().borrow_mut().retire_frame(id); }
             return "true".into();
         }
-        let removed = registry.borrow().frames_removed_by(&shared, &cmd, &arg1, &arg2);
+        let removed = structural_root(&cmd, &arg1, &arg2)
+            .map(|(root, inclusive)| registry().borrow().frames_removed_by(shared, root, inclusive))
+            .unwrap_or_default();
+        #[cfg(feature = "render")]
+        let unreported = {
+            let state = shared.borrow();
+            (state.observing_video && {
+                let name = cmd.strip_prefix("move_").unwrap_or(&cmd);
+                !is_render_mutation_command(name) && name != "set_focused"
+            }).then(|| (cmd.clone(), state.dom.as_ref().map(DomTree::live_mutations)))
+        };
         let result = op_dom_inner(shared, cmd, arg1, arg2, declarative);
+        #[cfg(feature = "render")]
+        if let Some((cmd, before)) = unreported {
+            let mut state = shared.borrow_mut();
+            if state.dom.as_ref().map(DomTree::live_mutations) != before {
+                state.drop_video_nodes(format_args!("op_dom_inner {cmd}"));
+                state.frame_layout_generation = state.frame_layout_generation.wrapping_add(1);
+            }
+        }
         if result == "true" && !removed.is_empty() {
+            let registry = registry();
             let mut registry = registry.borrow_mut();
             registry.retire_frame_contexts(&removed.iter().map(|(id, _, _)| *id).collect());
             registry.cancel_inactive_frame_timers();
@@ -3238,12 +3355,14 @@ fn op_dom(
     })
 }
 
-fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String, declarative: bool) -> String {
+fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, declarative: bool) -> String {
     let moving = matches!(cmd.as_str(), "move_append_child" | "move_insert_before");
     let cmd = if moving { cmd[5..].to_owned() } else { cmd };
     if cmd == "set_focused" {
         let mut state = shared.borrow_mut();
         if state.dom.as_ref().is_some_and(|dom| dom.set_focus_state(arg1.parse().ok().map(NodeId::new), arg2 != "hidden")) {
+            #[cfg(feature = "render")]
+            state.note_unclassified_command(&cmd, &arg1);
             state.activity_generation = state.activity_generation.wrapping_add(1);
             #[cfg(feature = "render")]
             invalidate_render_cascade(&mut state);
@@ -3270,8 +3389,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String, de
                 .iter().zip(timing.values).map(|(name, value)| (name.to_string(), value.into())).collect();
             return serde_json::Value::Object(values).to_string();
         }
-        return NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == arg1)
-            .map(|index| timing.values[index].to_string()).unwrap_or_else(|| "null".into());
+        return timing.value(&arg1).map(|value| value.to_string()).unwrap_or_else(|| "null".into());
     }
     if cmd == "performance_lifecycle" {
         let mut state = shared.borrow_mut();
@@ -3361,21 +3479,6 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String, de
             .as_ref()
             .map(|dom| render_mutation_impact(dom, &cmd, &arg1, &arg2))
             .unwrap_or_default();
-        #[cfg(feature = "render")]
-        if state.observing_video && !is_render_mutation_command(&cmd) && !matches!(cmd.as_str(),
-            "get_attribute" | "get_attribute_ns" | "get_element_by_id" | "query_selector" |
-            "query_selector_all" | "query_selector_scoped" | "query_selector_all_scoped" |
-            "matches_selector" | "document_node_id" | "document_element" | "document_head" |
-            "document_body" | "document_base_url" | "document_url" | "document_compat_mode" |
-            "node_type" | "node_name" | "tag_name" | "local_name" | "namespace_uri" | "prefix" |
-            "text_content" | "parent_node" | "first_child" | "last_child" | "next_sibling" |
-            "prev_sibling" | "element_children" | "child_nodes" | "bounded_descendants" | "is_connected" | "node_root" |
-            "contains" | "has_child_nodes" | "get_form_state" | "attribute_names" | "create_text_node" |
-            "window_named_names" | "window_named_candidates" | "has_animation_handler" | "elements_by_tag" |
-            "shadow_including_elements" | "assigned_slot" | "assigned_nodes" | "serialize_xml") {
-            state.frame_paint_nodes = None;
-            state.frame_layout_generation = state.frame_layout_generation.wrapping_add(1);
-        }
         let invalidate = impact.connected && impact.actual_change;
         if invalidate {
             state.activity_generation = state.activity_generation.wrapping_add(1);
@@ -3407,19 +3510,18 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String, de
         #[cfg(feature = "render")]
         let retained_style_mutation = if invalidate_geometry && state.prepared_render.is_some() {
             state.dom.as_ref().and_then(|dom| {
-                retained_style_mutation(dom, &cmd, &arg1, &arg2, true)
+                retained_style_mutation(dom, &cmd, &arg1, &arg2, true, &reset_nodes, state.observing_video)
             })
         } else {
             None
         };
         #[cfg(feature = "render")]
-        if invalidate && state.observing_video && match &retained_style_mutation {
-            Some(obscura_render::RetainedStyleMutation::Attribute(a)) => a.name == "style",
-            Some(obscura_render::RetainedStyleMutation::Tree(m)) =>
-                state.dom.as_ref().is_some_and(|tree| m.text_parents(tree).is_some()),
-            _ => false,
-        } {
-            state.frame_classified_activity = state.frame_classified_activity.wrapping_add(1);
+        if invalidate && state.observing_video {
+            if matches!(&retained_style_mutation, Some(obscura_render::RetainedStyleMutation::Attribute(_) | obscura_render::RetainedStyleMutation::Tree(_))) {
+                state.frame_classified_activity = state.frame_classified_activity.wrapping_add(1);
+            } else {
+                state.note_unclassified_command(&cmd, &arg1);
+            }
         }
         #[cfg(feature = "render")]
         if !reset_nodes.is_empty() {
@@ -7695,6 +7797,8 @@ mod tests {
                 &child.index().to_string(),
                 "class\0changed",
                 false,
+                &Default::default(),
+                false,
             )
                 .is_none(),
             "shadow mutations require a full scoped cascade"
@@ -10215,13 +10319,13 @@ fn op_css_matrix(#[string] value: &str) -> Option<(DomMatrixValues, bool, bool)>
 #[cfg(feature = "render")]
 #[op2]
 #[serde]
-fn op_layout_matrix(state: &OpState, nid: u32, frame_id: u32) -> Option<([f32; 16], f32, f32, bool)> {
+fn op_svg_viewport_matrix(state: &OpState, nid: u32, frame_id: u32) -> Option<([f32; 16], f32, f32, bool)> {
     let shared = frame_state(state, frame_id);
     let mut gs = shared.try_borrow_mut().ok()?;
     sample_live_document_animations(&mut gs);
     ensure_resolved_scroll_for_geometry(&mut gs)?;
     let (_, scroll) = gs.resolved_scroll.as_ref()?;
-    gs.prepared_render.as_ref()?.viewport_matrix(NodeId::new(nid), scroll)
+    gs.prepared_render.as_ref()?.svg_viewport_matrix(NodeId::new(nid), scroll)
 }
 
 #[cfg(feature = "render")]
@@ -10607,7 +10711,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_waapi_commit_values());
         ops.push(op_waapi_control());
         ops.push(op_resize_frame());
-        ops.push(op_layout_matrix());
+        ops.push(op_svg_viewport_matrix());
         ops.push(op_svg_css_transform());
         ops.push(op_project_rect());
         ops.push(op_unproject_point());
@@ -10615,6 +10719,7 @@ pub fn build_extension() -> Extension {
     ops.push(op_frame_preload_scripts());
     ops.push(op_identity());
     ops.push(op_heap_sizes());
+    ops.extend(crate::audio::ops());
     Extension {
         name: "obscura_dom",
         ops: std::borrow::Cow::Owned(ops),
@@ -10692,7 +10797,7 @@ fn op_document_timeline_time(state: &OpState, frame_id: u32) -> f64 {
 #[cfg(feature = "render")]
 #[op2]
 #[serde]
-fn op_svg_text_cells(state: &OpState, frame_id: u32, node: u32) -> Vec<[f32; 8]> {
+fn op_svg_text_cells(state: &OpState, frame_id: u32, node: u32) -> Vec<[f32; 9]> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
         let mut state = shared.try_borrow_mut().ok()?;
@@ -11145,7 +11250,7 @@ fn ensure_prepared_render_with_base_url(
             let change = if next.advanced_composite_sample() {
                 FrameChange::Composite
             } else if let Some(probe) = probe.filter(|_| !next.has_active_css_animations()) {
-                let impact = probe.finish_with_changed_nodes(&next, &mut paint_nodes);
+                let impact = probe.finish_with_raster_changes(&next, |node, effect| paint_nodes.push((node, effect)));
                 scoped_layout = impact == FrameChange::Layout && !paint_nodes.is_empty();
                 match impact { FrameChange::Nothing => FrameChange::Layout, change => change }
             } else {
@@ -11170,10 +11275,11 @@ fn ensure_prepared_render_with_base_url(
                 .retain_nodes(|node| connected.contains(&node));
         }
         if state.observing_video {
+            state.unscoped_raster_change |= prepared.advanced_composite_sample();
             if change == FrameChange::Layout && !scoped_layout {
-                state.frame_paint_nodes = None;
-            } else if change >= FrameChange::Paint {
-                for node in paint_nodes { state.add_frame_paint_node(node); }
+                state.drop_video_nodes("layout preparation: no scoped layout");
+            } else {
+                for (node, effect) in paint_nodes { state.add_frame_paint_node(node, effect); }
             }
         }
         let generation = match change {
@@ -11211,7 +11317,7 @@ pub(crate) fn prepared_video_frame_key(
     state.prepared_render.as_ref().zip(state.dom.as_ref()).and_then(|(prepared, dom)| {
         let active = prepared.has_active_css_animations();
         if (active && !prepared.advanced_composite_sample()) || prepared.animation_sample() != state.animation_sample
-            || !state.pending_style_mutations.is_empty() || !state.render_image_in_flight.is_empty()
+            || !state.pending_style_mutations.is_empty()
             || !state.render_resource_in_flight.is_empty() || state.render_resources.has_sync_misses()
             || state.animation_timeline.has_pending_start_candidates() {
             return None;
@@ -11422,14 +11528,13 @@ fn image_metadata_json(
     density: f32,
     known: bool,
     dimensions: Option<(f32, f32)>,
-) -> String {
+) -> serde_json::Value {
     if !known {
         return serde_json::json!({
             "state": "pending",
             "currentSrc": current_src,
             "density": density,
-        })
-        .to_string();
+        });
     }
     match dimensions {
         Some((width, height)) => serde_json::json!({
@@ -11439,15 +11544,13 @@ fn image_metadata_json(
             "density": density,
             "width": width,
             "height": height,
-        })
-        .to_string(),
+        }),
         None => serde_json::json!({
             "state": "error",
             "ok": false,
             "currentSrc": current_src,
             "density": density,
-        })
-        .to_string(),
+        }),
     }
 }
 
@@ -11482,12 +11585,16 @@ fn profiled_cached_image_metadata(
 
 #[cfg(feature = "render")]
 fn cached_image_metadata_for_node(gs: &ObscuraState, node_id: NodeId) -> String {
-    match profiled_cached_image_metadata(gs, node_id) {
+    let mut metadata = match profiled_cached_image_metadata(gs, node_id) {
         Some((current_src, density, known, dimensions)) => {
             image_metadata_json(current_src, density, known, dimensions)
         }
-        None => serde_json::json!({ "ok": false, "currentSrc": "" }).to_string(),
+        None => serde_json::json!({ "ok": false, "currentSrc": "" }),
+    };
+    if has_page_transport(gs) {
+        metadata["pageTransport"] = serde_json::Value::Bool(true);
     }
+    metadata.to_string()
 }
 
 /// Probe one ordinary `<img>` through the renderer's page-scoped resource
@@ -11558,7 +11665,7 @@ fn load_image_metadata_without_page_transport(gs: &mut ObscuraState, node_id: No
     if dimensions.is_some() && dimensions != previous_dimensions {
         invalidate_render_resource_geometry(gs);
     }
-    image_metadata_json(current_src, density, true, dimensions)
+    image_metadata_json(current_src, density, true, dimensions).to_string()
 }
 
 #[cfg(feature = "render")]
@@ -11587,7 +11694,7 @@ fn finish_async_image_metadata(
     if current_src != expected_url {
         return serde_json::json!({ "state": "stale", "currentSrc": current_src }).to_string();
     }
-    image_metadata_json(current_src, density, known, dimensions)
+    image_metadata_json(current_src, density, known, dimensions).to_string()
 }
 
 #[cfg(feature = "render")]
@@ -11620,16 +11727,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         frame_state(&state, frame_id)
     };
     let node_id = NodeId::new(nid);
-    let (
-        document_generation,
-        selected_url,
-        request_profile,
-        resource_request,
-        fetcher,
-        has_page_transport,
-        page_in_flight,
-        blocked,
-    ) = {
+    let (document_generation, selected_url, profile) = {
         let gs = shared.borrow();
         let Some(dom) = gs.dom.as_ref() else {
             return serde_json::json!({ "state": "stale", "currentSrc": "" }).to_string();
@@ -11641,7 +11739,6 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         if !is_image {
             return serde_json::json!({ "state": "stale", "currentSrc": "" }).to_string();
         }
-        let profile = image_request_profile(dom, node_id);
         let Some((selected_url, _, known, _)) = profiled_cached_image_metadata(&gs, node_id) else {
             return serde_json::json!({ "state": "error", "ok": false, "currentSrc": "" })
                 .to_string();
@@ -11649,152 +11746,67 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         if known {
             return cached_image_metadata_for_node(&gs, node_id);
         }
-        let initiator = url::Url::parse(&gs.url)
-            .or_else(|_| url::Url::parse(&selected_url))
-            .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
-        let mut request = ResourceRequest::subresource(ResourceType::Image, &initiator);
-        request.offline = gs.network_offline.load(std::sync::atomic::Ordering::Relaxed);
-        request.cache_disabled = gs.network_cache_disabled.load(std::sync::atomic::Ordering::Relaxed);
-        match profile {
-            ImageRequestProfile::CorsInclude => {
-                request.mode = RequestMode::Cors;
-                request.credentials = RequestCredentials::Include;
-            }
-            ImageRequestProfile::CorsSameOrigin => {
-                request.mode = RequestMode::Cors;
-                request.credentials = RequestCredentials::SameOrigin;
-            }
-            ImageRequestProfile::NoCorsInclude => {}
+        if !has_page_transport(&gs) {
+            drop(gs);
+            return load_image_metadata_without_page_transport(&mut shared.borrow_mut(), node_id);
         }
+        (gs.document_generation, selected_url, image_request_profile(dom, node_id))
+    };
+
+    // URL fragments remain part of currentSrc and SVG raster selection, but
+    // the transport shares the URL and credential profile used by layout.
+    let mut resource_url = selected_url.clone();
+    if let Ok(mut url) = url::Url::parse(&resource_url) {
+        url.set_fragment(None);
+        resource_url = url.into();
+    }
+    let key = (resource_url, Some(profile), false);
+    let (start, notify, in_flight) = {
+        let mut gs = shared.borrow_mut();
         let blocked = gs.blocked_urls.iter().any(|pattern| {
             pattern == "*" || selected_url.contains(pattern) || glob_match(pattern, &selected_url)
         });
-        (
-            gs.document_generation,
-            selected_url,
-            profile,
-            request,
-            RenderResourceFetcher::from_state(&gs),
-            has_page_transport(&gs),
-            Arc::clone(&gs.page_in_flight),
-            blocked,
-        )
-    };
-
-    if !has_page_transport {
-        return load_image_metadata_without_page_transport(&mut shared.borrow_mut(), node_id);
-    }
-
-    // Different CORS/credential profiles do not share an in-flight response.
-    let image_request_generation = shared.borrow().render_resources.begin_html_image_request(&selected_url, request_profile);
-    let request_key = (document_generation, selected_url.clone(), request_profile, image_request_generation);
-    let (follower, cancel_rx) = {
-        let mut gs = shared.borrow_mut();
-        if let Some((_, waiters)) = gs.render_image_in_flight.get_mut(&request_key) {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            waiters.push(sender);
-            (Some(receiver), None)
-        } else {
-            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-            gs.render_image_in_flight
-                .insert(request_key.clone(), (cancel_tx, Vec::new()));
-            (None, Some(cancel_rx))
+        if blocked {
+            let generation = gs.render_resources.html_image_request_generation(&key.0, profile);
+            crate::runtime::ObscuraJsRuntime::seed_shared_render_image_resource_for_request(
+                &mut gs, key.0, profile, None, generation,
+            );
+            return cached_image_metadata_for_node(&gs, node_id);
         }
+        let start = gs.render_resource_in_flight.insert(key.clone());
+        gs.page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (start, gs.render_resource_notify.clone(), Arc::clone(&gs.page_in_flight))
     };
-    if let Some(receiver) = follower {
-        let _ = receiver.await;
-        return finish_async_image_metadata(
-            &shared,
-            node_id,
-            document_generation,
-            &selected_url,
-            request_profile,
-        );
-    }
-    let cancel_rx = cancel_rx.expect("image request leader owns cancellation");
-
-    struct PageImageInFlightGuard(Arc<std::sync::atomic::AtomicU32>);
-    impl Drop for PageImageInFlightGuard {
+    struct ImageInFlight(Arc<std::sync::atomic::AtomicU32>);
+    impl Drop for ImageInFlight {
         fn drop(&mut self) {
             self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let _page_in_flight = PageImageInFlightGuard(page_in_flight);
+    let _in_flight = ImageInFlight(in_flight);
+    if start {
+        crate::runtime::ObscuraJsRuntime::start_resource_loads(&shared, vec![key.clone()]);
+    }
 
-    let parsed_url = url::Url::parse(&selected_url).ok();
-    let canvas_document = resource_request.initiator.clone();
-    let fetch = async { if blocked || parsed_url.is_none() {
-        (None, None)
-    } else {
-        let parsed_url = parsed_url.as_ref().unwrap();
-        fetcher.fetch(parsed_url, resource_request).await
-    } };
-    let (response, network_event) = tokio::select! {
-        response = fetch => response,
-        _ = cancel_rx => (None, None),
-    };
-    if let Some(event) = network_event {
-        let mut gs = shared.borrow_mut();
-        if gs.document_generation == document_generation {
-            record_network_completion(&mut gs, event, |_| match &response {
-                Some(response) => CachedNetworkResponseBody::raw(&response.body, response.content_type()),
-                None => CachedNetworkResponseBody::raw(&[], None),
-            });
-        }
-    }
-    let canvas_origin = parsed_url.as_ref().zip(response.as_ref()).and_then(|(url, response)| canvas_response_origin(canvas_document.as_ref(), url, response));
-    let bytes = response.and_then(|response| {
-        (200..300)
-            .contains(&response.status)
-            .then_some(response.body)
-    });
-    let waiters = {
-        let mut gs = shared.borrow_mut();
-        if gs.document_generation == document_generation && gs.render_image_in_flight.contains_key(&request_key) {
-            if request_profile == ImageRequestProfile::NoCorsInclude {
-                gs.font_sources.remove(&selected_url);
+    // The transport can finish between JS turns. A host command can apply
+    // finished bytes too, and promise waiters use the same retained result.
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut gs = shared.borrow_mut();
+            if gs.document_generation != document_generation {
+                break;
             }
-            match bytes {
-                Some(bytes) => {
-                    if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
-                        let bytes = Arc::<[u8]>::from(bytes);
-                        gs.render_resources.seed_image_shared_for_request(
-                            selected_url.clone(), request_profile, Arc::clone(&bytes), image_request_generation,
-                        );
-                        if let Some(origin) = canvas_origin {
-                            gs.render_resources.mark_canvas_image_origin(&selected_url, request_profile, &bytes, origin);
-                        }
-                        // The leader owns the unknown-to-known cache
-                        // transition. Followers only observe this result and
-                        // must not invalidate the retained render again.
-                        invalidate_render_resource_geometry(&mut gs);
-                    } else {
-                        gs.render_resources
-                            .seed_image_missing_for_request(selected_url.clone(), request_profile, image_request_generation);
-                    }
-                }
-                None => {
-                    gs.render_resources
-                        .seed_image_missing_for_request(selected_url.clone(), request_profile, image_request_generation);
-                }
+            crate::runtime::ObscuraJsRuntime::apply_resource_loads(&mut gs);
+            if !gs.render_resource_in_flight.contains(&key) {
+                break;
             }
         }
-        gs.render_image_in_flight
-            .remove(&request_key)
-            .map(|(_, waiters)| waiters)
-            .unwrap_or_default()
-    };
-    for waiter in waiters {
-        let _ = waiter.send(());
+        notified.await;
     }
-    finish_async_image_metadata(
-        &shared,
-        node_id,
-        document_generation,
-        &selected_url,
-        request_profile,
-    )
+    finish_async_image_metadata(&shared, node_id, document_generation, &selected_url, profile)
 }
 
 #[cfg(feature = "render")]
@@ -11903,13 +11915,13 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_layout_offset_parent(state: &OpState, node: u32, frame_id: u32) -> i32 {
+fn op_layout_offset_parent(state: &OpState, node: u32, frame_id: u32, filtered: bool) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
         let mut state = shared.borrow_mut();
         sample_live_document_animations(&mut state);
         ensure_prepared_geometry(&mut state)?;
-        state.prepared_render.as_ref()?.offset_parent(state.dom.as_ref()?, NodeId::new(node))
+        state.prepared_render.as_ref()?.offset_parent(state.dom.as_ref()?, NodeId::new(node), filtered)
     })).ok().flatten().map_or(-1, |node| node.raw() as i32)
 }
 

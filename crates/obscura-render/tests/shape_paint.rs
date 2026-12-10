@@ -138,8 +138,8 @@ fn quoted_svg_mask_urls_keep_the_xml_attribute_quotes() {
 fn dotted_border_sides_place_whole_dots_inside_the_border_box() {
     let html = "<style>body{margin:0}div{margin:20px;width:150px;height:150px;box-sizing:border-box;border:50px solid white;border-left:dotted 50px blue}</style><div></div>";
     let image = paint_dom(&parse_html(html), (200., 220.), None).unwrap();
-    for (y, red) in [(45, 0), (95, 255), (145, 0), (181, 255)] {
-        assert_eq!(image.pixel(45, y).unwrap().red(), red, "at y={y}");
+    for (x, y, red) in [(35, 45, 0), (45, 95, 255), (40, 145, 0), (45, 145, 255), (45, 181, 255)] {
+        assert_eq!(image.pixel(x, y).unwrap().red(), red, "at ({x}, {y})");
     }
 }
 

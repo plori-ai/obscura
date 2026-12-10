@@ -1,4 +1,5 @@
 mod batch;
+mod launcher;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -407,6 +408,7 @@ fn effective_v8_flags(user: Option<&str>) -> String {
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 fn main() -> anyhow::Result<()> {
+    launcher::hop_to_v3_build();
     std::thread::Builder::new()
         .name("obscura-main".to_string())
         // V8 derives its stack guard from the current native thread. Deep but

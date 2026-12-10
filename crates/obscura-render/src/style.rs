@@ -19,7 +19,9 @@ pub(crate) mod transform_box;
 pub(crate) mod transform_axis;
 pub(crate) mod transform_inheritance;
 pub(crate) mod transform_metrics;
+#[cfg(feature = "paint")]
 mod canvas_font;
+#[cfg(feature = "paint")]
 pub use canvas_font::{canvas_font, CanvasFont};
 mod container;
 use container::{parse_container_names, parse_container_shorthand, parse_container_type};
@@ -1131,7 +1133,7 @@ fn update_background_layer_geometry(style: &mut LayoutStyle) {
             style.background_images =
                 image_values::sources(image, style);
         } else if style.background_images.as_deref().is_some_and(|layers| !layers.iter().any(|s|
-            matches!(s, image_values::ImageSource::Gradient(g) if g.ramp.is_some())))
+            matches!(s, image_values::ImageSource::Gradient(_))))
             && !image_values::needs_layer(image, image_values::selected_image(image, style.image_device_scale).as_ref())
             && split_top_level(image, ',').len() == 1
         {
@@ -1731,7 +1733,7 @@ fn apply_resolved_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "font-family" => {
             match value.trim().to_ascii_lowercase().as_str() {
                 "inherit" | "unset" | "revert" | "revert-layer" => style.font_family = None,
-                "initial" => style.font_family = Some(crate::fonts::INITIAL_FAMILY.into()),
+                "initial" => style.font_family = Some("initial".into()),
                 _ => if let Some(family) = serialize_font_family(value) { style.font_family = Some(family); },
             }
         }
@@ -2437,6 +2439,12 @@ fn apply_resolved_value(style: &mut LayoutStyle, name: &str, value: &str) {
         _ => {
             if let Some(property) = crate::svg_style::property(name) {
                 if let Some(value) = property.parse(value) {
+                    if property.name == "text-rendering" {
+                        style.geometric_text_rendering = match value.as_str() {
+                            "inherit" | "unset" | "revert" | "revert-layer" => None,
+                            value => Some(value == "geometricPrecision"),
+                        };
+                    }
                     style.svg_paint.get_or_insert_with(Default::default).insert(property.name, value);
                 }
             }
@@ -3569,6 +3577,29 @@ fn parse_transform(style: &mut LayoutStyle, value: &str) {
     set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSFORM, true);
 }
 
+pub(crate) fn svg_transform_ops(value: &str) -> Option<Vec<crate::TransformOp>> {
+    use crate::{Affine2, TransformLength, TransformOp};
+    use svgtypes::TransformListToken;
+    let px = |value: f64| TransformLength::px(value as f32);
+    svgtypes::TransformListParser::from(value).map(|token| {
+        Some(match token.ok()? {
+            TransformListToken::Matrix { a, b, c, d, e, f } => TransformOp::Matrix(Affine2 {
+                a: a as f32, b: b as f32, c: c as f32, d: d as f32, e: e as f32, f: f as f32,
+            }),
+            TransformListToken::Translate { tx, ty } => TransformOp::Translate(px(tx), px(ty)),
+            TransformListToken::Scale { sx, sy } => TransformOp::Scale(sx as f32, sy as f32),
+            TransformListToken::Rotate { angle } => TransformOp::Rotate(angle as f32),
+            TransformListToken::SkewX { angle } => TransformOp::SkewX(angle),
+            TransformListToken::SkewY { angle } => TransformOp::SkewY(angle),
+        })
+    }).collect()
+}
+
+pub(crate) fn apply_svg_transform_ops(style: &mut LayoutStyle, ops: Vec<crate::TransformOp>) {
+    set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSFORM, !ops.is_empty());
+    style.transform_ops = ops;
+}
+
 fn parse_transform_length(value: &str) -> Option<crate::TransformLength> {
     let value = value.trim();
     if !value.contains('(') {
@@ -3799,6 +3830,7 @@ pub(crate) struct GridCalcExpression {
     vw: std::sync::atomic::AtomicU32,
     vh: std::sync::atomic::AtomicU32,
     context_initialized: std::sync::atomic::AtomicBool,
+    signed: bool,
 }
 
 impl PartialEq for GridCalcExpression {
@@ -3873,7 +3905,12 @@ impl GridCalcExpression {
             vw: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
             vh: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
             context_initialized: std::sync::atomic::AtomicBool::new(false),
+            signed: false,
         })
+    }
+
+    fn percentage_inset(value: &str) -> Option<std::sync::Arc<Self>> {
+        value.contains('%').then(|| Self::parse(value)).flatten().map(|calc| std::sync::Arc::new(Self { signed: true, ..calc }))
     }
 
     fn set_context(&self, em_px: f32, rem_px: f32, vw: f32, vh: f32) {
@@ -3895,7 +3932,7 @@ impl GridCalcExpression {
 
     fn resolve(&self, basis: f32) -> f32 {
         use std::sync::atomic::Ordering;
-        resolve_contextual_length(
+        let value = resolve_contextual_length(
             &self.expression,
             f32::from_bits(self.em_px.load(Ordering::Relaxed)),
             f32::from_bits(self.rem_px.load(Ordering::Relaxed)),
@@ -3904,8 +3941,8 @@ impl GridCalcExpression {
             basis,
         )
             .filter(|value| value.is_finite())
-            .unwrap_or(0.0)
-            .max(0.0)
+            .unwrap_or(0.0);
+        if self.signed { value } else { value.max(0.0) }
     }
 
     pub(crate) fn fixed_flex_basis(&self) -> Option<f32> {
@@ -3929,7 +3966,8 @@ pub(crate) fn set_grid_calc_context(
     vw: f32,
     vh: f32,
 ) {
-    for expression in style.grid_calc_expressions.iter().flatten().chain(style.flex_basis_calc.iter()) {
+    for expression in style.grid_calc_expressions.iter().flatten().chain(style.flex_basis_calc.iter())
+        .chain(style.inset_calc.iter().flatten()) {
         expression.set_context(em_px, rem_px, vw, vh);
     }
 }
@@ -5786,8 +5824,10 @@ fn set_inset_side(style: &mut LayoutStyle, index: usize, value: &str) {
     style.inherited_layout_properties &= !(1 << index);
     if let Some(expression) = deferred_length_expression(value) {
         style.inset[index] = None;
+        style.inset_calc[index] = GridCalcExpression::percentage_inset(&expression);
         style.inset_expressions[index] = Some(expression);
     } else {
+        style.inset_calc[index] = None;
         let inset = inset_dim(value);
         style.inset[index] = inset;
         style.inset_expressions[index] = inset
@@ -5990,6 +6030,10 @@ pub(crate) fn used_text_spacing(style: &mut LayoutStyle, inherited_letter: [f32;
     };
     let letter = parts(style.letter_spacing_expression.as_deref(), style.letter_spacing_raw, style.letter_spacing, inherited_letter);
     let word = parts(style.word_spacing_expression.as_deref(), style.word_spacing_raw, style.word_spacing, inherited_word);
+    style.local_text_spacing = [
+        style.letter_spacing.is_some() || style.letter_spacing_raw.is_some() || style.letter_spacing_expression.is_some(),
+        style.word_spacing.is_some() || style.word_spacing_raw.is_some() || style.word_spacing_expression.is_some(),
+    ];
     style.letter_spacing_fraction = letter[1];
     style.letter_spacing = Some(letter[0] + em * letter[1]);
     style.word_spacing_fraction = word[1];
@@ -6669,7 +6713,7 @@ fn parse_background_gradient_layers(
                 gradient::Gradient::parse(&lower, None).and_then(|g| g.paint_data(current, dark_scheme))
             {
                 radial_geometries.push(parsed.radial.clone());
-                if single && parsed.ramp.is_some() {
+                if single {
                     layers.push(parsed.layer.clone());
                     gradient = Some(image_values::ImageSource::Gradient(parsed));
                 } else {
@@ -7214,6 +7258,7 @@ pub(crate) fn inherit_layout_properties(style: &mut LayoutStyle, parent: Option<
         if bits & (1 << i) != 0 {
             style.inset[i] = parent.and_then(|p| p.inset[i]);
             style.inset_expressions[i] = parent.and_then(|p| p.inset_expressions[i].clone());
+            style.inset_calc[i] = parent.and_then(|p| p.inset_calc[i].clone());
         }
     }
     if bits & 16 != 0 { style.order = parent.map_or(0, |p| p.order); }

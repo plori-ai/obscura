@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Affine sampling of a clipped cover image</title>
+<style>
+  html, body { margin: 0; background: #ede8df }
+  .clip { position: absolute; left: 16.375px; top: 12.625px; width: 85.5px; height: 96.25px; overflow: hidden }
+  img { display: block; width: 100%; height: 100%; object-fit: cover; transform: translate(.38px, -.23px) rotate(1.6deg) scale(1.014) }
+  .control { left: 118.375px }
+  .control img { transform: none }
+</style>
+<div class="clip"><img alt=""></div>
+<div class="clip control"><img alt=""></div>
+<script>
+  const canvas = document.createElement('canvas')
+  canvas.width = 96
+  canvas.height = 65
+  const ctx = canvas.getContext('2d')
+  const pixels = ctx.createImageData(canvas.width, canvas.height)
+  for (let y = 0; y < canvas.height; y++) {
+    for (let x = 0; x < canvas.width; x++) {
+      const i = 4 * (y * canvas.width + x)
+      pixels.data[i] = (x * 53 + Math.floor(y / 3) * 21) % 256
+      pixels.data[i + 1] = (y * 57 + Math.floor(x / 5) * 19) % 256
+      pixels.data[i + 2] = (x * 7 + y * 9) % 256
+      pixels.data[i + 3] = 255
+    }
+  }
+  ctx.putImageData(pixels, 0, 0)
+  const url = canvas.toDataURL()
+  const images = Array.from(document.images)
+  for (const image of images) image.src = url
+  window.DUR = 1
+  window.FPS = 30
+  window.seek = () => {}
+  window.READY = Promise.all(images.map(image => image.decode()))
+</script>

@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Raster operations</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #203040; display: grid; grid-template-columns: repeat(3, 300px); }
+  section { height: 160px; padding: 11px; position: relative; }
+  section > div { width: 100%; height: 100%; }
+  .fills > div { background: #bc8dec9c; height: 50%; transform: translate(.375px, .625px); }
+  .fills > div:last-child { border-radius: 19.25px 4.5px 32px 12px; }
+  .borders > div { border: 5px solid #16d0aa; border-top-style: dashed; border-right-style: dotted; border-radius: 23px 4px 31px 18px; }
+  .linear > div { background: linear-gradient(109deg in srgb, #e22950, #00ddff61 37%, #98c100); }
+  .radial > div { background: radial-gradient(ellipse 52% 74% at 40% 60% in srgb, #ffff00c0, #b519cd3a 54%, #ff6610); }
+  .conic > div { background: conic-gradient(from 29deg at 45% 58% in srgb, #fa8c7a, #10aada30 30%, #fff16a 87%, #fa8c7a); }
+  .patterns > div { background-position: 3px 5px; }
+  .patterns .fractional { height: 50%; background-position: 3.25px 5.75px; }
+  .patterns .integer { height: 50%; }
+  .images img { vertical-align: top; width: 25%; height: 75%; }
+  .images img:nth-child(4n+2) { image-rendering: crisp-edges; }
+  .images img:nth-child(4n+3) { image-rendering: pixelated; }
+  .images img:nth-child(4n+4) { image-rendering: -webkit-optimize-contrast; }
+  .images img:nth-child(n+5) { width: 42px; height: 30px; }
+  .images img.odd-reduction { width: 29px; height: 23px; }
+  .images img.anisotropic-reduction { width: 107px; height: 19px; image-rendering: auto; }
+  .matrix > div { background: linear-gradient(149deg, #ffbc00, #19bcaf6f, #aec9ff); filter: saturate(.8) brightness(1.3) contrast(1.2) grayscale(.15) sepia(.2) invert(.13) hue-rotate(18deg) opacity(.74); }
+  .blur > div { background: #17ed85; filter: blur(4px); border-radius: 26px; }
+  .drop > div { background: #8bdd96; filter: drop-shadow(6.5px 9px 3px #ffffb090); border-radius: 30px; }
+  .box > div { background: #764fa4; box-shadow: 3px 4px 11px 1px #ffbc40ac, inset 0 0 9px #442850; border-radius: 23px 54px 8px 7px; }
+  .blend > div { background-image: linear-gradient(112deg, #cf9379, #4856a4), linear-gradient(30deg, #11ccdd, #f95724); background-blend-mode: multiply, normal; }
+  .clip > div { background: #fd8ccc; clip-path: circle(46% at 49% 51%); mask-image: linear-gradient(88deg, transparent, black 58%); }
+  .glyphs { color: #fffbea; font: 27px Arial, sans-serif; }
+  .glyphs p { margin: 0; transform: translateX(.375px); }
+  .canvas canvas { width: 100%; height: 100%; }
+  body.single { display: block; }
+  body.single section { display: none; }
+  body.single section.selected { display: block; height: 100vh; }
+</style>
+<section class="fills"><div></div><div></div></section>
+<section class="borders"><div></div></section>
+<section class="linear"><div></div></section>
+<section class="radial"><div></div></section>
+<section class="conic"><div></div></section>
+<section class="patterns"><div class="integer"></div><div class="fractional"></div></section>
+<section class="images"><img><img><img><img><img><img><img><img><img class="odd-reduction"><img class="anisotropic-reduction"></section>
+<section class="matrix"><div></div></section>
+<section class="blur"><div></div></section>
+<section class="drop"><div></div></section>
+<section class="box"><div></div></section>
+<section class="blend"><div></div></section>
+<section class="clip"><div></div></section>
+<section class="glyphs"><p>Quiet waves drift by.</p><p>Broad strokes glow.</p><p>Black quartz shines.</p></section>
+<section class="canvas"><canvas width="278" height="138"></canvas></section>
+<script>
+  const selected = new URLSearchParams(location.search).get('case');
+  for (const section of document.querySelectorAll('section')) {
+    if (section.className === selected) {
+      document.body.classList.add('single');
+      section.classList.add('selected');
+    }
+  }
+  function texture(width, height, transparent) {
+    const surface = document.createElement('canvas');
+    surface.width = width;
+    surface.height = height;
+    const context = surface.getContext('2d');
+    const image = context.createImageData(width, height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = 4 * (y * width + x);
+        image.data[i] = (x * 41 + y * 13) % 256;
+        image.data[i + 1] = (x * 19 + y * 31) % 256;
+        image.data[i + 2] = (x * 23 + y * 47) % 256;
+        image.data[i + 3] = transparent && (x + y) % 5 === 0 ? 141 : 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
+    return surface;
+  }
+  const tile = texture(17, 19, false);
+  const pattern = `url(${tile.toDataURL()})`;
+  for (const box of document.querySelectorAll('.patterns > div')) box.style.backgroundImage = pattern;
+  const photo = texture(64, 60, true).toDataURL();
+  for (const image of document.images) image.src = photo;
+  const context = document.querySelector('.canvas canvas').getContext('2d');
+  context.fillStyle = context.createPattern(tile, 'repeat');
+  context.fillRect(0, 0, 278, 138);
+  context.beginPath();
+  context.roundRect(13.25, 11.75, 247, 112, 17);
+  context.clip();
+  const gradient = context.createLinearGradient(0, 0, 278, 138);
+  gradient.addColorStop(0, '#ee95fbab');
+  gradient.addColorStop(1, '#45cc91');
+  context.globalCompositeOperation = 'screen';
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 278, 138);
+  context.strokeStyle = '#1f2eac';
+  context.setLineDash([9, 4]);
+  context.lineWidth = 3;
+  context.stroke();
+</script>

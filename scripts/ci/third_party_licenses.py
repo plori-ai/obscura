@@ -26,6 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = Path("crates/obscura-render/assets")
 V8_LICENCES = Path("licenses/v8")
+SKIA_LICENCES = Path("licenses/skia")
+SKIA_FILES = ("Skia", "SkCMS", "FreeType", "libpng", "zlib")
 
 # Material compiled into the renderer that is not a Rust crate. Each entry is a
 # title and the repository files whose text is reproduced.
@@ -101,6 +103,10 @@ def render(about, root=ROOT):
         entry(out, title, "\n".join(text(root / f) for f in files))
 
     section(out, "2. Native libraries built from source by Rust crates")
+    if "skia-bindings" in crates:
+        for name in SKIA_FILES:
+            licence = root / SKIA_LICENCES / f"{name}.txt"
+            entry(out, f"{name} (built by skia-bindings)", text(licence))
     if "v8" in crates:
         recorded = v8_version(root)
         versions = sorted({version for version, _ in crates["v8"]})

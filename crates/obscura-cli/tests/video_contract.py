@@ -124,7 +124,7 @@ class BrowserTest(CommandTestCase):
         replay = re.search(r"replayed pixels (\d+)", proc.stderr)
         self.assertIsNotNone(replay, proc.stderr)
         self.assertLess(int(replay[1]), 30 * 160 * 80)
-        self.assertRegex(proc.stderr, r"source rasters 2 hits 28\b")
+        self.assertRegex(proc.stderr, r"source rasters 1 hits 29\b")
 
     def test_clipped_projection_matches_full_viewport_sampling(self):
         self.page.write_text("""<style>*{margin:0}.box{position:absolute;left:13px;top:11px;
@@ -229,7 +229,6 @@ class BrowserTest(CommandTestCase):
     def test_page_failure_codes(self):
         for html, code in [
             ("<script>window.READY=Promise.reject(Error('missing font'))</script>", "not_ready"),
-            ("<script>window.FPS=23</script>", "contract"),
             ("<script>window.seek=t=>{if(t>0)throw Error('bad seek')}</script>", "seek_failed"),
             ('<img data-clip="missing.mp4" width="16" height="16">', "clip_failed"),
             ('<audio data-start="0" src="missing.wav"></audio>', "audio_failed"),
@@ -241,6 +240,21 @@ class BrowserTest(CommandTestCase):
                 self.assertEqual(result["error"]["code"], code)
                 if code == "seek_failed":
                     self.assertIn("0.0416667", result["error"]["message"])
+
+        for fps in (0, 1, 15, 61):
+            with self.subTest(fps=fps):
+                self.page.write_text(TIMELINE + f"<script>window.FPS={fps}</script>")
+                status = 0 if 1 <= fps <= 60 else 1
+                checked = self.command("check", self.page, "--width", "96", "--height", "64", status=status)
+                if status:
+                    self.assertEqual(checked["error"]["code"], "contract")
+                    self.assertEqual(self.render(status=status)["error"]["code"], "contract")
+                    continue
+                self.assertEqual((checked["fps"], checked["frames"]), (fps, 2 * fps))
+                for mode in ("constant", "variable"):
+                    rendered = self.render("--frame-rate", mode, "--oracle")
+                    self.assertEqual((rendered["frames"], rendered["duration_s"]), (2 * fps, 2))
+                    self.assertEqual(self.packet_frames("out.mp4", fps), (list(range(2 * fps)), 2))
 
     def test_clip_offset_start_and_last_frame(self):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=lime:s=96x64:r=24:d=0.5",
@@ -302,6 +316,138 @@ class BrowserTest(CommandTestCase):
         self.assertLess(amplitude(0.3, 960), 100)
         self.assertTrue(2000 < amplitude(0.6, 960) < 3000)
 
+    def window_audio_samples(self, channels=1):
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", self.work / "out.mp4", "-vn",
+                                       "-ac", str(channels), "-ar", "48000", "-f", "s16le", "-"])
+        interleaved = struct.unpack(f"<{len(raw)//2}h", raw)
+        return [interleaved[channel::channels] for channel in range(channels)]
+
+    def tone_amplitude(self, samples, start, frequency):
+        offset = round(start * 48000)
+        block = samples[offset:offset + 4800]
+        omega = 2 * math.pi * frequency / 48000
+        sin = sum(value * math.sin(omega * index) for index, value in enumerate(block))
+        cos = sum(value * math.cos(omega * index) for index, value in enumerate(block))
+        return 2 * math.hypot(sin, cos) / len(block)
+
+    def audio_buffer(self, sample_rate, seconds, signal):
+        self.append(f"""<script>
+          const rate = {sample_rate};
+          const buffer = new AudioBuffer({{length: Math.round(rate * {seconds}), sampleRate: rate}});
+          const samples = buffer.getChannelData(0);
+          for (let i = 0; i < samples.length; i++) {{
+            const t = i / rate;
+            samples[i] = .3 * Math.sin(2 * Math.PI * t * ({signal}));
+          }}
+          window.AUDIO = buffer;
+        </script>""")
+
+    def test_window_audio_absent_leaves_video_silent(self):
+        self.assertFalse(self.render("--to", "0.125")["audio"])
+        self.assertEqual([s["codec_type"] for s in self.streams()], ["video"])
+
+    def test_window_audio_reads_a_stereo_buffer_after_ready(self):
+        self.append("""<script>
+          let ready = false;
+          window.READY = window.READY.then(() => { ready = true; });
+          Object.defineProperty(window, 'AUDIO', {get() {
+            if (!ready) throw new Error('read before READY');
+            const buffer = new AudioBuffer({length: 24000, numberOfChannels: 2, sampleRate: 48000});
+            for (const [channel, hz] of [440, 960].entries()) {
+              const data = buffer.getChannelData(channel);
+              for (let i = 0; i < data.length; i++) data[i] = .3 * Math.sin(2 * Math.PI * hz * i / 48000);
+            }
+            return buffer;
+          }});
+        </script>""")
+        self.assertTrue(self.render("--to", "0.5")["audio"])
+        _, stream = self.streams()
+        self.assertEqual((stream["channels"], float(stream["start_time"])), (2, 0))
+        left, right = self.window_audio_samples(2)
+        self.assertGreater(self.tone_amplitude(left, 0.15, 440), 8000)
+        self.assertGreater(self.tone_amplitude(right, 0.15, 960), 8000)
+        self.assertLess(self.tone_amplitude(left, 0.15, 960), 100)
+        self.assertLess(self.tone_amplitude(right, 0.15, 440), 100)
+
+    def test_window_audio_awaits_an_offline_graph_and_mixes_file_tracks(self):
+        rate = 48000
+        data = [round(5000 * math.sin(2 * math.pi * 960 * i / rate)) for i in range(rate)]
+        with wave.open(str(self.work / "voice.wav"), "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", ""))
+            wav.writeframes(struct.pack(f"<{rate}h", *data))
+        self.append("""<audio src="voice.wav" data-start=".25"></audio><script>
+          window.AUDIO = window.READY.then(async () => {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            const context = new OfflineAudioContext(1, 48000, 48000);
+            const oscillator = context.createOscillator();
+            const gain = context.createGain();
+            gain.gain.value = 0.4;
+            oscillator.connect(gain).connect(context.destination);
+            oscillator.start();
+            return context.startRendering();
+          });
+        </script>""")
+        self.assertTrue(self.render("--to", "0.75")["audio"])
+        samples, = self.window_audio_samples()
+        self.assertGreater(self.tone_amplitude(samples, 0.1, 440), 10000)
+        self.assertLess(self.tone_amplitude(samples, 0.1, 960), 100)
+        self.assertGreater(self.tone_amplitude(samples, 0.4, 440), 10000)
+        self.assertGreater(self.tone_amplitude(samples, 0.4, 960), 4000)
+
+    def test_window_audio_rejection_names_the_cause(self):
+        self.append("<script>window.AUDIO = Promise.reject(new Error('score failed'));</script>")
+        for command, args in (("render", (self.page, "out.mp4")), ("check", (self.page,))):
+            with self.subTest(command=command):
+                result = self.command(command, *args, "--width", "96", "--height", "64", status=1)
+                self.assertEqual(result["error"]["code"], "audio_failed")
+                self.assertIn("score failed", result["error"]["message"])
+        self.assertFalse((self.work / "out.mp4").exists())
+
+    def test_window_audio_rejects_values_without_buffer_state(self):
+        for value in ("null", "42", "{}", "Object.create(AudioBuffer.prototype)",
+                      "Promise.resolve({})", "Promise.resolve(undefined)"):
+            with self.subTest(value=value):
+                self.page.write_text(TIMELINE + f"<script>window.AUDIO = {value};</script>")
+                result = self.render("--to", "0.125", status=1)
+                self.assertEqual(result["error"]["code"], "audio_failed")
+                self.assertIn("AudioBuffer", result["error"]["message"])
+
+    def test_window_audio_trims_from_the_first_captured_frame(self):
+        self.audio_buffer(48000, 2, "t < .5 ? 440 : 960")
+        result = self.render("--from", "0.49", "--to", "1.25")
+        self.assertEqual((result["frames"], result["duration_s"]), (18, 0.75))
+        samples, = self.window_audio_samples()
+        self.assertGreater(self.tone_amplitude(samples, 0.03, 960), 8000)
+        self.assertLess(self.tone_amplitude(samples, 0.03, 440), 100)
+
+    def test_window_audio_cuts_a_longer_buffer(self):
+        self.audio_buffer(48000, 4, "440")
+        result = self.render("--to", "0.75")
+        self.assertTrue(result["audio"])
+        self.assertEqual([float(s["duration"]) for s in self.streams()], [0.75, 0.75])
+        samples, = self.window_audio_samples()
+        self.assertGreater(self.tone_amplitude(samples, 0.6, 440), 8000)
+
+    def test_window_audio_pads_a_shorter_buffer_and_a_later_interval(self):
+        self.audio_buffer(48000, 0.5, "440")
+        self.assertTrue(self.render("--to", "1")["audio"])
+        samples, = self.window_audio_samples()
+        self.assertGreater(self.tone_amplitude(samples, 0.3, 440), 8000)
+        self.assertLess(max(map(abs, samples[36000:48000])), 20)
+        self.assertTrue(self.render("--from", "0.75", "--to", "1")["audio"])
+        self.assertEqual([float(s["duration"]) for s in self.streams()], [0.25, 0.25])
+        samples, = self.window_audio_samples()
+        self.assertLess(max(map(abs, samples)), 20)
+
+    def test_window_audio_resamples_supported_non_output_rates(self):
+        for rate in (16000, 32000.5, 44100):
+            with self.subTest(rate=rate):
+                self.page.write_text(TIMELINE)
+                self.audio_buffer(rate, 0.75, "640")
+                self.assertTrue(self.render("--to", "0.75")["audio"])
+                self.assertEqual(self.streams()[1]["sample_rate"], "48000")
+                samples, = self.window_audio_samples()
+                self.assertGreater(self.tone_amplitude(samples, 0.4, 640), 8000)
 
     def test_late_image_and_canvas_after_geometry_read(self):
         self.page.write_text("""<!doctype html><style>*{margin:0} canvas,img{width:16px;height:16px}</style>

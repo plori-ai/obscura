@@ -595,16 +595,18 @@ function _svgTextCell(cells, index) {
   return cell;
 }
 function _svgTextLength(cells) {
-  return cells.reduce((sum, [x, y, endX, endY]) => sum + Math.hypot(endX - x, endY - y), 0);
+  return cells.reduce((sum, cell) => sum + cell[8], 0);
 }
 Object.assign(SVGTextContentElement.prototype, {
   getNumberOfChars() { return _svgTextCells(this).length; },
-  getComputedTextLength() { return _svgTextLength(_svgTextCells(this)); },
+  getComputedTextLength() { return Math.max(0, _svgTextLength(_svgTextCells(this))); },
   getSubStringLength(start, count) {
     const cells = _svgTextCells(this);
     start = start >>> 0;
     _svgTextCell(cells, start);
-    return _svgTextLength(cells.slice(start, start + (count >>> 0)));
+    const range = cells.slice(start, start + (count >>> 0));
+    const length = _svgTextLength(range);
+    return range.length === 1 ? Math.abs(length) : Math.max(0, length);
   },
   getStartPositionOfChar(index) {
     const [x, y] = _svgTextCell(_svgTextCells(this), index);

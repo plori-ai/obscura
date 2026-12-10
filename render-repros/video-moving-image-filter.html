@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #203044 }
+  main { position: absolute; top: 17px; left: 13px; width: 84px; height: 54px; overflow: hidden }
+  img { width: 90px; height: 54px; object-fit: cover; transform-origin: center }
+</style>
+<main><img alt=""></main>
+<script>
+  const image = document.querySelector('img');
+  const clip = document.querySelector('main');
+  const sources = ['iVBORw0KGgoAAAANSUhEUgAAAAgAAAAHCAIAAAC6O5sJAAAAGUlEQVR4nGNgkbvzwUEIk2TAKgokGQZSBwCJej8BjD4adwAAAABJRU5ErkJggg==', 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAHCAIAAAC6O5sJAAAAGUlEQVR4nGP44CDEIncHk2TAKgokGQZSBwCMqj8Bq5A1ggAAAABJRU5ErkJggg=='].map(s => 'data:image/png;base64,' + s);
+  image.src = sources[0];
+  window.FPS = 30;
+  window.DUR = 12 / FPS;
+  window.seek = t => {
+    const i = Math.round(t * FPS);
+    const pose = i === 5 ? 4 : i;
+    image.style.transform = `rotate(${4 + pose}deg) scale(${.8 + pose / 100})`;
+    image.style.opacity = .55 + pose / 50;
+    image.style.filter = `saturate(${.7 + pose / 30}) brightness(${1.4 - pose / 20})`;
+    const source = sources[Number(i >= 5)];
+    if (image.getAttribute('src') !== source) image.src = source;
+    const width = i >= 8 ? '52px' : '';
+    if (clip.style.width !== width) clip.style.width = width;
+  };
+  window.READY = image.decode();
+</script>

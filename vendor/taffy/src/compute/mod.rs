@@ -98,7 +98,7 @@ fn resolve_preferred_sizes(
     let size = resolve(style.size());
     let min = resolve(style.min_size());
     let max = resolve(style.max_size());
-    let ratio = style.aspect_ratio();
+    let ratio = style.layout_aspect_ratio();
     let [min_size, max_size] = transfer_constraints(size, min, max, ratio, ratio_adjustment);
     [size.transfer_ratio(ratio, ratio_adjustment), min_size, max_size]
 }
@@ -122,7 +122,7 @@ pub(crate) fn contained_dimensions(
     let intrinsic = content + edges + Size { width: gutter.x, height: gutter.y };
     let constraints = known.or(preferred);
     let mut used = constraints.unwrap_or(intrinsic).maybe_clamp(min, max).f32_max(edges);
-    if let Some(ratio) = style.aspect_ratio() {
+    if let Some(ratio) = style.layout_aspect_ratio() {
         let from_height = match (constraints.width, constraints.height) {
             (Some(_), Some(_)) => return used,
             (None, Some(_)) => true,
@@ -149,7 +149,7 @@ pub(crate) fn contained_dimensions(
 
 fn transfer_constraints(
     size: Size<Option<f32>>, min: Size<Option<f32>>, max: Size<Option<f32>>,
-    ratio: Option<f32>, ratio_adjustment: Size<f32>,
+    ratio: Option<f64>, ratio_adjustment: Size<f32>,
 ) -> [Size<Option<f32>>; 2] {
     if ratio.is_none() || size.width.is_some() && size.height.is_some() { return [min, max]; }
     let min_size = min.or(min.transfer_ratio(ratio, ratio_adjustment).maybe_min(size).maybe_min(max));

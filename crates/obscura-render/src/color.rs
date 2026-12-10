@@ -258,6 +258,10 @@ impl CssColor {
         }
     }
 
+    pub(crate) fn srgb_components(self) -> [f32; 4] {
+        self.dynamic().convert(ColorSpace::Srgb).components
+    }
+
     pub fn interpolator(self, other: Self, space: impl Into<InterpolationSpace>, hue: HueDirection) -> impl Fn(f32) -> Self {
         let space = space.into();
         let mut a = self.in_space(space);
@@ -620,6 +624,9 @@ fn functional<'i>(p: &mut Parser<'i, '_>, function: &str, ctx: &mut Context, dep
         }
         if i == 1 && matches!(cs, ColorSpace::Lch | ColorSpace::Oklch) { v = v.max(0.); }
         components[i] = if hue { if v.is_finite() { v.rem_euclid(360.) } else { 0. } } else { v };
+    }
+    if rgb && comma {
+        components[3] = f32::from(byte(components[3])) / 255.;
     }
     let color = DynamicColor { cs, components, flags: Flags::from_missing(missing) };
     if linear_p3 {

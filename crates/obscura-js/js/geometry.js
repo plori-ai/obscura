@@ -121,15 +121,13 @@ class DOMQuad {
 
 const _geometryImplementations = new Map();
 
+function _geometryCall(method, implementations, receiver, args) {
+  if (!implementations.has(_geometryKind.get(receiver))) throw new TypeError('Invalid geometry receiver');
+  return Reflect.apply(method, receiver, args);
+}
+
 function _geometryMember(method, name, implementations) {
-  const member = {
-    [name](...args) {
-      if (!implementations.has(_geometryKind.get(this))) throw new TypeError('Invalid geometry receiver');
-      return Reflect.apply(method, this, args);
-    },
-  }[name];
-  Object.defineProperty(member, 'length', {value:method.length});
-  return member;
+  return _shapedMethod(name, method.length, _geometryCall, method, implementations);
 }
 
 function _geometryInterface(Ctor, scope = globalThis) {

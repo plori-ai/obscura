@@ -79,6 +79,8 @@ where
     get_track_size_estimate: EstimateFunction,
     /// The axis we are currently sizing
     axis: AbstractAxis,
+    /// The physical axis corresponding to the grid's inline axis.
+    inline_axis: AbstractAxis,
     /// The available grid space
     inner_node_size: Size<Option<f32>>,
 }
@@ -150,7 +152,8 @@ where
         let available_space = grid_area_size.with(self.axis, None);
         let margin_axis_sums = self.margins_axis_sums_with_baseline_shims(item, available_space.width);
         let contribution =
-            item.minimum_contribution_cached(self.tree, self.axis, axis_tracks, grid_area_size, self.inner_node_size);
+            item.minimum_contribution_cached(self.tree, self.axis, axis_tracks, grid_area_size,
+                self.inner_node_size, self.axis == self.inline_axis);
         contribution + margin_axis_sums.get(self.axis)
     }
 }
@@ -274,6 +277,7 @@ pub(super) fn determine_if_item_crosses_flexible_or_intrinsic_tracks(
 pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     tree: &mut Tree,
     axis: AbstractAxis,
+    inline_axis: AbstractAxis,
     axis_min_size: Option<f32>,
     axis_max_size: Option<f32>,
     axis_alignment: AlignContent,
@@ -324,6 +328,7 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     resolve_intrinsic_track_sizes(
         tree,
         axis,
+        inline_axis,
         axis_tracks,
         other_axis_tracks,
         items,
@@ -511,6 +516,7 @@ fn resolve_item_baselines(
 fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     tree: &mut Tree,
     axis: AbstractAxis,
+    inline_axis: AbstractAxis,
     axis_tracks: &mut [GridTrack],
     other_axis_tracks: &[GridTrack],
     items: &mut [GridItem],
@@ -543,7 +549,7 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
     let axis_inner_node_size = inner_node_size.get(axis);
     let flex_factor_sum = axis_tracks.iter().map(|track| track.flex_factor()).sum::<f32>();
     let mut item_sizer =
-        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inner_node_size, get_track_size_estimate };
+        IntrinsicSizeMeasurer { tree, other_axis_tracks, axis, inline_axis, inner_node_size, get_track_size_estimate };
 
     let mut batched_item_iterator = ItemBatcher::new(axis);
     while let Some((batch, is_flex)) = batched_item_iterator.next(items) {

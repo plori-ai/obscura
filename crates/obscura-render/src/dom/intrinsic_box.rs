@@ -1,6 +1,6 @@
 use super::{HashMap, NodeId, TaffyTree};
 use crate::{BoxSizing, Dimension, LayoutStyle, style::size_keyword::{self, Keyword}};
-use taffy::{AvailableSpace, Size, tree::TraversePartialTree};
+use taffy::{AvailableSpace, Size, tree::TraversePartialTree, util::MaybeResolve};
 
 struct Candidate {
     node: taffy::NodeId,
@@ -104,6 +104,10 @@ pub(super) fn resolve(
         let style = &styles[&c.dom];
         let Ok(original) = tree.style(c.node) else { continue };
         let mut resolved = original.clone();
+        let initial_block_sizes = [original.size.height, original.min_size.height, original.max_size.height];
+        let ratio = style.aspect_ratio.or_else(|| style.replaced_intrinsic.and_then(|v| v.ratio));
+        let preferred_width_is_auto = style.width == Dimension::Auto
+            && size_keyword::get(style, 0).is_none() && size_keyword::calculation(style, 0).is_none();
         let mut width = c.initial[0];
         for axis in 0..2 {
             let indices = [axis, axis+2, axis+4];
@@ -112,7 +116,6 @@ pub(super) fn resolve(
             let edge = if style.box_sizing == BoxSizing::ContentBox { c.edges[axis] } else { 0. };
             let mut min = 0.;
             let mut max = 0.;
-            let ratio = style.aspect_ratio.or_else(|| style.replaced_intrinsic.and_then(|v| v.ratio));
             let other_size = if axis == 0 { style.height } else { style.width };
             let transferred = ratio.filter(|_| style.has_replaced_sizing && other_size != Dimension::Auto).map(|r| {
                 let other = c.initial[1-axis] - c.edges[1-axis];
@@ -121,9 +124,24 @@ pub(super) fn resolve(
             if let Some(size) = transferred {
                 min = size;
                 max = size;
-            } else if let Some(r) = ratio.filter(|_| axis == 1 && style.has_replaced_sizing) {
-                // A replaced box's content-based block size follows its ratio from the used inline size.
-                min = (width - c.edges[0]).max(0.) / r + c.edges[1];
+            } else if axis == 1 && style.has_replaced_sizing && ratio.is_some() {
+                let mut natural = resolved.clone();
+                if preferred_width_is_auto {
+                    natural.size.width = taffy::Dimension::auto();
+                }
+                if let Dimension::Percent(value) = style.max_width {
+                    natural.max_size.width = taffy::Dimension::length(value * c.basis[0]);
+                }
+                if let Dimension::Percent(value) = style.min_width {
+                    natural.min_size.width = taffy::Dimension::length(value * c.basis[0]);
+                }
+                natural.size.height = taffy::Dimension::auto();
+                natural.min_size.height = taffy::Dimension::auto();
+                natural.max_size.height = taffy::Dimension::auto();
+                if tree.set_style(c.node, natural).is_err() { continue; }
+                min = measure(tree, c.node, Size {
+                    width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent,
+                }).map_or(c.initial[1], |size| size.height);
                 max = min;
             } else if axis == 1 && style.has_replaced_sizing && indices.iter().skip(1).all(|&i| size_keyword::get(style,i).is_none()) {
                 min = c.initial[1];
@@ -191,6 +209,22 @@ pub(super) fn resolve(
                     dest.width = dimension;
                     width = match i/2 { 0 => outer, 1 => width.max(outer), _ => width.min(outer) };
                 } else { dest.height = dimension; }
+            }
+        }
+        if style.has_replaced_sizing && ratio.is_some() && preferred_width_is_auto
+            && [resolved.size.height, resolved.min_size.height, resolved.max_size.height] != initial_block_sizes
+        {
+            if let Some(height) = resolved.size.height.into_option() {
+                let bound = |value: taffy::Dimension| value.maybe_resolve(
+                    c.definite_height.then_some(c.basis[1]), crate::style::resolve_grid_calc);
+                let height = bound(resolved.max_size.height).map_or(height, |max| height.min(max));
+                let height = bound(resolved.min_size.height).map_or(height, |min| height.max(min));
+                resolved.size.height = taffy::Dimension::length(height);
+                resolved.size.width = taffy::Dimension::auto();
+                resolved.aspect_ratio = ratio;
+                if let Dimension::Percent(value) = style.max_width {
+                    resolved.max_size.width = taffy::Dimension::percent(value);
+                }
             }
         }
         changed |= tree.set_style(c.node,resolved).is_ok();

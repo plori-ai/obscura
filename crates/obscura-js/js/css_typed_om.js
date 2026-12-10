@@ -26,7 +26,7 @@
     const key = String(value);
     if (key.startsWith('--') && key.length > 2) return key;
     const name = key.toLowerCase();
-    if (/^[a-z-]+$/.test(name) && (_CSS_PROP_SET.has(_cssKebabToCamel(name)) || _cssSupportsDeclaration(name, 'initial'))) return name;
+    if (/^[a-z-]+$/.test(name) && (_styleProperties().attributes.has(_cssKebabToCamel(name)) || _cssSupportsDeclaration(name, 'initial'))) return name;
     throw new TypeError('Unknown CSS property: ' + key);
   }
   function syntaxError(message) { return new DOMException(message, 'SyntaxError'); }
@@ -359,7 +359,7 @@
   }
   function propertyAcceptsNumber(name, value) {
     const type = value.type();
-    return !type.percentHint && _typedNumericDimensions.get(name)?.includes(numericDimension(type));
+    return !type.percentHint && _styleProperties().numeric.get(name)?.includes(numericDimension(type));
   }
   function checked(value, dimensions) {
     const v = numeric(value);
@@ -547,7 +547,7 @@
     }
   }
   function reifyList(name, text) {
-    if (!_typedListProperties.has(name)) return [reify(name, text)];
+    if (!_styleProperties().repeated.has(name)) return [reify(name, text)];
     const tokens = __obscuraCore.ops.op_css_value_components?.(text);
     if (!tokens || containsVariable(tokens)) return [reify(name, text)];
     const pieces = argumentsOf(tokens);
@@ -556,14 +556,14 @@
 
   function reify(name, text) {
     const tokens = __obscuraCore.ops.op_css_value_components?.(text);
-    if (tokens && (!_shorthandProperties.has(name) || containsVariable(tokens))) {
+    if (tokens && (!_styleProperties().shorthands.has(name) || containsVariable(tokens))) {
       if (name.startsWith('--') || containsVariable(tokens)) return unparsed(tokens);
       const values = significant(tokens);
       if (values.length === 1 && values[0].Keyword) return new CSSKeywordValue(values[0].Keyword[0]);
       try {
         if (values.length === 1) {
           const v = numericToken(values[0]);
-          if (v && (!name || _typedNumericDimensions.get(name)?.includes(numericDimension(v.type())))) return v;
+          if (v && (!name || _styleProperties().numeric.get(name)?.includes(numericDimension(v.type())))) return v;
         }
         if (_canonicalPropertyName(name) === 'transform' && values.length) {
           const components = values.map(transformComponent);
@@ -606,7 +606,7 @@
     set(property, ...values) {
       const name = propertyName(property);
       if (!values.length) throw new TypeError('A value is required');
-      if (values.length > 1 && !_typedListProperties.has(name)) throw new TypeError('A single value is required');
+      if (values.length > 1 && !_styleProperties().repeated.has(name)) throw new TypeError('A single value is required');
       const parts = values.map(v => {
         if (v instanceof CSSNumericValue && !propertyAcceptsNumber(name, v))
           throw new TypeError('Numeric dimension is incompatible with ' + name);
@@ -628,7 +628,7 @@
     }
     append(property, ...values) {
       const name = propertyName(property);
-      if (!_typedListProperties.has(name)) throw new TypeError('Property does not accept a list');
+      if (!_styleProperties().repeated.has(name)) throw new TypeError('Property does not accept a list');
       const previous = mapSource.get(this)().getPropertyValue(name);
       if (!values.length) return;
       if (previous) this.set(name, previous, ...values);
@@ -656,5 +656,5 @@
     Object.defineProperty(Class.prototype, Symbol.toStringTag, {configurable: true, value: Class.name});
     Object.defineProperty(globalThis, Class.name, {configurable: true, writable: true, value: Class});
   }
-  for (const {name} of units.values()) CSS[name] = value => new CSSUnitValue(value, name);
+  for (const {name} of units.values()) CSS[name] = {[name]: value => new CSSUnitValue(value, name)}[name];
 }

@@ -4,6 +4,10 @@ use obscura_render::layout_dom;
 #[test]
 fn replaced_block_size_keywords_follow_the_ratio() {
     let cases = [
+        ("height:500px;max-width:50px;max-height:fit-content", (50., 30.)),
+        ("height:500px;max-width:50px;max-height:max-content", (50., 30.)),
+        ("height:500px;max-width:50px;max-height:min-content", (50., 30.)),
+        ("height:500px;max-height:fit-content", (50., 30.)),
         ("height:fit-content", (50., 30.)),
         ("max-height:fit-content", (50., 30.)),
         ("height:min-content;max-width:30px", (40., 25.)),

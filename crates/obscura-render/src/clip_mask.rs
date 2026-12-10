@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, PathBuilder, Rect, Transform};
 
-use super::rounded_rect_path_radii;
+use super::{raster_rect, raster_transform, rounded_rect_path_radii};
 
-/// A full-pixmap clip mask admitting only the pixels inside `rect`, used to
+/// A clip mask admitting only the pixels inside `rect`, used to
 /// crop an `object-fit: cover|none` image to its element box.
 pub(super) fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<Mask> {
     let mut mask = Mask::new(pw, ph)?;
@@ -23,42 +23,26 @@ pub(super) fn overflow_clip_mask(
     ph: u32,
     clip: &crate::dom::OverflowClip,
     viewport: (f32, f32),
+    scale: f32,
 ) -> Option<Mask> {
-    let bounds = clip.viewport_rect(viewport);
+    let bounds = raster_rect(clip.viewport_rect(viewport), scale);
     let mut mask = box_clip_mask(pw, ph, &bounds)?;
     let Some(chain) = clip.rounded_chain() else {
         return Some(mask);
     };
-    let left = bounds.x.floor().clamp(0.0, pw as f32) as usize;
-    let top = bounds.y.floor().clamp(0.0, ph as f32) as usize;
-    let right = (bounds.x + bounds.width).ceil().clamp(0.0, pw as f32) as usize;
-    let bottom = (bounds.y + bounds.height).ceil().clamp(0.0, ph as f32) as usize;
-    if left >= right || top >= bottom {
-        return Some(mask);
-    }
-    let stride = pw as usize;
+    if mask.storage_bounds().is_none() { return Some(mask); }
     let offset = clip.rounded_offset();
+    let transform = raster_transform(scale);
     // Rasterizing a cropped curve can change tiny-skia's antialiased coverage.
-    let mut scratch = Mask::new(pw, ph)?;
     for node in std::iter::successors(Some(chain.as_ref()), |node| node.parent.as_deref()) {
         let rect = node.clip.rect;
         let (x, y) = (rect.x + offset.0, rect.y + offset.1);
         if let Some(shape) = &node.shape {
-            shape.fill(&mut scratch, x, y);
+            let mut scratch = Mask::new(pw, ph)?;
+            shape.fill(&mut scratch, transform.pre_translate(x, y));
+            mask.intersect_mask(&scratch);
         } else if let Some(path) = rounded_rect_path_radii(x, y, rect.width, rect.height, node.clip.radii) {
-            scratch.fill_path(&path, FillRule::Winding, true, Transform::identity());
-        } else {
-            continue;
-        }
-        for y in top..bottom {
-            let row = y * stride + left..y * stride + right;
-            for (alpha, coverage) in mask.data_mut()[row.clone()]
-                .iter_mut()
-                .zip(&mut scratch.data_mut()[row])
-            {
-                *alpha = ((u16::from(*alpha) * u16::from(*coverage) + 127) / 255) as u8;
-                *coverage = 0;
-            }
+            mask.intersect_path(&path, FillRule::Winding, true, transform);
         }
     }
     Some(mask)
@@ -71,10 +55,35 @@ pub(super) struct OverflowClipMaskCache {
 }
 
 struct CachedOverflowMask {
+    inputs: OverflowMaskInputs,
+    recipe: Option<Arc<OverflowMaskInputs>>,
+    mask: Arc<Mask>,
+}
+
+impl CachedOverflowMask {
+    fn record(&mut self) {
+        if crate::recording::is_active() {
+            let recipe = self.recipe.get_or_insert_with(|| Arc::new(self.inputs.clone()));
+            crate::recording::mask_resource(&self.mask, recipe);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OverflowMaskInputs {
+    size: (u32, u32),
     bounds: crate::Rect,
+    scale: f32,
     offset: (f32, f32),
     chain: Option<Arc<crate::dom::RoundedOverflowClipChain>>,
-    mask: Arc<Mask>,
+}
+
+impl PartialEq for OverflowMaskInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.bounds == other.bounds && self.scale == other.scale
+            && (self.chain.is_none() || self.offset == other.offset)
+            && same_rounded_chain(self.chain.as_ref(), other.chain.as_ref())
+    }
 }
 
 fn same_rounded_chain(
@@ -100,8 +109,9 @@ pub(super) fn cached_overflow_clip_mask(
     ph: u32,
     clip: &crate::dom::OverflowClip,
     viewport: (f32, f32),
+    scale: f32,
 ) -> Option<Arc<Mask>> {
-    let bounds = clip.viewport_rect(viewport);
+    let bounds = raster_rect(clip.viewport_rect(viewport), scale);
     let chain = clip.rounded_chain();
     if chain.is_none()
         && bounds.x <= 0.0
@@ -111,7 +121,7 @@ pub(super) fn cached_overflow_clip_mask(
     {
         return None;
     }
-    cached_raster_clip_mask(cache, pw, ph, clip, viewport)
+    cached_raster_clip_mask(cache, pw, ph, clip, viewport, scale)
 }
 
 pub(super) fn cached_box_overflow_clip_mask(
@@ -120,13 +130,14 @@ pub(super) fn cached_box_overflow_clip_mask(
     ph: u32,
     clip: &crate::dom::OverflowClip,
     viewport: (f32, f32),
+    scale: f32,
     radii: crate::BorderRadii,
 ) -> Option<Arc<Mask>> {
     // tiny-skia rounds antialiased SourceOver edges differently when mask coverage is supplied.
     if radii.is_zero() {
-        cached_overflow_clip_mask(cache, pw, ph, clip, viewport)
+        cached_overflow_clip_mask(cache, pw, ph, clip, viewport, scale)
     } else {
-        cached_raster_clip_mask(cache, pw, ph, clip, viewport)
+        cached_raster_clip_mask(cache, pw, ph, clip, viewport, scale)
     }
 }
 
@@ -136,36 +147,34 @@ fn cached_raster_clip_mask(
     ph: u32,
     clip: &crate::dom::OverflowClip,
     viewport: (f32, f32),
+    scale: f32,
 ) -> Option<Arc<Mask>> {
-    let bounds = clip.viewport_rect(viewport);
-    let chain = clip.rounded_chain();
-    let offset = clip.rounded_offset();
-    if let Some(entry) = cache.entries.iter().rev().find(|entry| {
-        entry.mask.width() == pw
-            && entry.mask.height() == ph
-            && entry.bounds == bounds
-            && (chain.is_none() || entry.offset == offset)
-            && same_rounded_chain(entry.chain.as_ref(), chain)
-    }) {
+    let inputs = OverflowMaskInputs {
+        size: (pw, ph), bounds: raster_rect(clip.viewport_rect(viewport), scale), scale,
+        offset: clip.rounded_offset(),
+        chain: clip.rounded_chain().cloned(),
+    };
+    if let Some(entry) = cache.entries.iter_mut().rev().find(|entry| entry.inputs == inputs) {
+        entry.record();
         return Some(Arc::clone(&entry.mask));
     }
-    let mask = Arc::new(overflow_clip_mask(pw, ph, clip, viewport)?);
-    let bytes = mask.data().len();
+    let mut entry = CachedOverflowMask {
+        inputs, recipe: None, mask: Arc::new(overflow_clip_mask(pw, ph, clip, viewport, scale)?),
+    };
+    entry.record();
+    let bytes = entry.mask.storage_data().len();
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     const MAX_ENTRIES: usize = 8;
     if bytes <= MAX_BYTES {
         while cache.entries.len() >= MAX_ENTRIES || cache.bytes + bytes > MAX_BYTES {
-            cache.bytes -= cache.entries.pop_front()?.mask.data().len();
+            cache.bytes -= cache.entries.pop_front()?.mask.storage_data().len();
         }
         cache.bytes += bytes;
-        cache.entries.push_back(CachedOverflowMask {
-            bounds,
-            offset,
-            chain: chain.cloned(),
-            mask: Arc::clone(&mask),
-        });
+        let mask = Arc::clone(&entry.mask);
+        cache.entries.push_back(entry);
+        return Some(mask);
     }
-    Some(mask)
+    Some(entry.mask)
 }
 
 #[cfg(test)]
@@ -197,9 +206,9 @@ mod tests {
     fn covering_rectangular_overflow_needs_no_mask() {
         let mut cache = OverflowClipMaskCache::default();
         let clip = test_overflow_clip(-4.0, 0.0);
-        assert!(cached_overflow_clip_mask(&mut cache, 40, 48, &clip, (64.0, 64.0)).is_none());
+        assert!(cached_overflow_clip_mask(&mut cache, 40, 48, &clip, (64.0, 64.0), 1.0).is_none());
         let narrower = test_overflow_clip(0.5, 0.0);
-        let mask = cached_overflow_clip_mask(&mut cache, 40, 48, &narrower, (64.0, 64.0)).unwrap();
+        let mask = cached_overflow_clip_mask(&mut cache, 40, 48, &narrower, (64.0, 64.0), 1.0).unwrap();
         assert!((1..255).contains(&mask.data()[0]));
     }
 
@@ -209,7 +218,7 @@ mod tests {
         let mut mask_for = |w, x, radius| {
             let outer = test_overflow_clip(0.0, 4.0);
             let clip = outer.intersect(test_overflow_clip(x, radius));
-            cached_overflow_clip_mask(&mut cache, w, 64, &clip, (64.0, 64.0)).unwrap()
+            cached_overflow_clip_mask(&mut cache, w, 64, &clip, (64.0, 64.0), 1.0).unwrap()
         };
         let first = mask_for(64, 0.5, 16.0);
         let resized = mask_for(80, 0.5, 16.0);
@@ -227,9 +236,28 @@ mod tests {
     fn overflow_mask_size_changes_with_the_destination() {
         let mut cache = OverflowClipMaskCache::default();
         let clip = test_overflow_clip(0.5, 12.0);
-        let a = cached_overflow_clip_mask(&mut cache, 70, 80, &clip, (64.0, 64.0)).unwrap();
-        let b = cached_overflow_clip_mask(&mut cache, 80, 70, &clip, (64.0, 64.0)).unwrap();
+        let a = cached_overflow_clip_mask(&mut cache, 70, 80, &clip, (64.0, 64.0), 1.0).unwrap();
+        let b = cached_overflow_clip_mask(&mut cache, 80, 70, &clip, (64.0, 64.0), 1.0).unwrap();
         assert_eq!((a.width(), a.height()), (70, 80));
         assert_eq!((b.width(), b.height()), (80, 70));
+        let reduced = cached_overflow_clip_mask(&mut cache, 80, 70, &clip, (64.0, 64.0), 0.5).unwrap();
+        let repeated = cached_overflow_clip_mask(&mut cache, 80, 70, &clip, (64.0, 64.0), 0.5).unwrap();
+        assert_eq!(b.data()[24 * 80 + 30], 255);
+        assert_eq!(reduced.data()[24 * 80 + 30], 0);
+        assert!(Arc::ptr_eq(&reduced, &repeated));
+    }
+
+    #[test]
+    fn overflow_mask_records_its_recipe_on_first_observed_use() {
+        let mut cache = OverflowClipMaskCache::default();
+        let clip = test_overflow_clip(0.5, 12.0);
+        let warmed = cached_overflow_clip_mask(&mut cache, 64, 64, &clip, (64.0, 64.0), 1.0).unwrap();
+        assert!(cache.entries[0].recipe.is_none());
+
+        let (observed, _) = crate::recording::capture(|| {
+            cached_overflow_clip_mask(&mut cache, 64, 64, &clip, (64.0, 64.0), 1.0).unwrap()
+        });
+        assert!(Arc::ptr_eq(&warmed, &observed));
+        assert!(cache.entries[0].recipe.is_some());
     }
 }

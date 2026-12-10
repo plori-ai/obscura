@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Forced breaks after overflowing inline boxes</title>
+<style>
+  body { margin: 0; font: 15px/20px sans-serif }
+  section { width: 96px; margin: 16px; background: #ebf4ff }
+  #wide { width: 160px }
+  span { display: inline-block; vertical-align: middle; width: 130px; height: 10px; background: #246 }
+  span:last-child { width: 42px; margin-top: 8px }
+</style>
+<section id="narrow"><span></span><br><span></span></section>
+<section id="wide"><span></span><br><span></span></section>

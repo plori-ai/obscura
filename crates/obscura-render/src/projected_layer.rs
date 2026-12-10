@@ -5,7 +5,7 @@ pub(super) fn raster_size(extent: [f32; 2], projection: impl FnOnce() -> Rect, o
     let size = |density: f32| extent.map(|length| (length * density).ceil().max(1.) as u32);
     let fits = |[w, h]: [u32; 2]| w <= super::MAX_CAPTURE_DIMENSION && h <= super::MAX_CAPTURE_DIMENSION
         && u64::from(w) * u64::from(h) <= super::MAX_CAPTURE_PIXELS;
-    if extent.iter().any(|v| !v.is_finite() || *v <= 0.) { return None; }
+    if !outer.is_finite() || outer <= 0. || extent.iter().any(|v| !v.is_finite() || *v <= 0.) { return None; }
     let native = size(outer);
     if fits(native) { return Some((outer, native)); }
     let projected = projection();
@@ -416,6 +416,8 @@ pub(super) fn draw_over(
 ) {
     if let Some(projection) = Projection::new(source, transform, target) {
         projection.draw(source, dest, [0, 0], mask);
+        let [left, top, right, bottom] = projection.bounds;
+        crate::recording::snapshot(dest, tiny_skia::IntRect::from_ltrb(left, top, right, bottom), true);
     }
 }
 
@@ -441,6 +443,42 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::{span, FIXED};
+
+    #[test]
+    fn bilinear_projection_recomputes_both_axis_phases() {
+        let mut source = tiny_skia::Pixmap::new(7, 5).unwrap();
+        for (i, pixel) in source.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let alpha = (19 + i * 47) as u8;
+            *pixel = [(i * 89) as u8 & alpha, (i * 67) as u8 & alpha, (i * 41) as u8 & alpha, alpha];
+        }
+        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        for (sx, sy, tx, ty) in [(2., 4., 0., 0.), (2., 4., -0.25, -0.5), (4., 2., -1.75, -0.25)] {
+            let mut target = tiny_skia::Pixmap::new(12, 9).unwrap();
+            let matrix = tiny_skia::Transform::from_row(sx, 0., 0., sy, tx, ty);
+            target.draw_pixmap(0, 0, source.as_ref(), &paint, matrix, None);
+            for y in 0..target.height() {
+                for x in 0..target.width() {
+                    let u = (x as f32 + 0.5 - tx) / sx - 0.5;
+                    let v = (y as f32 + 0.5 - ty) / sy - 0.5;
+                    let fx = u - u.floor();
+                    let fy = v - v.floor();
+                    let mut expected = [0.; 4];
+                    for (dy, wy) in [1. - fy, fy].into_iter().enumerate() {
+                        for (dx, wx) in [1. - fx, fx].into_iter().enumerate() {
+                            let col = (u.floor() as i32 + dx as i32).clamp(0, 6);
+                            let row = (v.floor() as i32 + dy as i32).clamp(0, 4);
+                            let pixel = source.data().as_chunks::<4>().0[(row * 7 + col) as usize];
+                            for (sum, value) in expected.iter_mut().zip(pixel) {
+                                *sum += (wx * wy) * (f32::from(value) * (1. / 255.));
+                            }
+                        }
+                    }
+                    let pixel = target.data().as_chunks::<4>().0[(y * target.width() + x) as usize];
+                    assert_eq!(pixel, expected.map(|c| (c * 255.).round_ties_even() as u8), "({x},{y}) {matrix:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn fixed_point_bilinear_preserves_premultiplication_within_one_level() {

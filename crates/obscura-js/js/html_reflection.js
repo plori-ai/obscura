@@ -279,21 +279,21 @@
     const {setAttribute, removeAttribute} = iface.prototype;
     for (const [member, definition] of Object.entries(members)) {
       const [type, attr] = Array.isArray(definition) ? definition : [definition, member.toLowerCase()];
-      const get = type.get || function () {
-        if (!_implementsInterface(this, iface)) throw new TypeError('Illegal invocation');
-        return type.read(getAttribute.call(this, attr), this, attr);
-      };
-      const set = function (value) {
-        if (!_implementsInterface(this, iface)) throw new TypeError('Illegal invocation');
-        if (type.assign) return type.assign(this, attr, value);
-        const encoded = type.write ? type.write(value) : `${value}`;
-        if (encoded === null) removeAttribute.call(this, attr);
-        else if (encoded !== undefined) setAttribute.call(this, attr, encoded);
-      };
-      Object.defineProperty(get, 'name', {value: 'get ' + member, configurable: true});
-      Object.defineProperty(set, 'name', {value: 'set ' + member, configurable: true});
+      const accessors = Object.getOwnPropertyDescriptor({
+        get [member]() {
+          if (!_implementsInterface(this, iface)) throw new TypeError('Illegal invocation');
+          return type.read(getAttribute.call(this, attr), this, attr);
+        },
+        set [member](value) {
+          if (!_implementsInterface(this, iface)) throw new TypeError('Illegal invocation');
+          if (type.assign) return type.assign(this, attr, value);
+          const encoded = type.write ? type.write(value) : `${value}`;
+          if (encoded === null) removeAttribute.call(this, attr);
+          else if (encoded !== undefined) setAttribute.call(this, attr, encoded);
+        },
+      }, member);
       Object.defineProperty(iface.prototype, member, {
-        get: _markNative(get), set: _markNative(set), configurable: true, enumerable: true,
+        get: _markNative(type.get || accessors.get), set: _markNative(accessors.set), configurable: true, enumerable: true,
       });
     }
   }

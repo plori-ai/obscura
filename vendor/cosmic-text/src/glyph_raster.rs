@@ -1,17 +1,43 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use swash::scale::{image::Content, outline::Outline, Render, Scaler, Source, StrikeWith};
-use swash::zeno::{Angle, Command, Mask, PathData, Point, Scratch, Transform, Vector};
+use skrifa::{instance::NormalizedCoord, outline::OutlinePen};
+use swash::scale::{image::Content, Render, Scaler, Source, StrikeWith};
+use swash::zeno::{Angle, Command, Mask, Point, Scratch, Stroke, Transform, Vector};
 
-use crate::{math::floorf, CacheKey, CacheKeyFlags, SwashImage};
+use crate::{math::floorf, CacheKey, CacheKeyFlags, Font, GlyphRendering, Hinter, SwashImage};
+
+/// Outline in pixels, y up, as the scaler draws it.
+#[derive(Default)]
+pub(crate) struct OutlineCommands {
+    pub(crate) commands: Vec<Command>,
+}
+
+impl OutlinePen for OutlineCommands {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.commands.push(Command::MoveTo(Point::new(x, y)));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.commands.push(Command::LineTo(Point::new(x, y)));
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.commands.push(Command::QuadTo(Point::new(cx0, cy0), Point::new(x, y)));
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.commands.push(Command::CurveTo(Point::new(cx0, cy0), Point::new(cx1, cy1), Point::new(x, y)));
+    }
+    fn close(&mut self) {
+        self.commands.push(Command::Close);
+    }
+}
 
 /// Reusable outline and edge storage for grayscale mask cache misses.
 #[derive(Default)]
 pub struct GlyphRasterizer {
-    outline: Outline,
+    outline: OutlineCommands,
     edges: Vec<Command>,
     scratch: Scratch,
+    hinter: Hinter,
 }
 
 impl core::fmt::Debug for GlyphRasterizer {
@@ -21,13 +47,22 @@ impl core::fmt::Debug for GlyphRasterizer {
 }
 
 impl GlyphRasterizer {
-    /// The scaler must carry the size, hinting mode and variation coordinates for this glyph.
-    pub fn render(&mut self, scaler: &mut Scaler, key: CacheKey) -> Option<SwashImage> {
-        self.render_palette(scaler, key, 0)
+    /// Renders the glyph of `key`. Color glyphs come from `scaler`, which must carry the size and
+    /// variation coordinates; outlines are hinted as the key's rendering flags say.
+    pub fn render(&mut self, font: &Font, scaler: &mut Scaler, coords: &[NormalizedCoord], key: CacheKey) -> Option<SwashImage> {
+        self.render_palette(font, scaler, coords, key, 0)
     }
 
-    pub fn render_palette(&mut self, scaler: &mut Scaler, key: CacheKey, palette: u16) -> Option<SwashImage> {
-        if f32::from_bits(key.font_size_bits) <= 0.0 { return None; }
+    pub fn render_palette(
+        &mut self,
+        font: &Font,
+        scaler: &mut Scaler,
+        coords: &[NormalizedCoord],
+        key: CacheKey,
+        palette: u16,
+    ) -> Option<SwashImage> {
+        let size = f32::from_bits(key.font_size_bits);
+        if size <= 0.0 { return None; }
         let offset = Vector::new(key.x_bin.as_float(), key.y_bin.as_float());
         let transform = key
             .flags
@@ -45,33 +80,35 @@ impl GlyphRasterizer {
                 return Some(image);
             }
         }
-        if !scaler.scale_outline_into(key.glyph_id, &mut self.outline) {
-            return None;
-        }
-        if let Some(transform) = transform {
-            self.outline.transform(&transform);
-        }
-        for p in self.outline.points_mut() {
-            *p = Point::new(p.x + offset.x, -p.y - offset.y);
-        }
+        self.outline.commands.clear();
+        let rendering = GlyphRendering::from_cache_key_flags(key.flags);
+        self.hinter.draw(font, size, coords, rendering, key.glyph_id, &mut self.outline)?;
+        let place = |p: Point| {
+            let p = transform.map_or(p, |transform| transform.transform_point(p));
+            Point::new(p.x + offset.x, -p.y - offset.y)
+        };
         self.edges.clear();
         let mut current = Point::ZERO;
-        for command in self.outline.path().commands() {
+        for &command in &self.outline.commands {
             use Command::*;
             current = match command {
                 MoveTo(p) => {
+                    let p = place(p);
                     self.edges.push(MoveTo(snap(p)));
                     p
                 }
                 LineTo(p) => {
+                    let p = place(p);
                     self.edges.push(LineTo(snap(p)));
                     p
                 }
                 QuadTo(b, c) => {
+                    let (b, c) = (place(b), place(c));
                     flatten([current, b, c], &mut self.edges);
                     c
                 }
                 CurveTo(b, c, d) => {
+                    let (b, c, d) = (place(b), place(c), place(d));
                     flatten([current, b, c, d], &mut self.edges);
                     d
                 }
@@ -81,7 +118,14 @@ impl GlyphRasterizer {
                 }
             };
         }
-        let (data, mut placement) = Mask::with_scratch(&self.edges, &mut self.scratch).render();
+        let outline = if key.flags.contains(CacheKeyFlags::FAKE_BOLD) {
+            self.outline.commands.clear();
+            embolden_outline(&self.edges, size, &mut self.outline.commands);
+            &self.outline.commands
+        } else {
+            &self.edges
+        };
+        let (data, mut placement) = Mask::with_scratch(outline, &mut self.scratch).render();
         placement.top = -placement.top;
         Some(SwashImage {
             source: Source::Outline,
@@ -89,6 +133,68 @@ impl GlyphRasterizer {
             placement,
             data,
         })
+    }
+}
+
+pub fn embolden_outline(outline: &[Command], font_size: f32, path: &mut Vec<Command>) {
+    if !outline.iter().any(|edge| matches!(edge, Command::QuadTo(..) | Command::CurveTo(..))) {
+        embolden_edges(outline, font_size, path);
+        return;
+    }
+    let mut edges = Vec::new();
+    let mut current = Point::ZERO;
+    for &command in outline {
+        use Command::*;
+        current = match command {
+            QuadTo(b, c) => { flatten([current, b, c], &mut edges); c }
+            CurveTo(b, c, d) => { flatten([current, b, c, d], &mut edges); d }
+            MoveTo(p) | LineTo(p) => { edges.push(command); p }
+            Close => { edges.push(command); current }
+        };
+    }
+    embolden_edges(&edges, font_size, path);
+}
+
+fn embolden_edges(edges: &[Command], font_size: f32, path: &mut Vec<Command>) {
+    let interpolation = ((font_size - 9.0) / 27.0).clamp(0.0, 1.0);
+    let width = font_size * (1.0 / 24.0 + interpolation * (1.0 / 32.0 - 1.0 / 24.0));
+    swash::zeno::apply(edges, Stroke::new(width), None, path);
+    append_positive_fill(edges, path);
+}
+
+fn append_positive_fill(edges: &[Command], path: &mut Vec<Command>) {
+    // The stroke has positive winding. Use the same direction for the filled
+    // outline so that its overlap with the stroke stays inside the mask.
+    let mut area = 0.0;
+    let (mut start, mut previous) = (Point::ZERO, Point::ZERO);
+    for &edge in edges {
+        let end = match edge {
+            Command::MoveTo(point) => {
+                start = point;
+                previous = point;
+                continue;
+            }
+            Command::LineTo(point) => point,
+            Command::Close => start,
+            _ => unreachable!("glyph mask edges are flattened"),
+        };
+        area += previous.x * end.y - previous.y * end.x;
+        previous = end;
+    }
+    if area >= 0.0 {
+        path.extend_from_slice(edges);
+        return;
+    }
+    for contour in edges.split(|command| matches!(command, Command::Close)) {
+        let mut points = contour.iter().rev().filter_map(|command| match command {
+            Command::MoveTo(point) | Command::LineTo(point) => Some(*point),
+            _ => None,
+        });
+        if let Some(first) = points.next() {
+            path.push(Command::MoveTo(first));
+            path.extend(points.map(Command::LineTo));
+            path.push(Command::Close);
+        }
     }
 }
 

@@ -63,6 +63,10 @@ fn canvas_image_overloads_apply_the_source_rectangle_before_transforming() {
 
 #[test]
 fn canvas_text_uses_glyph_advances_and_ink_extents() {
+    if super::font_config::rerun(
+        "runtime::tests::graphics_tests::canvas_text_uses_glyph_advances_and_ink_extents",
+        &["hintfull.conf"],
+    ) { return; }
     let mut rt = setup_runtime("<canvas width='120' height='40'></canvas>");
     assert_eq!(
         rt.evaluate(
@@ -701,6 +705,10 @@ fn generated_transforms_expand_the_hosts_scrollable_area() {
 
 #[test]
 fn transform_lengths_use_the_selected_face_and_computed_line_height() {
+    if super::font_config::rerun(
+        "runtime::tests::graphics_tests::transform_lengths_use_the_selected_face_and_computed_line_height",
+        &["hintfull.conf", "hintslight.conf"],
+    ) { return; }
     let mut rt = setup_runtime("<head></head><body></body>");
     assert_eq!(rt.evaluate(include_str!("../tests/transform_font_metrics.js")).unwrap(), json!(true));
 }
@@ -721,4 +729,10 @@ fn escaped_units_stay_whole_in_space_separated_values() {
 fn svg_matrices_compose_in_double_precision_from_their_creation() {
     let mut rt = setup_runtime("<body></body>");
     assert_eq!(rt.evaluate(include_str!("../tests/svg_matrix_precision.js")).unwrap(), json!(true));
+}
+
+#[test]
+fn offset_parents_skip_shadow_trees_that_do_not_contain_the_element() {
+    let mut rt = setup_runtime("<body></body>");
+    assert_eq!(rt.evaluate(include_str!("../tests/shadow_offset_parent.js")).unwrap(), json!(true));
 }

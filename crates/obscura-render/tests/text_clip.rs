@@ -3,6 +3,9 @@
 use obscura_dom::parse_html;
 use obscura_render::paint_dom;
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 fn text(page: &str, transform: &str, span: &str) -> obscura_render::Pixmap {
     let html = format!("<style>body{{margin:0;background:{page}}}div{{transform:{transform};transform-origin:0 0}}span{{font-size:37px;{span}}}</style><div><span>Glyph coverage Ag</span></div>");
     paint_dom(&parse_html(&html), (420., 110.), None).unwrap()
@@ -144,6 +147,7 @@ fn embedded_documents_painted_inside_a_text_clip_keep_its_fill() {
 
 #[test]
 fn in_flow_generated_text_fills_from_its_own_box() {
+    if font_config::rerun("in_flow_generated_text_fills_from_its_own_box", &["hintfull.conf"]) { return; }
     let gradient = "linear-gradient(90deg, rgb(230,20,40), rgb(20,60,230))";
     for pseudo in ["before", "after"] {
         assert_selected_background_through_text(&format!(".host::{pseudo}"), gradient,

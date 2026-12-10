@@ -269,8 +269,10 @@ class _RasterCanvas2D extends _Canvas2D {
   }
   measureText(t) {
     const [width=0,actualBoundingBoxLeft=0,actualBoundingBoxRight=0,actualBoundingBoxAscent=0,actualBoundingBoxDescent=0,
-      fontBoundingBoxAscent=0,fontBoundingBoxDescent=0]=__obscuraCore.ops.op_canvas_measure(_realmFrameId,this._textSpec(t,0,0));
-    return {width,actualBoundingBoxLeft,actualBoundingBoxRight,actualBoundingBoxAscent,actualBoundingBoxDescent,fontBoundingBoxAscent,fontBoundingBoxDescent};
+      fontBoundingBoxAscent=0,fontBoundingBoxDescent=0,emHeightAscent=0,emHeightDescent=0,hangingBaseline=0,
+      alphabeticBaseline=0,ideographicBaseline=0]=__obscuraCore.ops.op_canvas_measure(_realmFrameId,this._textSpec(t,0,0));
+    return {width,actualBoundingBoxLeft,actualBoundingBoxRight,actualBoundingBoxAscent,actualBoundingBoxDescent,
+      fontBoundingBoxAscent,fontBoundingBoxDescent,emHeightAscent,emHeightDescent,hangingBaseline,alphabeticBaseline,ideographicBaseline};
   }
   fillText(t,x,y,maxWidth) {
     if (Number.isFinite(+x) && Number.isFinite(+y) && (maxWidth===undefined || +maxWidth>0))

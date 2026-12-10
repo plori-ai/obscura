@@ -471,48 +471,75 @@ pub struct Track {
     pub volume: f64,
 }
 
-pub fn mix(tracks: &[Track], video: &Path, out: &Path, start: f64, duration: f64) -> Result<()> {
+pub fn mix(
+    tracks: &[Track], audio: Option<&obscura_js::VideoAudio>, video: &Path,
+    out: &Path, start: f64, duration: f64,
+) -> Result<()> {
     let mut cmd = ffmpeg();
     cmd.arg("-i").arg(video);
     let mut filters = Vec::new();
     let mut streams = String::new();
-    for (i, track) in (1..).zip(tracks) {
-        let delay = ((track.start - start) * 48000.0).round_ties_even();
-        ensure!(
-            delay.abs() < i64::MAX as f64,
-            "audio start exceeds sample range"
-        );
+    let align = |index, position: f64, volume, padding: &str| {
+        let delay = ((position - start) * 48000.0).round_ties_even();
+        ensure!(delay.abs() < i64::MAX as f64, "audio start exceeds sample range");
         let delay = delay as i64;
+        Ok(format!("[{index}:a:0]{padding}aresample=48000,atrim=start_sample={},asetpts=PTS-STARTPTS,volume={volume},adelay={}S:all=1[a{index}]",
+            (-delay).max(0), delay.max(0)))
+    };
+    for (i, track) in (1..).zip(tracks) {
         cmd.args(["-protocol_whitelist", "file", "-i"])
             .arg(&track.path);
-        filters.push(format!("[{i}:a:0]aresample=48000,atrim=start_sample={},asetpts=PTS-STARTPTS,volume={},adelay={}S:all=1[a{i}]",
-            (-delay).max(0), track.volume, delay.max(0)));
+        filters.push(align(i, track.start, track.volume, "")?);
         streams.push_str(&format!("[a{i}]"));
+    }
+    if let Some(audio) = audio {
+        let rate = audio.sample_rate();
+        let channels = audio.number_of_channels();
+        let frames = ((start + duration) * f64::from(rate)).ceil();
+        ensure!(frames < i64::MAX as f64, "audio end exceeds sample range");
+        let index = tracks.len() + 1;
+        cmd.args(["-protocol_whitelist", "pipe", "-f", "f32le", "-ar"])
+            .arg(rate.to_string()).arg("-ac").arg(channels.to_string())
+            .args(["-i", "pipe:0"]).stdin(Stdio::piped());
+        filters.push(align(index, 0.0, 1.0, &format!("apad=whole_len={frames:.0},"))?);
+        streams.insert_str(0, &format!("[a{index}]"));
     }
     filters.push(format!(
         "{streams}amix=inputs={}:normalize=0,apad,atrim=end_sample={:.0}[mix]",
-        tracks.len(),
+        tracks.len() + usize::from(audio.is_some()),
         (duration * 48000.0).round_ties_even()
     ));
-    let status = cmd
-        .args([
-            "-filter_complex",
-            &filters.join(";"),
-            "-map",
-            "0:v:0",
-            "-map",
-            "[mix]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
-        .arg(out)
-        .status()?;
+    cmd.args([
+        "-filter_complex",
+        &filters.join(";"),
+        "-map",
+        "0:v:0",
+        "-map",
+        "[mix]",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+    ]).arg(out);
+    let status = if let Some(audio) = audio {
+        let mut child = MediaChild::new(cmd.spawn().context("start audio mixer")?, None);
+        let mut input = child.child.stdin.take().context("missing audio mixer input")?;
+        let supplied = audio.write_pcm_f32le(&mut input);
+        drop(input);
+        let status = child.wait()?;
+        if let Err(error) = supplied {
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                return Err(error).context("write audio samples");
+            }
+        }
+        status
+    } else {
+        cmd.status()?
+    };
     ensure!(status.success(), "audio mix failed ({status})");
     Ok(())
 }

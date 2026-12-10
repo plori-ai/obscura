@@ -40,6 +40,8 @@ struct FontMonospaceFallback {
 pub struct Font {
     #[cfg(feature = "swash")]
     swash: (u32, swash::CacheKey),
+    index: u32,
+    integer_ppem: bool,
     rustybuzz: OwnedFace,
     #[cfg(feature = "std")]
     ligatures_include_space: std::sync::OnceLock<bool>,
@@ -49,6 +51,14 @@ pub struct Font {
     data: peniko::Font,
     id: fontdb::ID,
     monospace_fallback: Option<FontMonospaceFallback>,
+}
+
+fn integer_ppem(face: &OwnedFace) -> bool {
+    let face = face.borrow_dependent();
+    face.raw_face().table(ttf_parser::Tag::from_bytes(b"glyf")).is_some()
+        && face.raw_face().table(ttf_parser::Tag::from_bytes(b"head"))
+            .and_then(|head| head.get(17))
+            .is_some_and(|flags| flags & 8 != 0)
 }
 
 fn has_space_ligature(face: &RustybuzzFace<'_>) -> bool {
@@ -127,6 +137,15 @@ impl Font {
             offset: swash.0,
             key: swash.1,
         }
+    }
+
+    pub fn as_skrifa(&self) -> Option<skrifa::FontRef<'_>> {
+        skrifa::FontRef::from_index(self.data(), self.index).ok()
+    }
+
+    /// OpenType `head.flags` bit 3 asks a TrueType scaler for whole pixels per em.
+    pub fn scaler_ppem(&self, size: f32) -> f32 {
+        if self.integer_ppem { crate::math::roundf(size) } else { size }
     }
 }
 
@@ -210,6 +229,8 @@ impl Font {
                 let swash = swash::FontRef::from_index((*data).as_ref(), info.index as usize)?;
                 (swash.offset, swash.key)
             },
+            index: info.index,
+            integer_ppem: integer_ppem(&rustybuzz),
             rustybuzz,
             #[cfg(feature = "std")]
             ligatures_include_space: Default::default(),

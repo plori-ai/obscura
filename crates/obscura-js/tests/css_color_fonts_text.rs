@@ -3,6 +3,9 @@
 use obscura_js::runtime::ObscuraJsRuntime;
 use serde_json::json;
 
+#[path = "../../obscura-render/tests/support/font_config.rs"]
+mod font_config;
+
 fn runtime() -> ObscuraJsRuntime {
     let mut rt = ObscuraJsRuntime::new();
     rt.set_dom(obscura_dom::parse_html("<main><p></p></main>"));
@@ -45,6 +48,7 @@ fn font_shorthand_validates_ranges_and_resets_inherited_features() {
 
 #[test]
 fn wrapping_longhands_inherit_independently_and_update_layout() {
+    if font_config::rerun("wrapping_longhands_inherit_independently_and_update_layout", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const parent = document.querySelector('main'), p = parent.firstElementChild;
@@ -270,6 +274,7 @@ fn letter_spacing_inherits_its_percentage_before_shaping_the_child() {
 
 #[test]
 fn wrapped_inline_offsets_union_the_untransformed_line_fragments() {
+    if font_config::rerun("wrapped_inline_offsets_union_the_untransformed_line_fragments", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(function () {
         const p = document.querySelector('p');
@@ -381,6 +386,7 @@ fn collapsed_spaces_before_a_break_do_not_widen_inline_blocks() {
 
 #[test]
 fn soft_wrap_at_a_bidi_boundary_requires_a_unicode_break_opportunity() {
+    if font_config::rerun("soft_wrap_at_a_bidi_boundary_requires_a_unicode_break_opportunity", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const p = document.querySelector('p');
@@ -434,6 +440,7 @@ fn named_alternates_preserve_feature_names_and_reject_duplicate_functions() {
 
 #[test]
 fn unavailable_named_families_fall_through_to_the_next_font() {
+    if font_config::rerun("unavailable_named_families_fall_through_to_the_next_font", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const p = document.querySelector('p');
@@ -445,9 +452,11 @@ fn unavailable_named_families_fall_through_to_the_next_font() {
         };
         const mono = width('monospace');
         return [width('sans-serif') !== mono, width('"Unavailable Sans", monospace') === mono,
-            width('-webkit-ui-sans-serif, monospace') === mono];
+            width('-webkit-ui-sans-serif, monospace') === mono,
+            width('"Segoe UI", "Helvetica Neue", monospace') === mono,
+            width('"ui-sans-serif", monospace') === mono];
     })()"#).unwrap();
-    assert_eq!(result, json!([true,true,true]));
+    assert_eq!(result, json!([true,true,true,true,true]));
 }
 
 #[test]
@@ -502,6 +511,8 @@ fn explicit_form_control_offsets_round_the_size_independently_of_position() {
 
 #[test]
 fn unbroken_soft_hyphen_range_has_no_advance_between_visible_runs() {
+    if font_config::rerun("unbroken_soft_hyphen_range_has_no_advance_between_visible_runs",
+        &["hintfull.conf", "hintslight.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const p = document.querySelector('p');
@@ -510,9 +521,11 @@ fn unbroken_soft_hyphen_range_has_no_advance_between_visible_runs() {
         const span = p.querySelector('span');
         const range = document.createRange();
         range.selectNodeContents(span.firstChild);
-        return [range.getBoundingClientRect().width, span.offsetWidth];
+        const original = [range.getBoundingClientRect().width, span.offsetWidth];
+        p.style.letterSpacing = '.125px';
+        return [...original, range.getBoundingClientRect().width, span.offsetWidth];
     })()"#).unwrap();
-    assert_eq!(result, json!([0, 0]));
+    assert_eq!(result, json!([0, 0, 0, 0]));
 }
 
 #[test]
@@ -759,6 +772,7 @@ fn inherited_caret_auto_keeps_its_color_before_keyframe_progress_zero() {
 
 #[test]
 fn zero_width_inline_edges_preserve_justification_and_hanging_spaces() {
+    if font_config::rerun("zero_width_inline_edges_preserve_justification_and_hanging_spaces", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const main = document.querySelector('main');
@@ -779,6 +793,7 @@ fn zero_width_inline_edges_preserve_justification_and_hanging_spaces() {
 
 #[test]
 fn mixed_inline_fragments_and_partial_text_ranges_share_word_geometry() {
+    if font_config::rerun("mixed_inline_fragments_and_partial_text_ranges_share_word_geometry", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const p = document.querySelector('p');
@@ -824,6 +839,8 @@ fn hinted_x_height_uses_the_whole_pixel_size_requested_by_the_font() {
 
 #[test]
 fn collapsed_space_in_a_mixed_line_follows_the_adjacent_content_and_wrap() {
+    if font_config::rerun("collapsed_space_in_a_mixed_line_follows_the_adjacent_content_and_wrap",
+        &["hintfull.conf", "hintslight.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const p = document.querySelector('p');
@@ -870,6 +887,7 @@ fn only_valid_dir_values_set_the_presentational_direction() {
 
 #[test]
 fn an_empty_inline_box_after_the_spaces_of_a_soft_wrap_stays_on_that_line() {
+    if font_config::rerun("an_empty_inline_box_after_the_spaces_of_a_soft_wrap_stays_on_that_line", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const main = document.querySelector('main');
@@ -882,6 +900,7 @@ fn an_empty_inline_box_after_the_spaces_of_a_soft_wrap_stays_on_that_line() {
 
 #[test]
 fn an_inline_box_covers_the_glyphs_that_bidi_reordering_moves_past_its_logical_edges() {
+    if font_config::rerun("an_inline_box_covers_the_glyphs_that_bidi_reordering_moves_past_its_logical_edges", &["hintfull.conf"]) { return; }
     let mut rt = runtime();
     let result = rt.evaluate(r#"(() => {
         const main = document.querySelector('main');

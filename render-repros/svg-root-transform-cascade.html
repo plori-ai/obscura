@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG transform attribute and CSS cascade</title>
+<style>
+  body { margin: 0; background: #10251f }
+  svg { display: block }
+  .replacement {
+    position: absolute;
+    left: 160px;
+    top: 113px;
+    transform: translate(-50%, -50%);
+  }
+  .individual {
+    position: absolute;
+    left: 250px;
+    top: 20px;
+    translate: 14px 9px;
+  }
+  .reset { position: absolute; left: 460px; top: 36px; transform: none }
+  .matrix { position: absolute; left: 460px; top: 120px }
+  .inner { position: absolute; left: 460px; top: 220px }
+  .nested { position: absolute; left: 250px; top: 180px; overflow: visible }
+  .foreign { position: absolute; left: 460px; top: 340px }
+  .foreign div { width: 31px; height: 17px; background: #34d399; will-change: transform }
+  .nested g { rotate: 90deg }
+</style>
+<svg class="replacement" width="180" height="120" viewBox="0 0 180 120" transform="translate(0 -8)">
+  <rect x="25" y="35" width="130" height="50" fill="#e7bd6b"/>
+</svg>
+<svg class="individual" width="145" height="120" viewBox="10 8 145 120" transform="translate(9 7)">
+  <rect x="28" y="24" width="54" height="29" fill="#2dd4bf"/>
+</svg>
+<svg class="reset" width="100" height="90" viewBox="0 0 100 90" transform="translate(21 -5)">
+  <rect x="20" y="18" width="26" height="40" fill="#93c5fd"/>
+</svg>
+<svg class="matrix" width="120" height="90" viewBox="0 0 120 90"
+     transform="translate(5 3)" style="transform: matrix(1, 0, 0, 1, 8, 10) !important">
+  <rect x="14" y="18" width="28" height="26" fill="#fda4af"/>
+</svg>
+<svg class="nested" width="145" height="120" viewBox="10 8 145 120">
+  <svg x="11" y="12" width="120" height="100" viewBox="10 8 120 100" overflow="visible">
+    <g transform="translate(40 -40)">
+      <rect x="28" y="24" width="24" height="15" fill="#fde68a"/>
+    </g>
+  </svg>
+</svg>
+<svg class="inner" width="145" height="120" viewBox="10 8 145 120">
+  <svg x="11" y="12" width="120" height="100" viewBox="10 8 120 100" transform="translate(9 7)">
+    <rect x="28" y="24" width="54" height="29" fill="#c084fc"/>
+  </svg>
+</svg>
+<svg class="foreign" width="180" height="120" transform="translate(11 7)">
+  <foreignObject x="13" y="9" width="90" height="60" transform="translate(20 6)"
+      style="transform: translate(30px, 8px); translate: 5px 3px">
+    <div></div>
+  </foreignObject>
+</svg>

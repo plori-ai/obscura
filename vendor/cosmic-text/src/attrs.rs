@@ -2,6 +2,7 @@
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::hash::{Hash, Hasher};
 use core::ops::Range;
 use rangemap::RangeMap;
@@ -400,6 +401,12 @@ impl Hash for LetterSpacing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NamedFallback {
+    pub font_id: fontdb::ID,
+    pub synthetic_bold: bool,
+}
+
 /// Text attributes
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Attrs<'a> {
@@ -409,6 +416,7 @@ pub struct Attrs<'a> {
     /// A specific database face selected by the caller. Font fallback remains
     /// available when that face does not contain a requested glyph.
     pub font_id_opt: Option<fontdb::ID>,
+    pub named_fallbacks: Option<Arc<[NamedFallback]>>,
     /// High-level CSS `font-weight` coordinate, applied only when the actual
     /// shaped face provides a `wght` axis.
     pub font_weight_axis_opt: Option<VariationValue>,
@@ -446,6 +454,7 @@ impl<'a> Attrs<'a> {
             color_opt: None,
             family: Family::SansSerif,
             font_id_opt: None,
+            named_fallbacks: None,
             font_weight_axis_opt: None,
             font_optical_size_opt: None,
             font_italic_axis: false,
@@ -582,11 +591,14 @@ impl<'a> Attrs<'a> {
     /// Check if this set of attributes can be shaped with another
     pub fn compatible(&self, other: &Self) -> bool {
         self.family == other.family
+            && self.cache_key_flags.contains(CacheKeyFlags::GEOMETRIC_PRECISION)
+                == other.cache_key_flags.contains(CacheKeyFlags::GEOMETRIC_PRECISION)
             && self.shaping_section == other.shaping_section
             && self.baseline_shift == other.baseline_shift
             && self.font_features == other.font_features
             && self.metrics_opt.map(|m| m.font_size_bits) == other.metrics_opt.map(|m| m.font_size_bits)
             && self.font_id_opt == other.font_id_opt
+            && self.named_fallbacks == other.named_fallbacks
             && self.font_weight_axis_opt == other.font_weight_axis_opt
             && self.font_optical_size_opt == other.font_optical_size_opt
             && self.font_italic_axis == other.font_italic_axis
@@ -624,6 +636,7 @@ pub struct AttrsOwned {
     pub color_opt: Option<Color>,
     pub family_owned: FamilyOwned,
     pub font_id_opt: Option<fontdb::ID>,
+    pub named_fallbacks: Option<Arc<[NamedFallback]>>,
     pub font_weight_axis_opt: Option<VariationValue>,
     pub font_optical_size_opt: Option<VariationValue>,
     pub font_italic_axis: bool,
@@ -652,6 +665,7 @@ impl AttrsOwned {
             color_opt: attrs.color_opt,
             family_owned: FamilyOwned::new(attrs.family),
             font_id_opt: attrs.font_id_opt,
+            named_fallbacks: attrs.named_fallbacks.clone(),
             font_weight_axis_opt: attrs.font_weight_axis_opt,
             font_optical_size_opt: attrs.font_optical_size_opt,
             font_italic_axis: attrs.font_italic_axis,
@@ -677,6 +691,7 @@ impl AttrsOwned {
             color_opt: self.color_opt,
             family: self.family_owned.as_family(),
             font_id_opt: self.font_id_opt,
+            named_fallbacks: self.named_fallbacks.clone(),
             font_weight_axis_opt: self.font_weight_axis_opt,
             font_optical_size_opt: self.font_optical_size_opt,
             font_italic_axis: self.font_italic_axis,

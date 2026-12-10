@@ -10,6 +10,83 @@ fn render(descriptors: &str, declarations: &str, text: &str) -> tiny_skia::Pixma
     paint_dom(&parse_html(&html), (240.0, 180.0), None).unwrap()
 }
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
+#[test]
+fn missing_bold_face_expands_ink_without_changing_advances() {
+    if font_config::rerun("missing_bold_face_expands_ink_without_changing_advances",
+        &["hintslight.conf", "hintfull.conf"]) { return; }
+    let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../../render-repros/local-assets/rectangle.ttf"));
+    let render = |weight, synthesis, content| {
+        let tree = parse_html(&format!(r#"<style>
+            @font-face {{ font-family: single; src: url(data:font/ttf;base64,{font}); }}
+            body {{ background: white; }}
+            section {{ font-synthesis: {synthesis}; }}
+            span {{ display: inline-block; font: {weight} 48px single; }}
+            </style><section><span id=text>{content}</span></section>"#));
+        let layout = obscura_render::prepare_dom(&tree, (240., 100.), None, &mut Default::default()).unwrap();
+        let width = layout.document_rect(tree.get_element_by_id("text").unwrap()).unwrap().width;
+        let image = paint_dom(&tree, (240., 100.), None).unwrap();
+        (width, image)
+    };
+    let regular = render(400, "weight", "AAAA");
+    let synthetic = render(700, "weight", "AAAA");
+    let disabled = render(700, "none", "AAAA");
+    assert_eq!(regular.0, synthetic.0);
+    assert_eq!(regular.0, disabled.0);
+    assert_eq!(regular.1.data(), disabled.1.data());
+    let ink = |image: &tiny_skia::Pixmap| image.pixels().iter().map(|p| u64::from(255 - p.red())).sum::<u64>();
+    assert!(ink(&synthetic.1) > ink(&regular.1));
+    let mixed = render(700, "weight", "AA<i style='font-style:normal;font-synthesis:none'>AA</i>");
+    assert_eq!(synthetic.0, mixed.0);
+    for ((mixed, regular), synthetic) in mixed.1.pixels().chunks(240)
+        .zip(regular.1.pixels().chunks(240)).zip(synthetic.1.pixels().chunks(240)) {
+        assert_eq!(mixed[..104], synthetic[..104]);
+        assert_eq!(mixed[104..], regular[104..]);
+    }
+}
+
+#[test]
+fn an_automatic_weight_range_uses_bold_variations_from_the_font() {
+    if font_config::rerun("an_automatic_weight_range_uses_bold_variations_from_the_font", &["hintfull.conf"]) { return; }
+    let font: String = include_str!("fonts/obscura-vf-test.woff2.b64").split_whitespace().collect();
+    let render = |descriptor| {
+        let tree = parse_html(&format!(r#"<style>
+            @font-face {{ font-family: Variable; src: url(data:font/woff2;base64,{font}); {descriptor} }}
+            p {{ font: 700 48px Variable; }}
+            </style><p>AMMA</p>"#));
+        paint_dom(&tree, (240., 100.), None).unwrap()
+    };
+    let range = render("font-weight:100 900").take();
+    assert_eq!(render("font-weight:auto").data(), range);
+    assert_eq!(render("").data(), range);
+}
+
+#[test]
+fn geometric_precision_changes_advances_for_an_inherited_web_font() {
+    if font_config::rerun("geometric_precision_changes_advances_for_an_inherited_web_font",
+        &["hintslight.conf", "hintfull.conf", "antialias-off.conf"]) { return; }
+    let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../assets/liberation-sans.ttf"));
+    let tree = parse_html(&format!(r#"<style>
+        @font-face {{ font-family: web; src: url(data:font/ttf;base64,{font}); }}
+        section {{ font: 16.5px/1.2 web; text-rendering: geometricPrecision; }}
+        span {{ display: inline-block; }}
+        #auto {{ text-rendering: initial; }}
+        #ch {{ width: 8ch; }}
+        </style><section><span id=precise>AV AVATAR</span><span id=auto>AV AVATAR</span>
+        <span id=zeros>00000000</span><span id=ch></span></section>"#));
+    let layout = obscura_render::prepare_dom(&tree, (400., 120.), None, &mut Default::default()).unwrap();
+    let width = |id| layout.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
+    if !std::env::var_os("FONTCONFIG_FILE").is_some_and(|path| std::path::Path::new(&path).ends_with("antialias-off.conf")) {
+        assert_eq!(width("auto"), 87.);
+    }
+    assert_eq!(width("precise"), 85.578125);
+    assert!((width("ch") - width("zeros")).abs() <= 1.0 / 64.0);
+    assert_eq!(layout.computed_svg_paint(&tree, tree.get_element_by_id("precise").unwrap())["text-rendering"],
+        "geometricprecision");
+}
+
 #[test]
 fn feature_settings_on_the_face_supply_the_default_glyph_substitutions() {
     let face = render("font-feature-settings:'liga' off", "", "office");
@@ -91,6 +168,7 @@ fn ligatures_can_form_across_spaces_without_disabling_unrelated_line_breaks() {
 
 #[test]
 fn character_relative_margins_and_padding_use_the_same_advance_as_width() {
+    if font_config::rerun("character_relative_margins_and_padding_use_the_same_advance_as_width", &["hintfull.conf"]) { return; }
     let tree = parse_html("<style>*{margin:0}div{position:absolute;left:0;top:0;font:40px monospace;width:1ch;margin-top:1ch;padding-left:1ch}</style><div id='box'></div>");
     let layout = obscura_render::layout_dom(&tree, (200.0, 120.0));
     let rect = layout.rects[&tree.get_element_by_id("box").unwrap()];

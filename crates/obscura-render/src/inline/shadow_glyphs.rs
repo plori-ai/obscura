@@ -5,8 +5,8 @@ use std::ops::Range;
 pub(super) struct Ink<'a> {
     pub glyph: &'a LayoutGlyph,
     pub physical: PhysicalGlyph,
-    rotation: i8,
-    scale_x: f32,
+    pub rotation: i8,
+    pub scale_x: f32,
 }
 
 pub(super) fn offset(x: i32, y: i32, rotation: i8, scale_x: f32) -> (i32, i32) {

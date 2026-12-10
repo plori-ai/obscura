@@ -2,8 +2,7 @@
 //!
 //! Phase 5a. Fills each element's border box with its background color over a
 //! white page. Text rendering arrives with the text step; borders and images
-//! are later enhancements. Pure Rust (tiny-skia, CPU), deterministic, no system
-//! dependencies, so a screenshot is reproducible across hosts.
+//! are later enhancements. The default CPU backend is tiny-skia.
 
 #[path = "layers.rs"]
 mod layers;
@@ -18,19 +17,24 @@ mod hit_order;
 mod generated_layer;
 mod transform_values;
 mod gradient_ramp;
+pub(crate) use gradient_ramp::RecordedGradient;
 mod object_view_box;
+use crate::recording::{self, Phase};
 use object_view_box::ViewBox;
 mod foreign_object;
+mod group_surfaces;
 mod embedded_svg;
 mod svg_effect;
 mod svg_filter;
 mod svg_path_length;
+mod svg_retained;
 mod svg_transform;
 mod svg_view;
 mod svg_text;
 
 #[path = "clip_mask.rs"]
 mod clip_mask;
+use crate::raster::{self, Class};
 use crate::style::svg_css_presentation_attribute;
 use crate::svg_style::absolute_length as svg_absolute_length;
 use clip_mask::{box_clip_mask, cached_box_overflow_clip_mask, cached_overflow_clip_mask, OverflowClipMaskCache};
@@ -110,8 +114,45 @@ impl RenderResourceLoader for HttpResourceLoader {
     }
 }
 
+fn next_raster_version() -> u64 {
+    static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+struct StaticImage {
+    version: u64,
+    intrinsic: (f32, f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ImageSourceKey {
+    generation: u64,
+    selection_density: u32,
+    fitted: [u32; 4],
+    clip: [u32; 4],
+    options: RasterOptions,
+}
+
+impl StaticImage {
+    fn local_rects(self, style: &crate::LayoutStyle, border: crate::Rect, rem: f32, viewport: (f32, f32), density: f32)
+        -> (crate::Rect, crate::Rect) {
+        let content = crate::style::transform_box::content_rect(style, &crate::Rect { x: 0., y: 0., ..border });
+        fitted_image_rects(&content, self.intrinsic, style.object_fit, style.object_position,
+            ViewBox::from_style(style, rem, viewport, density).as_ref())
+    }
+
+    fn key(self, style: &crate::LayoutStyle, border: crate::Rect, rem: f32, viewport: (f32, f32), density: f32) -> ImageSourceKey {
+        let (fitted, clip) = self.local_rects(style, border, rem, viewport, density);
+        let bits = |r: crate::Rect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
+        ImageSourceKey { generation: self.version, selection_density: density.to_bits(), fitted: bits(fitted),
+            clip: bits(clip), options: RasterOptions::from_style(style) }
+    }
+}
+
 enum CachedResource {
     Bytes {
+        version: u64,
         bytes: Arc<[u8]>,
         intrinsic: std::sync::OnceLock<Option<crate::ReplacedIntrinsic>>,
         static_raster: std::sync::OnceLock<bool>,
@@ -187,9 +228,11 @@ const RASTER_PAINT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const RASTER_PAINT_CACHE_ENTRIES: usize = 64;
 const RASTER_PAINT_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct RasterOptions {
     nearest: bool,
+    #[cfg(feature = "skia")]
+    optimize_contrast: bool,
     ignore_orientation: bool,
 }
 
@@ -207,6 +250,8 @@ impl RasterOptions {
                 property("image-rendering"),
                 Some("pixelated" | "crisp-edges" | "-webkit-optimize-contrast")
             ),
+            #[cfg(feature = "skia")]
+            optimize_contrast: property("image-rendering") == Some("-webkit-optimize-contrast"),
             ignore_orientation: property("image-orientation") == Some("none"),
         }
     }
@@ -226,6 +271,7 @@ struct HtmlImageRequests {
     // Request key, failure state, arena identity, generation, successful metadata.
     nodes: HashMap<NodeId, (Arc<str>, bool, u64, Option<u64>, Option<crate::ReplacedIntrinsic>)>,
     cohorts: HashMap<Arc<str>, HtmlImageCohort>,
+    displayed: HashMap<NodeId, (u64, SelectedImage, crate::ReplacedIntrinsic)>,
     next_generation: u64,
     successful_keys: usize,
 }
@@ -268,6 +314,7 @@ impl HtmlImageRequests {
     }
 
     fn observe(&mut self, node: NodeId, key: &str, failed: bool, allocation: u64) {
+        if failed { self.displayed.remove(&node); }
         if let Some((old, state, identity, _, intrinsic)) = self.nodes.get_mut(&node) {
             if old.as_ref() == key && *identity == allocation {
                 if *state == failed { return; }
@@ -317,6 +364,7 @@ impl HtmlImageRequests {
                 *failed = intrinsic.is_none();
                 *metadata = intrinsic;
                 if intrinsic.is_some() { *attempt = None; }
+                else { self.displayed.remove(node); }
             }
         }
         match (had_success, cohort.successful != 0) {
@@ -405,6 +453,15 @@ impl<'a> TextFillView<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RasterGrid {
+    allocation: u64,
+    outer: f32,
+    density: f32,
+    phase: (f32, f32),
+    kept: bool,
+}
+
 /// Page-scoped raw resource bytes shared by layout preparation and repeated
 /// paints. Entries are FIFO-bounded by both count and retained byte size.
 /// Successful bytes use `Arc` so consumers never clone an image/font body.
@@ -417,11 +474,21 @@ pub struct RenderResourceCache {
     order: VecDeque<String>,
     retained_bytes: usize,
     overflow_masks: OverflowClipMaskCache,
+    group_surfaces: group_surfaces::GroupSurfaces,
+    raster_densities: HashMap<NodeId, RasterGrid>,
+    web_fonts: WebFontCache,
+    replay_density: bool,
+    inline_image_versions: VecDeque<(String, Option<StaticImage>)>,
+    inline_version_bytes: usize,
     layers: layers::RasterLayers,
     text_fills: TextFills,
     canvas_origins: HashMap<String, String>,
     raster_paints: VecDeque<CachedRasterPaint>,
     raster_paint_bytes: usize,
+    #[cfg(feature = "skia")]
+    decoded_rasters: image_resample::decoded::Cache,
+    #[cfg(feature = "skia")]
+    projected_images: Option<ProjectedImages>,
     max_entries: usize,
     max_bytes: usize,
     content_image_intrinsics: HashMap<obscura_dom::tree::NodeId, RememberedContentImageIntrinsic>,
@@ -472,12 +539,22 @@ impl RenderResourceCache {
             order: VecDeque::new(),
             retained_bytes: 0,
             overflow_masks: OverflowClipMaskCache::default(),
+            group_surfaces: Default::default(),
+            raster_densities: Default::default(),
+            web_fonts: WebFontCache::default(),
+            replay_density: false,
+            inline_image_versions: Default::default(),
+            inline_version_bytes: 0,
             layers: Default::default(),
             text_fills: TextFills::default(),
             canvas_origins: HashMap::new(),
             embedded_documents: HashMap::new(),
             raster_paints: VecDeque::new(),
             raster_paint_bytes: 0,
+            #[cfg(feature = "skia")]
+            decoded_rasters: Default::default(),
+            #[cfg(feature = "skia")]
+            projected_images: None,
             max_entries,
             max_bytes,
             content_image_intrinsics: HashMap::new(),
@@ -549,16 +626,22 @@ impl RenderResourceCache {
         if !self.document_scoped { return None; }
         let mut requests = self.html_image_requests.borrow_mut();
         let (key, failed, allocation, _, intrinsic) = requests.nodes.get(&node)?;
-        if tree.node_allocation_generation(node) != Some(*allocation)
-            || key.as_ref() != image_resource_key(url, profile) {
+        let same_node = tree.node_allocation_generation(node) == Some(*allocation);
+        if !same_node || key.as_ref() != image_resource_key(url, profile) {
             requests.forget(node);
+            if !same_node { requests.displayed.remove(&node); }
             return None;
         }
         if *failed { Some(None) } else { intrinsic.map(Some) }
     }
 
     fn failed_html_image(&self, tree: &DomTree, node: NodeId, url: &str, profile: ImageRequestProfile) -> bool {
-        self.known_html_image(tree, node, url, profile) == Some(None)
+        // Paint can ask about the previous visible image while another URL is
+        // still pending. It must leave the selected attempt registered.
+        self.html_image_requests.borrow().nodes.get(&node).is_some_and(|(key, failed, allocation, _, _)| {
+            *failed && tree.node_allocation_generation(node) == Some(*allocation)
+                && key.as_ref() == image_resource_key(url, profile)
+        })
     }
 
     fn observe_html_image(&self, tree: &DomTree, node: NodeId, url: &str, profile: ImageRequestProfile, outcome: Option<Option<crate::ReplacedIntrinsic>>) {
@@ -566,6 +649,7 @@ impl RenderResourceCache {
         let mut requests = self.html_image_requests.borrow_mut();
         if url.starts_with("data:") {
             requests.forget(node);
+            if outcome == Some(None) { requests.displayed.remove(&node); }
             return;
         }
         if let Some(allocation) = tree.node_allocation_generation(node) {
@@ -576,6 +660,70 @@ impl RenderResourceCache {
                 requests.observe(node, &key, outcome == Some(None), allocation);
             }
         }
+    }
+
+    fn remember_displayed_image(&self, tree: &DomTree, node: NodeId, source: &SelectedImage, intrinsic: crate::ReplacedIntrinsic) {
+        if !self.document_scoped { return; }
+        let Some(allocation) = tree.node_allocation_generation(node) else { return; };
+        let mut requests = self.html_image_requests.borrow_mut();
+        let displayed = &mut requests.displayed;
+        if let Some((old_allocation, old_source, old_intrinsic)) = displayed.get_mut(&node) {
+            *old_allocation = allocation;
+            if old_source != source { *old_source = source.clone(); }
+            *old_intrinsic = intrinsic;
+        } else if displayed.len() < MAX_HTML_IMAGE_REQUESTS {
+            displayed.insert(node, (allocation, source.clone(), intrinsic));
+        }
+    }
+
+    fn clear_html_image(&self, node: NodeId) {
+        if !self.document_scoped { return; }
+        let mut requests = self.html_image_requests.borrow_mut();
+        requests.forget(node);
+        requests.displayed.remove(&node);
+    }
+
+    /// A transport completion can replace a different URL in retained layout,
+    /// even when the element's two CSS dimensions are fixed.
+    pub fn image_request_replaces_displayed(&self, url: &str, profile: ImageRequestProfile, generation: Option<u64>) -> bool {
+        let Some(generation) = generation else { return false; };
+        let key = image_resource_key(url, profile);
+        let requests = self.html_image_requests.borrow();
+        requests.cohorts.get(key.as_str()).and_then(|cohort| cohort.attempts.get(&generation))
+            .is_some_and(|nodes| nodes.iter().any(|node| {
+                requests.displayed.get(node).is_some_and(|(_, source, _)| {
+                    image_resource_key(&source.resolved_url, source.profile) != key
+                })
+            }))
+    }
+
+    // A pending replacement keeps the previous image and its intrinsic size
+    // on screen until the selected request either succeeds or fails.
+    fn html_image_for_layout(&mut self, tree: &DomTree, node: NodeId, source: SelectedImage)
+        -> (SelectedImage, Option<crate::ReplacedIntrinsic>)
+    {
+        let url = &source.resolved_url;
+        let profile = source.profile;
+        let intrinsic = self.html_image_intrinsic(tree, node, url, profile);
+        if let Some(intrinsic) = intrinsic {
+            self.remember_displayed_image(tree, node, &source, intrinsic);
+        } else if !url.starts_with("data:") && self.resolved_url(url, None).is_some()
+            && !self.failed_html_image(tree, node, url, profile)
+        {
+            let requests = self.html_image_requests.borrow();
+            if let Some((allocation, previous, intrinsic)) = requests.displayed.get(&node) {
+                let previous_bytes_available = previous.resolved_url.starts_with("data:") || matches!(
+                    self.entries.get(&image_resource_key(&previous.resolved_url, previous.profile)),
+                    Some(CachedResource::Bytes { .. })
+                );
+                if tree.node_allocation_generation(node) == Some(*allocation) && previous_bytes_available {
+                    return (previous.clone(), Some(*intrinsic));
+                }
+            }
+        } else {
+            self.html_image_requests.borrow_mut().displayed.remove(&node);
+        }
+        (source, intrinsic)
     }
 
     fn resolved_url(&self, src: &str, base_url: Option<&str>) -> Option<String> {
@@ -853,45 +1001,25 @@ impl RenderResourceCache {
         base_url: Option<&str>,
     ) -> Option<Option<(String, f32, f32)>> {
         let resolved_url = self.resolved_url(src, base_url)?;
-        if resolved_url.starts_with("data:") {
-            let mut scratch = RenderResourceCache::with_loader_and_limits(|_url: &str| None, 0, 0);
-            return Some(
-                fetch_bytes(&resolved_url, None, &mut scratch)
-                    .and_then(|bytes| image_metadata_from_bytes(&bytes))
-                    .map(|(width, height)| (resolved_url, width, height)),
-            );
-        }
-        let key = network_resource_url(&resolved_url);
-        if self.stopped.contains(&key) { return Some(None); }
-        match self.entries.get(&key) {
-            Some(entry @ CachedResource::Bytes { .. }) => Some(
-                entry.image_intrinsic().and_then(crate::ReplacedIntrinsic::natural_size)
-                    .map(|(width, height)| (resolved_url, width, height)),
-            ),
-            Some(CachedResource::Missing(at)) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
-                Some(None)
-            }
-            _ => None,
-        }
+        let intrinsic = self.cached_profiled_image_intrinsic(&resolved_url, ImageRequestProfile::NoCorsInclude)?;
+        Some(intrinsic.and_then(crate::ReplacedIntrinsic::natural_size)
+            .map(|(width, height)| (resolved_url, width, height)))
     }
 
-    fn cached_profiled_image_metadata(
+    fn cached_profiled_image_intrinsic(
         &self,
-        src: &str,
-        base_url: Option<&str>,
+        resolved_url: &str,
         profile: ImageRequestProfile,
-    ) -> Option<Option<(String, f32, f32)>> {
-        let resolved_url = self.resolved_url(src, base_url)?;
+    ) -> Option<Option<crate::ReplacedIntrinsic>> {
         if resolved_url.starts_with("data:") {
-            return self.cached_image_metadata(&resolved_url, None);
+            let mut scratch = RenderResourceCache::with_loader_and_limits(|_url: &str| None, 0, 0);
+            return Some(fetch_bytes(resolved_url, None, &mut scratch)
+                .and_then(|bytes| image_intrinsic_metadata(&bytes)));
         }
-        let key = image_resource_key(&resolved_url, profile);
+        let key = image_resource_key(resolved_url, profile);
         if self.stopped.contains(&key) { return Some(None); }
         match self.entries.get(&key) {
-            Some(entry @ CachedResource::Bytes { .. }) => Some(
-                entry.image_intrinsic().and_then(crate::ReplacedIntrinsic::natural_size)
-                    .map(|(width, height)| (resolved_url, width, height)),
-            ),
+            Some(entry @ CachedResource::Bytes { .. }) => Some(entry.image_intrinsic()),
             Some(CachedResource::Missing(at)) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
                 Some(None)
             }
@@ -930,36 +1058,36 @@ impl RenderResourceCache {
         viewport: (f32, f32),
         base_url: Option<&str>,
     ) -> Option<(String, f32, bool, Option<(f32, f32)>)> {
-        let (src, density) = resolve_img_url(tree, id, viewport)?;
+        let Some((src, density)) = resolve_img_url(tree, id, viewport) else {
+            self.clear_html_image(id);
+            return None;
+        };
         let resolved_url = self.resolved_url(&src, base_url).unwrap_or(src);
         let profile = image_request_profile(tree, id);
-        if let Some(intrinsic) = self.known_html_image(tree, id, &resolved_url, profile) {
-            let dimensions = intrinsic.and_then(crate::ReplacedIntrinsic::natural_size)
-                .map(|(width, height)| (width / density, height / density));
-            return Some((resolved_url, density, true, dimensions));
-        }
-        let mut metadata = self.cached_profiled_image_metadata(&resolved_url, None, profile);
-        let can_track = self.document_scoped && {
-            let requests = self.html_image_requests.borrow();
-            requests.nodes.contains_key(&id) || requests.nodes.len() < MAX_HTML_IMAGE_REQUESTS
+        let outcome = if let Some(intrinsic) = self.known_html_image(tree, id, &resolved_url, profile) {
+            Some(intrinsic)
+        } else {
+            let mut outcome = self.resolved_url(&resolved_url, None)
+                .and_then(|url| self.cached_profiled_image_intrinsic(&url, profile));
+            if self.document_scoped && outcome == Some(None)
+                && matches!(self.entries.get(&image_resource_key(&resolved_url, profile)), Some(CachedResource::Missing(_)))
+            {
+                let requests = self.html_image_requests.borrow();
+                if requests.nodes.contains_key(&id) || requests.nodes.len() < MAX_HTML_IMAGE_REQUESTS {
+                    // An earlier element's failure does not end a new request.
+                    outcome = None;
+                }
+            }
+            self.observe_html_image(tree, id, &resolved_url, profile, outcome);
+            outcome
         };
-        if can_track && metadata == Some(None)
-            && matches!(self.entries.get(&image_resource_key(&resolved_url, profile)), Some(CachedResource::Missing(_))) {
-            metadata = None;
+        let source = SelectedImage { resolved_url, density, profile };
+        if let Some(Some(intrinsic)) = outcome {
+            self.remember_displayed_image(tree, id, &source, intrinsic);
         }
-        let outcome = metadata.as_ref().map(|dimensions| dimensions.as_ref().and_then(|_| {
-            self.entries.get(&image_resource_key(&resolved_url, profile)).and_then(CachedResource::image_intrinsic)
-        }));
-        self.observe_html_image(tree, id, &resolved_url, profile, outcome);
-        match metadata {
-            None => Some((resolved_url, density, false, None)),
-            Some(dimensions) => Some((
-                resolved_url,
-                density,
-                true,
-                dimensions.map(|(_, width, height)| (width / density, height / density)),
-            )),
-        }
+        let dimensions = outcome.flatten().and_then(crate::ReplacedIntrinsic::natural_size)
+            .map(|(width, height)| (width / density, height / density));
+        Some((source.resolved_url, density, outcome.is_some(), dimensions))
     }
 
     /// Cache-only poster selection for one live `<video>`. Poster images use
@@ -985,13 +1113,14 @@ impl RenderResourceCache {
         }
         let resolved_url = self.resolved_url(poster, base_url)?;
         let profile = image_request_profile(tree, id);
-        match self.cached_profiled_image_metadata(&resolved_url, None, profile) {
+        match self.resolved_url(&resolved_url, None)
+            .and_then(|url| self.cached_profiled_image_intrinsic(&url, profile)) {
             None => Some((resolved_url, profile, false, None)),
             Some(dimensions) => Some((
                 resolved_url,
                 profile,
                 true,
-                dimensions.map(|(_, width, height)| (width, height)),
+                dimensions.and_then(crate::ReplacedIntrinsic::natural_size),
             )),
         }
     }
@@ -1118,11 +1247,114 @@ impl RenderResourceCache {
         self.retained_bytes = self.retained_bytes.saturating_add(size);
         self.order.push_back(url.clone());
         self.entries.insert(url, CachedResource::Bytes {
+            version: next_raster_version(),
             bytes,
             intrinsic: std::sync::OnceLock::new(),
             static_raster: std::sync::OnceLock::new(),
             decoded,
         });
+    }
+
+    fn static_image(&mut self, tree: &DomTree, id: NodeId, image: &SelectedImage) -> Option<StaticImage> {
+        if self.failed_html_image(tree, id, &image.resolved_url, image.profile) {
+            return None;
+        }
+        if image.resolved_url.starts_with("data:") {
+            let url = &image.resolved_url;
+            if let Some((_, version)) = self.inline_image_versions.iter().find(|(key, _)| key == url) {
+                return *version;
+            }
+            if url.len() > self.max_bytes || self.max_entries == 0 { return None; }
+            let bytes = fetch_bytes(url, None, self)?;
+            return self.remember_inline_image_version(url, &bytes);
+        }
+        let key = image_resource_key(&image.resolved_url, image.profile);
+        if self.stopped.contains(&key) { return None; }
+        match self.entries.get(&key)? {
+            CachedResource::Bytes { version, decoded: Some(image), .. } => Some(StaticImage {
+                version: *version, intrinsic: (image.width() as f32, image.height() as f32),
+            }),
+            entry @ CachedResource::Bytes { bytes, version, static_raster, .. }
+                if *static_raster.get_or_init(|| static_raster_cacheable(bytes)) => {
+                    Some(StaticImage { version: *version, intrinsic: entry.image_intrinsic()?.natural_size()? })
+                }
+            _ => None,
+        }
+    }
+
+    fn remember_inline_image_version(&mut self, url: &str, bytes: &[u8]) -> Option<StaticImage> {
+        if let Some((_, version)) = self.inline_image_versions.iter().find(|(key, _)| key == url) {
+            return *version;
+        }
+        if url.len() > self.max_bytes || self.max_entries == 0 { return None; }
+        let version = static_raster_cacheable(bytes).then(|| image_metadata_from_bytes(bytes)).flatten()
+            .map(|intrinsic| StaticImage { version: next_raster_version(), intrinsic });
+        while self.inline_image_versions.len() >= self.max_entries
+            || self.inline_version_bytes + url.len() > self.max_bytes {
+            let (url, _version) = self.inline_image_versions.pop_front()?;
+            self.inline_version_bytes -= url.len();
+            #[cfg(feature = "skia")]
+            if let Some(version) = _version {
+                self.decoded_rasters.remove(version.version);
+            }
+        }
+        self.inline_version_bytes += url.len();
+        self.inline_image_versions.push_back((url.to_owned(), version));
+        version
+    }
+
+    pub fn invalidate_raster_densities(&mut self, tree: &DomTree, changes: Option<&HashMap<NodeId, crate::frame_change::RasterChange>>,
+        placement: Option<(&VideoLayers, &crate::DomLayout)>) -> Vec<NodeId> {
+        self.raster_densities.retain(|id, grid| tree.node_allocation_generation(*id) == Some(grid.allocation));
+        let Some(changes) = changes else { return Vec::new() };
+        let whole_layer_damaged = |id: NodeId| placement.is_some_and(|(_, layout)| layout.local_transforms.get(&id)
+            .is_some_and(|m| !m.is_translation() || *m != m.flattened()));
+        let mut invalid = Vec::new();
+        let mut visited = HashSet::new();
+        for (&changed, &change) in changes {
+            let mut node = Some(changed);
+            while let Some(id) = node {
+                if placement.is_some_and(|(layers, layout)| layers.placements.remains_hidden(id, layout)) { break; }
+                if id != changed || change == crate::frame_change::RasterChange::Content {
+                    if !visited.insert(id) { break; }
+                    if self.raster_densities.get(&id).is_some_and(|grid| grid.kept || !whole_layer_damaged(id)) {
+                        self.raster_densities.remove(&id);
+                        invalid.push(id);
+                    }
+                }
+                node = crate::dom::rendered_parent(tree, id);
+            }
+        }
+        invalid
+    }
+
+    fn projected_density(
+        &mut self, tree: &DomTree, laid: &crate::DomLayout, id: NodeId, style: &crate::LayoutStyle,
+        rect: &crate::Rect, image: Option<&SelectedImage>, transform: crate::Matrix4, outer: f32,
+        rem: f32, viewport: (f32, f32), prior: Option<f32>,
+    ) -> (f32, Option<(f32, f32)>) {
+        let Some(matrix) = transform.planar_affine() else { return (outer, None) };
+        let mut ideal = ((matrix.a + matrix.d).hypot(matrix.b - matrix.c)
+            + (matrix.a - matrix.d).hypot(matrix.b + matrix.c)) * 0.5 * outer;
+        let mut image_origin = None;
+        let image_only = image.is_some() && !has_background(style) && style.border == crate::Edges::default()
+            && style.border_image.is_none() && style.box_shadow.is_none() && style.outline.used_width() == 0.
+            && style.before_pseudo.is_none() && style.after_pseudo.is_none()
+            && style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).is_zero();
+        if let Some(image) = image.filter(|_| image_only && (ideal > outer || prior.is_some_and(|density| density > outer))) {
+            if let Some(source) = self.static_image(tree, id, image) {
+                let (fitted, _) = source.local_rects(style, *rect, rem, viewport, image.density);
+                let fitted = pixel_snapped_rect(&crate::Rect { x: rect.x + fitted.x, y: rect.y + fitted.y, ..fitted });
+                let native = (source.intrinsic.0 / fitted.width).max(source.intrinsic.1 / fitted.height);
+                if native.is_finite() && native > 0. {
+                    let levels = (native / ideal).log2().floor().max(0.);
+                    ideal = native * (-levels).exp2();
+                    image_origin = Some((fitted.x, fitted.y));
+                }
+            }
+        }
+        let density = prior.filter(|&prior| prior >= outer).unwrap_or(ideal);
+        if density > outer && density.is_finite() && projected_density_supported(tree, laid, id) { (density, image_origin) } else { (outer, None) }
     }
 
     fn insert_missing(&mut self, url: String) {
@@ -1149,8 +1381,10 @@ impl RenderResourceCache {
 
     fn remove_entry(&mut self, url: &str) {
         self.canvas_origins.remove(url);
-        if let Some(CachedResource::Bytes { bytes, .. }) = self.entries.remove(url) {
+        if let Some(CachedResource::Bytes { bytes, version: _version, .. }) = self.entries.remove(url) {
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes.len());
+            #[cfg(feature = "skia")]
+            self.decoded_rasters.remove(_version);
         }
         self.raster_paints.retain(|entry| {
             if entry.resource_key == url {
@@ -1160,6 +1394,42 @@ impl RenderResourceCache {
                 true
             }
         });
+    }
+
+    #[cfg(feature = "skia")]
+    fn decoded_raster(
+        &mut self,
+        resource_key: Option<&str>,
+        inline_url: Option<&str>,
+        bytes: &Arc<[u8]>,
+        ignore_orientation: bool,
+    ) -> Option<(Arc<Pixmap>, Option<image_resample::decoded::Key>)> {
+        let key = match resource_key.and_then(|key| self.entries.get(key)) {
+            Some(CachedResource::Bytes { bytes: current, version, static_raster, decoded, .. })
+                if Arc::ptr_eq(current, bytes) => {
+                    let key = image_resample::decoded::Key { generation: *version, ignore_orientation, mip: None };
+                    if let Some(pixels) = decoded {
+                        frame_stats::decoded_source(true);
+                        recording::raster_version(pixels, current);
+                        return Some((Arc::clone(pixels), Some(key)));
+                    }
+                    static_raster.get_or_init(|| static_raster_cacheable(current)).then_some(key)
+                }
+            _ => inline_url.and_then(|url| self.remember_inline_image_version(url, bytes))
+                .map(|image| image_resample::decoded::Key { generation: image.version, ignore_orientation, mip: None }),
+        };
+        if let Some(pixels) = key.and_then(|key| self.decoded_rasters.get(key)) {
+            frame_stats::decoded_source(true);
+            return Some((pixels, key));
+        }
+        frame_stats::decoded_source(false);
+        let image = decode_raster_image(bytes, ignore_orientation)?;
+        let size = tiny_skia::IntSize::from_wh(image.width(), image.height())?;
+        let pixels = Arc::new(Pixmap::from_vec(premultiply_rgba(image.into_rgba8().into_raw()), size)?);
+        if let Some(key) = key {
+            self.decoded_rasters.insert(key, &pixels);
+        }
+        Some((pixels, key))
     }
 
     fn raster_paint(
@@ -1192,9 +1462,14 @@ impl RenderResourceCache {
         let decoded = match self.entries.get(resource_key) {
             Some(CachedResource::Bytes { bytes: current, decoded: Some(raster), .. }) if Arc::ptr_eq(current, &bytes) => {
                 if raster.width() == width && raster.height() == height {
+                    recording::raster_version(raster, current);
                     return Some(Arc::clone(raster));
                 }
-                let pixels = image::RgbaImage::from_raw(raster.width(), raster.height(), raster.data().to_vec())?;
+                let straight = raster.pixels().iter().flat_map(|pixel| {
+                    let color = pixel.demultiply();
+                    [color.red(), color.green(), color.blue(), color.alpha()]
+                }).collect();
+                let pixels = image::RgbaImage::from_raw(raster.width(), raster.height(), straight)?;
                 Some(fit_raster(pixels, width, height, options)?)
             }
             _ => None,
@@ -1336,6 +1611,10 @@ pub struct CanvasSurface<'a> {
 }
 
 impl<'a> CanvasSurface<'a> {
+    pub(crate) fn size(&self) -> (u32, u32) { (self.width, self.height) }
+
+    pub(crate) fn bytes(&self) -> &'a [u8] { self.rgba }
+
     pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
         Some(Self { premultiplied: true, ..Self::from_rgba8(width, height, rgba)? })
     }
@@ -2069,7 +2348,7 @@ impl PreparedRender {
         if style.ignores_used_box_sizes() {
             return Some((0.0, 0.0));
         }
-        Some(self.layout.offset_sizes.get(&id).copied().unwrap_or((rect.width.max(0.0), rect.height.max(0.0))))
+        Some((rect.width.max(0.0), rect.height.max(0.0)))
     }
 
     pub fn hidden_content_ancestor(&self, tree: &DomTree, id: obscura_dom::tree::NodeId) -> Option<obscura_dom::tree::NodeId> {
@@ -2159,11 +2438,22 @@ impl PreparedRender {
 
     pub fn viewport_matrix(&self, id: NodeId, scroll: &ResolvedScrollState) -> Option<([f32; 16], f32, f32, bool)> {
         let rect = self.layout.rects.get(&id)?;
+        Some(self.viewport_matrix_for_box(id, scroll, rect))
+    }
+
+    pub fn svg_viewport_matrix(&self, id: NodeId, scroll: &ResolvedScrollState) -> Option<([f32; 16], f32, f32, bool)> {
+        let box_rect = self.layout.rects.get(&id)?;
+        let style = self.layout.styles.get(&id)?;
+        let content = crate::style::transform_box::content_rect(style, box_rect);
+        Some(self.viewport_matrix_for_box(id, scroll, &content))
+    }
+
+    fn viewport_matrix_for_box(&self, id: NodeId, scroll: &ResolvedScrollState, rect: &crate::Rect) -> ([f32; 16], f32, f32, bool) {
         let movement = scroll.movement_for(id);
         let transform = self.layout.transforms.get(&id).copied().unwrap_or_default();
         let matrix = crate::Matrix4::translate(movement.0, movement.1, 0.)
             .then(transform).then(crate::Matrix4::translate(rect.x, rect.y, 0.));
-        Some((matrix.0, rect.width, rect.height, matrix.0.iter().enumerate().all(|(i, v)| matches!(i, 0 | 1 | 4 | 5 | 12 | 13) || *v == crate::Matrix4::IDENTITY.0[i])))
+        (matrix.0, rect.width, rect.height, matrix.0.iter().enumerate().all(|(i, v)| matches!(i, 0 | 1 | 4 | 5 | 12 | 13) || *v == crate::Matrix4::IDENTITY.0[i]))
     }
 
     pub fn hit_candidates(&self, tree: &DomTree, scroll: &ResolvedScrollState,
@@ -2613,7 +2903,7 @@ impl PreparedRender {
                 self.layout.styles.get(&id).and_then(|s| crate::color::CssColor::parse(
                     value, s.color_scheme_dark, s.color.unwrap_or(crate::color::BLACK),
                 )).map_or_else(|| value.to_owned(), crate::color::CssColor::to_css)
-            } else if matches!(prop.name, "color-interpolation" | "color-interpolation-filters") { value.to_ascii_lowercase() } else { length_value(prop.name, value) };
+            } else if matches!(prop.name, "color-interpolation" | "color-interpolation-filters" | "text-rendering") { value.to_ascii_lowercase() } else { length_value(prop.name, value) };
             out.insert(prop.name, value);
         }
         out
@@ -2871,8 +3161,10 @@ impl PreparedRender {
                 .clone()
                 .unwrap_or_else(|| "400".to_string()),
         );
-        if let Some(family) = &style.font_family {
-            out.insert("font-family", family.clone());
+        let family = style.font_family.as_deref()
+            .map(|family| if family == "initial" { crate::fonts::INITIAL_FAMILY } else { family });
+        if let Some(family) = family {
+            out.insert("font-family", family.to_owned());
         }
         out.insert(
             "line-height",
@@ -2897,7 +3189,7 @@ impl PreparedRender {
         }
         font.push(out["font-size"].clone());
         if out["line-height"] != "normal" { font.push(format!("/ {}", out["line-height"])); }
-        font.push(style.font_family.as_deref().unwrap_or(crate::fonts::INITIAL_FAMILY).to_string());
+        font.push(family.unwrap_or(crate::fonts::INITIAL_FAMILY).to_string());
         out.insert("font", font.join(" "));
         let space = style.white_space.unwrap_or_default();
         let wrapping = style.text_wrap_style.unwrap_or_default();
@@ -2972,8 +3264,8 @@ impl PreparedRender {
                     (rect.height - vertical_non_content).max(0.0),
                 ),
             };
-            out.insert("width", css_px(width));
-            out.insert("height", css_px(height));
+            out.insert("width", layout_unit_px(width));
+            out.insert("height", layout_unit_px(height));
         }
         for (index, name) in ["width", "height", "min-width", "min-height", "max-width", "max-height"].into_iter().enumerate() {
             if index >= 2 || used_size.is_none() { out.insert(name, self.computed_size(style, index)); }
@@ -4088,9 +4380,12 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
                 let (url, density) = resolve_img_url(tree, id, viewport)?;
                 let resolved_url = resolve_resource_url(&url, base_url).unwrap_or(url);
                 let profile = image_request_profile(tree, id);
-                let mut intrinsic = resources.html_image_intrinsic(tree, id, &resolved_url, profile)?;
-                intrinsic.width = intrinsic.width.map(|width| width / density);
-                intrinsic.height = intrinsic.height.map(|height| height / density);
+                let (source, intrinsic) = resources.html_image_for_layout(
+                    tree, id, SelectedImage { resolved_url, density, profile },
+                );
+                let mut intrinsic = intrinsic?;
+                intrinsic.width = intrinsic.width.map(|width| width / source.density);
+                intrinsic.height = intrinsic.height.map(|height| height / source.density);
                 // Identical density-adjusted metadata leaves every intrinsic
                 // contribution unchanged, including percentage, flex and grid
                 // sizing. The selected resource and its pixels still refresh.
@@ -4115,7 +4410,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
                 {
                     return None;
                 }
-                Some((id, SelectedImage { resolved_url, density, profile }, intrinsic))
+                Some((id, source, intrinsic))
             }).collect::<Option<Vec<_>>>();
             if let Some(updates) = updates {
                 if !sample_changed || (forward_document_sample
@@ -4360,7 +4655,8 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
             .any(|name| paint.get(name).is_some_and(|v| svg_transform::unresolved_length(v)))) {
             svg_lengths.push(id);
         }
-        if (style.transform_declared || style.has_transform_values() || style.transform_origin.is_some())
+        if (style.transform_declared || style.has_transform_values() || style.transform_origin.is_some()
+            || style.svg_animated.as_deref().is_some_and(|values| values.contains_key("#motion")))
             && tree.with_node(id, |n| n.as_element().is_some_and(|el| el.ns.as_ref() == "http://www.w3.org/2000/svg")).unwrap_or(false) {
             svg_transforms.push(id);
         }
@@ -4474,6 +4770,7 @@ fn root_surface(
     } else if reused {
         pixmap.data_mut().fill(0);
     }
+    recording::begin(&pixmap, clear);
     Some((pixmap, beneath))
 }
 
@@ -4679,109 +4976,344 @@ pub fn paint_video_region(
     scroll: &ResolvedScrollState, region: CaptureRegion, surface_color: [u8; 4],
     canvas: &dyn CanvasSurfaceSource, video: Option<(&mut VideoLayers, Option<&Pixmap>, &mut crate::damage::FrameBuffers)>,
 ) -> Result<Pixmap, CaptureError> {
+    let order = PaintOrder::new(tree, &prepared.layout);
+    let raster = CaptureRaster::resolve(tree, &prepared.layout, region)?;
+    if raster.scale != 1.0 { frame_stats::direct_scaled_frame(); }
     let mut layers = None;
     let mut surface = None;
     let mut unanchored_area = None;
+    let mut retain_native = None;
+    let mut recorded_pixels = None;
+    let mut recording_surface = None;
+    resources.layers.begin_frame();
     resources.layers.report_size();
     if let Some((cache, previous, buffers)) = video {
         buffers.set_replayed(None);
-        let owned = buffers.take_previous().filter(|_| previous.is_none());
-        let previous = previous.or(owned.as_ref());
+        let scaled = raster.resample_to.filter(|_| region.scale != 1.0);
+        let changing_raster = scaled.is_none() && buffers.native_previous.is_some();
+        let paint_region = if scaled.is_some() {
+            CaptureRegion { scale: 1.0, output_size: None, ..region }
+        } else {
+            buffers.clear_native();
+            region
+        };
+        let owned = if scaled.is_some() {
+            buffers.native_previous.take()
+        } else {
+            buffers.take_previous().filter(|_| previous.is_none())
+        };
+        let previous_raster = if scaled.is_some() { owned.as_ref() } else { previous.or(owned.as_ref()) };
         cache.report_size();
         cache.projection_viewport = None;
-        let damage = cache.placements.update(tree, &mut prepared.layout, region, &mut cache.ink, &cache.changed);
-        if let (true, Some(regions), Some(previous)) = (cache.partial, damage, previous) {
-            let frame_area = u64::from(previous.width()) * u64::from(previous.height());
+        cache.image_versions.clear();
+        if !prepared.selected_images.is_empty() {
+            let rem = tree.query_selector("html").ok().flatten().and_then(|id| prepared.layout.styles.get(&id))
+                .and_then(|style| style.font_size).unwrap_or(16.);
+            cache.image_versions.extend(prepared.selected_images.iter().filter_map(|(&id, image)| {
+                let source = resources.static_image(tree, id, image)?;
+                let style = prepared.layout.styles.get(&id)?;
+                let rect = prepared.layout.rects.get(&id).copied().unwrap_or_default();
+                Some((id, source.key(style, rect, rem, prepared.viewport, image.density)))
+            }));
+        }
+        let predict_damage = !cache.recorded_damage || recording::prediction_requested();
+        let svg_ink = if predict_damage {
+            video_svg_ink(tree, prepared, resources, scroll, paint_region, canvas, cache, &order)
+        } else {
+            cache.svg_ink.clear();
+            HashMap::new()
+        };
+        let complete_change = (cache.partial && cache.classified).then_some(cache.change);
+        let prediction = cache.placements.update(tree, &mut prepared.layout, paint_region, [raster.width, raster.height],
+            &mut cache.ink, &cache.changed, complete_change, &cache.composite_only, &order, &cache.image_versions, &svg_ink, canvas, predict_damage);
+        cache.invalidate_retained();
+        if predict_damage && cache.partial && previous_raster.is_some() {
+            if let Ok(regions) = &prediction {
+                recording::predicted(regions, (raster.width, raster.height), raster.resample_to);
+            }
+        }
+        let last_recorded_area = cache.recorded_area.take();
+        let deferred_root_ink = std::mem::take(&mut cache.deferred_root_ink);
+        let mut preview_start = None;
+        let (damage, partial) = if cache.recorded_damage {
+            let spare = if scaled.is_some() { buffers.native_spare.take() } else { buffers.take_spare() };
+            cache.full_paint = true;
+            let mut storage = std::mem::take(&mut cache.recording_storage);
+            let previous_recording = cache.previous_recording.take();
+            let defer_raster_above = last_recorded_area.filter(|_| !changing_raster && previous_raster.is_some() && raster.scale == 1.0
+                && raster.resample_to.is_none() && order.backdrop_ancestors.is_empty()
+                && order.blend_ancestors.is_empty() && order.blend_backdrops.is_empty()
+                && paint_region.output_size.is_none() && scroll.root_offset() == (0., 0.)
+                && order.scene_planes.is_empty()
+                && scroll.node_movement.iter().all(|p| *p == (0., 0.)))
+                .and_then(|area| {
+                    if area == 0 { return Some(0); }
+                    let (defer, sample) = cache.preview_cost.choose();
+                    preview_start = sample.then(frame_stats::StageClock::thread_cpu_now);
+                    defer.then_some(if deferred_root_ink { 0 } else { area * 3 })
+                });
+            let ((pixels, current), deferred_raster) = recording::capture_for_replay(|| {
+                let pixels = paint_capture_region(
+                    tree, prepared, resources, scroll, region, raster, false, surface_color, canvas,
+                    Some(cache), spare, None, &order,
+                );
+                if let Some(output) = raster.resample_to { recording::resampled(output); }
+                pixels
+            }, &mut storage, previous_recording.as_ref(), defer_raster_above);
+            let pixels = pixels.map_err(|error| {
+                resources.layers.svg.prepared.clear();
+                error
+            })?;
+            if deferred_raster { recording_surface = Some(pixels); }
+            else { recorded_pixels = Some(pixels); }
+            let regions = current.replay_regions(previous_recording.as_ref());
+            cache.recording_storage = previous_recording.unwrap_or_default();
+            cache.previous_recording = Some(current);
+            (Ok(regions), true)
+        } else {
+            (prediction, cache.partial)
+        };
+        let mut reason = match (&damage, previous_raster) {
+            _ if !partial => "unscoped layout change",
+            (_, None) => "no previous frame",
+            (Err(reason), _) => reason,
+            (Ok(_), Some(_)) => "",
+        };
+        if let (true, Ok(regions), Some(prior)) = (partial, damage, previous_raster) {
+            let frame_area = u64::from(prior.width()) * u64::from(prior.height());
+            if !cache.recorded_damage && regions.is_empty() {
+                resources.layers.svg.prepared.clear();
+                cache.full_paint = false;
+                cache.unchanged_output = true;
+                frame_stats::frame_without_damage();
+                frame_stats::partial_groups();
+                frame_stats::unanchored_damage(0);
+                let output = if scaled.is_some() {
+                    buffers.native_previous = owned;
+                    buffers.take_previous().filter(|_| previous.is_none())
+                } else { owned };
+                let copy = output.is_none().then(|| previous.cloned()).flatten();
+                frame_stats::replay_area(0, copy.as_ref().map_or(0, |p| u64::from(p.width()) * u64::from(p.height())));
+                return copy.or(output).ok_or(CaptureError::PaintFailed);
+            }
             let unanchored: u64 = regions.iter().map(|r| u64::from(r.width()) * u64::from(r.height())).sum();
             unanchored_area = Some(unanchored.min(frame_area));
-            // Glyph rounding and projected sampling depend on the capture origin.
-            let projected = cache.placements.projected_extent();
-            let anchored = if prepared.layout.text_engine.is_empty() && projected.is_none() {
-                None
-            } else {
-                let (right, bottom) = regions.iter().fold(projected.unwrap_or_default(), |(x, y), r| (x.max(r.right()), y.max(r.bottom())));
-                tiny_skia::IntRect::from_ltrb(0, 0, right, bottom)
-            };
-            let patches = anchored.as_ref().map_or(regions.as_slice(), std::slice::from_ref);
-            let area: u64 = patches.iter().map(|r| u64::from(r.width()) * u64::from(r.height())).sum();
-            let replayable = |rects: &[tiny_skia::IntRect], area: u64| region.output_size.is_none()
-                && area * 3 < frame_area
-                && rects.iter().all(|r| r.left() >= 0 && r.top() >= 0 && r.right() <= previous.width() as i32 && r.bottom() <= previous.height() as i32)
-                && scroll.root_offset() == (0.,0.) && scroll.node_movement.iter().all(|p| *p == (0.,0.));
-            if anchored.is_some() && !cache.placements.reads_backdrop() && replayable(&regions, unanchored)
-                && region.width == previous.width() as f32 && region.height == previous.height() as f32 {
+            let replayable = !changing_raster && paint_region.output_size.is_none()
+                && unanchored * 3 < frame_area
+                && regions.iter().all(|r| r.left() >= 0 && r.top() >= 0 && r.right() <= prior.width() as i32 && r.bottom() <= prior.height() as i32)
+                && scroll.root_offset() == (0.,0.) && scroll.node_movement.iter().all(|p| *p == (0.,0.))
+                && raster.width == prior.width() && raster.height == prior.height()
+                && (raster.scale < 1.0
+                    || (paint_region.width == prior.width() as f32 && paint_region.height == prior.height() as f32))
+                && scaled.is_none_or(|size| buffers.has_output(previous, size));
+            reason = "damage not replayable";
+            if replayable && cache.recorded_damage && regions.is_empty() {
+                resources.layers.svg.prepared.clear();
+                cache.recorded_area = Some(0);
+                cache.deferred_root_ink = recording_surface.is_some();
+                let spare = recorded_pixels.or(recording_surface).unwrap();
+                cache.full_paint = false;
+                cache.unchanged_output = true;
+                frame_stats::frame_without_damage();
+                frame_stats::partial_groups();
+                frame_stats::unanchored_damage(0);
+                frame_stats::replay_area(0, 0);
+                if let Some(size) = scaled {
+                    buffers.native_previous = owned;
+                    buffers.native_spare = Some(spare);
+                    return buffers.resample_output(previous, size, Some(&[]))
+                        .map(|(output, _)| output).ok_or(CaptureError::AllocationLimitExceeded);
+                }
+                return Ok(buffers.patch_previous(owned.unwrap_or_else(|| previous.unwrap().clone()), spare, &[]));
+            }
+            if replayable {
+                cache.recorded_area = cache.recorded_damage.then_some(unanchored);
+                cache.deferred_root_ink = recording_surface.is_some();
                 let clip = layers::ReplayRegion::new(regions)
                     .ok_or(CaptureError::AllocationLimitExceeded)?;
-                let output = buffers.take_spare().filter(|p| p.width() == previous.width() && p.height() == previous.height())
-                    .or_else(|| Pixmap::new(previous.width(), previous.height())).ok_or(CaptureError::AllocationLimitExceeded)?;
-                cache.full_paint = false;
-                let mut output = paint_prepared_region_with_scroll_policy(
-                    tree, prepared, resources, scroll, region, false, surface_color, canvas, Some(cache), Some(output), Some(&clip),
-                )?;
+                let result = if let Some(pixels) = recorded_pixels.take() {
+                    Ok(pixels)
+                } else {
+                    let deferred_raster = recording_surface.is_some();
+                    let spare = recording_surface.take().or_else(|| {
+                        if scaled.is_some() { buffers.native_spare.take() } else { buffers.take_spare() }
+                    });
+                    let output = spare.filter(|p| p.width() == prior.width() && p.height() == prior.height())
+                        .or_else(|| Pixmap::new(prior.width(), prior.height())).ok_or(CaptureError::AllocationLimitExceeded)?;
+                    cache.full_paint = false;
+                    cache.replaying_recorded_groups = deferred_raster;
+                    let result = paint_capture_region(
+                        tree, prepared, resources, scroll, paint_region, raster, false, surface_color, canvas, Some(cache), Some(output), Some(&clip), &order,
+                    );
+                    cache.replaying_recorded_groups = false;
+                    result
+                };
+                resources.layers.svg.prepared.clear();
+                let mut output = result?;
+                if let Some(start) = preview_start {
+                    cache.preview_cost.record(frame_stats::StageClock::thread_cpu_now().saturating_sub(start));
+                }
+                frame_stats::partial_groups();
                 frame_stats::unanchored_damage(unanchored);
+                if let Some(size) = scaled {
+                    let dirty = {
+                        let _composite = stage(FrameStage::Composite);
+                        buffers.patch_native(owned.unwrap(), output, &clip.regions)
+                    };
+                    let _resample = stage(FrameStage::Resample);
+                    let (output, replayed) = buffers.resample_output(previous, size, Some(&dirty))
+                        .ok_or(CaptureError::AllocationLimitExceeded)?;
+                    let copied = if previous.is_some() {
+                        u64::from(output.width()) * u64::from(output.height())
+                    } else { 0 };
+                    frame_stats::replay_area(replayed, copied);
+                    return Ok(output);
+                }
                 if let Some(prior) = owned {
                     frame_stats::replay_area(unanchored, 0);
                     let _composite = stage(FrameStage::Composite);
                     return Ok(buffers.patch_previous(prior, output, &clip.regions));
                 }
-                clip.finish(&mut output, previous);
+                clip.finish(&mut output, prior);
                 frame_stats::replay_area(unanchored, frame_area - unanchored);
                 buffers.set_replayed(Some(clip.regions));
                 return Ok(output);
             }
-            if anchored.is_some() && !replayable(patches, area) && replayable(&regions, unanchored) {
-                frame_stats::anchor_full_paint();
-            }
-            if replayable(patches, area) {
-                cache.full_paint = false;
-                cache.projection_viewport = projected.map(|_| crate::Rect {
-                    x: 0., y: 0., width: region.width, height: region.height,
-                });
-                let mut output = match buffers.take_spare().filter(|p| p.width() == previous.width() && p.height() == previous.height()) {
-                    Some(mut output) => {
-                        output.data_mut().copy_from_slice(previous.data());
-                        output
-                    }
-                    None => previous.clone(),
-                };
-                for rect in patches {
-                    let patch = CaptureRegion::new(rect.x() as f32, rect.y() as f32, rect.width() as f32, rect.height() as f32, 1.);
-                    let raster = paint_prepared_region_with_scroll_policy(tree, prepared, resources, scroll, patch, false, surface_color, canvas, Some(cache), None, None)?;
-                    let dirty = if anchored.is_some() { regions.as_slice() } else { std::slice::from_ref(rect) };
-                    for &bounds in dirty {
-                        copy_replayed_pixels(&mut output, &raster, *rect, bounds);
-                    }
-                }
-                frame_stats::replay_area(area, frame_area);
-                frame_stats::unanchored_damage(unanchored.min(frame_area));
-                buffers.set_replayed(Some(regions));
-                buffers.set_previous(owned);
-                return Ok(output);
-            }
         }
-        buffers.set_previous(owned);
+        frame_stats::full_repaint(reason);
         cache.full_paint = true;
         cache.ink.clear();
         layers = Some(cache);
-        surface = buffers.take_spare();
+        if let Some(size) = scaled {
+            surface = owned.or_else(|| buffers.native_spare.take());
+            retain_native = Some((buffers, previous, size));
+        } else {
+            buffers.set_previous(owned);
+            if recorded_pixels.is_none() {
+                surface = recording_surface.take().or_else(|| buffers.take_spare());
+            }
+        }
     }
-    let pixels = paint_prepared_region_with_scroll_policy(tree, prepared, resources, scroll, region, false, surface_color, canvas, layers, surface, None)?;
-    frame_stats::replay_area(u64::from(pixels.width()) * u64::from(pixels.height()), 0);
-    frame_stats::unanchored_damage(unanchored_area.unwrap_or(u64::from(pixels.width()) * u64::from(pixels.height())));
+    let result = if let Some(pixels) = recorded_pixels {
+        if let Some(spare) = surface {
+            if let Some((buffers, ..)) = retain_native.as_mut() { buffers.native_spare = Some(spare); }
+        }
+        Ok(pixels)
+    } else {
+        paint_capture_region(tree, prepared, resources, scroll, region, raster, false, surface_color, canvas, layers, surface, None, &order)
+    };
+    resources.layers.svg.prepared.clear();
+    let pixels = result?;
+    if let Some((buffers, previous, size)) = retain_native {
+        let output = if buffers.native_spare.is_some() {
+            buffers.native_previous = Some(pixels);
+            let _resample = stage(FrameStage::Resample);
+            let (output, _) = buffers.resample_output(previous, size, None)
+                .ok_or(CaptureError::AllocationLimitExceeded)?;
+            output
+        } else {
+            drop(buffers.take_spare());
+            let output = raster.finish(&pixels)?;
+            buffers.native_previous = Some(pixels);
+            output
+        };
+        let area = u64::from(output.width()) * u64::from(output.height());
+        frame_stats::replay_area(area, 0);
+        frame_stats::unanchored_damage(unanchored_area.unwrap_or(area));
+        return Ok(output);
+    }
+    let pixels = if raster.resample_to.is_some() { raster.finish(&pixels)? } else { pixels };
+    let area = u64::from(pixels.width()) * u64::from(pixels.height());
+    frame_stats::replay_area(area, 0);
+    frame_stats::unanchored_damage(unanchored_area.unwrap_or(area));
     Ok(pixels)
-
 }
 
-fn copy_replayed_pixels(output: &mut Pixmap, patch: &Pixmap, source: tiny_skia::IntRect, damage: tiny_skia::IntRect) {
-    let target_stride = output.width() as usize;
-    let patch_stride = patch.width() as usize;
-    let column = (damage.x() - source.x()) as usize;
-    let width = damage.width() as usize;
-    let rows = patch.pixels().chunks_exact(patch_stride).skip((damage.y() - source.y()) as usize);
-    for (y, row) in (damage.y()..damage.bottom()).zip(rows) {
-        let start = y as usize * target_stride + damage.x() as usize;
-        output.pixels_mut()[start..start + width].copy_from_slice(&row[column..column + width]);
+fn video_svg_ink(
+    tree: &DomTree, prepared: &mut PreparedRender, resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState, region: CaptureRegion, canvas: &dyn CanvasSurfaceSource,
+    cache: &mut VideoLayers, order: &PaintOrder,
+) -> HashMap<NodeId, crate::Rect> {
+    let mut bounds = HashMap::new();
+    if order.inline_svgs.is_empty() || region.scale != 1. || region.x != 0. || region.y != 0.
+        || region.output_size.is_some() || scroll.root_offset() != (0., 0.)
+        || prepared.layout.rects.len() > crate::damage::MAX_PLACED_BOXES
+        || scroll.node_movement.iter().any(|movement| *movement != (0., 0.))
+        || !order.inline_svgs.iter().any(|id| prepared.layout.styles.get(id)
+            .is_some_and(|style| inline_svg_visible_overflow(style) != (false, false)))
+    {
+        cache.svg_ink.clear();
+        return bounds;
     }
+    let Ok((width, height, _, _)) = checked_capture_dimensions(region, true) else {
+        cache.svg_ink.clear();
+        return bounds;
+    };
+    let document_element = tree.query_selector("html").ok().flatten();
+    let root_font_size = document_element.and_then(|root| prepared.layout.styles.get(&root))
+        .and_then(|style| style.font_size).unwrap_or(16.);
+    let fonts = prepared.svg_fonts.clone().unwrap_or_else(svg_font_database);
+    let mut sprite_cache = HashMap::new();
+    resources.text_fills.begin_paint();
+    for &id in &order.inline_svgs {
+        let (Some(style), Some(&rect)) = (prepared.layout.styles.get(&id), prepared.layout.rects.get(&id)) else { continue };
+        if inline_svg_visible_overflow(style) == (false, false) || style.effectively_invisible || style.content_image.is_some()
+            || !svg_on_video_surface(tree, &prepared.layout, id, order, document_element, root_font_size, prepared.viewport)
+        {
+            continue;
+        }
+        let offset = prepared.layout.translates.get(&id).copied().unwrap_or_default();
+        let geometry = InlineSvgViewport::new(style, &rect, offset, (width as f32, height as f32));
+        let zoom = tree.svg_view_scale(id);
+        let inputs = SvgInkInputs {
+            rect, geometry, zoom, color: style.foreground_rgba(),
+            text_transform: svg_text_device_transform(&prepared.layout, id, resources.image_device_scale.0),
+            root_font_size, viewport: prepared.viewport,
+        };
+        if let Some(saved) = cache.svg_ink.get(&id).filter(|saved| cache.partial
+            && saved.inputs == inputs && Arc::ptr_eq(&saved.fonts, &fonts)
+            && !cache.changed.contains(&id)
+            && !cache.changed.iter().any(|&node| tree.is_inclusive_ancestor(id, node))
+            && !crate::damage::volatile_element(tree, id, "http://www.w3.org/2000/svg", "svg", false))
+        {
+            bounds.insert(id, saved.ink);
+            continue;
+        }
+        let source = prepare_inline_svg(tree, id, &mut prepared.layout, prepared.base_url.as_deref(),
+            resources, &prepared.selected_images, canvas, &prepared.svg_fonts, None,
+            root_font_size, prepared.viewport, 1., &mut sprite_cache);
+        let Some(layer) = resources.layers.svg.query_bounds(id, source, geometry, &fonts, zoom) else { continue };
+        let ink = geometry.placed_ink(layer);
+        bounds.insert(id, ink);
+        cache.svg_ink.insert(id, SavedSvgInk { inputs, fonts: fonts.clone(), ink });
+    }
+    cache.svg_ink.retain(|id, _| bounds.contains_key(id));
+    bounds
+}
+
+fn svg_on_video_surface(
+    tree: &DomTree, layout: &crate::DomLayout, id: NodeId, order: &PaintOrder,
+    document_element: Option<NodeId>, root_font_size: f32, viewport: (f32, f32),
+) -> bool {
+    std::iter::successors(Some(id), |node| crate::dom::rendered_parent(tree, *node)).all(|node| {
+        let Some(style) = layout.styles.get(&node).filter(|_| layout.rects.contains_key(&node)) else { return true };
+        if style.opacity.is_some_and(|alpha| alpha <= 0.)
+            || needs_group_surface(node, style, order, document_element, root_font_size, viewport, None)
+            || order.scene_planes.contains(&node)
+        {
+            return false;
+        }
+        if !style.has_authored_transform() {
+            return true;
+        }
+        let world = layout.transforms.get(&node).copied().unwrap_or_default();
+        let own = layout.local_transforms.get(&node).copied().unwrap_or_default();
+        let parent = crate::dom::transform_parent(tree, node, &layout.styles);
+        let transform = layer_matrix(tree, layout, parent, own, false, root_font_size, viewport);
+        !world.hides_plane(style.backface_hidden) && transform.planar_affine().is_some_and(|affine|
+            affine.is_identity() || (affine.is_translation() && own == own.flattened() && !style.used_preserve_3d()
+                && !parent.and_then(|id| layout.styles.get(&id)).is_some_and(|style| style.used_preserve_3d())))
+    })
 }
 
 pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
@@ -4793,6 +5325,7 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
 ) -> Result<Pixmap, CaptureError> {
+    let order = PaintOrder::new(tree, &prepared.layout);
     paint_prepared_region_with_scroll_policy(
         tree,
         prepared,
@@ -4805,6 +5338,7 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
         None,
         None,
         None,
+        &order,
     )
 }
 
@@ -4816,6 +5350,7 @@ fn paint_prepared_region_with_scroll_with_print_economy(
     region: CaptureRegion,
     canvas_surfaces: &dyn CanvasSurfaceSource,
 ) -> Result<Pixmap, CaptureError> {
+    let order = PaintOrder::new(tree, &prepared.layout);
     paint_prepared_region_with_scroll_policy(
         tree,
         prepared,
@@ -4828,6 +5363,7 @@ fn paint_prepared_region_with_scroll_with_print_economy(
         None,
         None,
         None,
+        &order,
     )
 }
 
@@ -4843,24 +5379,69 @@ fn paint_prepared_region_with_scroll_policy(
     video: Option<&mut VideoLayers>,
     surface: Option<Pixmap>,
     replay: Option<&layers::ReplayRegion>,
+    order: &PaintOrder,
 ) -> Result<Pixmap, CaptureError> {
-    let (native_width, native_height, output_width, output_height) =
-        checked_capture_dimensions(region, false)?;
-    let scale_matches_output =
-        (output_width as f64 - f64::from(region.width) * f64::from(region.scale)).abs() <= 1.0
-            && (output_height as f64 - f64::from(region.height) * f64::from(region.scale)).abs()
-                <= 1.0;
-    let native_scaled = (output_width != native_width || output_height != native_height)
-        && scale_matches_output
-        && native_raster_scale_supported(tree, &prepared.layout);
-    if !native_scaled {
+    let raster = CaptureRaster::resolve(tree, &prepared.layout, region)?;
+    let pixmap = paint_capture_region(tree, prepared, resources, scroll, region, raster, print_economy,
+        surface_color, canvas_surfaces, video, surface, replay, order)?;
+    if raster.resample_to.is_some() { raster.finish(&pixmap) } else { Ok(pixmap) }
+}
+
+#[derive(Clone, Copy)]
+struct CaptureRaster {
+    width: u32,
+    height: u32,
+    scale: f32,
+    resample_to: Option<(u32, u32)>,
+}
+
+impl CaptureRaster {
+    fn resolve(tree: &DomTree, layout: &crate::DomLayout, region: CaptureRegion) -> Result<Self, CaptureError> {
+        let (native_width, native_height, output_width, output_height) = checked_capture_dimensions(region, false)?;
+        let different_size = (output_width, output_height) != (native_width, native_height);
+        let scale_matches_output =
+            (output_width as f64 - f64::from(region.width) * f64::from(region.scale)).abs() <= 1.0
+                && (output_height as f64 - f64::from(region.height) * f64::from(region.scale)).abs() <= 1.0;
+        if different_size && scale_matches_output && native_raster_scale_supported(tree, layout, region.scale < 1.0) {
+            return Ok(Self { width: output_width, height: output_height, scale: region.scale, resample_to: None });
+        }
         checked_capture_dimensions(region, true)?;
+        Ok(Self { width: native_width, height: native_height, scale: 1.0,
+            resample_to: different_size.then_some((output_width, output_height)) })
     }
-    let (paint_width, paint_height, raster_scale) = if native_scaled {
-        (output_width, output_height, region.scale)
-    } else {
-        (native_width, native_height, 1.0)
-    };
+
+    fn finish(self, pixmap: &Pixmap) -> Result<Pixmap, CaptureError> {
+        let (width, height) = self.resample_to.unwrap();
+        recording::resampled((width, height));
+        let _resample = stage(FrameStage::Resample);
+        // The retained painter currently rasterizes glyphs and decoded images in
+        // CSS-pixel space. Keep scale out of layout and scroll state, then use one
+        // premultiplied-alpha high-quality surface transform. Vector primitives
+        // still take the direct raster path whenever scale is 1.
+        let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(self.width, self.height, pixmap.data())
+            .ok_or(CaptureError::PaintFailed)?;
+        let scaled = image::imageops::resize(&source, width, height, image::imageops::FilterType::Lanczos3);
+        let size = tiny_skia::IntSize::from_wh(width, height).ok_or(CaptureError::AllocationLimitExceeded)?;
+        Pixmap::from_vec(scaled.into_raw(), size).ok_or(CaptureError::PaintFailed)
+    }
+}
+
+fn paint_capture_region(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState,
+    region: CaptureRegion,
+    raster: CaptureRaster,
+    print_economy: bool,
+    surface_color: [u8; 4],
+    canvas_surfaces: &dyn CanvasSurfaceSource,
+    video: Option<&mut VideoLayers>,
+    surface: Option<Pixmap>,
+    replay: Option<&layers::ReplayRegion>,
+    order: &PaintOrder,
+) -> Result<Pixmap, CaptureError> {
+    let CaptureRaster { width: paint_width, height: paint_height, scale: raster_scale, .. } = raster;
     // Resolved node movement already contains `-root_scroll` for ordinary
     // document content and zero root movement for fixed content. Adding the
     // live root offset back before subtracting the capture origin therefore
@@ -4870,20 +5451,27 @@ fn paint_prepared_region_with_scroll_policy(
     let surface_offset = (root.0 - region.x, root.1 - region.y);
     let canvas_background = canvas_background_source(tree, &prepared.layout);
     let surface = surface.filter(|pixmap| pixmap.width() == paint_width && pixmap.height() == paint_height);
-    let order = PaintOrder::new(tree, &prepared.layout);
     resources.text_fills.begin_paint();
     let (pixmap, beneath) = root_surface(paint_width, paint_height, surface_color, &prepared.layout, canvas_background, raster_scale,
         order.blend_backdrops.contains(&tree.document()), surface.map(|pixmap| (pixmap, replay)))
         .ok_or(CaptureError::AllocationLimitExceeded)?;
     let extent = video.as_ref().and_then(|v| v.projection_viewport)
         .map_or((region.width, region.height), |full| (full.width, full.height));
-    let pixmap = paint_laid_dom_scrolled(
+    paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
         prepared.base_url.as_deref(),
         root,
         Some(scroll),
-        video.map(|video| PaintContext { video: Some(video), replay, ..Default::default() }),
+        video.map(|video| PaintContext {
+            frame_surface: true,
+            // Fixed and sticky descendants can move differently from their parent.
+            // Enclose those displacements once for the entire frame.
+            scroll_range: scroll.node_movement.iter().fold([0_f32; 4], |[l, t, r, b], &(x, y)| {
+                [l.min(x), t.min(y), r.max(x), b.max(y)]
+            }),
+            video: Some(video), replay, ..Default::default()
+        }),
         pixmap,
         resources,
         &prepared.selected_images,
@@ -4893,7 +5481,7 @@ fn paint_prepared_region_with_scroll_policy(
         &prepared.viewport_fixed,
         &prepared.sticky,
         &prepared.scroll_tree,
-        &order,
+        order,
         &mut prepared.layout,
         None,
         None,
@@ -4907,35 +5495,10 @@ fn paint_prepared_region_with_scroll_policy(
         canvas_background,
     )
     .and_then(|pixmap| composite_beneath(pixmap, beneath))
-    .ok_or(CaptureError::PaintFailed)?;
-
-    if native_scaled || (output_width == native_width && output_height == native_height) {
-        return Ok(pixmap);
-    }
-
-    // The retained painter currently rasterizes glyphs and decoded images in
-    // CSS-pixel space. Keep scale out of layout and scroll state, then use one
-    // premultiplied-alpha high-quality surface transform. Vector primitives
-    // still take the direct raster path whenever scale is 1.
-    let source = image::RgbaImage::from_raw(native_width, native_height, pixmap.take())
-        .ok_or(CaptureError::PaintFailed)?;
-    let scaled = image::imageops::resize(
-        &source,
-        output_width,
-        output_height,
-        image::imageops::FilterType::Lanczos3,
-    );
-    let size = tiny_skia::IntSize::from_wh(output_width, output_height)
-        .ok_or(CaptureError::AllocationLimitExceeded)?;
-    Pixmap::from_vec(scaled.into_raw(), size).ok_or(CaptureError::PaintFailed)
+    .ok_or(CaptureError::PaintFailed)
 }
 
-/// Whether a retained display list can currently be rasterized directly at a
-/// non-1 device scale. The native path deliberately starts with the ubiquitous
-/// solid-box/text subset. Effects whose implementation creates logical-pixel
-/// intermediate surfaces retain the proven CSS-raster + resample path until
-/// those layers can carry an explicit source/device transform.
-fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> bool {
+fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout, downscale: bool) -> bool {
     fn direct_gradient_geometry_supported(style: &crate::LayoutStyle) -> bool {
         if style.background_size.is_some()
             || style.background_size_expression.is_some()
@@ -4963,12 +5526,13 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
             && (geometry.origin_rect.height - geometry.clip_rect.height).abs() <= 0.01
     }
 
-    fn style_supported(style: &crate::LayoutStyle) -> bool {
+    fn style_supported(style: &crate::LayoutStyle, downscale: bool) -> bool {
         let has_gradient = style.background_gradient.is_some()
             || style.background_radial_gradient.is_some()
             || !style.background_gradient_layers.is_empty();
         let gradients_supported = if let Some(images) = &style.background_images {
-            images.iter().all(|image| matches!(image, crate::style::image_values::ImageSource::Gradient(g) if g.ramp.is_some()))
+            downscale || images.iter().all(|image| matches!(image, crate::style::image_values::ImageSource::Gradient(g)
+                if !matches!(g.layer, crate::BackgroundGradientLayer::Conic { .. })))
         } else { style.background_conic_gradient.is_none()
             && style
                 .background_gradient_layers
@@ -4983,32 +5547,34 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         let simple = !style.has_authored_transform()
             && style.opacity.is_none_or(|opacity| opacity >= 1.0)
             && style.clip_path.is_none()
-            && style.border_image.is_none()
             && style.mask_images.is_none()
             && style.background_image.is_none()
-            && style.mask_image.is_none()
-            && gradients_supported
             && !style.background_clip_text
             && style.box_shadow.is_none()
             && style.content_image.is_none()
             && style.text_overflow == crate::TextOverflow::Clip;
-        simple
-            && style.before_pseudo.as_deref().is_none_or(style_supported)
-            && style.after_pseudo.as_deref().is_none_or(style_supported)
+        (downscale || simple)
+            && style.border_image.is_none()
+            && (style.mask_image.is_none() || downscale && style.mask_images.is_some())
+            && (style.background_image.is_none() || style.background_images.is_some())
+            && gradients_supported
+            && style.before_pseudo.as_deref().is_none_or(|pseudo| style_supported(pseudo, downscale))
+            && style.after_pseudo.as_deref().is_none_or(|pseudo| style_supported(pseudo, downscale))
     }
 
-    if laid.clip_rects.values().any(|clip| clip.is_some())
-        || laid.styles.values().any(|style| !style_supported(style))
+    if !downscale && laid.clip_rects.values().any(|clip| clip.is_some())
+        || laid.styles.values().any(|style| !style_supported(style, downscale))
     {
         return false;
     }
     !tree.descendants(tree.document()).into_iter().any(|id| {
         tree.get_node(id).is_some_and(|node| {
             node.as_element().is_some_and(|name| {
-                matches!(
-                    name.local.as_ref(),
-                    "img" | "picture" | "svg" | "canvas" | "video"
-                )
+                match name.local.as_ref() {
+                    "img" | "picture" | "svg" | "canvas" | "video" => !downscale,
+                    "object" | "embed" | "iframe" => downscale,
+                    _ => false,
+                }
             })
         })
     })
@@ -5060,7 +5626,7 @@ fn stacking_z_index(
         || style.mix_blend_mode.is_some() || style.isolation_isolate).then_some(0))
 }
 
-fn filter_blur_radius(style: &crate::LayoutStyle, root_font_size: f32, viewport: (f32, f32)) -> f32 {
+pub(crate) fn filter_blur_radius(style: &crate::LayoutStyle, root_font_size: f32, viewport: (f32, f32)) -> f32 {
     let Some(radii) = style.filter_blur.as_ref() else { return 0.0 };
     let font_size = style.font_size.unwrap_or(16.0);
     let value = radii.iter().fold(0.0f64, |sum, radius| {
@@ -5081,7 +5647,7 @@ pub(crate) fn filter_length(value: crate::Dimension, em: f32, rem: f32, viewport
     }
 }
 
-fn filter_margin(blur: f32, operations: Option<&[crate::FilterOperation]>, length: impl Fn(crate::Dimension) -> f32) -> (f32, bool) {
+pub(crate) fn filter_margin(blur: f32, operations: Option<&[crate::FilterOperation]>, length: impl Fn(crate::Dimension) -> f32) -> (f32, bool) {
     let mut margin = (3.0 * blur).ceil();
     let mut has_drop_shadow = false;
     for op in operations.unwrap_or_default() {
@@ -5152,14 +5718,16 @@ fn layer_matrix(
 /// for every transformed icon or badge.
 fn transform_subtree_source_bounds(
     tree: &DomTree,
-    laid: &crate::DomLayout,
-    scroll_state: &ScrollPaintState<'_>,
+    laid: &mut crate::DomLayout,
+    movement: impl Fn(&crate::DomLayout, NodeId) -> (f32, f32),
     root: obscura_dom::tree::NodeId,
     root_font_size: f32,
     viewport: (f32, f32),
     padding: f32,
-) -> Option<crate::Rect> {
+    measure_text: bool,
+) -> Result<Option<(crate::Rect, bool)>, &'static str> {
     let mut bounds: Option<crate::Rect> = None;
+    let mut align_to_pixels = false;
     let mut margins = HashMap::new();
     let mut descendant_spaces = HashMap::new();
     let root_translation = laid.translates.get(&root).copied().unwrap_or_default();
@@ -5176,6 +5744,7 @@ fn transform_subtree_source_bounds(
         }
         let mut margin = parent.and_then(|p| margins.get(&p)).copied().unwrap_or(0.0);
         if let Some(style) = style {
+            align_to_pixels |= !style.background_gradient_layers.is_empty();
             let blur = filter_blur_radius(style, root_font_size, viewport);
             margin += filter_margin(blur, style.filter_color_ops.as_deref(), |d|
                 filter_length(d, style.font_size.unwrap_or(16.0), root_font_size, viewport)).0;
@@ -5183,10 +5752,10 @@ fn transform_subtree_source_bounds(
         if margin > 0.0 {
             margins.insert(id, margin);
         }
-        let Some(rect) = laid.rects.get(&id) else {
+        let Some(rect) = laid.rects.get(&id).copied() else {
             continue;
         };
-        let mut visual = *rect;
+        let mut visual = rect;
         if let Some(style) = style {
             // The atomic source surface must retain every primitive that can
             // extend beyond the border box. In particular, a thick outline
@@ -5194,12 +5763,18 @@ fn transform_subtree_source_bounds(
             // after the tight source layer has already clipped it.
             visual = non_text_ink_bounds(&visual, style);
         }
+        if measure_text && tree.with_node(id, |node| node.as_element().is_some_and(|name| name.ns.as_ref() == "http://www.w3.org/1999/xhtml")).unwrap_or(false) {
+            if let Some(ink) = crate::damage::text_ink(tree, laid, id, (0., 0.), rect, true) {
+                visual = visual.union(&ink?);
+                align_to_pixels = true;
+            }
+        }
         visual.x -= margin;
         visual.y -= margin;
         visual.width += margin * 2.0;
         visual.height += margin * 2.0;
         if projection != crate::Matrix4::IDENTITY { visual = projection.visible_bounds(visual); }
-        if let Some((host, indices)) = style.zip(laid.generated_transforms.by_host.get(&id)) {
+        if let Some((host, indices)) = laid.styles.get(&id).zip(laid.generated_transforms.by_host.get(&id)) {
             for &index in indices.iter().flatten() {
                 let generated = &laid.generated_boxes[index];
                 if let Some(style) = generated.style(host) {
@@ -5209,7 +5784,7 @@ fn transform_subtree_source_bounds(
                 }
             }
         }
-        let (x, y) = scroll_state.translation_for(laid, id);
+        let (x, y) = movement(laid, id);
         let baked = laid.translates.get(&id).copied().unwrap_or_default();
         visual.x += x + (root_translation.0 - baked.0);
         visual.y += y + (root_translation.1 - baked.1);
@@ -5218,21 +5793,140 @@ fn transform_subtree_source_bounds(
             None => visual,
         });
     }
-    bounds.map(|bounds| crate::Rect {
+    Ok(bounds.map(|bounds| (crate::Rect {
         x: bounds.x - padding,
         y: bounds.y - padding,
         width: bounds.width + 2.0 * padding,
         height: bounds.height + 2.0 * padding,
+    }, align_to_pixels)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RasterSourceClass {
+    Filtered,
+    Image,
+    Svg,
+    Text,
+    Gradient,
+    Other,
+}
+
+impl RasterSourceClass {
+    const RETAINED: &'static [Self] = &[Self::Filtered, Self::Text];
+
+    pub(crate) fn retained(self) -> bool {
+        Self::RETAINED.contains(&self)
+    }
+
+    pub(crate) fn retains_group(tree: &DomTree, laid: &crate::DomLayout, root: NodeId) -> bool {
+        Self::of(tree, laid, root).retained()
+    }
+
+    fn of(tree: &DomTree, laid: &crate::DomLayout, root: NodeId) -> Self {
+        if laid.styles.get(&root).and_then(|style| style.point_filters()).is_some_and(|ops| !ops.is_empty()) {
+            return Self::Filtered;
+        }
+        let mut class = None;
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let Some(node) = tree.borrow_node(id) else { continue };
+            let kind = if let Some(tag) = node.as_element() {
+                match tag.local.as_ref() {
+                    "img" => Some(Self::Image),
+                    "svg" => Some(Self::Svg),
+                    _ => {
+                        pending.extend(crate::dom::rendered_children(tree, id));
+                        laid.styles.get(&id).and_then(|s| (!s.background_gradient_layers.is_empty()).then_some(Self::Gradient))
+                    }
+                }
+            } else {
+                node.text_content_of_text_node().filter(|text| !text.trim().is_empty()).map(|_| Self::Text)
+            };
+            if let Some(kind) = kind {
+                if class.is_some_and(|prior| prior != kind) { return Self::Other; }
+                class = Some(kind);
+            }
+        }
+        class.unwrap_or(Self::Other)
+    }
+}
+
+pub(super) fn gradient_dither_input(style: &crate::LayoutStyle, translation: (f32, f32)) -> Option<[u32; 2]> {
+    (!RasterSourceClass::Gradient.retained() && !style.background_gradient_layers.is_empty())
+        .then(|| [translation.0.to_bits(), translation.1.to_bits()])
+}
+
+fn affected_by_will_change_transform(tree: &DomTree, laid: &crate::DomLayout, id: NodeId) -> bool {
+    std::iter::successors(Some(id), |id| crate::dom::rendered_parent(tree, *id))
+        .any(|id| laid.styles.get(&id).is_some_and(|style| style.will_change_transform))
+}
+
+fn projected_density_supported(tree: &DomTree, laid: &crate::DomLayout, root: NodeId) -> bool {
+    std::iter::once(root).chain(crate::dom::rendered_descendants(tree, root)).all(|id| {
+        let Some(style) = laid.styles.get(&id) else { return true };
+        if style.clip_path.is_some() || style.mask_images.is_some() || style.mask_image.is_some()
+            || style.border_image.is_some() || style.background_image.is_some() || style.content_image.is_some()
+            || style.backdrop_filter.is_some()
+            || style.background_images.as_deref().is_some_and(|images| images.iter().any(|image|
+                !matches!(image, crate::style::image_values::ImageSource::Gradient(_) | crate::style::image_values::ImageSource::Solid(_)
+                    | crate::style::image_values::ImageSource::None))) {
+            return false;
+        }
+        tree.with_node(id, |node| node.as_element().is_none_or(|tag|
+            !matches!(tag.local.as_ref(), "canvas" | "video" | "iframe" | "object" | "embed" | "foreignObject"))).unwrap_or(false)
     })
+}
+
+pub(crate) fn transformed_layer_ink(
+    tree: &DomTree, laid: &mut crate::DomLayout, order: &PaintOrder, id: NodeId, root_font_size: f32, viewport: (f32, f32),
+) -> Result<crate::Rect, &'static str> {
+    if order.scene_planes.contains(&id) {
+        // Independently depth-sorted planes have no shared flat source rectangle.
+        return Err("preserve-3d scene");
+    }
+    let own = laid.local_transforms.get(&id).copied().unwrap_or_default();
+    let parent = crate::dom::transform_parent(tree, id, &laid.styles);
+    let transform = layer_matrix(tree, laid, parent, own, false, root_font_size, viewport);
+    let movement = |laid: &crate::DomLayout, node| laid.translates.get(&node).copied().unwrap_or_default();
+    let padding = if transform.planar_affine().is_some() { 2. } else { 0. };
+    let (bounds, _) = transform_subtree_source_bounds(tree, laid, movement, id, root_font_size, viewport, padding, true)?
+        .ok_or("empty transformed layer")?;
+    let left = bounds.x.floor();
+    let top = bounds.y.floor();
+    let source = crate::Rect {
+        x: left, y: top, width: (bounds.x + bounds.width).ceil() - left, height: (bounds.y + bounds.height).ceil() - top,
+    };
+    let (dx, dy) = movement(laid, id);
+    let matrix = crate::Matrix4::translate(dx, dy, 0.).then(transform).then(crate::Matrix4::translate(-dx, -dy, 0.));
+    if matrix.planar_affine().is_none() {
+        // The projected extrema lie at the corners only while the entire source is in front of the camera.
+        for x in [left, left + source.width] {
+            for y in [top, top + source.height] {
+                let [u, v, w] = matrix.homogeneous(x, y);
+                if !u.is_finite() || !v.is_finite() || !w.is_finite() || w <= 0. {
+                    return Err("unbounded projected layer");
+                }
+            }
+        }
+        if source.width > MAX_CAPTURE_DIMENSION as f32 || source.height > MAX_CAPTURE_DIMENSION as f32
+            || f64::from(source.width) * f64::from(source.height) > MAX_CAPTURE_PIXELS as f64 {
+            return Err("projected source requires reduced raster scale");
+        }
+    }
+    let output = matrix.map_rect(source);
+    if [output.x, output.y, output.width, output.height].iter().any(|v| !v.is_finite()) {
+        return Err("unbounded projected layer");
+    }
+    Ok(output)
 }
 
 /// Paint an already prepared layout without changing its document-space
 /// geometry. Root scrolling and sticky positioning are per-shot visual state,
 /// so alternating captures can safely reuse the same layout.
 #[derive(Clone, Copy)]
-struct CanvasBackground {
-    root: obscura_dom::tree::NodeId,
-    source: obscura_dom::tree::NodeId,
+pub(crate) struct CanvasBackground {
+    pub(crate) root: obscura_dom::tree::NodeId,
+    pub(crate) source: obscura_dom::tree::NodeId,
 }
 
 pub(crate) fn has_background(style: &crate::LayoutStyle) -> bool {
@@ -5245,7 +5939,7 @@ pub(crate) fn has_background(style: &crate::LayoutStyle) -> bool {
         || !style.background_gradient_layers.is_empty()
 }
 
-fn canvas_background_source(tree: &DomTree, laid: &crate::DomLayout) -> Option<CanvasBackground> {
+pub(crate) fn canvas_background_source(tree: &DomTree, laid: &crate::DomLayout) -> Option<CanvasBackground> {
     let root = tree.query_selector("html").ok().flatten()?;
     let root_style = laid.styles.get(&root)?;
     laid.rects.get(&root)?;
@@ -5288,7 +5982,10 @@ fn paint_canvas_background(
     };
 
     let attachment = image_layers::Attachment {
-        canvas: Some(*surface_rect),
+        canvas: Some(image_layers::CanvasArea {
+            bounds: paint_surface_rect(pixmap, raster_scale),
+            clip: *surface_rect,
+        }),
         canvas_root: Some(root_style),
         ..Default::default()
     };
@@ -5437,22 +6134,25 @@ enum PaintStep {
     Group(NodeId),
     Generated(NodeId, usize),
     Fragment(NodeId, usize),
+    PositionedPseudo(NodeId, bool),
 }
 
 impl PaintStep {
     fn node(self) -> NodeId {
         match self {
-            Self::Box(id) | Self::Text(id, _) | Self::TextRange(id, _) | Self::LineBackground(id, _) | Self::LetterBackground(id, _) | Self::Group(id) | Self::Generated(id, _) | Self::Fragment(id, _) => id,
+            Self::Box(id) | Self::Text(id, _) | Self::TextRange(id, _) | Self::LineBackground(id, _) | Self::LetterBackground(id, _) | Self::Group(id) | Self::Generated(id, _) | Self::Fragment(id, _) | Self::PositionedPseudo(id, _) => id,
         }
     }
 }
 
 #[derive(Default)]
-struct PaintOrder {
+pub(crate) struct PaintOrder {
     groups: HashMap<NodeId, Vec<(PaintBand, PaintStep)>>,
-    blend_backdrops: HashSet<NodeId>,
-    backdrop_ancestors: HashSet<NodeId>,
-    scene_planes: HashSet<NodeId>,
+    pub(crate) blend_backdrops: HashSet<NodeId>,
+    blend_ancestors: HashSet<NodeId>,
+    pub(crate) backdrop_ancestors: HashSet<NodeId>,
+    pub(crate) scene_planes: HashSet<NodeId>,
+    pub(crate) inline_svgs: Vec<NodeId>,
     generated_planes: HashSet<usize>,
     fragments: Vec<crate::projection::scene::Part<PaintStep>>,
     text_ranges: Vec<(usize, usize, usize)>,
@@ -5461,6 +6161,8 @@ struct PaintOrder {
 
 #[path = "css/scroll_timeline.rs"]
 mod scroll_timeline;
+mod border_dash;
+pub(crate) mod image_resample;
 mod transition_keyframes;
 mod view_transition;
 pub use view_transition::ViewSnapshot;
@@ -5508,6 +6210,7 @@ impl PaintOrder {
         enum Visit {
             Node(NodeId, NodeId, NodeId, Option<(NodeId, usize)>),
             Generated(NodeId, usize),
+            PositionedPseudo(NodeId, NodeId, bool),
         }
         let mut pending = vec![Visit::Node(start, document, document, None)];
         let mut scene_roots = Vec::new();
@@ -5521,6 +6224,13 @@ impl PaintOrder {
                     let z = style.and_then(|s| box_z_index(tree, laid, s, Some(generated.host))).unwrap_or(0);
                     let band = if z < 0 { PaintBand::Negative(z) } else { PaintBand::Positioned(z) };
                     order.groups.entry(context).or_default().push((band, PaintStep::Generated(generated.host, index)));
+                    continue;
+                }
+                Visit::PositionedPseudo(context, host, after) => {
+                    let style = laid.styles.get(&host).and_then(|host| positioned_pseudo(host, after));
+                    let z = style.and_then(|s| box_z_index(tree, laid, s, Some(host))).unwrap_or(0);
+                    let band = if z < 0 { PaintBand::Negative(z) } else { PaintBand::Positioned(z) };
+                    order.groups.entry(context).or_default().push((band, PaintStep::PositionedPseudo(host, after)));
                     continue;
                 }
             };
@@ -5547,6 +6257,11 @@ impl PaintOrder {
                 let floated = is_effective_float(tree, laid, id);
                 if style.mix_blend_mode.is_some() {
                     order.blend_backdrops.insert(context);
+                    let mut ancestor = crate::dom::rendered_parent(tree, id);
+                    while let Some(parent) = ancestor {
+                        if !order.blend_ancestors.insert(parent) { break; }
+                        ancestor = crate::dom::rendered_parent(tree, parent);
+                    }
                 }
                 let band = if let Some(z) = z {
                     Some(if z < 0 { PaintBand::Negative(z) } else { PaintBand::Positioned(z) })
@@ -5584,6 +6299,7 @@ impl PaintOrder {
                 order.groups.entry(flow).or_default().push((PaintBand::Inline, PaintStep::Box(id)));
             }
             if tree.with_node(id, |node| node.as_element().is_some_and(|name| name.local.as_ref() == "svg")).unwrap_or(false) {
+                order.inline_svgs.push(id);
                 continue;
             }
             let children = crate::dom::rendered_children(tree, id);
@@ -5595,9 +6311,16 @@ impl PaintOrder {
                 }
             }
             let [before, after] = laid.generated_transforms.by_host.get(&id).copied().unwrap_or_default();
+            let host_style = laid.styles.get(&id);
+            if host_style.and_then(|host| positioned_pseudo(host, true)).is_some() {
+                pending.push(Visit::PositionedPseudo(context, id, true));
+            }
             if let Some(index) = after { pending.push(Visit::Generated(context, index)); }
             pending.extend(children.into_iter().rev().map(|child| Visit::Node(child, context, flow, text)));
             if let Some(index) = before { pending.push(Visit::Generated(context, index)); }
+            if host_style.and_then(|host| positioned_pseudo(host, false)).is_some() {
+                pending.push(Visit::PositionedPseudo(context, id, false));
+            }
         }
         for steps in order.groups.values_mut() {
             steps.sort_by_key(|(band, _)| *band);
@@ -5677,6 +6400,16 @@ impl PaintOrder {
 }
 
 
+fn needs_group_surface(
+    nid: NodeId, style: &crate::LayoutStyle, order: &PaintOrder, document_element: Option<NodeId>,
+    root_font_size: f32, viewport: (f32, f32), suppress_blend_for: Option<NodeId>,
+) -> bool {
+    style.has_css_mask_or_clip() || style.opacity.is_some_and(|alpha| alpha < 1.0) || filter_blur_radius(style, root_font_size, viewport) > 0.0
+        || (order.backdrop_ancestors.contains(&nid) && is_backdrop_root(style))
+        || (style.backdrop_filter.is_some() && Some(nid) != document_element) || style.filter_color_ops.is_some() || (suppress_blend_for != Some(nid)
+            && (style.mix_blend_mode.is_some() || order.blend_backdrops.contains(&nid)))
+}
+
 fn is_backdrop_root(style: &crate::LayoutStyle) -> bool {
     style.opacity.is_some_and(|v| v < 1.) || style.filter_blur.is_some() || style.backdrop_filter.is_some()
         || style.has_css_mask_or_clip() || style.mix_blend_mode.is_some() || style.filter_color_ops.is_some()
@@ -5712,13 +6445,28 @@ fn pixmap_blend_mode(mode: Option<&str>) -> tiny_skia::BlendMode {
     }
 }
 
+struct ProjectionInput {
+    source: layers::Source,
+    solid: Option<[u8; 4]>,
+}
+
 #[derive(Default)]
 struct PaintContext<'a, 'b> {
+    // True only while drawing into the video frame's own pixmap, where positions are frame
+    // positions. The caller sets it: the video entry passes true, calls that keep the same
+    // pixmap (stacking-order and direct-translation recursion) pass it on, and every call
+    // into a newly allocated group, layer, mask or backdrop pixmap passes false.
+    frame_surface: bool,
+    dither_translation: Option<(f32, f32)>,
+    // Smallest and largest scroll and sticky displacement of any node in this frame,
+    // [left, top, right, bottom]; it encloses where document-space ink lands on the frame.
+    scroll_range: [f32; 4],
     cuts: Option<&'a [crate::projection::scene::Line]>,
     parent: Option<&'a ScrollPaintState<'b>>,
     backdrop: Option<&'a Pixmap>,
     replay: Option<&'a layers::ReplayRegion>,
     video: Option<&'a mut VideoLayers>,
+    projected_input: Option<&'a mut Option<ProjectionInput>>,
 }
 
 fn paint_laid_dom_scrolled(
@@ -5750,7 +6498,8 @@ fn paint_laid_dom_scrolled(
     print_economy: bool,
     canvas_background: Option<CanvasBackground>,
 ) -> Option<Pixmap> {
-    let PaintContext { parent, backdrop: inherited_backdrop, replay, mut video, cuts: root_cuts } = context.unwrap_or_default();
+    let _record_surface = recording::layer(&pixmap, surface_offset, raster_scale);
+    let PaintContext { frame_surface, dither_translation, scroll_range, parent, backdrop: inherited_backdrop, replay, mut video, mut projected_input, cuts: root_cuts } = context.unwrap_or_default();
     let scroll_state = match resolved_scroll {
         Some(resolved) => ScrollPaintState::from_resolved(
             tree,
@@ -5781,12 +6530,8 @@ fn paint_laid_dom_scrolled(
         .and_then(|root| laid.styles.get(&root))
         .and_then(|style| style.font_size)
         .unwrap_or(16.0);
-    let has_group_effect = |nid, style: &crate::LayoutStyle| {
-        style.has_css_mask_or_clip() || style.opacity.is_some_and(|alpha| alpha < 1.0) || filter_blur_radius(style, root_font_size, viewport) > 0.0
-            || (order.backdrop_ancestors.contains(&nid) && is_backdrop_root(style))
-            || (style.backdrop_filter.is_some() && Some(nid) != document_element) || style.filter_color_ops.is_some() || (suppress_blend_for != Some(nid)
-                && (style.mix_blend_mode.is_some() || order.blend_backdrops.contains(&nid)))
-    };
+    let has_group_effect = |nid, style: &crate::LayoutStyle|
+        needs_group_surface(nid, style, order, document_element, root_font_size, viewport, suppress_blend_for);
     if let Some(canvas) = canvas_background {
         if let Some(root_style) = laid.styles.get(&canvas.root) {
             let canvas_layer = paint_root == Some(canvas.root) && suppress_opacity_for == Some(canvas.root)
@@ -5804,6 +6549,7 @@ fn paint_laid_dom_scrolled(
                         ..root_rect
                     };
                     let surface = paint_surface_rect(&pixmap, raster_scale);
+                    let _record = recording::client(canvas.source, 0, Phase::Surface);
                     let mut paint_background = |surface_rect| paint_canvas_background(
                         &mut pixmap,
                         style,
@@ -5818,7 +6564,9 @@ fn paint_laid_dom_scrolled(
                     );
                     if let Some(replay) = replay {
                         for rect in &replay.regions {
-                            paint_background(crate::Rect { x: rect.x() as f32, y: rect.y() as f32, width: rect.width() as f32, height: rect.height() as f32 });
+                            let rect = crate::Rect { x: rect.x() as f32, y: rect.y() as f32,
+                                width: rect.width() as f32, height: rect.height() as f32 };
+                            paint_background(raster_rect(rect, raster_scale.recip()));
                         }
                     } else {
                         paint_background(surface);
@@ -5914,7 +6662,7 @@ fn paint_laid_dom_scrolled(
                 scroll_state.descendant_overflow_clip_for(laid, generated.host),
                 laid.styles.get(&generated.host), &mut laid.text_engine,
                 scroll_state.surface_extent.unwrap_or(viewport), viewport,
-                root_font_size, base_url, image_cache, raster_scale, surface_offset,
+                root_font_size, base_url, image_cache, raster_scale, surface_offset, true,
             );
         }
     }
@@ -5927,7 +6675,7 @@ fn paint_laid_dom_scrolled(
                     scroll_state.descendant_overflow_clip_for(laid, generated.host),
                     laid.styles.get(&generated.host), &mut laid.text_engine,
                     scroll_state.surface_extent.unwrap_or(viewport), viewport,
-                root_font_size, base_url, image_cache, raster_scale, surface_offset,
+                root_font_size, base_url, image_cache, raster_scale, surface_offset, true,
             );
         }
         let Some(&(_, step)) = step else { break };
@@ -5940,6 +6688,30 @@ fn paint_laid_dom_scrolled(
             step => (step, None),
         };
         let nid = step.node();
+        let _record = recording::step(|| {
+            let phase = match step {
+                PaintStep::Text(..) | PaintStep::TextRange(..) | PaintStep::LineBackground(..) | PaintStep::LetterBackground(..) => Phase::Inline,
+                _ => Phase::Box,
+            };
+            let owner = if tree.get_node(nid).is_some_and(|node| node.is_text()) {
+                crate::dom::rendered_parent(tree, nid).unwrap_or(nid)
+            } else { nid };
+            (owner, phase)
+        });
+        if let PaintStep::PositionedPseudo(host, after) = step {
+            let (Some(host_style), Some(host_rect)) = (laid.styles.get(&host), laid.rects.get(&host).copied()) else { continue };
+            let Some(pseudo) = positioned_pseudo(host_style, after).filter(|pseudo| !pseudo.effectively_invisible) else { continue };
+            let (dx, dy) = scroll_state.translation_for(laid, host);
+            let host_rect = crate::Rect { x: host_rect.x + dx, y: host_rect.y + dy, ..host_rect };
+            let containing_block = positioned_pseudo_containing_block(
+                tree, laid, host, |candidate| scroll_state.translation_for(laid, candidate), host_rect);
+            let clip = scroll_state.descendant_overflow_clip_for(laid, host);
+            let _record = recording::client(host, if after { 2 } else { 1 }, Phase::Box);
+            paint_positioned_pseudo(tree, &mut laid.text_engine, &mut pixmap, pseudo, &containing_block, &host_rect,
+                viewport, root_font_size, scroll_state.surface_extent.unwrap_or(viewport), clip.as_ref(),
+                base_url, image_cache, raster_scale);
+            continue;
+        }
         if let PaintStep::Generated(host, index) = step {
             let generated = laid.generated_boxes[index];
             let transforms = laid.generated_transforms.by_index[&index];
@@ -5950,6 +6722,7 @@ fn paint_laid_dom_scrolled(
             let matrix = layer_matrix(tree, laid, Some(host), transforms.local,
                 order.generated_planes.contains(&index), root_font_size, viewport);
             let clip = scroll_state.descendant_overflow_clip_for(laid,host);
+            let _record = recording::client(host, if matches!(generated.kind, crate::dom::GeneratedBoxKind::Before) { 1 } else { 2 }, Phase::Composite);
             generated_layer::paint(tree, &mut pixmap, generated, host_style, &mut laid.text_engine,
                 matrix, offset, clip, scroll_state.surface_extent.unwrap_or(viewport), viewport,
                 root_font_size, base_url, image_cache, raster_scale, cuts);
@@ -5981,6 +6754,7 @@ fn paint_laid_dom_scrolled(
                     pixmap.height(),
                     clip,
                     scroll_state.surface_extent.unwrap_or(viewport),
+                    raster_scale,
                 )
             });
             if let Some((item, start, end)) = text {
@@ -6012,7 +6786,7 @@ fn paint_laid_dom_scrolled(
                 base_url,
                 scroll,
                 resolved_scroll,
-                Some(PaintContext { cuts, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut() }),
+                Some(PaintContext { frame_surface, dither_translation, scroll_range, cuts, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut(), projected_input: None }),
                 pixmap,
                 image_cache,
                 selected_images,
@@ -6056,6 +6830,7 @@ fn paint_laid_dom_scrolled(
                         pixmap.height(),
                         clip,
                         scroll_state.surface_extent.unwrap_or(viewport),
+                        raster_scale,
                     )
                 });
                 for &item in items {
@@ -6090,6 +6865,9 @@ fn paint_laid_dom_scrolled(
             None => continue,
         };
 
+        let layout_box = rect;
+        let rect = pixel_snapped_rect(&layout_box);
+
         let style = match laid.styles.get(&nid) {
             Some(s) => s,
             None => continue,
@@ -6100,6 +6878,7 @@ fn paint_laid_dom_scrolled(
         }
         if suppress_transform_for != Some(nid) && (style.has_authored_transform() || order.scene_planes.contains(&nid)) {
             let image_root = matches!(name.local.as_ref(), "img" | "svg" | "canvas" | "video");
+            let retained_placement = RasterSourceClass::retains_group(tree, laid, nid);
             let nearest_image = image_root && RasterOptions::from_style(style).nearest;
             let sample_content = style.background_gradient_layers.is_empty()
                 && (node.first_child.is_some() || style.background_image.is_some()
@@ -6120,14 +6899,22 @@ fn paint_laid_dom_scrolled(
                 .filter(|m| scroll_state.translation_for(laid, nid) == (m.e, m.f))
                 .and_then(|m| layers::translated_blur_bounds(style, &rect, root_font_size, viewport)
                     .map(|bounds| (bounds, m.e, m.f)));
-            if direct_translation && local_effect.is_none() && root_cuts.is_none() {
+            let prior_grid = image_cache.raster_densities.get(&nid).copied()
+                .filter(|grid| affected_by_will_change_transform(tree, laid, nid) && (video.is_some() || image_cache.replay_density)
+                    && tree.node_allocation_generation(nid) == Some(grid.allocation) && grid.outer == raster_scale);
+            let prior_density = prior_grid.map(|grid| grid.density);
+            let translated_layer = retained_placement && direct_translation && root_cuts.is_none()
+                && style.mix_blend_mode.is_none() && style.backdrop_filter.is_none()
+                && !order.blend_ancestors.contains(&nid) && !order.backdrop_ancestors.contains(&nid)
+                && (has_group_effect(nid, style) || node.first_child.is_some() || name.local.as_ref() == "img" || prior_density.is_some());
+            if direct_translation && !translated_layer && local_effect.is_none() && root_cuts.is_none() {
                 pixmap = paint_laid_dom_scrolled(
                     tree,
                     viewport,
                     base_url,
                     scroll,
                     resolved_scroll,
-                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut() }),
+                    Some(PaintContext { frame_surface, dither_translation, scroll_range, cuts: None, parent: Some(&scroll_state), backdrop: inherited_backdrop, replay, video: video.as_deref_mut(), projected_input: None }),
                     pixmap,
                     image_cache,
                     selected_images,
@@ -6153,19 +6940,33 @@ fn paint_laid_dom_scrolled(
                 continue;
             }
 
-            // A transform wraps the complete atomic child display list. Paint
-            // that list in its untransformed coordinate space, with clips
-            // established inside this subtree, then map the finished surface.
-            // This makes text, borders, shadows, SVG, images, and pseudos share
-            // one transform exactly like Gecko's nsDisplayTransform wrapper.
+            let _record_group = recording::group();
             let outside_overflow_clip = scroll_state.overflow_clip_for(laid, nid);
             let outside_clip = outside_overflow_clip
                 .as_ref()
                 .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
             let movement = scroll_state.translation_for(laid, nid);
+            let baked = if translated_layer {
+                own.planar_affine().filter(|m| m.is_translation()).map_or((0., 0.), |m| (m.e, m.f))
+            } else { (0., 0.) };
             let display_transform = crate::Matrix4::translate(movement.0, movement.1, 0.)
                 .then(transform)
                 .then(crate::Matrix4::translate(-movement.0, -movement.1, 0.));
+            let composited_raster = uses_composited_raster(style);
+            #[cfg(feature = "skia")]
+            if name.local.as_ref() == "img" && root_cuts.is_none() && !has_group_effect(nid, style)
+                && !composited_raster
+                && !order.blend_ancestors.contains(&nid) && !order.backdrop_ancestors.contains(&nid)
+                && order.groups.get(&nid).is_some_and(|steps|
+                    matches!(steps.as_slice(), [(_, PaintStep::Box(id))] if *id == nid))
+                && paint_affine_image_leaf(
+                    tree, nid, style, layout_box, movement, display_transform, selected_images.get(&nid),
+                    outside_overflow_clip.as_ref(), scroll_state.surface_extent.unwrap_or(viewport),
+                    &mut pixmap, image_cache, root_font_size, viewport, raster_scale,
+                )
+            {
+                continue;
+            }
             let target = paint_surface_rect(&pixmap, raster_scale);
             let target = match outside_clip {
                 Some(clip) => match target.intersect(&clip) {
@@ -6184,56 +6985,195 @@ fn paint_laid_dom_scrolled(
                     .unwrap_or(target)
             } else { target };
             let needed_source = inverse.visible_bounds(source_target);
-            let Some(ink) = local_effect.map(|(ink, _, _)| ink).or_else(||
-                transform_subtree_source_bounds(tree, laid, &scroll_state, nid, root_font_size, viewport,
-                    if display_transform.planar_affine().is_some() { 2. } else { 0. })) else { continue };
+            let ink_padding = if display_transform.planar_affine().is_some() { 2. } else { 0. };
+            let subtree_movement = |layout: &crate::DomLayout, id| {
+                let p = scroll_state.translation_for(layout, id);
+                (p.0 - baked.0, p.1 - baked.1)
+            };
+            let composited_rotation = composited_raster && local_effect.is_none()
+                && display_transform.planar_affine().is_some_and(|m| m.b != 0. || m.c != 0.);
+            let root_ink = (style.clips_overflow_x() && style.clips_overflow_y()).then(|| non_text_ink_bounds(
+                &crate::Rect { x: layout_box.x + movement.0, y: layout_box.y + movement.1, ..layout_box }, style));
+            let measured_ink = if let Some((ink, _, _)) = local_effect { Ok(Some((ink, false))) } else {
+                transform_subtree_source_bounds(tree, laid, subtree_movement, nid, root_font_size, viewport, ink_padding, retained_placement)
+            };
+            let layer_visual = composited_rotation.then(|| root_ink.or_else(||
+                transform_subtree_source_bounds(tree, laid, subtree_movement, nid, root_font_size, viewport, 0., false).ok().flatten().map(|(visual, _)| visual)
+            )).flatten();
+            let (ink, align_to_pixels) = match measured_ink {
+                Ok(Some(ink)) => ink,
+                Ok(None) => continue,
+                Err(_) => (needed_source, false),
+            };
+            let style = laid.styles.get(&nid)?;
             let Some(visible) = ink.intersect(&needed_source) else { continue };
             let affine_scale = display_transform.planar_affine().is_some_and(|m| m.b == 0. && m.c == 0. && m.a >= 1. && m.d >= 1.);
+            #[cfg(feature = "skia")]
+            let contains_projected_image = || ProjectedImages::in_group(nid, order, selected_images, |child| {
+                laid.styles.get(&child).is_some_and(|style|
+                    !style.has_authored_transform() && !has_group_effect(child, style))
+            });
+            #[cfg(feature = "skia")]
+            let composited_images = composited_raster && display_transform.planar_affine().is_some()
+                && contains_projected_image();
+            #[cfg(not(feature = "skia"))]
+            let composited_images = false;
+            let (density, image_origin) = if retained_placement || composited_images {
+                image_cache.projected_density(tree, laid, nid, style, &layout_box, selected_images.get(&nid),
+                    display_transform, raster_scale, root_font_size, viewport, prior_density)
+            } else { (raster_scale, None) };
             let full_area = ink.width * ink.height;
-            let source_bounds = if local_effect.is_some() || affine_scale && !style.background_gradient_layers.is_empty()
-                && style.backdrop_filter.is_none() && !order.backdrop_ancestors.contains(&nid)
-                && full_area <= 3_000_000. && visible.width * visible.height >= full_area * 0.7 {
+            let filter_input = style.point_filters().filter(|_| retained_placement);
+            let filters = filter_input.filter(|ops| !ops.is_empty());
+            let has_group_content = image_root || order.groups.get(&nid).is_some_and(|steps|
+                !matches!(steps.as_slice(), [(_, PaintStep::Box(id))] if *id == nid));
+            let surfaces = if filters.is_some() || filter_input.is_some() && has_group_content { 3 } else if style.opacity.is_some_and(|v| v < 1.) { 2 } else { 1 };
+            let fits_source = ((ink.width * density).ceil() + 2.) * ((ink.height * density).ceil() + 2.)
+                <= (layers::MAX_SOURCE_PIXELS / surfaces) as f32;
+            let backdrop = style.backdrop_filter.is_some() || style.mix_blend_mode.is_some()
+                || order.backdrop_ancestors.contains(&nid) || order.blend_ancestors.contains(&nid);
+            let source_bounds = if local_effect.is_some() || (retained_placement || composited_images)
+                && !backdrop && fits_source && display_transform.planar_affine().is_some()
+                || affine_scale && !style.background_gradient_layers.is_empty()
+                    && style.backdrop_filter.is_none() && !order.backdrop_ancestors.contains(&nid)
+                    && (!retained_placement || !backdrop)
+                    && full_area <= 3_000_000. && visible.width * visible.height >= full_area * 0.7 {
                 ink
             } else { visible };
-            let left = source_bounds.x.floor();
-            let top = source_bounds.y.floor();
-            let right = (source_bounds.x + source_bounds.width).ceil();
-            let bottom = (source_bounds.y + source_bounds.height).ceil();
+            let whole_layer = source_bounds == ink;
+            // cc rasters a composited layer from the enclosing integer rect of its visual bounds and adds no raster translation under rotation.
+            let layer_bounds = layer_visual.filter(|_| image_origin.is_none() && !backdrop && measured_ink.is_ok()).map(|visual| {
+                let (left, top) = (visual.x.floor(), visual.y.floor());
+                crate::Rect { x: left, y: top, width: (visual.x + visual.width).ceil() - left, height: (visual.y + visual.height).ceil() - top }
+            });
+            let source_bounds = match layer_bounds {
+                Some(bounds) if whole_layer => bounds,
+                Some(bounds) => match bounds.intersect(&needed_source) { Some(bounds) => bounds, None => continue },
+                None => source_bounds,
+            };
+            let cacheable_source = measured_ink.is_ok() && (!retained_placement || !selected_images.contains_key(&nid) || whole_layer);
+            let grid_of = |density: f32| if retained_placement || composited_images { density.max(1.) } else { 1. };
+            let grid = grid_of(density);
+            let align_to_pixels = retained_placement && align_to_pixels && !backdrop && whole_layer;
+            let phase_of = |density: f32, image_origin: Option<(f32, f32)>, prior: Option<RasterGrid>| {
+                let grid = grid_of(density);
+                if let Some(bounds) = layer_bounds {
+                    ((-bounds.x * grid).rem_euclid(1.), (-bounds.y * grid).rem_euclid(1.))
+                } else if composited_images && density != raster_scale {
+                    let (x, y) = (layout_box.x + movement.0, layout_box.y + movement.1);
+                    ((-x * density).rem_euclid(1.), (-y * density).rem_euclid(1.))
+                } else if let Some((x, y)) = image_origin.filter(|_| !backdrop && whole_layer) {
+                    ((-(x + movement.0) * density).rem_euclid(1.), (-(y + movement.1) * density).rem_euclid(1.))
+                } else {
+                    prior.filter(|prior| retained_placement && prior.density == density).map_or_else(|| {
+                        display_transform.planar_affine().filter(|m| align_to_pixels && grid == density
+                            && m.b == 0. && m.c == 0. && m.a * raster_scale == density && m.d * raster_scale == density)
+                            .map_or((0., 0.), |m| ((m.e * raster_scale).rem_euclid(1.), (m.f * raster_scale).rem_euclid(1.)))
+                    }, |prior| prior.phase)
+                }
+            };
+            let phase = phase_of(density, image_origin, prior_grid);
+            let kept = prior_grid.is_some() && {
+                let (fresh_density, fresh_origin) = if retained_placement || composited_images {
+                    image_cache.projected_density(tree, laid, nid, style, &layout_box, selected_images.get(&nid),
+                        display_transform, raster_scale, root_font_size, viewport, None)
+                } else { (raster_scale, None) };
+                fresh_density != density || phase_of(fresh_density, fresh_origin, None) != phase
+            };
+            let left = ((source_bounds.x * grid + phase.0).floor() - phase.0) / grid;
+            let top = ((source_bounds.y * grid + phase.1).floor() - phase.1) / grid;
+            let right = (((source_bounds.x + source_bounds.width) * grid + phase.0).ceil() - phase.0) / grid;
+            let bottom = (((source_bounds.y + source_bounds.height) * grid + phase.1).ceil() - phase.1) / grid;
             let extent = [right - left, bottom - top];
             let Some((layer_scale, [layer_width, layer_height])) = projected_layer::raster_size(
-                extent, || display_transform.visible_bounds(source_bounds), raster_scale,
+                extent, || display_transform.visible_bounds(source_bounds), density,
             ) else { continue };
-            let layer_delta = local_effect.map_or((-left, -top), |(_, x, y)| (-left - x, -top - y));
+            if video.is_some() && (layer_scale > raster_scale || align_to_pixels) && (image_cache.raster_densities.contains_key(&nid)
+                || image_cache.raster_densities.len() < crate::damage::MAX_PLACED_BOXES) {
+                image_cache.raster_densities.insert(nid, RasterGrid {
+                    allocation: tree.node_allocation_generation(nid)?, outer: raster_scale, density: layer_scale, phase, kept,
+                });
+            }
+            let suppressed = local_effect.map_or(baked, |(_, x, y)| (x, y));
+            let layer_delta = (-left - suppressed.0, -top - suppressed.1);
+            let local_position = (layout_box.x + movement.0 + layer_delta.0, layout_box.y + movement.1 + layer_delta.1);
+            let intrinsic_dither = if retained_placement && !backdrop && fits_source && display_transform.planar_affine().is_some() {
+                let (tx, ty) = laid.translates.get(&nid).copied().unwrap_or_default();
+                Some((local_position.0 - tx, local_position.1 - ty))
+            } else {
+                dither_translation.map(|(x, y)| (x + layer_delta.0, y + layer_delta.1))
+            };
+            let point_filters = filters.map(Box::<[_]>::from);
             let style_blend = style.mix_blend_mode;
+            let style_opacity = style.opacity.unwrap_or(1.);
             let layer_transform = crate::Matrix4::scale(raster_scale, raster_scale, 1.)
                 .then(display_transform).then(crate::Matrix4::translate(left, top, 0.))
                 .then(crate::Matrix4::scale(1. / layer_scale, 1. / layer_scale, 1.));
-            let source_key = video.as_ref().and_then(|_| layers::source_key(tree, laid, order, &scroll_state, root_font_size, viewport,
+            let geometry = layers::GroupGeometry {
+                size: (layer_width, layer_height), origin: (left, top), raster_scale, surface_offset,
+                extent: surface_extent, clip_scope: clip_scope_root, suppress_opacity: suppress_opacity_for,
+                suppress_transform: suppress_transform_for,
+                local_position,
+                snap_offset: (rect.x - layout_box.x, rect.y - layout_box.y),
+                base_projection_bounds: (!retained_placement).then_some(source_bounds), projection_density: Some(layer_scale), baked_opacity: Some(style_opacity),
+                filter_isolation: !has_group_content && filters.is_some(),
+            };
+            #[cfg(feature = "skia")]
+            let split_images = image_cache.projected_images.is_none() && !backdrop && root_cuts.is_none()
+                && !has_group_effect(nid, style) && !composited_raster
+                && display_transform.planar_affine().is_some_and(|m| !m.is_translation())
+                && u64::from(layer_width) * u64::from(layer_height) * 4 <= ProjectedImages::MAX_BYTES as u64
+                && outside_overflow_clip.as_ref().is_none_or(|clip| {
+                    let rect = raster_rect(clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)), raster_scale);
+                    clip.rounded_chain().is_none() && [rect.x, rect.y, rect.width, rect.height].iter().all(|v| v.fract() == 0.)
+                })
+                && contains_projected_image();
+            #[cfg(feature = "skia")]
+            let cacheable_source = cacheable_source && !split_images;
+            let retained = video.as_mut().filter(|_| cacheable_source).and_then(|cache| cache.retained_source(nid, geometry, backdrop));
+            let source_key = video.as_ref().filter(|_| cacheable_source && retained.is_none()).and_then(|cache| layers::source_key(tree, laid, &cache.image_versions, order, &scroll_state, root_font_size, viewport,
                 nid, (layer_width, layer_height), (left, top), layer_scale,
                 true, suppress_opacity_for)).map(|mut key| {
                     if let Some((_, x, y)) = local_effect {
                         key.set_leaf_movement(x + layer_delta.0, y + layer_delta.1);
                     }
-                    key
+                    key.indexed()
                 });
-            let cached = source_key.as_ref().and_then(|key| video.as_mut()?.get(key));
+            let cached = retained.or_else(|| source_key.as_ref().and_then(|key| video.as_mut()?.get(key)));
+            let painted_here = cached.is_none();
+            let recorded_children = painted_here && !backdrop && point_filters.is_none();
+            #[cfg(feature = "skia")]
+            let mut image_parts = None;
             let layer = if let Some(source) = cached {
-                source.image
+                source
             } else {
                 frame_stats::source_work(false);
-                let Some(layer) = Pixmap::new(layer_width, layer_height) else {
+                let Some(layer) = image_cache.group_surfaces.take(layer_width, layer_height) else {
                     continue;
                 };
+                let _trace = frame_stats::allocated_group(tree, nid, layer_width, layer_height, layer_scale, "transform");
                 let sampled_backdrop = if style.backdrop_filter.is_some() || (order.backdrop_ancestors.contains(&nid) && !is_backdrop_root(style)) {
                     layer_transform.inverse().and_then(|inverse| backdrop::mapped(&pixmap, inherited_backdrop, layer_width, layer_height, inverse))
                 } else { None };
+                let mut input = None;
+                let capture_input = video.is_some() && !backdrop && (style_opacity < 1. || point_filters.is_some());
+                let can_fade_opaque = retained_placement && video.is_some() && !backdrop && style_opacity == 1.
+                    && !has_group_effect(nid, style) && has_group_content;
+                let filterable = can_fade_opaque && filter_input.is_some();
+                #[cfg(feature = "skia")]
+                if split_images {
+                    image_cache.projected_images = Some(ProjectedImages::new(&layer));
+                }
                 let layer = paint_laid_dom_scrolled(
                     tree,
                     viewport,
                     base_url,
                     scroll,
                     resolved_scroll,
-                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: sampled_backdrop.as_ref(), replay: None, video: video.as_deref_mut() }),
+                    Some(PaintContext {
+                        frame_surface: false, dither_translation: intrinsic_dither, scroll_range: [0.; 4], parent: Some(&scroll_state), backdrop: sampled_backdrop.as_ref(), video: video.as_deref_mut(),
+                        projected_input: capture_input.then_some(&mut input), ..Default::default()
+                    }),
                     layer,
                     image_cache,
                     selected_images,
@@ -6258,18 +7198,40 @@ fn paint_laid_dom_scrolled(
                     layer_scale,
                     print_economy,
                     canvas_background,
-                )?;
-                let image = Arc::new(layer);
-                if let (Some(cache), Some(key)) = (video.as_mut(), source_key) {
-                    cache.remember(key, layers::Source { image: Arc::clone(&image), offset: (0, 0) });
+                );
+                #[cfg(feature = "skia")]
+                if split_images {
+                    image_parts = image_cache.projected_images.take().filter(|images| !images.parts.is_empty());
                 }
-                image
+                let layer = layer?;
+                let mut stored_geometry = geometry;
+                let source = if let Some(ProjectionInput { mut source, solid }) = input {
+                    stored_geometry.baked_opacity = None;
+                    source.projected = Some(Arc::new(std::sync::Mutex::new(layers::FadedLayer {
+                        pixels: Arc::new(layer), opacity: style_opacity, solid, filters: point_filters.clone().unwrap_or_default(),
+                    })));
+                    source
+                } else {
+                    let mut source = layers::Source::new(nid, layer, (0, 0), filterable);
+                    if can_fade_opaque {
+                        stored_geometry.baked_opacity = None;
+                        source.projected = Some(Arc::new(std::sync::Mutex::new(layers::FadedLayer {
+                            pixels: Arc::clone(&source.image), opacity: 1., solid: None, filters: Box::default(),
+                        })));
+                    }
+                    source
+                };
+                if let Some(cache) = video.as_mut() {
+                    let retain = cacheable_source && !backdrop && (point_filters.is_none() || source.projected.is_some());
+                    cache.remember_group(retain.then_some((nid, stored_geometry)), source_key, source.clone());
+                }
+                source
             };
             let transform = layer_transform;
             let target = crate::Rect { x: target.x * raster_scale, y: target.y * raster_scale,
                 width: target.width * raster_scale, height: target.height * raster_scale };
             let clip_mask = outside_overflow_clip.as_ref()
-                .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap))
+                .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap, raster_scale))
                 .and_then(|clip| {
                 cached_overflow_clip_mask(
                     &mut image_cache.overflow_masks,
@@ -6277,15 +7239,17 @@ fn paint_laid_dom_scrolled(
                     pixmap.height(),
                     clip,
                     scroll_state.surface_extent.unwrap_or(viewport),
+                    raster_scale,
                 )
             });
             let _composite = stage(FrameStage::Composite);
             let paint = tiny_skia::PixmapPaint {
                 blend_mode: pixmap_blend_mode(style_blend),
-                quality: if local_effect.is_some() || (!nearest_image && transform.planar_affine().is_some_and(|m| {
+                quality: if local_effect.is_some() || !nearest_image && transform.planar_affine().is_some_and(|m| {
                     m.b != 0. || m.c != 0. || (sample_content && (m.a != 1. || m.d != 1.))
-                })) {
-                    tiny_skia::FilterQuality::Bilinear
+                        || retained_placement && (translated_layer || sample_content) && (m.e.fract() != 0. || m.f.fract() != 0.)
+                }) {
+                    if retained_placement { tiny_skia::FilterQuality::BilinearSubpixel } else { tiny_skia::FilterQuality::Bilinear }
                 } else {
                     tiny_skia::FilterQuality::Nearest
                 },
@@ -6293,7 +7257,28 @@ fn paint_laid_dom_scrolled(
             };
             let fragment = root_cuts.map(|cuts| (cuts, crate::Matrix4::scale(raster_scale,raster_scale,1.)
                 .then(display_transform).then(crate::Matrix4::translate(movement.0,movement.1,0.))));
-            projected_layer::composite(&layer, transform, target, &mut pixmap, &paint, clip_mask.as_deref(), fragment, video.is_some());
+            let _record = recording::phase(Phase::Composite);
+            frame_stats::projected_source(tree, layer.node, layer.version);
+            #[cfg(feature = "skia")]
+            if let Some(images) = image_parts {
+                images.paint(&mut pixmap, image_cache, transform, target, &paint, clip_mask.as_deref(), video.is_some());
+                recording::raster_resource(&layer.image);
+            }
+            #[cfg(feature = "skia")]
+            let recorded_children = recorded_children && !split_images;
+            if !recorded_children && layer.projected.is_none() && Arc::strong_count(&layer.image) > 1 {
+                recording::raster_resource(&layer.image);
+            }
+            layer.project(style_opacity, point_filters.as_deref().unwrap_or_default(), |pixels| recording::with_group_raster(pixels, recorded_children.then_some(0.), ||
+                projected_layer::composite(pixels, transform, target, &mut pixmap, &paint, clip_mask.as_deref(), fragment, video.is_some())));
+            // A source no cache kept ends its use here; its surface goes back to the pool.
+            if painted_here && layer.projected.is_none() {
+                if let Ok(surface) = Arc::try_unwrap(layer.image) {
+                    let verify = cfg!(debug_assertions) || video.as_ref().is_some_and(|v| v.verify_windows);
+                    release_group_surface(&mut image_cache.group_surfaces, surface, None, verify,
+                        video.as_deref_mut().map(|v| &mut v.window_failure), nid);
+                }
+            }
             continue;
         }
 
@@ -6316,7 +7301,29 @@ fn paint_laid_dom_scrolled(
         let filter_ink = style.foreground_rgba().unwrap_or([0, 0, 0, 255]);
         let length = |d| filter_length(d, filter_font_size, root_font_size, viewport) * raster_scale;
         let blend_mode = pixmap_blend_mode(style.mix_blend_mode.filter(|_| suppress_blend_for != Some(nid)));
-        if suppress_opacity_for != Some(nid) && has_group_effect(nid, style) {
+        let single_background = own_opacity > 0. && own_opacity < 1.
+            && suppress_opacity_for != Some(nid)
+            && !print_economy && !style.effectively_invisible
+            && reference_blur == 0. && filter_color_ops.is_none() && style.backdrop_filter.is_none()
+            && !style.has_css_mask_or_clip() && style.mix_blend_mode.is_none()
+            && !order.backdrop_ancestors.contains(&nid) && !order.blend_backdrops.contains(&nid)
+            && !crate::inline::is_replaced(name.local.as_ref()) && !style.ignores_used_box_sizes()
+            && style.content_image.is_none() && style.border_image.is_none()
+            && style.box_shadow.is_none() && style.border == crate::Edges::default()
+            && style.outline.used_width() == 0. && !style.background_clip_text
+            && style.before_pseudo.is_none() && style.after_pseudo.is_none()
+            && style.before_content.is_none() && style.after_content.is_none()
+            && !laid.inline_fragments.contains_key(&nid)
+            && !laid.ifc_items.contains_key(&nid) && !laid.run_ifc_items.contains_key(&nid)
+            && order.groups.get(&nid).is_some_and(|steps|
+                matches!(steps.as_slice(), [(_, PaintStep::Box(id))] if *id == nid));
+        let gradient_opacity = (single_background
+            && !canvas_background.is_some_and(|canvas| nid == canvas.root || nid == canvas.source)
+            && style.background_rgba().is_none_or(|color| color[3] == 0)
+            && matches!(style.background_images.as_deref(), Some([crate::style::image_values::ImageSource::Gradient(_)]))
+            && !crate::style::image_values::blends_background(style)).then_some(own_opacity);
+        if gradient_opacity.is_none() && suppress_opacity_for != Some(nid) && has_group_effect(nid, style) {
+            let _record_group = recording::group();
             // Opacity is applied to the finished stacking context, never to
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
@@ -6353,6 +7360,20 @@ fn paint_laid_dom_scrolled(
                 && crate::dom::rendered_children(tree, nid).is_empty()
                 && order.groups.get(&nid).is_some_and(|steps|
                     matches!(steps.as_slice(), [(_, PaintStep::Box(id))] if *id == nid));
+            let placement_ink = video.as_ref().filter(|_| frame_surface).and_then(|v| v.placements.ink(nid)).map(|ink| {
+                let [left, top, right, bottom] = scroll_range;
+                crate::Rect {
+                    x: (ink.x + left + surface_offset.0) * raster_scale, y: (ink.y + top + surface_offset.1) * raster_scale,
+                    width: (ink.width + (right - left)) * raster_scale,
+                    height: (ink.height + (bottom - top)) * raster_scale,
+                }
+            });
+            if let (Some(ink), Some(replay)) = (placement_ink, replay) {
+                if !replay.intersects(&ink) {
+                    frame_stats::skipped_group();
+                    continue;
+                }
+            }
             if bounded_source {
                 let (dx, dy) = scroll_state.translation_for(laid, nid);
                 let ink = non_text_ink_bounds(&rect, style);
@@ -6363,7 +7384,7 @@ fn paint_laid_dom_scrolled(
                 bottom = bottom.min(((ink.y + ink.height + dy) * raster_scale + pad).ceil() as i32);
                 if right <= left || bottom <= top { continue; }
             }
-            let solid = style.background_rgba().filter(|_| bounded_source && style.backdrop_filter.is_none() && filter_color_ops.is_none()
+            let flat_color = style.background_rgba().filter(|_| style.backdrop_filter.is_none() && filter_color_ops.is_none()
                 && !print_economy && !style.effectively_invisible && !crate::inline::is_replaced(name.local.as_ref())
                 && style.content_image.is_none() && style.background_image.is_none()
                 && style.background_gradient.is_none() && style.background_radial_gradient.is_none()
@@ -6371,6 +7392,10 @@ fn paint_laid_dom_scrolled(
                 && !style.background_clip_text && !style.has_css_mask_or_clip() && style.background_images.is_none() && style.border_image.is_none()
                 && style.box_shadow.is_none() && style.border == crate::Edges::default()
                 && style.outline.used_width() == 0.0);
+            let solid = flat_color.filter(|_| bounded_source);
+            let single_fill = flat_color.filter(|_| single_background && requested_margin == 0.0
+                && style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).is_zero()
+                && style.border_shape.is_none() && style.corner_shapes.is_none());
             let group_paint = tiny_skia::PixmapPaint {
                 opacity: own_opacity,
                 blend_mode,
@@ -6384,23 +7409,69 @@ fn paint_laid_dom_scrolled(
                     pixmap.height(),
                     clip,
                     scroll_state.surface_extent.unwrap_or(viewport),
+                    raster_scale,
                 )
             });
-            let source_key = video.as_ref().filter(|_| blend_mode == tiny_skia::BlendMode::SourceOver)
-                .and_then(|_| layers::source_key(tree, laid, order, &scroll_state, root_font_size, viewport, nid,
-                    ((right - left) as u32, (bottom - top) as u32), (left as f32, top as f32), raster_scale, false, suppress_opacity_for));
-            if let Some(source) = source_key.as_ref().and_then(|key| video.as_mut()?.get(key)) {
+            let movement = scroll_state.translation_for(laid, nid);
+            let geometry = layers::GroupGeometry {
+                size: ((right - left) as u32, (bottom - top) as u32), origin: (left as f32, top as f32),
+                raster_scale, surface_offset, extent: surface_extent, clip_scope: clip_scope_root,
+                suppress_opacity: suppress_opacity_for, suppress_transform: suppress_transform_for,
+                local_position: (layout_box.x + movement.0, layout_box.y + movement.1),
+                snap_offset: (rect.x - layout_box.x, rect.y - layout_box.y), base_projection_bounds: None, projection_density: None, baked_opacity: None, filter_isolation: false,
+            };
+            let backdrop = style.backdrop_filter.is_some() || style.mix_blend_mode.is_some()
+                || order.backdrop_ancestors.contains(&nid) || order.blend_ancestors.contains(&nid);
+            let accepts_point_filters = !backdrop && video.is_some() && style.point_filters().is_some() && RasterSourceClass::retains_group(tree, laid, nid);
+            let retained = video.as_mut().and_then(|cache| cache.retained_source(nid, geometry, backdrop));
+            if video.is_some() && blend_mode != tiny_skia::BlendMode::SourceOver { frame_stats::no_group_key("blend mode"); }
+            let source_key = video.as_ref().filter(|_| retained.is_none() && blend_mode == tiny_skia::BlendMode::SourceOver)
+                .and_then(|cache| layers::source_key(tree, laid, &cache.image_versions, order, &scroll_state, root_font_size, viewport, nid,
+                    ((right - left) as u32, (bottom - top) as u32), (left as f32, top as f32), raster_scale, false, suppress_opacity_for)).map(layers::SourceKey::indexed);
+
+            let point_filters = filter_color_ops.as_ref().filter(|ops| accepts_point_filters && !ops.css.is_empty())
+                .map(|ops| ops.css.as_ref());
+            let filterable = accepts_point_filters && (point_filters.is_some() || projected_input.is_some());
+            let mut save_projection_input = |source: &layers::Source| {
+                if let Some(input) = projected_input.as_deref_mut().filter(|_| paint_root == Some(nid)
+                    && wrapping_root && blend_mode == tiny_skia::BlendMode::SourceOver && clip_mask.is_none()) {
+                    let mut source = source.clone();
+                    source.offset = (left + source.offset.0, top + source.offset.1);
+                    *input = Some(ProjectionInput {
+                        source,
+                        solid: single_fill,
+                    });
+                }
+            };
+            if let Some(source) = retained.or_else(|| source_key.as_ref().and_then(|key| video.as_mut()?.get(key))) {
                 let _composite = stage(FrameStage::Composite);
                 if video.as_ref().is_some_and(|v| v.full_paint) && surface_offset == (0., 0.) && clip_scope_root.is_none() && suppress_opacity_for.is_none() {
                     if let Some(rect) = tiny_skia::IntRect::from_xywh(left + source.offset.0, top + source.offset.1,
                         source.image.width(), source.image.height()) { video.as_mut()?.ink.insert(nid, rect); }
                 }
-                layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, source.image.as_ref().as_ref(),
-                    &group_paint, clip_mask.as_deref(), replay);
+                save_projection_input(&source);
+                let pixels = source.filtered_image(point_filters.unwrap_or_default());
+                recording::raster_resource(&pixels);
+                layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, pixels.as_ref().as_ref(),
+                    &group_paint, clip_mask.as_deref(), replay, single_fill);
                 continue;
             }
             frame_stats::source_work(false);
-            let mut layer = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
+            // The group paints only inside its ink (plus the filter margin and 2 px), so only
+            // that window of a pooled surface is scanned and cleared. `Some` while `layer` is
+            // the pooled surface; `Some(None)` uses the whole surface (ink not known).
+            let mut surface_window = Some(placement_ink.filter(|_| !bounded_source).map(|ink| {
+                let pad = margin as f32 + 2.;
+                let x = |v: f32| (v as i32).clamp(left, right) - left;
+                let y = |v: f32| (v as i32).clamp(top, bottom) - top;
+                group_surfaces::Window {
+                    left: x((ink.x - pad).floor()) as u32, top: y((ink.y - pad).floor()) as u32,
+                    right: x((ink.x + ink.width + pad).ceil()) as u32, bottom: y((ink.y + ink.height + pad).ceil()) as u32,
+                }
+            }));
+            let verify = cfg!(debug_assertions) || video.as_ref().is_some_and(|v| v.verify_windows);
+            let mut layer = image_cache.group_surfaces.take((right - left) as u32, (bottom - top) as u32)?;
+            let _trace = frame_stats::allocated_group(tree, nid, layer.width(), layer.height(), raster_scale, "effect");
             if let Some(ops) = style.backdrop_filter.as_ref().filter(|_| Some(nid) != document_element) {
                 let _effect = stage(FrameStage::Effect);
                 let (dx,dy) = scroll_state.translation_for(laid,nid);
@@ -6409,9 +7480,9 @@ fn paint_laid_dom_scrolled(
                 let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width,rect.height).scaled(raster_scale);
                 let outside = scroll_state.overflow_clip_for(laid,nid);
                 let mask = outside.as_ref()
-                    .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap))
+                    .filter(|clip| !backdrop::clip_covers_surface(clip, scroll_state.surface_extent.unwrap_or(viewport), &pixmap, raster_scale))
                     .and_then(|clip| cached_overflow_clip_mask(&mut image_cache.overflow_masks,
-                    pixmap.width(), pixmap.height(), clip, scroll_state.surface_extent.unwrap_or(viewport)));
+                    pixmap.width(), pixmap.height(), clip, scroll_state.surface_extent.unwrap_or(viewport), raster_scale));
                 let operations = svg_filter::expand(ops, tree, &laid.styles);
                 let local = crate::Rect { x: 0., y: 0., ..rect };
                 let shape = border_shape::Contours::for_box(style, &local, root_font_size, viewport);
@@ -6439,7 +7510,9 @@ fn paint_laid_dom_scrolled(
                     base_url,
                     scroll,
                     resolved_scroll,
-                    Some(PaintContext { cuts: None, parent: Some(&scroll_state), backdrop: group_backdrop.as_ref(), replay: None, video: video.as_deref_mut() }),
+                    Some(PaintContext { frame_surface: false,
+                        dither_translation: dither_translation.map(|(x, y)| (x - left as f32 / raster_scale, y - top as f32 / raster_scale)),
+                        scroll_range: [0.; 4], cuts: None, parent: Some(&scroll_state), backdrop: group_backdrop.as_ref(), replay: None, video: video.as_deref_mut(), projected_input: None }),
                     layer,
                     image_cache,
                     selected_images,
@@ -6463,7 +7536,18 @@ fn paint_laid_dom_scrolled(
                     canvas_background,
                 )?
             };
-            let (mut layer, content_x, content_y) = if solid.is_some() {
+            if solid.is_some() { surface_window = None; }
+            if let Some(Some(window)) = surface_window.filter(|_| verify) {
+                frame_stats::record_layers(|stats| stats.group_windows_checked += 1);
+                if let Some((x, y)) = group_surfaces::first_outside(&layer, Some(window)) {
+                    if let Some(video) = video.as_deref_mut() {
+                        video.window_failure.get_or_insert_with(|| format!("group ink window missed painted pixels: node {} at ({}, {})",
+                            nid.index(), x as i32 + left, y as i32 + top));
+                    }
+                    surface_window = Some(None);
+                }
+            }
+            let (mut layer, content_x, content_y) = if solid.is_some() || point_filters.is_some() {
                 (layer, 0, 0)
             } else if let Some(operations) = filter_color_ops.as_ref() {
                 // Mixed lists must retain their authored order. Crop once with
@@ -6472,8 +7556,18 @@ fn paint_laid_dom_scrolled(
                 let _effect = stage(FrameStage::Effect);
                 let padding = (requested_margin + 2.0) as usize;
                 let Some((mut layer, content_x, content_y)) = (if bounded_source { Some((layer, 0, 0)) }
-                    else { crop_isolated_layer(layer, padding) }) else { continue };
-                for pass in operations.passes() {
+                    else { crop_pooled(layer, padding, &mut surface_window, &mut image_cache.group_surfaces, verify,
+                        video.as_deref_mut().map(|v| &mut v.window_failure), nid) }) else { continue };
+                // The passes below write into the whole surface when it was not cropped.
+                if let Some(window) = surface_window.as_mut() { *window = None; }
+                #[cfg(feature = "skia")]
+                let composed = apply_native_color_filters(&mut layer, operations.passes().map(|pass| match pass {
+                    svg_filter::Pass::Css(op) => Some(op),
+                    _ => None,
+                }));
+                #[cfg(not(feature = "skia"))]
+                let composed = false;
+                for pass in operations.passes().take_while(|_| !composed) {
                     let op = match pass {
                         svg_filter::Pass::Css(op) => op.clone(),
                         svg_filter::Pass::Color(kernel) => { kernel.apply(&mut layer); continue; }
@@ -6503,10 +7597,16 @@ fn paint_laid_dom_scrolled(
                 gaussian_blur_pixmap(&mut layer, blur * raster_scale);
                 (layer, 0, 0)
             } else if blur > 0.0 {
-                let Some(result) = blur_isolated_layer(layer, blur * raster_scale) else { continue };
+                let Some(result) = blur_isolated_layer(layer, blur * raster_scale, |layer, padding| crop_pooled(layer, padding,
+                    &mut surface_window, &mut image_cache.group_surfaces, verify, video.as_deref_mut().map(|v| &mut v.window_failure), nid))
+                    else { continue };
+                // The blur wrote into the whole surface when it was not cropped.
+                if let Some(window) = surface_window.as_mut() { *window = None; }
                 result
             } else { (layer, 0, 0) };
             let style = &laid.styles[&nid];
+            let recorded_mask = style.mask_images.is_some() && style.clip_reference.is_none()
+                && style.clip_shape.is_none() && style.clip_path.is_none();
             if style.has_css_mask_or_clip()
             {
                 let _effect = stage(FrameStage::Effect);
@@ -6516,36 +7616,51 @@ fn paint_laid_dom_scrolled(
                     y: rect.y + dy - (top + content_y as i32) as f32 / raster_scale,
                     ..rect
                 };
+                let _record_mask = recording::layer(&layer, (left as f32 + content_x as f32, top as f32 + content_y as f32), raster_scale);
                 apply_group_mask(tree, style, &mask_rect, &mut layer, base_url, image_cache,
                     root_font_size, viewport, raster_scale)?;
             }
+            let recorded_children = !backdrop && solid.is_none() && filter_color_ops.is_none()
+                && (!style.has_css_mask_or_clip() || recorded_mask);
             let _composite = stage(FrameStage::Composite);
             if style.backdrop_filter.is_some() && blend_mode == tiny_skia::BlendMode::SourceOver && own_opacity == 1.
                 && clip_mask.is_none() && content_x as i32 + left == 0 && content_y as i32 + top == 0
                 && layer.width() == pixmap.width() && layer.height() == pixmap.height()
                 && layer.pixels().iter().all(|p| p.alpha() == 255) {
+                recording::replace_surface(&pixmap, &layer);
                 pixmap = layer;
                 continue;
             }
-            if let (Some(key), Some(cache)) = (source_key, video.as_mut()) {
-                if let Some((crop, x, y)) = crop_isolated_layer(layer, 0) {
-                    let source = layers::Source { image: Arc::new(crop), offset: ((content_x + x) as i32, (content_y + y) as i32) };
-                    layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, source.image.as_ref().as_ref(),
-                        &group_paint, clip_mask.as_deref(), replay);
+            if let Some(cache) = video.as_mut().filter(|_| source_key.is_some() || !backdrop) {
+                if let Some((crop, x, y)) = crop_pooled(layer, 0, &mut surface_window, &mut image_cache.group_surfaces,
+                    verify, Some(&mut cache.window_failure), nid) {
+                    let source = layers::Source::new(nid, crop, ((content_x + x) as i32, (content_y + y) as i32), filterable);
+                    save_projection_input(&source);
+                    let pixels = source.filtered_image(point_filters.unwrap_or_default());
+                    recording::raster_resource(&pixels);
+                    layers::draw_group(&mut pixmap, left + source.offset.0, top + source.offset.1, pixels.as_ref().as_ref(),
+                        &group_paint, clip_mask.as_deref(), replay, single_fill);
                     if cache.full_paint && surface_offset == (0., 0.) && clip_scope_root.is_none() && suppress_opacity_for.is_none() {
                         if let Some(rect) = tiny_skia::IntRect::from_xywh(left + source.offset.0, top + source.offset.1,
                             source.image.width(), source.image.height()) { cache.ink.insert(nid, rect); }
                     }
-                    cache.remember(key, source);
+                    cache.remember_group((!backdrop).then_some((nid, geometry)), source_key, source);
                 }
                 continue;
             }
             let (layer, x, y) = if blend_mode == tiny_skia::BlendMode::SourceOver {
-                let Some(occupied) = crop_isolated_layer(layer, 0) else { continue };
+                let Some(occupied) = crop_pooled(layer, 0, &mut surface_window, &mut image_cache.group_surfaces,
+                    verify, video.as_deref_mut().map(|v| &mut v.window_failure), nid) else { continue };
                 occupied
             } else { (layer, 0, 0) };
-            layers::draw_group(&mut pixmap, (content_x + x) as i32 + left, (content_y + y) as i32 + top,
-                layer.as_ref(), &group_paint, clip_mask.as_deref(), replay);
+            recording::with_group_raster(&layer, recorded_children.then_some(blur * raster_scale), || {
+                layers::draw_group(&mut pixmap, (content_x + x) as i32 + left, (content_y + y) as i32 + top,
+                    layer.as_ref(), &group_paint, clip_mask.as_deref(), replay, single_fill);
+            });
+            if let Some(window) = surface_window {
+                release_group_surface(&mut image_cache.group_surfaces, layer, window, verify,
+                    video.as_deref_mut().map(|v| &mut v.window_failure), nid);
+            }
             continue;
         }
 
@@ -6595,15 +7710,16 @@ fn paint_laid_dom_scrolled(
             None => continue,
         };
         let surface = paint_surface_rect(&pixmap, raster_scale);
-        let paint_bounds = replay.map_or(surface, |clip| clip.bounds);
-        let box_on_surface = visible_rect.intersect(&paint_bounds).is_some();
+        let intersects_surface = |bounds: &crate::Rect| replay.filter(|_| frame_surface).map_or_else(
+            || bounds.intersect(&surface).is_some(), |clip| clip.intersects(&raster_rect(*bounds, raster_scale)));
+        let box_on_surface = intersects_surface(&visible_rect);
         let ink_bounds = non_text_ink_bounds(&rect, style);
         // Mask allocation follows the raw ink bounds, not the already-clipped
         // bounds. A distant box can cast a large offset shadow onto the paint
         // surface while its ancestor overflow clip remains offscreen. In that
         // case the primitive still needs the ancestor mask so it cannot leak
         // through the clip.
-        let non_text_on_surface = ink_bounds.intersect(&surface).is_some();
+        let non_text_on_surface = intersects_surface(&ink_bounds);
         // A list marker or generated run may protrude modestly from the host
         // border box. Keep its clip masks available without letting a box
         // thousands of pixels away allocate full-surface masks.
@@ -6614,7 +7730,7 @@ fn paint_laid_dom_scrolled(
             width: rect.width + 2.0 * text_guard,
             height: rect.height + 2.0 * text_guard,
         };
-        let text_on_surface = text_bounds.intersect(&surface).is_some();
+        let text_on_surface = intersects_surface(&text_bounds);
         let needs_host_masks = non_text_on_surface || text_on_surface;
         let ancestor_clip_mask = needs_host_masks
             .then(|| {
@@ -6624,7 +7740,7 @@ fn paint_laid_dom_scrolled(
                         pixmap.width(),
                         pixmap.height(),
                         clip,
-                        scroll_state.surface_extent.unwrap_or(viewport),
+                        scroll_state.surface_extent.unwrap_or(viewport), raster_scale,
                         style.used_border_radii(rect.width, rect.height),
                     )
                 })
@@ -6702,6 +7818,7 @@ fn paint_laid_dom_scrolled(
                     &rect,
                     style.used_border_radii(rect.width, rect.height),
                     ancestor_clip_mask.as_deref(),
+                    raster_scale,
                 );
             }
         }
@@ -6748,8 +7865,8 @@ fn paint_laid_dom_scrolled(
                     if let Some(path) = background_path.as_ref() {
                         let mut paint = Paint::default();
                         paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
-                        paint.anti_alias = border_contours.is_some() || !background.clip_radii.is_zero();
-                        pixmap.fill_path(
+                        paint.anti_alias = border_contours.is_some() || background.needs_antialiasing(raster_scale);
+                        raster::fill_path(Class::Fills, &mut pixmap.as_mut(),
                             path,
                             &paint,
                             FillRule::Winding,
@@ -6759,6 +7876,10 @@ fn paint_laid_dom_scrolled(
                     }
                 }
                 if let Some(images) = &style.background_images {
+                    let (tx, ty) = laid.translates.get(&nid).copied().unwrap_or_default();
+                    let (dx, dy) = if RasterSourceClass::Gradient.retained() { dither_translation.unwrap_or(surface_offset) } else { (0., 0.) };
+                    let dither_offset = (((tx + dx) * raster_scale).round() as i32,
+                        ((ty + dy) * raster_scale).round() as i32);
                     let attachments = style.image_longhands.as_ref().and_then(|v| v.get("background-attachment"));
                     let fixed_containing_block = attachments.is_some_and(|v| v.contains("fixed")) &&
                         std::iter::successors(Some(nid), |&id| crate::dom::rendered_parent(tree, id))
@@ -6781,7 +7902,9 @@ fn paint_laid_dom_scrolled(
                         viewport,
                         element_clip_mask,
                         raster_scale,
-                        image_layers::Attachment { fixed_containing_block, surface_offset, local, ..Default::default() },
+                        image_layers::Attachment { fixed_containing_block, surface_offset, local, dither_offset,
+                            opacity: gradient_opacity,
+                            ..Default::default() },
                     );
                 } else if !style.background_gradient_layers.is_empty() {
                     if let Some(path) = background_path.as_ref() {
@@ -6884,91 +8007,12 @@ fn paint_laid_dom_scrolled(
             }
         }
         let style = element_style;
-        let has_positioned_pseudo = [
-            style.before_pseudo.as_deref(),
-            style.after_pseudo.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|pseudo| pseudo.position == Some(taffy::Position::Absolute));
-        if has_positioned_pseudo {
-            let positioned_pseudo_containing_block = {
-                let mut ancestor = Some(nid);
-                let mut found = None;
-                while let Some(candidate) = ancestor {
-                    let candidate_style = laid.styles.get(&candidate);
-                    let establishes = candidate_style.is_some_and(|candidate_style| {
-                        candidate_style.position.is_some()
-                            || candidate_style.establishes_positioning_containing_block()
-                    });
-                    if establishes {
-                        if let Some(candidate_rect) = laid.rects.get(&candidate).copied() {
-                            let (candidate_x, candidate_y) =
-                                scroll_state.translation_for(laid, candidate);
-                            found = Some(crate::Rect {
-                                x: candidate_rect.x + candidate_x,
-                                y: candidate_rect.y + candidate_y,
-                                width: candidate_rect.width,
-                                height: candidate_rect.height,
-                            });
-                            break;
-                        }
-                        // A positioned inline can be flattened out of the taffy
-                        // tree when its block children form the real layout
-                        // boxes. It is still the CSS containing block, but has no
-                        // usable rectangle in this representation. Keep walking
-                        // to the nearest positioned ancestor that does have one.
-                    }
-                    ancestor = crate::dom::rendered_parent(tree, candidate);
-                }
-                found.unwrap_or(rect)
-            };
-            let positioned_pseudo_overflow_clip =
-                scroll_state.descendant_overflow_clip_for(laid, nid);
-            for pseudo in [
-                style.before_pseudo.as_deref(),
-                style.after_pseudo.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                paint_positioned_pseudo(
-                    tree, &mut laid.text_engine,
-                    &mut pixmap,
-                    pseudo,
-                    &positioned_pseudo_containing_block,
-                    &rect,
-                    viewport,
-                    root_font_size,
-                    scroll_state.surface_extent.unwrap_or(viewport),
-                    positioned_pseudo_overflow_clip.as_ref(),
-                    base_url,
-                    image_cache,
-                    raster_scale,
-                );
-            }
-        }
-
         let content_tag = if style.content_image.is_some() { "img" } else { name.local.as_ref() };
         if box_on_surface && content_tag == "canvas" {
             if let Some(surface) = canvas_surfaces.surface(nid) {
-                // A canvas bitmap is replaced content: CSS sizing and
-                // object-fit operate on the content box, never the padding or
-                // border box. Keep padding available for the element's own
-                // background and inset the rounded clip to the same edge.
-                let content_insets = crate::Sides {
-                    top: style.border.top + style.padding.top,
-                    right: style.border.right + style.padding.right,
-                    bottom: style.border.bottom + style.padding.bottom,
-                    left: style.border.left + style.padding.left,
-                };
-                let content_rect = crate::Rect {
-                    x: rect.x + content_insets.left,
-                    y: rect.y + content_insets.top,
-                    width: (rect.width - content_insets.left - content_insets.right).max(0.0),
-                    height: (rect.height - content_insets.top - content_insets.bottom).max(0.0),
-                };
+                let (content_insets, content_rect) = canvas_content_box(style, rect);
                 let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
+                let _record = recording::phase(Phase::Canvas);
                 paint_canvas_surface(
                     surface,
                     &content_rect,
@@ -6979,6 +8023,7 @@ fn paint_laid_dom_scrolled(
                     &mut pixmap,
                     radius.inset(content_insets),
                     element_clip_mask,
+                    raster_scale,
                 );
             }
         }
@@ -7024,12 +8069,13 @@ fn paint_laid_dom_scrolled(
                     top: style.border.top + style.padding.top, right: style.border.right + style.padding.right,
                     bottom: style.border.bottom + style.padding.bottom, left: style.border.left + style.padding.left,
                 };
-                let content = inset_rect(&rect, insets);
+                let content = inset_rect(&layout_box, insets);
+                let _record = recording::phase(Phase::Image);
                 let painted = !failed && paint_image_with_options(
                     &source.resolved_url,
                     None,
                     &content,
-                    &visible_rect.intersect(&content).unwrap_or_default(),
+                    &visible_rect,
                     style.object_fit,
                     style.object_position,
                     &mut pixmap,
@@ -7039,10 +8085,11 @@ fn paint_laid_dom_scrolled(
                     radius.inset(insets),
                     element_clip_mask,
                     RasterOptions::from_style(style),
+                    ImageSnap::ReplacedContent { offset: (ox, oy) },
                     ViewBox::from_style(style, root_font_size, viewport, source.density),
-                    laid.fractional_image_sizes.get(&nid).map(|(w, h)|
-                        ((w - insets.left - insets.right).max(0.), (h - insets.top - insets.bottom).max(0.))),
+                    Some((content.width.max(0.), content.height.max(0.))),
                     document,
+                    raster_scale,
                 );
                 // Fall back when the image itself did not paint, following
                 // what browsers show for a broken image: a non-empty alt
@@ -7092,103 +8139,67 @@ fn paint_laid_dom_scrolled(
         // standalone SVG document and rasterize it as a unit, so a
         // `<use href="#id">` resolves against the `<symbol>`/`<defs>` in the
         // same svg. The raster owns the subtree, so its DOM children are not
-        // painted individually. The svg
-        // is drawn at its full border-box size (undistorted) and clipped to the
-        // overflow-visible region.
+        // painted individually. Its viewport is the CSS content box.
         if content_tag == "svg" {
-            if box_on_surface {
-                let mut effects = Vec::new();
-                let embedded = foreign_object::rasterize(tree, nid, &mut laid.foreign_objects, base_url,
-                    image_cache, selected_images, canvas_surfaces, svg_fonts);
-                let mut markup = String::new();
-                serialize_svg_node_with_effects(tree, nid, true, Some(&laid.styles), Some(&laid.custom_properties),
-                    (suppress_opacity_for == Some(nid)).then_some(nid), &mut markup, &mut effects, Some(&embedded), None);
-                svg_effect::apply(
-                    &mut markup,
-                    tree,
-                    &laid.styles,
-                    effects,
-                    root_font_size,
-                    viewport,
-                );
-                // Resolve referenced symbols before carrying the host color into
-                // the standalone document. A document-level/external symbol may
-                // itself contain `currentColor`, and therefore has to be present
-                // when the root color is established.
-                inject_external_sprites(
-                    tree,
+            let geometry = InlineSvgViewport::new(style, &layout_box, (ox, oy), (surface.width, surface.height));
+            let svg_scale = if RasterSourceClass::Svg.retained() { raster_scale.max(1.) } else { 1. };
+            let draw_scale = raster_scale / svg_scale;
+            let (svg_x, svg_y) = (geometry.origin.0 * svg_scale, geometry.origin.1 * svg_scale);
+            let overflow_on_surface = replay.is_some() && geometry.overflow.is_some()
+                && visible_rect.intersect(&surface).is_some();
+            if box_on_surface || overflow_on_surface {
+                let prepared = if clip_scope_root.is_none() && suppress_opacity_for.is_none()
+                    && root_cuts.is_none() && surface_offset == (0., 0.) && raster_scale == 1.
+                {
+                    image_cache.layers.svg.take_prepared(nid, geometry)
+                } else {
+                    None
+                };
+                let (PreparedInlineSvg { markup, images, text_device_transform }, whole) = prepared.unwrap_or_else(|| (
+                    prepare_inline_svg(
+                        tree, nid, laid, base_url, image_cache, selected_images, canvas_surfaces,
+                        svg_fonts, suppress_opacity_for, root_font_size, viewport, svg_scale, &mut sprite_cache,
+                    ),
+                    svg_retained::WholeSvg::default(),
+                ));
+                if let Some((content, x, y)) = svg_retained::raster(
+                    &mut image_cache.layers,
                     nid,
-                    Some(&laid.styles),
-                    Some(&laid.custom_properties),
-                    base_url,
-                    &mut markup,
-                    image_cache,
-                    &mut sprite_cache,
-                );
-                // resvg parses the serialized subtree as a standalone SVG
-                // document, outside the page's author stylesheet. Preserve the
-                // host element's computed `color` so paths using `currentColor`
-                // (the standard framework-logo/icon pattern) do not fall back to
-                // black.
-                if let Some(color) = style.foreground_rgba() {
-                    inject_svg_current_color(&mut markup, color);
-                }
-                // `<use href="url#id">` pointing at an EXTERNAL sprite file resolves
-                // to nothing in resvg (the symbol lives in another document). Fetch
-                // the sprite, splice the referenced `<symbol>` into a local `<defs>`,
-                // and rewrite the href to a same-document `#id`. Same-document
-                // `<use href="#id">` (empty url) is untouched.
-                let mut images = HashMap::new();
-                if markup.contains("<image") {
-                    for child in tree.descendants(nid) {
-                        let Some(node) = tree.get_node(child) else { continue };
-                        if node.as_element().is_none_or(|element| element.local.as_ref() != "image") { continue; }
-                        let Some(href) = node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")) else { continue };
-                        if href.starts_with("data:") || images.contains_key(href) { continue; }
-                        if let Some(data) = fetch_bytes(href, base_url, image_cache) {
-                            images.insert(href.to_owned(), data);
-                        }
-                    }
-                }
-                let visible_x = style.overflow_axes_set && !style.clips_overflow_x();
-                let visible_y = style.overflow_axes_set && !style.clips_overflow_y();
-                let overflow = (visible_x || visible_y).then(|| crate::Rect {
-                    x: if visible_x { -rect.x } else { 0. },
-                    y: if visible_y { -rect.y } else { 0. },
-                    width: if visible_x { pixmap.width() as f32 } else { rect.width },
-                    height: if visible_y { pixmap.height() as f32 } else { rect.height },
-                });
-                for image in embedded.into_values() {
-                    images.insert(image.url, image.bytes);
-                }
-                if let Some((content, x, y)) = render_svg_region(
-                    markup.as_bytes(),
-                    rect.width as u32,
-                    rect.height as u32,
+                    markup,
+                    (geometry.snapped.width * svg_scale).round() as u32,
+                    (geometry.snapped.height * svg_scale).round() as u32,
                     &svg_fonts.clone().unwrap_or_else(svg_font_database),
                     true,
                     &images,
-                    overflow,
-                    (rect.width, rect.height),
-                    tree.svg_view_scale(nid),
+                    geometry.overflow.map(|clip| raster_rect(clip, svg_scale)),
+                    geometry.css_size,
+                    tree.svg_view_scale(nid) * svg_scale,
+                    text_device_transform,
+                    whole,
                 ) {
-                    let mut mask = element_clip_mask.cloned();
-                    if has_radius {
-                        let own = rounded_box_clip_mask_radii(
+                    let own_mask = if has_radius {
+                        rounded_box_clip_mask_radii(
                             pixmap.width(),
                             pixmap.height(),
-                            &visible_rect,
-                            radius,
-                        );
-                        mask = intersect_clip_masks(mask, own.as_ref());
-                    }
+                            &raster_rect(visible_rect, raster_scale),
+                            radius.scaled(raster_scale),
+                        )
+                    } else { None };
+                    let intersection = element_clip_mask.zip(own_mask.as_ref())
+                        .map(|(ancestor, own)| intersect_clip_masks(ancestor, own));
+                    let mask = intersection.as_ref().map(AsRef::as_ref).or(element_clip_mask).or(own_mask.as_ref());
+                    let _record = recording::phase(Phase::Svg);
+                    recording::raster_resource(&content);
                     pixmap.draw_pixmap(
-                        rect.x as i32 + x,
-                        rect.y as i32 + y,
-                        content.as_ref(),
-                        &tiny_skia::PixmapPaint::default(),
-                        Transform::identity(),
-                        mask.as_ref(),
+                        svg_x as i32 + x,
+                        svg_y as i32 + y,
+                        content.as_ref().as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            quality: if draw_scale == 1.0 { FilterQuality::Nearest } else { FilterQuality::Bilinear },
+                            ..Default::default()
+                        },
+                        raster_transform(draw_scale),
+                        mask,
                     );
                 }
             }
@@ -7208,10 +8219,12 @@ fn paint_laid_dom_scrolled(
                     image_cache,
                     raster_scale,
                     surface_offset,
+                    true,
                 );
             }
         }
 
+        let style = &laid.styles[&nid];
         // List-item marker (bullet or number), drawn in the indent to the left
         // of the item's content box. `list_style` is inherited and resolved,
         // so `None` (e.g. a nav `<ul style="list-style:none">`) suppresses it.
@@ -7551,6 +8564,15 @@ fn paint_laid_dom_scrolled(
     Some(pixmap)
 }
 
+fn raster_rect(rect: crate::Rect, scale: f32) -> crate::Rect {
+    crate::Rect {
+        x: rect.x * scale,
+        y: rect.y * scale,
+        width: rect.width * scale,
+        height: rect.height * scale,
+    }
+}
+
 fn raster_transform(scale: f32) -> Transform {
     Transform::from_scale(scale, scale)
 }
@@ -7585,7 +8607,7 @@ fn rect_intersects_paint_surface(rect: &crate::Rect, pixmap: &Pixmap, raster_sca
 /// overflow before constructing display items. A border box alone is not
 /// sufficient because an outset shadow or outline can enter the capture while
 /// the box itself remains outside it.
-fn non_text_ink_bounds(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate::Rect {
+pub(crate) fn non_text_ink_bounds(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate::Rect {
     let mut bounds = *rect;
     for shadow in style.box_shadows().filter(|s| !s.inset && s.color.to_rgba8()[3] != 0) {
         let expansion = shadow.spread + (1.5 * shadow.blur.max(0.0)).ceil();
@@ -7724,6 +8746,7 @@ fn paint_fragment_decorations(
                 &fragment,
                 fragment_style.border_model.radii,
                 ancestor_clip_mask,
+                raster_scale,
             );
         }
         let paints_background = text_fill || !fragment_style.background_clip_text || border_mask.is_some();
@@ -7733,8 +8756,8 @@ fn paint_fragment_decorations(
             {
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-                paint.anti_alias = !background.clip_radii.is_zero();
-                pixmap.fill_path(
+                paint.anti_alias = background.needs_antialiasing(raster_scale);
+                raster::fill_path(Class::Fills, &mut pixmap.as_mut(),
                     path,
                     &paint,
                     FillRule::Winding,
@@ -8266,7 +9289,7 @@ fn paint_css_border(
     for shadow in style.box_shadows().rev().filter(|s| s.inset) {
         let padding_box = inset_rect(rect, widths);
         let radii = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).inset(widths);
-        raster_box_shadow(None, pixmap, shadow, &padding_box, radii, mask);
+        raster_box_shadow(None, pixmap, shadow, &padding_box, radii, mask, raster_scale);
     }
     if widths.as_array().iter().all(|width| *width <= 0.0) {
         return;
@@ -8294,37 +9317,7 @@ fn paint_css_border(
             return;
         }
     }
-    let uniform = widths.top == widths.right
-        && widths.right == widths.bottom
-        && widths.bottom == widths.left
-        && styles.top == styles.right
-        && styles.right == styles.bottom
-        && styles.bottom == styles.left
-        && colors.top == colors.right
-        && colors.right == colors.bottom
-        && colors.bottom == colors.left;
-    if uniform
-        && !matches!(
-            styles.top,
-            crate::BorderStyle::Inset
-                | crate::BorderStyle::Outset
-                | crate::BorderStyle::Groove
-                | crate::BorderStyle::Ridge
-        )
-    {
-        paint_uniform_border(
-            pixmap,
-            rect,
-            widths.top,
-            styles.top,
-            colors.top,
-            radii,
-            mask,
-            raster_scale,
-        );
-        return;
-    }
-
+    border_dash::paint(pixmap, &pixel_snapped_rect(rect), widths, styles, colors, radii, mask, raster_scale);
     for side in [Side::Top, Side::Right, Side::Bottom, Side::Left] {
         let (width, line_style, color) = match side {
             Side::Top => (widths.top, styles.top, colors.top),
@@ -8380,20 +9373,8 @@ fn paint_css_border(
                     paint_double_border(pixmap, rect, widths, radii, Some(side), color, mask, raster_scale);
                 }
             }
-            crate::BorderStyle::Dashed | crate::BorderStyle::Dotted => {
-                paint_straight_border_side(
-                    pixmap,
-                    rect,
-                    side,
-                    width,
-                    width / 2.0,
-                    color,
-                    Some(line_style),
-                    mask,
-                    raster_scale,
-                );
-            }
-            crate::BorderStyle::None | crate::BorderStyle::Hidden => {}
+            crate::BorderStyle::Dashed | crate::BorderStyle::Dotted
+            | crate::BorderStyle::None | crate::BorderStyle::Hidden => {}
         }
     }
 }
@@ -8461,9 +9442,14 @@ fn paint_css_outline(
         });
         return;
     }
+    if matches!(style.outline.style, crate::BorderStyle::Dashed | crate::BorderStyle::Dotted) {
+        border_dash::paint(pixmap, &pixel_snapped_rect(&bounds(width)), crate::Sides::all(width),
+            crate::Sides::all(style.outline.style), crate::Sides::all(color), radii.outset(expansion(width)), mask, raster_scale);
+        return;
+    }
     let center = width * 0.5;
     stroke_rounded_border_path(
-        pixmap, &bounds(center), width, style.outline.style, color,
+        pixmap, &bounds(center), width, color,
         radii.outset(expansion(center)), mask, raster_scale,
     );
 }
@@ -8489,7 +9475,7 @@ fn fill_rounded_band(
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
     paint.anti_alias = true;
-    pixmap.fill_path(&path, &paint, FillRule::EvenOdd, raster_transform(raster_scale), mask);
+    raster::fill_path(Class::Borders, &mut pixmap.as_mut(), &path, &paint, FillRule::EvenOdd, raster_transform(raster_scale), mask);
 }
 
 fn paint_solid_border(
@@ -8541,6 +9527,11 @@ fn paint_uniform_border(
         paint_solid_border(pixmap, rect, crate::Sides::all(width), radii, color, mask, raster_scale);
         return;
     }
+    if matches!(line_style, crate::BorderStyle::Dashed | crate::BorderStyle::Dotted) {
+        border_dash::paint(pixmap, &pixel_snapped_rect(rect), crate::Sides::all(width), crate::Sides::all(line_style),
+            crate::Sides::all(color), radii, mask, raster_scale);
+        return;
+    }
     let center = width / 2.0;
     let center_rect = crate::Rect {
         x: rect.x + center,
@@ -8555,7 +9546,6 @@ fn paint_uniform_border(
         pixmap,
         &center_rect,
         width,
-        line_style,
         color,
         radii.inset(crate::Sides::all(center)),
         mask,
@@ -8567,7 +9557,6 @@ fn stroke_rounded_border_path(
     pixmap: &mut Pixmap,
     center_rect: &crate::Rect,
     width: f32,
-    line_style: crate::BorderStyle,
     color: [u8; 4],
     radii: crate::ResolvedBorderRadii,
     mask: Option<&tiny_skia::Mask>,
@@ -8585,21 +9574,11 @@ fn stroke_rounded_border_path(
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
     paint.anti_alias = !radii.is_zero();
-    let mut stroke = tiny_skia::Stroke {
+    let stroke = tiny_skia::Stroke {
         width,
         ..Default::default()
     };
-    match line_style {
-        crate::BorderStyle::Dashed => {
-            stroke.dash = tiny_skia::StrokeDash::new(vec![width * 3.0, width * 3.0], 0.0);
-        }
-        crate::BorderStyle::Dotted => {
-            stroke.dash = tiny_skia::StrokeDash::new(vec![0.0, width * 2.0], 0.0);
-            stroke.line_cap = tiny_skia::LineCap::Round;
-        }
-        _ => {}
-    }
-    pixmap.stroke_path(&path, &paint, &stroke, raster_transform(raster_scale), mask);
+    raster::stroke_path(Class::Borders, &mut pixmap.as_mut(), &path, &paint, &stroke, raster_transform(raster_scale), mask);
 }
 
 fn fill_solid_border_side(
@@ -8618,7 +9597,7 @@ fn fill_solid_border_side(
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
     paint.anti_alias = !radii.is_zero();
-    pixmap.fill_path(
+    raster::fill_path(Class::Borders, &mut pixmap.as_mut(),
         &path,
         &paint,
         FillRule::Winding,
@@ -8703,70 +9682,6 @@ fn solid_border_side_path(
     path.finish()
 }
 
-fn paint_straight_border_side(
-    pixmap: &mut Pixmap,
-    rect: &crate::Rect,
-    side: Side,
-    stroke_width: f32,
-    inward: f32,
-    color: [u8; 4],
-    pattern: Option<crate::BorderStyle>,
-    mask: Option<&tiny_skia::Mask>,
-    raster_scale: f32,
-) {
-    let mut path = PathBuilder::new();
-    match side {
-        Side::Top => {
-            path.move_to(rect.x, rect.y + inward);
-            path.line_to(rect.x + rect.width, rect.y + inward);
-        }
-        Side::Right => {
-            path.move_to(rect.x + rect.width - inward, rect.y);
-            path.line_to(rect.x + rect.width - inward, rect.y + rect.height);
-        }
-        Side::Bottom => {
-            path.move_to(rect.x + rect.width, rect.y + rect.height - inward);
-            path.line_to(rect.x, rect.y + rect.height - inward);
-        }
-        Side::Left => {
-            path.move_to(rect.x + inward, rect.y + rect.height);
-            path.line_to(rect.x + inward, rect.y);
-        }
-    }
-    let Some(path) = path.finish() else { return };
-    let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-    let mut stroke = tiny_skia::Stroke {
-        width: stroke_width,
-        ..Default::default()
-    };
-    if pattern == Some(crate::BorderStyle::Dashed) {
-        stroke.dash = tiny_skia::StrokeDash::new(vec![stroke_width * 3.0, stroke_width * 3.0], 0.0);
-    } else if pattern == Some(crate::BorderStyle::Dotted) {
-        let horizontal = matches!(side, Side::Top | Side::Bottom);
-        let length = if horizontal { rect.width } else { rect.height };
-        let intervals = ((length - stroke_width) / (2. * stroke_width)).round();
-        if intervals < 1. {
-            let (cx, cy) = match side {
-                Side::Top => (rect.x + length * 0.5, rect.y + inward),
-                Side::Right => (rect.x + rect.width - inward, rect.y + length * 0.5),
-                Side::Bottom => (rect.x + length * 0.5, rect.y + rect.height - inward),
-                Side::Left => (rect.x + inward, rect.y + length * 0.5),
-            };
-            let along = length.min(stroke_width);
-            let (w, h) = if horizontal { (along, stroke_width) } else { (stroke_width, along) };
-            if let Some(dot) = Rect::from_xywh(cx - w * 0.5, cy - h * 0.5, w, h).and_then(PathBuilder::from_oval) {
-                pixmap.fill_path(&dot, &paint, FillRule::Winding, raster_transform(raster_scale), mask);
-            }
-            return;
-        }
-        let period = (length - stroke_width) / intervals;
-        stroke.dash = tiny_skia::StrokeDash::new(vec![0., period], period - stroke_width * 0.5);
-        stroke.line_cap = tiny_skia::LineCap::Round;
-    }
-    pixmap.stroke_path(&path, &paint, &stroke, raster_transform(raster_scale), mask);
-}
-
 fn shade_border_color(color: [u8; 4], amount: f32) -> [u8; 4] {
     let target = if amount >= 0.0 { 255.0 } else { 0.0 };
     let factor = amount.abs().min(1.0);
@@ -8789,6 +9704,9 @@ pub(crate) fn apply_drop_shadow(layer: &mut Pixmap, dx: f32, dy: f32, sigma: f32
 
 pub(crate) fn apply_drop_shadow_xy(layer: &mut Pixmap, dx: f32, dy: f32, sigma: [f32; 2], color: [u8; 4]) {
     if color[3] == 0 { return; }
+    #[cfg(feature = "skia")]
+    if Class::DropShadow.backend() == raster::Backend::Skia
+        && raster::skia::drop_shadow(layer, (dx, dy), sigma, color).is_some() { return; }
     let (w, h) = (layer.width(), layer.height());
     let mut alpha: Vec<_> = layer.pixels().iter().map(|p| p.alpha()).collect();
     blur::gaussian_xy::<1>(&mut alpha, w as usize, h as usize, sigma);
@@ -8805,11 +9723,75 @@ pub(crate) fn apply_drop_shadow_xy(layer: &mut Pixmap, dx: f32, dy: f32, sigma: 
     layer.draw_pixmap(0, 0, tinted.as_ref(), &paint, Transform::from_translate(dx, dy), None);
 }
 
-pub(crate) fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOperation) {
+const IDENTITY_COLOR_MATRIX: [[i16; 4]; 4] = [
+    [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+];
+
+fn exact_color_matrix(operation: &crate::FilterOperation) -> Option<[[i16; 4]; 4]> {
+    use crate::FilterOperation as Op;
+    if let Op::Opacity(amount) = operation {
+        return match *amount { 0. => Some([[0; 4]; 4]), 1. => Some(IDENTITY_COLOR_MATRIX), _ => None };
+    }
+    let (rows, amount, _) = color_filter_parameters(operation)?;
+    if amount == 0. { return Some(IDENTITY_COLOR_MATRIX); }
+    if amount != 1. { return None; }
+    let mut result = IDENTITY_COLOR_MATRIX;
+    for (out, row) in result[..3].iter_mut().zip(rows) {
+        let low = row[3] + row[..3].iter().map(|v| v.min(0.)).sum::<f32>();
+        let high = row[3] + row[..3].iter().map(|v| v.max(0.)).sum::<f32>();
+        if low < 0. || high > 1. || row.iter().any(|v| v.fract() != 0.) { return None; }
+        *out = row.map(|v| v as i16);
+    }
+    Some(result)
+}
+
+fn exact_filter_prefix(operations: &[crate::FilterOperation]) -> (usize, [[i16; 4]; 4]) {
+    let mut combined = IDENTITY_COLOR_MATRIX;
+    let mut count = 0;
+    for op in operations.iter().map(crate::style::filter_math::used) {
+        let Some(next) = exact_color_matrix(op) else { break };
+        combined = std::array::from_fn(|i| std::array::from_fn(|j|
+            (0..4).map(|k| next[i][k] * combined[k][j]).sum()));
+        count += 1;
+    }
+    (count, combined)
+}
+
+fn apply_point_filters(pixmap: &mut Pixmap, operations: &[crate::FilterOperation]) {
     let _effect = stage(FrameStage::Effect);
+    #[cfg(feature = "skia")]
+    if Class::ColorFilters.backend() == raster::Backend::Skia {
+        let filters = operations.iter().map(crate::style::filter_math::used);
+        if !apply_native_color_filters(pixmap, filters.clone().map(Some)) {
+            for filter in filters { apply_filter_color(pixmap, filter.clone()); }
+        }
+        return;
+    }
+    let mut pending = operations;
+    while let Some((first, rest)) = pending.split_first() {
+        let (mut count, combined) = exact_filter_prefix(pending);
+        if count == 0 {
+            apply_filter_color(pixmap, crate::style::filter_math::used(first).clone());
+            pending = rest;
+            continue;
+        }
+        if combined != IDENTITY_COLOR_MATRIX {
+            let final_matrix = pending.get(count).map(crate::style::filter_math::used).filter(|op| !matches!(op, crate::FilterOperation::Opacity(_))).and_then(color_filter_parameters);
+            for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                let input = pixel.map(i16::from);
+                *pixel = combined.map(|row| row.into_iter().zip(input).map(|(v, c)| v * c).sum::<i16>() as u8);
+                if let Some((matrix, amount, _)) = final_matrix { apply_color_matrix(pixel, matrix, amount); }
+            }
+            count += usize::from(final_matrix.is_some());
+        }
+        pending = &pending[count..];
+    }
+}
+
+fn color_filter_parameters(operation: &crate::FilterOperation) -> Option<([[f32; 4]; 3], f32, f32)> {
     use crate::FilterOperation as Op;
     let diagonal = |v, bias| [[v, 0., 0., bias], [0., v, 0., bias], [0., 0., v, bias]];
-    let (matrix, amount) = match operation {
+    let (matrix, amount) = match *operation {
         Op::Brightness(v) => (diagonal(v.min(65536.), 0.), 1.),
         Op::Contrast(v) => (diagonal(v.min(65536.), (1. - v.min(65536.)) * 0.5), 1.),
         Op::Grayscale(v) => ([[0.2126, 0.7152, 0.0722, 0.]; 3], v),
@@ -8823,44 +9805,82 @@ pub(crate) fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOp
              [0.213 - 0.213*c + 0.143*s, 0.715 + 0.285*c + 0.140*s, 0.072 - 0.072*c - 0.283*s, 0.],
              [0.213 - 0.213*c - 0.787*s, 0.715 - 0.715*c + 0.715*s, 0.072 + 0.928*c + 0.072*s, 0.]], 1.)
         }
-        Op::Opacity(v) => {
-            for channel in pixmap.data_mut() { *channel = (f32::from(*channel) * v).round() as u8; }
-            return;
-        }
-        Op::Blur(_) | Op::DropShadow(_) | Op::Math(_) | Op::Url(_) => return,
+        Op::Opacity(v) => return Some((diagonal(1., 0.), 1., v)),
+        Op::Blur(_) | Op::DropShadow(_) | Op::Math(_) | Op::Url(_) => return None,
     };
+    Some((matrix, amount, 1.))
+}
+
+#[cfg(feature = "skia")]
+pub(crate) fn apply_native_color_filters<'a>(pixmap: &mut Pixmap, operations: impl Iterator<Item = Option<&'a crate::FilterOperation>>) -> bool {
+    Class::ColorFilters.backend() == raster::Backend::Skia
+        && raster::skia::color_filters(pixmap, operations.map(|op| color_filter_parameters(op?))).is_some()
+}
+
+pub(crate) fn apply_filter_color(pixmap: &mut Pixmap, operation: crate::FilterOperation) {
+    let _effect = stage(FrameStage::Effect);
+    #[cfg(feature = "skia")]
+    if apply_native_color_filters(pixmap, std::iter::once(Some(&operation))) { return; }
+    let Some((matrix, amount, alpha)) = color_filter_parameters(&operation) else { return; };
+    if let crate::FilterOperation::Opacity(_) = operation {
+        for channel in pixmap.data_mut() { *channel = (f32::from(*channel) * alpha).round() as u8; }
+        return;
+    }
     for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-        let [r, g, b, alpha] = pixel.map(f32::from);
-        for (channel, row) in pixel[..3].iter_mut().zip(matrix) {
-            let value = r * row[0] + g * row[1] + b * row[2] + alpha * row[3];
-            let from = f32::from(*channel);
-            *channel = (from + amount * (value - from)).round_ties_even().clamp(0., alpha) as u8;
-        }
+        apply_color_matrix(pixel, matrix, amount);
+    }
+}
+
+fn apply_color_matrix(pixel: &mut [u8; 4], matrix: [[f32; 4]; 3], amount: f32) {
+    let [r, g, b, alpha] = pixel.map(f32::from);
+    for (channel, row) in pixel[..3].iter_mut().zip(matrix) {
+        let value = r * row[0] + g * row[1] + b * row[2] + alpha * row[3];
+        let from = f32::from(*channel);
+        *channel = (from + amount * (value - from)).round_ties_even().clamp(0., alpha) as u8;
     }
 }
 
 /// Crop an isolated surface around its nontransparent content and a margin.
 fn crop_isolated_layer(layer: Pixmap, padding: usize) -> Option<(Pixmap, u32, u32)> {
+    let (left, top, right, bottom) = occupied_rect(&layer, padding, None)?;
+    if left == 0 && top == 0 && right == layer.width() as usize && bottom == layer.height() as usize {
+        return Some((layer, 0, 0));
+    }
+    copy_rect(&layer, (left, top, right, bottom))
+}
+
+/// The nontransparent part of `layer` expanded by `padding` and clamped to the
+/// surface, as (left, top, right, bottom). Columns are found in 16-pixel
+/// blocks counted from the left edge of the surface. With a window, only the
+/// window's rows and the blocks it touches are read; every pixel outside the
+/// window must be zero, so the result is the same as a scan of the surface.
+fn occupied_rect(layer: &Pixmap, padding: usize, window: Option<group_surfaces::Window>) -> Option<(usize, usize, usize, usize)> {
     let (width, height) = (layer.width() as usize, layer.height() as usize);
-    let (mut left, mut top, mut right, mut bottom) = (width, height, 0usize, 0usize);
-    for (y, row) in layer.data().chunks_exact(width * 4).enumerate() {
-        let occupied = |block: &[u8]| block != &([0u8; 64])[..block.len()];
-        let blocks = row.chunks(64);
-        let Some(first) = blocks.clone().position(occupied) else { continue };
-        let last = blocks.rev().position(occupied).unwrap();
-        left = left.min(first * 16);
-        right = right.max(((row.len().div_ceil(64) - last) * 16).min(width));
+    let blocks_per_row = width.div_ceil(16);
+    let (rows, blocks) = match window {
+        Some(w) => (w.top as usize..w.bottom as usize, w.left as usize / 16..(w.right as usize).div_ceil(16)),
+        None => (0..height, 0..blocks_per_row),
+    };
+    let (mut first_block, mut last_block, mut top, mut bottom) = (usize::MAX, 0usize, height, 0usize);
+    let occupied = |block: &[u8]| block != &([0u8; 64])[..block.len()];
+    for y in rows {
+        let row = &layer.data()[y * width * 4..(y + 1) * width * 4];
+        let block = |i: usize| &row[i * 64..((i + 1) * 64).min(row.len())];
+        let Some(first) = blocks.clone().find(|&i| occupied(block(i))) else { continue };
+        let last = blocks.clone().rev().find(|&i| occupied(block(i))).unwrap();
+        first_block = first_block.min(first);
+        last_block = last_block.max(last);
         top = top.min(y);
         bottom = y + 1;
     }
-    if right <= left || bottom <= top { return None; }
-    left = left.saturating_sub(padding);
-    top = top.saturating_sub(padding);
-    right = right.saturating_add(padding).min(width);
-    bottom = bottom.saturating_add(padding).min(height);
-    if left == 0 && top == 0 && right == width && bottom == height {
-        return Some((layer, 0, 0));
-    }
+    if first_block == usize::MAX { return None; }
+    let (left, right) = (first_block * 16, ((last_block + 1) * 16).min(width));
+    Some((left.saturating_sub(padding), top.saturating_sub(padding),
+        right.saturating_add(padding).min(width), bottom.saturating_add(padding).min(height)))
+}
+
+fn copy_rect(layer: &Pixmap, (left, top, right, bottom): (usize, usize, usize, usize)) -> Option<(Pixmap, u32, u32)> {
+    let width = layer.width() as usize;
     let (crop_width, crop_height) = (right - left, bottom - top);
     let mut crop = Pixmap::new(crop_width as u32, crop_height as u32)?;
     for (y, row) in crop.pixels_mut().chunks_exact_mut(crop_width).enumerate() {
@@ -8872,12 +9892,39 @@ fn crop_isolated_layer(layer: Pixmap, padding: usize) -> Option<(Pixmap, u32, u3
 
 /// Blur only the nontransparent part of an isolated surface and its kernel
 /// margin. Small filtered elements should not blur a whole viewport.
-fn blur_isolated_layer(layer: Pixmap, sigma: f32) -> Option<(Pixmap, u32, u32)> {
+fn blur_isolated_layer(layer: Pixmap, sigma: f32, crop: impl FnOnce(Pixmap, usize) -> Option<(Pixmap, u32, u32)>) -> Option<(Pixmap, u32, u32)> {
     let _effect = stage(FrameStage::Effect);
     let padding = ((sigma.max(0.0) * 3.0).ceil() + 2.0) as usize;
-    let (mut layer, left, top) = crop_isolated_layer(layer, padding)?;
+    let (mut layer, left, top) = crop(layer, padding)?;
     gaussian_blur_pixmap(&mut layer, sigma);
     Some((layer, left, top))
+}
+
+/// Finish with a pooled group surface: copy out its occupied part and return the
+/// surface to the pool, or keep the surface itself as the result when all of it is
+/// occupied. A surface that is not pooled (`surface_window` is `None`) is cropped as usual.
+#[allow(clippy::too_many_arguments)]
+fn crop_pooled(layer: Pixmap, padding: usize, surface_window: &mut Option<Option<group_surfaces::Window>>,
+    pool: &mut group_surfaces::GroupSurfaces, verify: bool, failure: Option<&mut Option<String>>, nid: NodeId,
+) -> Option<(Pixmap, u32, u32)> {
+    let Some(window) = *surface_window else { return crop_isolated_layer(layer, padding) };
+    let rect = occupied_rect(&layer, padding, window);
+    if rect == Some((0, 0, layer.width() as usize, layer.height() as usize)) {
+        return Some((layer, 0, 0));
+    }
+    let crop = rect.and_then(|rect| copy_rect(&layer, rect));
+    *surface_window = None;
+    release_group_surface(pool, layer, window, verify, failure, nid);
+    crop
+}
+
+fn release_group_surface(pool: &mut group_surfaces::GroupSurfaces, surface: Pixmap, window: Option<group_surfaces::Window>,
+    verify: bool, failure: Option<&mut Option<String>>, nid: NodeId) {
+    if let Err((x, y)) = pool.give(surface, window, verify) {
+        if let Some(failure) = failure {
+            failure.get_or_insert_with(|| format!("group surface returned to the pool was not zero: node {} at layer pixel ({x}, {y})", nid.index()));
+        }
+    }
 }
 
 #[path = "blur.rs"]
@@ -8888,6 +9935,8 @@ pub(crate) fn gaussian_blur_pixmap(pixmap: &mut Pixmap, sigma: f32) {
 }
 
 pub(crate) fn gaussian_blur_pixmap_xy(pixmap: &mut Pixmap, sigma: [f32; 2]) {
+    #[cfg(feature = "skia")]
+    if Class::Blur.backend() == raster::Backend::Skia && raster::skia::blur(pixmap, sigma).is_some() { return; }
     let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
     blur::gaussian_xy::<4>(pixmap.data_mut(), width, height, sigma);
 }
@@ -8915,16 +9964,20 @@ fn paint_box_shadow(
     rect: &crate::Rect,
     border_radius: crate::BorderRadii,
     ancestor_clip: Option<&tiny_skia::Mask>,
+    raster_scale: f32,
 ) {
     let _effect = stage(FrameStage::Effect);
     if !shadow.inset {
-        raster_box_shadow(Some(layers), pixmap, shadow, rect, border_radius.resolve(rect.width, rect.height), ancestor_clip);
+        raster_box_shadow(Some(layers), pixmap, shadow, rect, border_radius.resolve(rect.width, rect.height), ancestor_clip, raster_scale);
     }
 }
 
 fn rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crate::ResolvedBorderRadii) -> Option<tiny_skia::Mask> {
-    let mut mask = tiny_skia::Mask::new(width, height)?;
-    if rect.width <= 0.0 || rect.height <= 0.0 { return Some(mask); }
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    let bounds = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)
+        .and_then(|r| r.intersect(&size.to_int_rect(0, 0).to_rect())).and_then(|r| r.round_out());
+    let Some(bounds) = bounds else { return tiny_skia::Mask::new(width, height) };
+    let mut data = vec![0; bounds.width() as usize * bounds.height() as usize];
     let corner_inset = |y: f32, top: (f32, f32), bottom: (f32, f32)| {
         let (rx, ry, distance) = if y < top.1 {
             (top.0, top.1, y)
@@ -8934,8 +9987,9 @@ fn rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crat
         let t = 1.0 - distance / ry;
         rx * (1.0 - (1.0 - t * t).max(0.0).sqrt())
     };
-    let index = |x: f32| x.clamp(0.0, width as f32) as usize;
-    for (y, row) in mask.data_mut().chunks_exact_mut(width as usize).enumerate() {
+    let index = |x: f32| x.clamp(bounds.left() as f32, bounds.right() as f32) as usize;
+    for (dy, row) in data.chunks_exact_mut(bounds.width() as usize).enumerate() {
+        let y = bounds.top() as usize + dy;
         let top = (y as f32).max(rect.y);
         let bottom = (y as f32 + 1.0).min(rect.y + rect.height);
         if bottom <= top { continue; }
@@ -8951,15 +10005,15 @@ fn rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crat
         if left >= right { continue; }
         let inner_left = index(spans.iter().map(|s| s.0).fold(f32::NEG_INFINITY, f32::max).ceil()).min(right);
         let inner_right = index(spans.iter().map(|s| s.1).fold(f32::INFINITY, f32::min).floor()).max(inner_left);
-        row[inner_left..inner_right].fill((255.0 * dy).round() as u8);
+        row[inner_left - bounds.left() as usize..inner_right - bounds.left() as usize].fill((255.0 * dy).round() as u8);
         for x in (left..inner_left).chain(inner_right..right) {
             let area: f32 = spans.iter().map(|&(l, r)| {
                 ((x as f32 + 1.0).min(r) - (x as f32).max(l)).max(0.0)
             }).sum();
-            row[x] = (area * dy * (255.0 / 4.0)).round() as u8;
+            row[x - bounds.left() as usize] = (area * dy * (255.0 / 4.0)).round() as u8;
         }
     }
-    Some(mask)
+    tiny_skia::Mask::from_region(data, size, bounds)
 }
 
 fn raster_box_shadow(
@@ -8969,7 +10023,17 @@ fn raster_box_shadow(
     rect: &crate::Rect,
     radii: crate::ResolvedBorderRadii,
     ancestor_clip: Option<&tiny_skia::Mask>,
+    raster_scale: f32,
 ) {
+    let shadow = crate::BoxShadow {
+        offset_x: shadow.offset_x * raster_scale,
+        offset_y: shadow.offset_y * raster_scale,
+        blur: shadow.blur * raster_scale,
+        spread: shadow.spread * raster_scale,
+        ..*shadow
+    };
+    let rect = &raster_rect(*rect, raster_scale);
+    let radii = radii.scaled(raster_scale);
     let [r, g, b, opacity] = shadow.color.to_rgba8();
     if opacity == 0 { return; }
     let spread = if shadow.inset { -shadow.spread } else { shadow.spread };
@@ -8993,7 +10057,7 @@ fn raster_box_shadow(
         .min((shape.y + shape.height).ceil() + pad).max((visible.y + visible.height).ceil());
     let (width, height) = ((right - left) as u32, (bottom - top) as u32);
     if width > MAX_CAPTURE_DIMENSION || height > MAX_CAPTURE_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS { return; }
+        || width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS { return; }
     let corner = |(x, y): (f32, f32)| {
         let expand = |r: f32| {
             if r <= 0.0 { 0.0 } else if r < spread {
@@ -9007,18 +10071,35 @@ fn raster_box_shadow(
         bottom_left: corner(radii.bottom_left), bottom_right: corner(radii.bottom_right),
     }.resolve(shape.width, shape.height);
     let local_shape = crate::Rect { x: shape.x - left, y: shape.y - top, ..shape };
+    let local = crate::Rect { x: rect.x - left, y: rect.y - top, ..*rect };
+    let x0 = visible.x.floor() as usize;
+    let x1 = (visible.x + visible.width).ceil().min(pixmap.width() as f32) as usize;
+    let y0 = visible.y.floor() as usize;
+    let y1 = (visible.y + visible.height).ceil().min(pixmap.height() as f32) as usize;
+    if recording::active_for(pixmap) {
+        let defer = sigma > 0.0 && recording::defers_root_ink(pixmap);
+        if let Some(area) = tiny_skia::IntRect::from_ltrb(x0 as i32, y0 as i32, x1 as i32, y1 as i32) {
+            recording::shadow(pixmap, area, ancestor_clip, || recording::Shadow {
+                color: [r, g, b, opacity], inset: shadow.inset, size: (width, height), rect: local_shape,
+                shape_radii: shadow_radii, sigma, clip: local, radii, origin: (left, top),
+            });
+        }
+        if defer { return; }
+    }
+    let (x0, y0, x1, y1) = if let Some(mask) = ancestor_clip {
+        let Some(bounds) = mask.storage_bounds() else { return };
+        let clipped = (x0.max(bounds.left() as usize), y0.max(bounds.top() as usize),
+            x1.min(bounds.right() as usize), y1.min(bounds.bottom() as usize));
+        if clipped.0 >= clipped.2 || clipped.1 >= clipped.3 { return; }
+        clipped
+    } else { (x0, y0, x1, y1) };
     let key = layers::Coverage { size: (width, height), rect: local_shape, radii: shadow_radii, sigma };
     let Some(coverage) = (match layers {
         Some(cache) => cache.coverage(key),
         None => key.raster().map(Arc::new),
     }) else { return };
-    let local = crate::Rect { x: rect.x - left, y: rect.y - top, ..*rect };
     let Some(mut clip) = rounded_rect_coverage(width, height, local, radii) else { return };
     if !shadow.inset { clip.invert(); }
-    let x0 = visible.x.floor() as usize;
-    let x1 = (visible.x + visible.width).ceil().min(pixmap.width() as f32) as usize;
-    let y0 = visible.y.floor() as usize;
-    let y1 = (visible.y + visible.height).ceil().min(pixmap.height() as f32) as usize;
     let stride = pixmap.width() as usize;
     let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
     let mut sharp = if sigma == 0.0 {
@@ -9030,34 +10111,50 @@ fn raster_box_shadow(
         paint.anti_alias = false;
         Some((mask, row, paint))
     } else { None };
+    let coverage = coverage.data();
+    let clip = clip.data();
     for y in y0..y1 {
+        let ancestor_row = ancestor_clip.map(|mask| {
+            let (origin, row) = mask.coverage_row(y as i32);
+            &row[x0 - origin..x1 - origin]
+        });
         let start = (y as i32 - top as i32) as usize * width as usize + (x0 as i32 - left as i32) as usize;
         let dst = &mut pixmap.data_mut()[(y * stride + x0) * 4..(y * stride + x1) * 4];
-        let coverage_at = |i: usize| {
-            let c = coverage.data()[start + i];
-            mul(if shadow.inset { 255 - c } else { c }, clip.data()[start + i])
-        };
         if let Some((mask, row, paint)) = &mut sharp {
             for (i, alpha) in mask.data_mut().iter_mut().enumerate() {
-                let a = coverage_at(i);
-                *alpha = ancestor_clip.map_or(a, |m| mul(a, m.data()[y * stride + x0 + i]));
+                let c = coverage[start + i];
+                let a = mul(if shadow.inset { 255 - c } else { c }, clip[start + i]);
+                *alpha = ancestor_row.map_or(a, |row| mul(a, row[i]));
             }
             if let Some(mut pixels) = tiny_skia::PixmapMut::from_bytes(dst, mask.width(), 1) {
                 pixels.fill_rect(*row, paint, Transform::identity(), Some(mask));
             }
             continue;
         }
-        for (i, pixel) in dst.chunks_exact_mut(4).enumerate() {
-            let a = coverage_at(i);
-            if a == 0 { continue; }
-            let mut alpha = mul(a, opacity);
-            if let Some(mask) = ancestor_clip { alpha = mul(alpha, mask.data()[y * stride + x0 + i]); }
-            let inv = 255 - alpha;
-            pixel[0] = mul(r, alpha) + mul(pixel[0], inv);
-            pixel[1] = mul(g, alpha) + mul(pixel[1], inv);
-            pixel[2] = mul(b, alpha) + mul(pixel[2], inv);
-            pixel[3] = alpha + mul(pixel[3], inv);
-        }
+        let row = start..start + (x1 - x0);
+        blend_box_shadow_row(dst, &coverage[row.clone()], &clip[row], ancestor_row,
+            [r, g, b, opacity], shadow.inset);
+    }
+}
+
+#[inline(never)]
+fn blend_box_shadow_row(
+    row: &mut [u8], coverage: &[u8], clip: &[u8], ancestor_clip: Option<&[u8]>,
+    color: [u8; 4], inset: bool,
+) {
+    let [r, g, b, opacity] = color;
+    let invert = if inset { 255 } else { 0 };
+    let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+    for (i, ((pixel, &coverage), &clip)) in row.as_chunks_mut::<4>().0.iter_mut().zip(coverage).zip(clip).enumerate() {
+        let a = mul(coverage ^ invert, clip);
+        if a == 0 { continue; }
+        let mut alpha = mul(a, opacity);
+        if let Some(mask) = ancestor_clip { alpha = mul(alpha, mask[i]); }
+        let inv = 255 - alpha;
+        pixel[0] = mul(r, alpha) + mul(pixel[0], inv);
+        pixel[1] = mul(g, alpha) + mul(pixel[1], inv);
+        pixel[2] = mul(b, alpha) + mul(pixel[2], inv);
+        pixel[3] = alpha + mul(pixel[3], inv);
     }
 }
 
@@ -9364,6 +10461,7 @@ struct PrintEconomyStyleSnapshot {
     background_conic_gradient: Option<(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)>,
     background_gradient_layers: Vec<crate::BackgroundGradientLayer>,
     background_image: Option<String>,
+    background_images: Option<Arc<[crate::style::image_values::ImageSource]>>,
     color: Option<crate::color::CssColor>,
     before_pseudo: Option<Box<PrintEconomyStyleSnapshot>>,
     after_pseudo: Option<Box<PrintEconomyStyleSnapshot>>,
@@ -9377,12 +10475,14 @@ impl PrintEconomyStyleSnapshot {
         let background_conic_gradient = style.background_conic_gradient.take();
         let background_gradient_layers = std::mem::take(&mut style.background_gradient_layers);
         let background_image = style.background_image.take();
+        let background_images = style.background_images.take();
         let had_background = background_color.is_some_and(|color| color.to_rgba8()[3] != 0)
             || background_gradient.is_some()
             || background_radial_gradient.is_some()
             || background_conic_gradient.is_some()
             || !background_gradient_layers.is_empty()
-            || background_image.is_some();
+            || background_image.is_some()
+            || background_images.is_some();
         style.background_color = had_background.then_some(crate::color::CssColor::Rgba([255; 4]));
         let color = style.color;
         style.color = color.map(|c| crate::color::CssColor::Rgba(print_economy_color(c.to_rgba8())));
@@ -9403,6 +10503,7 @@ impl PrintEconomyStyleSnapshot {
             background_conic_gradient,
             background_gradient_layers,
             background_image,
+            background_images,
             color,
             before_pseudo,
             after_pseudo,
@@ -9416,6 +10517,7 @@ impl PrintEconomyStyleSnapshot {
         style.background_conic_gradient = self.background_conic_gradient;
         style.background_gradient_layers = self.background_gradient_layers;
         style.background_image = self.background_image;
+        style.background_images = self.background_images;
         style.color = self.color;
         if let (Some(snapshot), Some(pseudo)) =
             (self.before_pseudo, style.before_pseudo.as_deref_mut())
@@ -9493,6 +10595,7 @@ fn paint_text_node(
             pixmap.height(),
             clip,
             scroll_state.surface_extent.unwrap_or(scroll_state.viewport),
+            raster_scale,
         )
     });
 
@@ -9532,10 +10635,11 @@ fn native_font_scale(font: &impl Font, size: f32) -> PxScale {
 }
 
 pub fn measure_text(text: &str, size: f32, is_bold: bool, family: Option<&str>) -> f32 {
-    crate::inline::with_measurement_font(family, is_bold, |font| measured_advances(text, size, font))
+    crate::inline::with_measurement_font(family, is_bold, size, |font, rendering, integer_ppem|
+        measured_advances(text, size, font, rendering, integer_ppem))
 }
 
-fn measured_advances(text: &str, size: f32, font: FontRef<'_>) -> f32 {
+fn measured_advances(text: &str, size: f32, font: FontRef<'_>, rendering: cosmic_text::GlyphRendering, integer_ppem: bool) -> f32 {
     let scaled_font = font.as_scaled(native_font_scale(&font, size));
     let mut width = 0.0;
     let mut previous = None;
@@ -9547,15 +10651,15 @@ fn measured_advances(text: &str, size: f32, font: FontRef<'_>) -> f32 {
         if glyph.0 == 0 {
             if let Some(fallback) = crate::inline::system_outline_font(c) {
                 let scaled = fallback.as_scaled(native_font_scale(&*fallback, size));
-                width += cosmic_text::grid_fit_advance(scaled.h_advance(fallback.glyph_id(c)));
+                let advance = scaled.h_advance(fallback.glyph_id(c));
+                width += rendering.advance(advance, crate::inline::scaler_advance(advance, size, false));
                 previous = None;
                 continue;
             }
         }
-        if let Some(previous) = previous {
-            width += scaled_font.kern(previous, glyph).round();
-        }
-        width += cosmic_text::grid_fit_advance(scaled_font.h_advance(glyph));
+        let kerning = previous.map_or(0.0, |previous| scaled_font.kern(previous, glyph));
+        let advance = scaled_font.h_advance(glyph);
+        width += rendering.shaped_advance(rendering.advance(advance, crate::inline::scaler_advance(advance, size, integer_ppem)), kerning);
         previous = Some(glyph);
     }
     width
@@ -9633,6 +10737,95 @@ fn resolve_resource_url(src: &str, base_url: Option<&str>) -> Option<String> {
     }
 }
 
+struct FontRule {
+    descriptors: Option<Arc<crate::inline::font_face::Descriptors>>,
+    ranges: crate::fonts::UnicodeRanges,
+    sources: Vec<(String, String)>,
+    family: Option<String>,
+    weight: Option<(u16, u16)>,
+    italic: Option<bool>,
+}
+
+impl FontRule {
+    fn parse(face: &str, base_url: Option<&str>) -> Option<Self> {
+        let sources: Vec<_> = font_face_urls(face)
+            .into_iter()
+            .filter(|src| font_source_may_be_supported(src))
+            .map(|src| (font_resource_key(&src, base_url), src))
+            .collect();
+        (!sources.is_empty()).then(|| Self {
+            ranges: font_face_declaration(face, "unicode-range").and_then(crate::fonts::ranges),
+            sources,
+            family: font_face_family(face),
+            descriptors: crate::inline::font_face::Descriptors::parse(face),
+            weight: font_face_weight(face),
+            italic: font_face_italic(face),
+        })
+    }
+}
+
+/// Parsed `@font-face` rules and decoded font files used by the last two font collections.
+#[derive(Default)]
+struct WebFontCache {
+    base_url: Option<String>,
+    rules: [HashMap<String, Option<Arc<FontRule>>>; 2],
+    decoded: [HashMap<String, (Option<Arc<[u8]>>, Arc<Vec<u8>>)>; 2],
+}
+
+impl WebFontCache {
+    fn begin(&mut self, base_url: Option<&str>) {
+        if self.base_url.as_deref() != base_url {
+            self.base_url = base_url.map(str::to_owned);
+            self.rules = Default::default();
+        }
+        self.rules.swap(0, 1);
+        self.rules[0].clear();
+        self.decoded.swap(0, 1);
+        self.decoded[0].clear();
+    }
+
+    fn rule(&mut self, face: &str) -> Option<Arc<FontRule>> {
+        if let Some(rule) = self.rules[0].get(face) {
+            return rule.clone();
+        }
+        let (face, rule) = self.rules[1].remove_entry(face)
+            .unwrap_or_else(|| (face.to_owned(), FontRule::parse(face, self.base_url.as_deref()).map(Arc::new)));
+        self.rules[0].insert(face, rule.clone());
+        rule
+    }
+}
+
+/// A `data:` source is its own content; any other source is decoded again when its fetched bytes change.
+fn decoded_web_font(
+    key: &str,
+    src: &str,
+    base_url: Option<&str>,
+    cache: &mut RenderResourceCache,
+) -> Option<Arc<Vec<u8>>> {
+    let fetched = if src.starts_with("data:") { None } else { Some(fetch_font_bytes(src, base_url, cache)?) };
+    let fonts = &mut cache.web_fonts;
+    let kept = fonts.decoded[0].remove_entry(key).or_else(|| fonts.decoded[1].remove_entry(key))
+        .filter(|(_, (bytes, _))| match (bytes, &fetched) {
+            (None, None) => true,
+            (Some(kept), Some(fetched)) => Arc::ptr_eq(kept, fetched),
+            _ => false,
+        });
+    let (key, entry) = match kept {
+        Some(kept) => kept,
+        None => {
+            let bytes = match fetched {
+                Some(bytes) => bytes,
+                None => fetch_font_bytes(src, base_url, cache)?,
+            };
+            let decoded = decode_font(&bytes)?;
+            (key.to_owned(), ((!src.starts_with("data:")).then_some(bytes), decoded))
+        }
+    };
+    let decoded = Arc::clone(&entry.1);
+    cache.web_fonts.decoded[0].insert(key, entry);
+    Some(decoded)
+}
+
 /// Fetch the used character subsets from each authored `@font-face` rule and decode
 /// WOFF/WOFF2 into the sfnt bytes consumed by fontdb/cosmic-text.
 fn collect_web_fonts(
@@ -9643,15 +10836,7 @@ fn collect_web_fonts(
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
 ) -> Vec<crate::inline::WebFont> {
-    struct FontRule {
-        descriptors: Option<Arc<crate::inline::font_face::Descriptors>>,
-        ranges: crate::fonts::UnicodeRanges,
-        sources: Vec<(String, String)>,
-        family: Option<String>,
-        weight: Option<(u16, u16)>,
-        italic: Option<bool>,
-    }
-
+    cache.web_fonts.begin(base_url);
     let mut resources = HashMap::new();
     let mut fonts = Vec::new();
     let mut rules = Vec::new();
@@ -9676,26 +10861,9 @@ fn collect_web_fonts(
         chars.iter().any(|&ch| ranges.iter().any(|&(a, b)| (a..=b).contains(&(ch as u32))))
     };
     let mut add_rule = |face: &str| {
-        let ranges = font_face_declaration(face, "unicode-range").and_then(crate::fonts::ranges);
-        if !used(&ranges) {
-            return;
+        if let Some(rule) = cache.web_fonts.rule(face).filter(|rule| used(&rule.ranges)) {
+            rules.push(rule);
         }
-        let sources: Vec<_> = font_face_urls(face)
-            .into_iter()
-            .filter(|src| font_source_may_be_supported(src))
-            .map(|src| (font_resource_key(&src, base_url), src))
-            .collect();
-        if sources.is_empty() {
-            return;
-        }
-        rules.push(FontRule {
-            ranges,
-            sources,
-            family: font_face_family(face),
-            descriptors: crate::inline::font_face::Descriptors::parse(face),
-            weight: font_face_weight(face),
-            italic: font_face_italic(face),
-        });
     };
     for nid in crate::dom::rendered_descendants(tree, tree.document()) {
         let Some(node) = tree.borrow_node(nid) else { continue };
@@ -9726,14 +10894,14 @@ fn collect_web_fonts(
         if sources.is_empty() {
             continue;
         }
-        rules.push(FontRule {
+        rules.push(Arc::new(FontRule {
             ranges,
             sources,
             family: (!face.family.is_empty()).then(|| face.family.clone()),
             descriptors: crate::inline::font_face::Descriptors::parse(&descriptor_block),
             weight: font_face_weight(&descriptor_block),
             italic: font_face_italic(&descriptor_block),
-        });
+        }));
     }
 
     // Critical web fonts are normally preloaded from the document with a URL
@@ -9764,7 +10932,7 @@ fn collect_web_fonts(
     for (index, src) in preloads.iter().take(16).enumerate() {
         let key = font_resource_key(src, base_url);
         if resources.contains_key(&key) { continue; }
-        let data = fetch_and_decode_font(src, base_url, cache);
+        let data = decoded_web_font(&key, src, base_url, cache);
         if !rules.iter().any(|r| r.sources.iter().any(|(k, _)| k == &key)) {
             if let Some(data) = &data {
                 fonts.push(crate::inline::WebFont { descriptors: None, data: Arc::clone(data), family: None,
@@ -9781,17 +10949,17 @@ fn collect_web_fonts(
         rules.sort_by_key(|rule| rule.sources.iter().filter_map(|(key, _)| preload_order.get(key)).min().copied().unwrap_or(usize::MAX));
     }
     for rule in rules {
-        for (key, src) in rule.sources {
-            if decoded_resources >= 16 && !resources.contains_key(&key) { continue; }
-            let data = resources.entry(key).or_insert_with(|| {
-                let data = fetch_and_decode_font(&src, base_url, cache);
+        for (key, src) in &rule.sources {
+            if decoded_resources >= 16 && !resources.contains_key(key) { continue; }
+            let data = resources.entry(key.clone()).or_insert_with(|| {
+                let data = decoded_web_font(key, src, base_url, cache);
                 decoded_resources += usize::from(data.is_some());
                 data
             });
             if let Some(decoded) = data {
                 fonts.push(crate::inline::WebFont {
-                    descriptors: rule.descriptors, data: Arc::clone(decoded), ranges: rule.ranges, family: rule.family,
-                    weight: rule.weight, italic: rule.italic,
+                    descriptors: rule.descriptors.clone(), data: Arc::clone(decoded), ranges: rule.ranges.clone(),
+                    family: rule.family.clone(), weight: rule.weight, italic: rule.italic,
                 });
                 break;
             }
@@ -9824,26 +10992,21 @@ fn font_resource_key(src: &str, base_url: Option<&str>) -> String {
         .unwrap_or_else(|| src.to_string())
 }
 
-fn fetch_and_decode_font(
-    src: &str,
-    base_url: Option<&str>,
-    cache: &mut RenderResourceCache,
-) -> Option<std::sync::Arc<Vec<u8>>> {
-    let compressed = fetch_font_bytes(src, base_url, cache)?;
+fn decode_font(compressed: &[u8]) -> Option<std::sync::Arc<Vec<u8>>> {
     if compressed.len() > 8 * 1024 * 1024 {
         return None;
     }
     let decoded = match compressed.get(..4) {
-        Some(b"wOF2") => wuff::decompress_woff2(&compressed)
+        Some(b"wOF2") => wuff::decompress_woff2(compressed)
             .ok()
             .map(std::sync::Arc::new),
-        Some(b"wOFF") => wuff::decompress_woff1(&compressed)
+        Some(b"wOFF") => wuff::decompress_woff1(compressed)
             .ok()
             .map(std::sync::Arc::new),
         // TrueType/OpenType collections and raw sfnt fonts already have the
         // representation fontdb expects.
         Some(b"\0\x01\0\0" | b"OTTO" | b"ttcf") => {
-            Some(std::sync::Arc::new(compressed.as_ref().to_vec()))
+            Some(std::sync::Arc::new(compressed.to_vec()))
         }
         _ => None,
     }?;
@@ -10243,11 +11406,18 @@ fn bounded_raster_size(w: u32, h: u32) -> (u32, u32) {
     (rw, rh)
 }
 
-// Formats that cannot animate, plus PNG only after its decoder explicitly
-// excludes APNG. Unknown formats, GIF and WebP retain the existing path.
+// A multi-frame container is cacheable only when its decoder rules out animation.
 fn static_raster_cacheable(bytes: &[u8]) -> bool {
     match image::guess_format(bytes) {
         Ok(image::ImageFormat::Jpeg | image::ImageFormat::Bmp | image::ImageFormat::Ico) => true,
+        Ok(image::ImageFormat::Gif) => {
+            let mut options = gif::DecodeOptions::new();
+            options.skip_frame_decoding(true);
+            let Ok(mut decoder) = options.read_info(bytes) else { return false };
+            matches!(decoder.next_frame_info(), Ok(Some(_))) && matches!(decoder.next_frame_info(), Ok(None))
+        }
+        Ok(image::ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+            .is_ok_and(|decoder| !decoder.has_animation()),
         Ok(image::ImageFormat::Png) => image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
             .ok().and_then(|decoder| decoder.is_apng().ok()) == Some(false),
         _ => false,
@@ -10275,14 +11445,14 @@ fn bmp_header(width: u32, height: u32) -> [u8; 54] {
     header
 }
 
-fn decode_raster(bytes: &[u8], w: u32, h: u32, options: RasterOptions) -> Option<Pixmap> {
+fn decode_raster_image(bytes: &[u8], ignore_orientation: bool) -> Option<image::DynamicImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_decoder()
         .ok()?;
-    let orientation = if options.ignore_orientation {
+    let orientation = if ignore_orientation {
         image::metadata::Orientation::NoTransforms
     } else {
         decoder
@@ -10291,6 +11461,11 @@ fn decode_raster(bytes: &[u8], w: u32, h: u32, options: RasterOptions) -> Option
     };
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
+    Some(image)
+}
+
+fn decode_raster(bytes: &[u8], w: u32, h: u32, options: RasterOptions) -> Option<Pixmap> {
+    let image = decode_raster_image(bytes, options.ignore_orientation)?;
     if let image::DynamicImage::ImageRgb8(rgb) = &image {
         if rgb.dimensions() == (w, h) {
             let mut image = Pixmap::new(w, h)?;
@@ -10305,6 +11480,12 @@ fn decode_raster(bytes: &[u8], w: u32, h: u32, options: RasterOptions) -> Option
 
 fn fit_raster(image: image::RgbaImage, w: u32, h: u32, options: RasterOptions) -> Option<Pixmap> {
     let size = tiny_skia::IntSize::from_wh(w, h)?;
+    #[cfg(feature = "skia")]
+    if image.dimensions() != (w, h) && Class::Images.backend() == raster::Backend::Skia {
+        let pixels = premultiply_rgba(image.as_raw().clone());
+        if let Some(resized) = raster::skia::resize_image(pixels, image.dimensions(), size,
+            options.nearest && !options.optimize_contrast, options.optimize_contrast) { return Some(resized); }
+    }
     let resized = if image.dimensions() == (w, h) {
         image
     } else if options.nearest {
@@ -10315,16 +11496,20 @@ fn fit_raster(image: image::RgbaImage, w: u32, h: u32, options: RasterOptions) -
             *image.get_pixel(sample(x, image.width(), w), sample(y, image.height(), h))
         })
     } else {
-        image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle)
+        let (source_width, source_height) = image.dimensions();
+        return Pixmap::from_vec(image_resample::mip_bilinear(&premultiply_rgba(image.into_raw()), source_width, source_height, w, h), size);
     };
-    let mut raw = resized.into_raw();
+    Pixmap::from_vec(premultiply_rgba(resized.into_raw()), size)
+}
+
+fn premultiply_rgba(mut raw: Vec<u8>) -> Vec<u8> {
     for pixel in raw.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
         pixel[0] = ((pixel[0] as u32 * a) / 255) as u8;
         pixel[1] = ((pixel[1] as u32 * a) / 255) as u8;
         pixel[2] = ((pixel[2] as u32 * a) / 255) as u8;
     }
-    Pixmap::from_vec(raw, size)
+    raw
 }
 
 /// Read an image's intrinsic pixel dimensions from its header only, without
@@ -10374,7 +11559,7 @@ fn paint_linear_gradient(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        raster::fill_path(Class::LinearGradients, &mut pixmap.as_mut(),
             path,
             &paint,
             FillRule::Winding,
@@ -10441,7 +11626,7 @@ fn paint_linear_gradient_layer(
         let color = gradient_stop_color(stops, last_index);
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-        pixmap.fill_path(
+        raster::fill_path(Class::LinearGradients, &mut pixmap.as_mut(),
             path,
             &paint,
             FillRule::Winding,
@@ -10507,7 +11692,7 @@ fn paint_linear_gradient_layer(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        raster::fill_path(Class::LinearGradients, &mut pixmap.as_mut(),
             path,
             &paint,
             FillRule::Winding,
@@ -10522,6 +11707,14 @@ struct BackgroundGeometry {
     origin_rect: crate::Rect,
     clip_rect: crate::Rect,
     clip_radii: crate::ResolvedBorderRadii,
+}
+
+impl BackgroundGeometry {
+    fn needs_antialiasing(&self, scale: f32) -> bool {
+        let rect = self.clip_rect;
+        !self.clip_radii.is_zero() || scale > 1. && [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
+            .into_iter().any(|edge| (edge * scale).fract() != 0.)
+    }
 }
 
 fn inset_rect(rect: &crate::Rect, insets: crate::Sides<f32>) -> crate::Rect {
@@ -10664,7 +11857,7 @@ fn paint_radial_gradient(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        raster::fill_path(Class::RadialGradients, &mut pixmap.as_mut(),
             path,
             &paint,
             FillRule::Winding,
@@ -10833,7 +12026,7 @@ fn paint_background_gradient_layers(
                         1.0,
                         Transform::from_translate(tile_x, tile_y),
                     );
-                    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), clip);
+                    raster::fill_path(Class::Patterns, &mut pixmap.as_mut(), path, &paint, FillRule::Winding, Transform::identity(), clip);
                     return;
                 }
 
@@ -11385,7 +12578,7 @@ fn apply_group_mask(
             layer.height(),
             raster_scale,
         ) {
-            layer.apply_mask(&tiny_skia::Mask::from_pixmap(
+            raster::apply_mask(&mut layer.as_mut(), &tiny_skia::Mask::from_pixmap(
                 alpha.as_ref(),
                 tiny_skia::MaskType::Alpha,
             ));
@@ -11397,11 +12590,11 @@ fn apply_group_mask(
         {
             mask.fill_path(&path, rule, true, raster_transform(raster_scale));
         }
-        layer.apply_mask(&mask);
+        raster::apply_mask(&mut layer.as_mut(), &mask);
     } else if let Some(polygon) = &style.clip_path {
         if let Some(mask) = polygon_clip_mask(layer.width(), layer.height(), polygon,
-            mask_rect, filter_font_size, root_font_size, viewport) {
-            layer.apply_mask(&mask);
+            mask_rect, filter_font_size, root_font_size, viewport, raster_scale) {
+            raster::apply_mask(&mut layer.as_mut(), &mask);
         }
     }
     if let Some(images) = &style.mask_images {
@@ -11424,7 +12617,7 @@ fn apply_group_mask(
         paint_mask(url, base_url, mask_rect, Default::default(), [255; 4],
             None, None, filter_font_size, root_font_size, viewport, None, None,
             style.mask_size, style.mask_repeat, None, &mut alpha, image_cache);
-        layer.apply_mask(&tiny_skia::Mask::from_pixmap(alpha.as_ref(), tiny_skia::MaskType::Alpha));
+        raster::apply_mask(&mut layer.as_mut(), &tiny_skia::Mask::from_pixmap(alpha.as_ref(), tiny_skia::MaskType::Alpha));
     }
     Some(())
 }
@@ -11444,7 +12637,10 @@ fn paint_in_flow_generated_box(
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
     surface_offset: (f32, f32),
+    applies_opacity: bool,
 ) {
+    let _record = recording::client(generated.host,
+        if matches!(generated.kind, crate::dom::GeneratedBoxKind::Before) { 1 } else { 2 }, Phase::Box);
     let Some(host_style) = host_style else {
         return;
     };
@@ -11485,7 +12681,7 @@ fn paint_in_flow_generated_box(
             pixmap.width(),
             pixmap.height(),
             clip,
-            clip_extent,
+            clip_extent, raster_scale,
             style.used_border_radii(rect.width, rect.height),
         )
     });
@@ -11494,8 +12690,15 @@ fn paint_in_flow_generated_box(
         crate::dom::GeneratedBoxKind::Before => crate::inline::TextFillOwner::Before(generated.host),
         crate::dom::GeneratedBoxKind::After => crate::inline::TextFillOwner::After(generated.host),
     };
+    let opacity = if applies_opacity { style.opacity.unwrap_or(1.0).clamp(0.0, 1.0) } else { 1.0 };
+    let group_ink = if opacity < 1.0 {
+        (generated.text_start..generated.text_end).try_fold(ink, |bounds, item| {
+            text_engine.box_and_glyph_bounds(item, (ox, oy), bounds)
+                .or_else(|| text_engine.text_ink(item, (ox, oy)).map(|text| text.union(&bounds)))
+        }).unwrap_or_else(|| paint_surface_rect(pixmap, raster_scale))
+    } else { ink };
     let fill = paint_generated_group(tree, pixmap, style, rect, visible, ancestor_clip_mask.as_deref(),
-        viewport, root_font_size, base_url, image_cache, raster_scale, owner, |pixmap, local, _, clip, fill| {
+        viewport, root_font_size, base_url, image_cache, raster_scale, owner, opacity, group_ink, |pixmap, local, _, clip, fill| {
             let offset = (ox + local.x - rect.x, oy + local.y - rect.y);
             for item in generated.text_start..generated.text_end {
                 text_engine.paint_item_with_clip_mask_scaled_for_print(item, pixmap, offset, None, clip, raster_scale, false, TextFillView::Generated(fill));
@@ -11504,6 +12707,84 @@ fn paint_in_flow_generated_box(
     if let Some(layer) = fill {
         image_cache.text_fills.live.insert(owner, (TextFillSurface::of(pixmap, surface_offset, raster_scale), layer));
     }
+}
+
+/// The border box of an absolutely positioned pseudo-element. `intrinsic` is
+/// its generated text's size, used only for an auto width or height that
+/// opposing insets do not determine.
+pub(crate) fn positioned_pseudo_box(
+    style: &crate::LayoutStyle,
+    containing_block: &crate::Rect,
+    static_position_rect: &crate::Rect,
+    viewport: (f32, f32),
+    root_font_size: f32,
+    intrinsic: Option<(f32, f32)>,
+) -> Option<crate::Rect> {
+    let em = style.font_size.unwrap_or(16.0);
+    let resolve = |dimension: crate::Dimension, basis: f32| match dimension.resolve(
+        em,
+        root_font_size,
+        viewport.0 / 100.0,
+        viewport.1 / 100.0,
+    ) {
+        crate::Dimension::Px(value) => Some(value),
+        crate::Dimension::Percent(value) => Some(value * basis),
+        _ => None,
+    };
+    let top = style.inset[0].and_then(|value| resolve(value, containing_block.height));
+    let right = style.inset[1].and_then(|value| resolve(value, containing_block.width));
+    let bottom = style.inset[2].and_then(|value| resolve(value, containing_block.height));
+    let left = style.inset[3].and_then(|value| resolve(value, containing_block.width));
+    let width = resolve(style.width, containing_block.width)
+        .or_else(|| Some(containing_block.width - left? - right?))
+        .or_else(|| intrinsic.map(|size| size.0))?;
+    let height = resolve(style.height, containing_block.height)
+        .or_else(|| Some(containing_block.height - top? - bottom?))
+        .or_else(|| intrinsic.map(|size| size.1))?;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = left
+        .map(|value| containing_block.x + value)
+        .or_else(|| right.map(|value| containing_block.x + containing_block.width - value - width))
+        .unwrap_or(static_position_rect.x);
+    let y = top
+        .map(|value| containing_block.y + value)
+        .or_else(|| {
+            bottom.map(|value| containing_block.y + containing_block.height - value - height)
+        })
+        .unwrap_or(static_position_rect.y);
+    Some(crate::Rect { x, y, width, height })
+}
+
+/// The containing block of an absolutely positioned pseudo-element of `node`:
+/// the nearest positioned ancestor-or-self that has a layout rectangle.
+pub(crate) fn positioned_pseudo_containing_block(
+    tree: &DomTree,
+    laid: &crate::DomLayout,
+    node: obscura_dom::NodeId,
+    translation: impl Fn(obscura_dom::NodeId) -> (f32, f32),
+    fallback: crate::Rect,
+) -> crate::Rect {
+    let mut ancestor = Some(node);
+    while let Some(candidate) = ancestor {
+        let establishing = laid.styles.get(&candidate).filter(|style| {
+            style.position.is_some() || style.establishes_positioning_containing_block()
+        });
+        if let (Some(style), Some(rect)) = (establishing, laid.rects.get(&candidate).copied()) {
+            let (x, y) = translation(candidate);
+            let border = style.border;
+            return inset_rect(&crate::Rect { x: rect.x + x, y: rect.y + y, ..rect },
+                crate::Sides { top: border.top, right: border.right, bottom: border.bottom, left: border.left });
+        }
+        ancestor = crate::dom::rendered_parent(tree, candidate);
+    }
+    fallback
+}
+
+fn positioned_pseudo(host: &crate::LayoutStyle, after: bool) -> Option<&crate::LayoutStyle> {
+    let pseudo = if after { host.after_pseudo.as_deref() } else { host.before_pseudo.as_deref() }?;
+    (pseudo.position == Some(taffy::Position::Absolute) && pseudo.display != crate::Display::None).then_some(pseudo)
 }
 
 fn paint_positioned_pseudo(
@@ -11524,21 +12805,6 @@ fn paint_positioned_pseudo(
     if style.position != Some(taffy::Position::Absolute) {
         return;
     }
-    let em = style.font_size.unwrap_or(16.0);
-    let resolve = |dimension: crate::Dimension, basis: f32| match dimension.resolve(
-        em,
-        root_font_size,
-        viewport.0 / 100.0,
-        viewport.1 / 100.0,
-    ) {
-        crate::Dimension::Px(value) => Some(value),
-        crate::Dimension::Percent(value) => Some(value * basis),
-        _ => None,
-    };
-    let top = style.inset[0].and_then(|value| resolve(value, containing_block.height));
-    let right = style.inset[1].and_then(|value| resolve(value, containing_block.width));
-    let bottom = style.inset[2].and_then(|value| resolve(value, containing_block.height));
-    let left = style.inset[3].and_then(|value| resolve(value, containing_block.width));
     // Generated text supplies the shrink-to-fit dimensions of an absolutely
     // positioned pseudo whose width and/or height is auto. Tailwind's code
     // gutters use exactly this shape (`width` plus auto height); requiring two
@@ -11549,33 +12815,8 @@ fn paint_positioned_pseudo(
         .filter(|content| !content.is_empty())
         .and_then(|content| text_engine.push_generated_text(content, style, crate::inline::paints_text_clip(style).then_some(crate::inline::TextFillOwner::Own)));
     let generated_intrinsic = generated_item.map(|item| text_engine.measure(item, None));
-    let width = resolve(style.width, containing_block.width)
-        .or_else(|| Some(containing_block.width - left? - right?))
-        .or_else(|| generated_intrinsic.map(|size| size.0));
-    let height = resolve(style.height, containing_block.height)
-        .or_else(|| Some(containing_block.height - top? - bottom?))
-        .or_else(|| generated_intrinsic.map(|size| size.1));
-    let (Some(width), Some(height)) = (width, height) else {
+    let Some(rect) = positioned_pseudo_box(style, containing_block, static_position_rect, viewport, root_font_size, generated_intrinsic) else {
         return;
-    };
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let x = left
-        .map(|value| containing_block.x + value)
-        .or_else(|| right.map(|value| containing_block.x + containing_block.width - value - width))
-        .unwrap_or(static_position_rect.x);
-    let y = top
-        .map(|value| containing_block.y + value)
-        .or_else(|| {
-            bottom.map(|value| containing_block.y + containing_block.height - value - height)
-        })
-        .unwrap_or(static_position_rect.y);
-    let rect = crate::Rect {
-        x,
-        y,
-        width,
-        height,
     };
     let ancestor_clip = ancestor_overflow_clip.map(|clip| clip.viewport_rect(clip_extent));
     let visible = match ancestor_clip {
@@ -11588,12 +12829,13 @@ fn paint_positioned_pseudo(
     }
     let ancestor_clip_mask = ancestor_overflow_clip.and_then(|clip| {
         cached_box_overflow_clip_mask(
-            &mut image_cache.overflow_masks, pixmap.width(), pixmap.height(), clip, clip_extent,
+            &mut image_cache.overflow_masks, pixmap.width(), pixmap.height(), clip, clip_extent, raster_scale,
             style.used_border_radii(rect.width, rect.height),
         )
     });
     let fill = paint_generated_group(tree, pixmap, style, rect, visible, ancestor_clip_mask.as_deref(),
-        viewport, root_font_size, base_url, image_cache, raster_scale, crate::inline::TextFillOwner::Own, |pixmap, rect, visible, clip, fill| {
+        viewport, root_font_size, base_url, image_cache, raster_scale, crate::inline::TextFillOwner::Own,
+        style.opacity.unwrap_or(1.0).clamp(0.0, 1.0), non_text_ink_bounds(&rect, style), |pixmap, rect, visible, clip, fill| {
             if let Some(item) = generated_item {
                 let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
                 // `text-align` positions inline content within the pseudo's content
@@ -11646,13 +12888,15 @@ fn paint_generated_group(
     tree: &DomTree, target: &mut Pixmap, style: &crate::LayoutStyle, rect: crate::Rect,
     visible: crate::Rect, ancestor_clip: Option<&tiny_skia::Mask>, viewport: (f32, f32),
     root_font_size: f32, base_url: Option<&str>, image_cache: &mut RenderResourceCache, raster_scale: f32,
-    owner: crate::inline::TextFillOwner,
+    owner: crate::inline::TextFillOwner, opacity: f32, ink: crate::Rect,
     paint_text: impl FnOnce(&mut Pixmap, crate::Rect, crate::Rect, Option<&tiny_skia::Mask>, Option<&TextFill>),
 ) -> Option<TextFill> {
     let em = style.font_size.unwrap_or(16.0);
     let masked = style.has_css_mask_or_clip();
-    let (left, top, mut surface) = if masked {
-        let ink = non_text_ink_bounds(&rect, style);
+    let isolated = masked || opacity < 1.0;
+    let _record_group = isolated.then(recording::group);
+    let (left, top, mut surface) = if isolated {
+        let ink = if masked { non_text_ink_bounds(&rect, style) } else { ink };
         let left = (ink.x * raster_scale).floor().max(0.0) as i32;
         let top = (ink.y * raster_scale).floor().max(0.0) as i32;
         let right = ((ink.x + ink.width) * raster_scale).ceil().min(target.width() as f32) as i32;
@@ -11665,8 +12909,9 @@ fn paint_generated_group(
         x: r.x - left as f32 / raster_scale, y: r.y - top as f32 / raster_scale, ..r
     };
     let rect = local(rect);
-    let clip = if masked { None } else { ancestor_clip };
+    let clip = if isolated { None } else { ancestor_clip };
     let pixmap = surface.as_mut().unwrap_or(target);
+    let record_surface = recording::layer(pixmap, (-left as f32, -top as f32), raster_scale);
     let contours = border_shape::Contours::for_box(style, &rect, root_font_size, viewport);
     for shadow in style.box_shadows().rev() {
         if let Some(shape) = &contours {
@@ -11680,6 +12925,7 @@ fn paint_generated_group(
             &rect,
             style.used_border_radii(rect.width, rect.height),
             clip,
+            raster_scale,
         );
     }
     let background = background_geometry(&rect, style);
@@ -11700,7 +12946,7 @@ fn paint_generated_group(
         if let (Some(color), Some(path)) = (image_layers::separate_color(style), background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-            pixmap.fill_path(
+            raster::fill_path(Class::Fills, &mut pixmap.as_mut(),
                 path,
                 &paint,
                 FillRule::Winding,
@@ -11821,10 +13067,12 @@ fn paint_generated_group(
     border_shape::paint_border(contours.as_ref(), pixmap, &rect, style, clip, raster_scale);
     border_shape::paint_outline(contours.as_ref(), pixmap, &rect, style, clip, raster_scale);
     paint_text(pixmap, rect, local(visible), clip, fill.as_ref());
+    drop(record_surface);
     if let Some(mut layer) = surface {
         if apply_group_mask(tree, style, &rect, &mut layer, base_url, image_cache,
             root_font_size, viewport, raster_scale).is_some() {
-            target.draw_pixmap(left, top, layer.as_ref(), &Default::default(), Transform::identity(), ancestor_clip);
+            let paint = tiny_skia::PixmapPaint { opacity, ..Default::default() };
+            target.draw_pixmap(left, top, layer.as_ref(), &paint, Transform::identity(), ancestor_clip);
         }
         if let Some(layer) = fill { image_cache.text_fills.recycle(layer); }
         return None;
@@ -11875,6 +13123,7 @@ fn collect_image_intrinsics(
         let (url, density) = match source {
             Some(Source::Image) => {
                 let Some(candidate) = resolve_img_url(tree, nid, viewport) else {
+                    cache.clear_html_image(nid);
                     continue;
                 };
                 candidate
@@ -11884,24 +13133,22 @@ fn collect_image_intrinsics(
         };
         let resolved_url = resolve_resource_url(&url, base_url).unwrap_or(url);
         let profile = image_request_profile(tree, nid);
-        selected.insert(
-            nid,
-            SelectedImage {
-                resolved_url: resolved_url.clone(),
-                density,
-                profile,
-            },
-        );
-        let intrinsic = if is_document && tree.with_node(nid, |n| n.as_element().is_some_and(|el| el.local.as_ref() == "iframe")).unwrap_or(false) {
-            crate::inline::default_replaced_intrinsic_size("iframe", 0., false, true).map(|(width, height)|
-                crate::ReplacedIntrinsic { width: Some(width), height: Some(height), ratio: None })
-        } else if let Some(doc) = cache.embedded_documents.get(&nid).filter(|_| is_document) {
-            Some(doc.intrinsic)
-        } else if is_html_image {
-            cache.html_image_intrinsic(tree, nid, &resolved_url, profile)
+        let source = SelectedImage { resolved_url, density, profile };
+        let (source, intrinsic) = if is_html_image {
+            cache.html_image_for_layout(tree, nid, source)
         } else {
-            cache.profiled_image_intrinsic(&resolved_url, profile)
+            let intrinsic = if is_document && tree.with_node(nid, |n| n.as_element().is_some_and(|el| el.local.as_ref() == "iframe")).unwrap_or(false) {
+                crate::inline::default_replaced_intrinsic_size("iframe", 0., false, true).map(|(width, height)|
+                    crate::ReplacedIntrinsic { width: Some(width), height: Some(height), ratio: None })
+            } else if let Some(doc) = cache.embedded_documents.get(&nid).filter(|_| is_document) {
+                Some(doc.intrinsic)
+            } else {
+                cache.profiled_image_intrinsic(&source.resolved_url, profile)
+            };
+            (source, intrinsic)
         };
+        let density = source.density;
+        selected.insert(nid, source);
         if let Some(mut intrinsic) = intrinsic {
             // A 2x (or w-descriptor) candidate's raw pixels are density times
             // its CSS size. A ratio is dimensionless and remains unchanged.
@@ -12252,6 +13499,31 @@ fn length_to_px(len: &str, viewport_width: f32) -> Option<f32> {
     num(&t)
 }
 
+// A canvas bitmap is replaced content: CSS sizing and object-fit operate on the content box,
+// never the padding or border box.
+fn canvas_content_box(style: &crate::LayoutStyle, rect: crate::Rect) -> (crate::Sides<f32>, crate::Rect) {
+    let insets = crate::Sides {
+        top: style.border.top + style.padding.top,
+        right: style.border.right + style.padding.right,
+        bottom: style.border.bottom + style.padding.bottom,
+        left: style.border.left + style.padding.left,
+    };
+    (insets, crate::Rect {
+        x: rect.x + insets.left,
+        y: rect.y + insets.top,
+        width: (rect.width - insets.left - insets.right).max(0.0),
+        height: (rect.height - insets.top - insets.bottom).max(0.0),
+    })
+}
+
+pub(crate) fn canvas_bitmap_rects(
+    style: &crate::LayoutStyle, border_box: crate::Rect, size: (u32, u32), root_font_size: f32, viewport: (f32, f32),
+) -> (crate::Rect, crate::Rect) {
+    let (_, content) = canvas_content_box(style, border_box);
+    let view = ViewBox::from_style(style, root_font_size, viewport, 1.0);
+    fitted_image_rects(&content, (size.0 as f32, size.1 as f32), style.object_fit, style.object_position, view.as_ref())
+}
+
 fn paint_canvas_surface(
     surface: CanvasSurface<'_>,
     rect: &crate::Rect,
@@ -12262,12 +13534,13 @@ fn paint_canvas_surface(
     pixmap: &mut Pixmap,
     clip_radius: crate::ResolvedBorderRadii,
     extra_clip: Option<&tiny_skia::Mask>,
+    raster_scale: f32,
 ) -> bool {
     if surface.width == 0
         || surface.height == 0
         || rect.width <= 0.0
         || rect.height <= 0.0
-        || !rect_intersects_paint_surface(visible_rect, pixmap, 1.0)
+        || !rect_intersects_paint_surface(visible_rect, pixmap, raster_scale)
     {
         return false;
     }
@@ -12287,13 +13560,15 @@ fn paint_canvas_surface(
     };
 
     let size = (surface.width as f32, surface.height as f32);
-    let cropped = view.and_then(|view| view.destination(rect, size, object_fit, object_position));
-    let (dest, clip_rect) = cropped.unwrap_or_else(|| (object_fit_dest_positioned(rect, size.0, size.1, object_fit, object_position), *rect));
+    let (dest, clip_rect) = fitted_image_rects(rect, size, object_fit, object_position, view.as_ref());
     let Some(visible_rect) = visible_rect.intersect(&clip_rect) else { return true };
     if dest.width <= 0.0 || dest.height <= 0.0 {
         return false;
     }
 
+    let dest = raster_rect(dest, raster_scale);
+    let visible_rect = raster_rect(visible_rect, raster_scale);
+    let clip_radius = clip_radius.scaled(raster_scale);
     let has_radius = !clip_radius.is_zero();
     let needs_box_clip = has_radius
         || dest.width > visible_rect.width + 0.5
@@ -12347,9 +13622,7 @@ fn paint_canvas_surface(
         dest.x,
         dest.y,
     );
-    pixmap.draw_pixmap(
-        0,
-        0,
+    raster::draw_pixmap(Class::Canvas, &mut pixmap.as_mut(), (0, 0),
         content,
         &tiny_skia::PixmapPaint {
             quality: FilterQuality::Bilinear,
@@ -12389,10 +13662,30 @@ fn paint_image(
         clip_radius,
         extra_clip,
         RasterOptions::default(),
+        ImageSnap::BackgroundTile,
         None,
         None,
         None,
+        1.0,
     )
+}
+
+#[derive(Clone, Copy)]
+enum ImageSnap {
+    /// Blink `ImagePainter::PaintIntoRect`; `offset` (scroll and translation) applies after snapping.
+    ReplacedContent { offset: (f32, f32) },
+    /// Blink `BackgroundImageGeometry`: the origin is rounded, the size is kept.
+    BackgroundTile,
+}
+
+/// Blink `ToPixelSnappedRect`; `SnapSizeToPixel` keeps a side longer than 4 layout units (1/64 px) non-zero.
+fn pixel_snapped_rect(rect: &crate::Rect) -> crate::Rect {
+    let round = |v: f32| (v + 0.5).floor();
+    let span = |start: f32, length: f32| {
+        let snapped = round(start + length) - round(start);
+        if snapped == 0. && length.abs() > 1. / 16. { length.signum() } else { snapped }
+    };
+    crate::Rect { x: round(rect.x), y: round(rect.y), width: span(rect.x, rect.width), height: span(rect.y, rect.height) }
 }
 
 fn paint_image_with_options(
@@ -12409,21 +13702,22 @@ fn paint_image_with_options(
     clip_radius: crate::ResolvedBorderRadii,
     extra_clip: Option<&tiny_skia::Mask>,
     options: RasterOptions,
+    snap: ImageSnap,
     view: Option<ViewBox>,
     logical_size: Option<(f32, f32)>,
     document: Option<Arc<[u8]>>,
+    raster_scale: f32,
 ) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return false;
     }
-    // Image-bearing display lists currently use the proven CSS-pixel raster
-    // path (`native_raster_scale_supported` rejects them). Cull before cache
-    // lookup, SVG parsing, or bitmap resizing.
-    if !rect_intersects_paint_surface(visible_rect, pixmap, 1.0) {
+    let device_bounds = transform.map_or(*visible_rect, |transform| {
+        raster_rect(transform.map_rect(raster_rect(*visible_rect, raster_scale)), raster_scale.recip())
+    });
+    if !rect_intersects_paint_surface(&device_bounds, pixmap, raster_scale) {
         return false;
     }
     // Resolve once for both the byte lookup and the raster-cache identity.
-    // Data URLs retain their existing uncached decoding path.
     let resolved = if src.starts_with("data:") {
         None
     } else {
@@ -12441,6 +13735,16 @@ fn paint_image_with_options(
         return false;
     };
     let svg = is_svg(&bytes);
+    let key = resolved.map(|url| match profile {
+        Some(profile) => image_resource_key(&url, profile),
+        None => network_resource_url(&url),
+    });
+    #[cfg(feature = "skia")]
+    let decoded = if svg { None } else {
+        let inline = src.starts_with("data:").then_some(src);
+        let Some(decoded) = cache.decoded_raster(key.as_deref(), inline, &bytes, options.ignore_orientation) else { return false };
+        Some(decoded)
+    };
 
     // Destination sub-rect within the element box. `Fill` keeps the historical
     // behavior (stretch the image to the whole box); the other modes need the
@@ -12450,15 +13754,66 @@ fn paint_image_with_options(
         (*rect, *rect)
     } else {
         let intrinsic = if svg { svg_intrinsic(&bytes) } else {
-            oriented_dimensions(&bytes, options).map(|(w, h)| (w as f32, h as f32))
+            #[cfg(feature = "skia")]
+            let intrinsic = decoded.as_ref().map(|(raster, _)| (raster.width() as f32, raster.height() as f32));
+            #[cfg(not(feature = "skia"))]
+            let intrinsic = oriented_dimensions(&bytes, options).map(|(w, h)| (w as f32, h as f32));
+            intrinsic
         };
         match intrinsic {
-            Some(size) => view.and_then(|v| v.destination(rect, size, object_fit, object_position))
-                .unwrap_or_else(|| (object_fit_dest_positioned(rect, size.0, size.1, object_fit, object_position), *rect)),
+            Some(size) => fitted_image_rects(rect, size, object_fit, object_position, view.as_ref()),
             None => (*rect, *rect),
         }
     };
+    let fitted = dest;
+    let (dest, clip_rect) = match snap {
+        ImageSnap::ReplacedContent { offset } => {
+            let moved = |rect: crate::Rect| crate::Rect { x: rect.x + offset.0, y: rect.y + offset.1, ..rect };
+            (moved(pixel_snapped_rect(&dest)), moved(pixel_snapped_rect(&clip_rect)))
+        }
+        ImageSnap::BackgroundTile => (crate::Rect { x: (dest.x + 0.5).floor(), y: (dest.y + 0.5).floor(), ..dest }, clip_rect),
+    };
     let Some(visible_rect) = visible_rect.intersect(&clip_rect) else { return true };
+    let dest = raster_rect(dest, raster_scale);
+    let visible_rect = raster_rect(visible_rect, raster_scale);
+    let clip_radius = clip_radius.scaled(raster_scale);
+    let base = transform
+        .map(|transform| Transform::from_row(
+            transform.a, transform.b, transform.c, transform.d, transform.e, transform.f,
+        ))
+        .unwrap_or_else(Transform::identity);
+
+    #[cfg(feature = "skia")]
+    if let Some((source, key)) = decoded {
+        let bounds = if matches!(snap, ImageSnap::ReplacedContent { .. }) {
+            let Some(bounds) = dest.intersect(&raster_rect(clip_rect, raster_scale)) else { return true };
+            bounds
+        } else {
+            dest
+        };
+        let nearest = options.nearest && !options.optimize_contrast;
+        let draw = DecodedImageDraw { source, key, fitted: dest, bounds, visible: visible_rect, base, nearest };
+        let radii_mask = if clip_radius.is_zero() { None } else {
+            let Some(path) = rounded_rect_path_radii(visible_rect.x, visible_rect.y,
+                visible_rect.width, visible_rect.height, clip_radius) else { return false };
+            let Some(mut mask) = extra_clip.cloned().or_else(|| tiny_skia::Mask::new(pixmap.width(), pixmap.height()))
+                else { return false };
+            if extra_clip.is_some() {
+                mask.intersect_path(&path, FillRule::Winding, true, base);
+            } else {
+                mask.fill_path(&path, FillRule::Winding, true, base);
+            }
+            Some(mask)
+        };
+        let mask = radii_mask.as_ref().or(extra_clip);
+        if let Some(images) = cache.projected_images.as_mut() {
+            if let Some(prefix) = images.split(pixmap, mask) {
+                images.parts.push((prefix, draw, mask.cloned()));
+                return true;
+            }
+        }
+        return draw.paint(pixmap, &mut cache.decoded_rasters, mask, None).is_some();
+    }
 
     let (dw, dh) = (
         dest.width.round().max(1.0) as u32,
@@ -12469,13 +13824,9 @@ fn paint_image_with_options(
     let (rw, rh) = bounded_raster_size(dw, dh);
     let content = if svg {
         let size = logical_size.unwrap_or((rect.width, rect.height));
-        let viewport = (size.0 * (dest.width / rect.width), size.1 * (dest.height / rect.height));
+        let viewport = (size.0 * (fitted.width / rect.width), size.1 * (fitted.height / rect.height));
         render_svg_image(&bytes, rw, rh, viewport, src.split_once('#').filter(|_| !src.starts_with("data:")).map(|(_,id)| id)).map(Arc::new)
     } else if !src.starts_with("data:") {
-        let key = resolved.map(|url| match profile {
-            Some(profile) => image_resource_key(&url, profile),
-            None => network_resource_url(&url),
-        });
         match key {
             Some(key) => cache.raster_paint_with_options(&key, bytes, rw, rh, options),
             None => decode_raster(&bytes, rw, rh, options).map(Arc::new),
@@ -12483,7 +13834,19 @@ fn paint_image_with_options(
     } else {
         decode_raster(&bytes, rw, rh, options).map(Arc::new)
     };
-    let Some(content) = content else { return false };
+    let Some(mut content) = content else { return false };
+    let mut dest = dest;
+    let covered = ((dest.x - 0.5).ceil(), (dest.y - 0.5).ceil());
+    if (rw, rh) == (dw, dh) && covered != (dest.x, dest.y) {
+        let shifted = if options.nearest { None } else {
+            let pixels = image_resample::shift(content.data(), rw, rh, covered.0 - dest.x, covered.1 - dest.y);
+            tiny_skia::IntSize::from_wh(rw, rh).and_then(|size| Pixmap::from_vec(pixels, size))
+        };
+        if let Some(shifted) = shifted {
+            content = Arc::new(shifted);
+        }
+        dest = crate::Rect { x: covered.0, y: covered.1, ..dest };
+    }
 
     // The raster may not paint past `visible_rect` (the border box already
     // intersected with the ancestor overflow clip): `Cover`/`None` can size
@@ -12533,26 +13896,13 @@ fn paint_image_with_options(
             _ => {}
         }
     }
-    let base = transform
-        .map(|transform| {
-            Transform::from_row(
-                transform.a,
-                transform.b,
-                transform.c,
-                transform.d,
-                transform.e,
-                transform.f,
-            )
-        })
-        .unwrap_or_else(Transform::identity);
+    recording::raster_resource(&content);
     if (rw, rh) == (dw, dh) {
         if clip.is_none() && base.is_identity()
             && layers::copy_opaque(pixmap, &content, dest.x as i32, dest.y as i32) {
             return true;
         }
-        pixmap.draw_pixmap(
-            dest.x as i32,
-            dest.y as i32,
+        raster::draw_pixmap(Class::Images, &mut pixmap.as_mut(), (dest.x as i32, dest.y as i32),
             content.as_ref().as_ref(),
             &tiny_skia::PixmapPaint::default(),
             base,
@@ -12564,11 +13914,211 @@ fn paint_image_with_options(
             ..tiny_skia::PixmapPaint::default()
         };
         let scaled = base
-            .pre_translate(dest.x as i32 as f32, dest.y as i32 as f32)
+            .pre_translate(dest.x, dest.y)
             .pre_scale(dw as f32 / rw as f32, dh as f32 / rh as f32);
-        pixmap.draw_pixmap(0, 0, content.as_ref().as_ref(), &paint, scaled, clip.as_ref());
+        raster::draw_pixmap(Class::Images, &mut pixmap.as_mut(), (0, 0), content.as_ref().as_ref(), &paint, scaled, clip.as_ref());
     }
     true
+}
+
+#[cfg(feature = "skia")]
+fn paint_affine_image_leaf(
+    tree: &DomTree,
+    node: NodeId,
+    style: &crate::LayoutStyle,
+    rect: crate::Rect,
+    offset: (f32, f32),
+    transform: crate::Matrix4,
+    source: Option<&SelectedImage>,
+    overflow: Option<&crate::dom::OverflowClip>,
+    clip_viewport: (f32, f32),
+    pixmap: &mut Pixmap,
+    cache: &mut RenderResourceCache,
+    rem: f32,
+    viewport: (f32, f32),
+    scale: f32,
+) -> bool {
+    if style.effectively_invisible || has_background(style) || style.border != crate::Edges::default()
+        || style.border_image.is_some() || style.box_shadow.is_some() || style.outline.used_width() != 0.
+        || style.corner_shapes.is_some() || style.border_shape.is_some() || style.legacy_clip.is_some()
+        || style.before_pseudo.is_some() || style.after_pseudo.is_some()
+        || style.before_content.is_some() || style.after_content.is_some()
+    {
+        return false;
+    }
+    let (Some(transform), Some(source)) = (transform.planar_affine(), source) else { return false };
+    if cache.static_image(tree, node, source).is_none() {
+        return false;
+    }
+    let rotated = transform.b != 0. || transform.c != 0.;
+    let snap = |origin: f32, axis: f32| {
+        if rotated || axis != 1. { (origin + 0.5).floor() - origin } else { 0. }
+    };
+    let delta = (snap(rect.x, transform.a), snap(rect.y, transform.d));
+    let rect = crate::Rect { x: rect.x + delta.0, y: rect.y + delta.1, ..rect };
+    let transform = crate::Affine2::translate(delta.0, delta.1).then(transform)
+        .then(crate::Affine2::translate(-delta.0, -delta.1));
+    let mut visible = crate::Rect { x: rect.x + offset.0, y: rect.y + offset.1, ..rect };
+    let padding = crate::Sides { top: style.padding.top, right: style.padding.right,
+        bottom: style.padding.bottom, left: style.padding.left };
+    let content = inset_rect(&rect, padding);
+    let radius = style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).inset(padding);
+    if let (true, Some(clip), Some(inverse)) = (radius.is_zero(), overflow, transform.inverse()) {
+        let clip = clip.viewport_rect(clip_viewport);
+        let pad = scale.recip();
+        let clip = inverse.map_rect(crate::Rect {
+            x: clip.x - pad, y: clip.y - pad, width: clip.width + 2. * pad, height: clip.height + 2. * pad,
+        });
+        let Some(bounds) = visible.intersect(&clip) else { return true };
+        visible = bounds;
+    }
+    let transform = crate::Affine2 { e: transform.e * scale, f: transform.f * scale, ..transform };
+    let mask = overflow.filter(|clip| !backdrop::clip_covers_surface(clip, clip_viewport, pixmap, scale))
+        .and_then(|clip| cached_overflow_clip_mask(&mut cache.overflow_masks,
+            pixmap.width(), pixmap.height(), clip, clip_viewport, scale));
+    let _record = recording::phase(Phase::Image);
+    paint_image_with_options(&source.resolved_url, None, &content, &visible,
+        style.object_fit, style.object_position, pixmap, cache, Some(source.profile), Some(transform),
+        radius, mask.as_deref(), RasterOptions::from_style(style), ImageSnap::ReplacedContent { offset },
+        ViewBox::from_style(style, rem, viewport, source.density), None, None, scale)
+}
+
+#[cfg(feature = "skia")]
+struct DecodedImageDraw {
+    source: Arc<Pixmap>,
+    key: Option<image_resample::decoded::Key>,
+    fitted: crate::Rect,
+    bounds: crate::Rect,
+    visible: crate::Rect,
+    base: Transform,
+    nearest: bool,
+}
+
+#[cfg(feature = "skia")]
+impl DecodedImageDraw {
+    fn paint(self, pixmap: &mut Pixmap, cache: &mut image_resample::decoded::Cache,
+             mask: Option<&tiny_skia::Mask>, projection: Option<(Transform, Option<&tiny_skia::Mask>)>) -> Option<()> {
+        let Self { source, key, fitted, bounds, visible, base, nearest } = self;
+        let device = projection.map_or(base, |(matrix, _)| matrix.pre_concat(base));
+        let (width, height) = (source.width() as f32, source.height() as f32);
+        let (sx, sy) = (width / fitted.width, height / fitted.height);
+        let x = ((bounds.x - fitted.x) * sx).clamp(0., width);
+        let y = ((bounds.y - fitted.y) * sy).clamp(0., height);
+        let mut sample = crate::Rect {
+            x, y,
+            width: (bounds.width * sx).min(width - x),
+            height: (bounds.height * sy).min(height - y),
+        };
+        if sample.width <= 0. || sample.height <= 0. {
+            return Some(());
+        }
+        let pixels = if nearest { source } else {
+            let scale = (device.sx.hypot(device.ky) / sx, device.kx.hypot(device.sy) / sy);
+            cache.mip(key, &source, &mut sample, scale).unwrap_or(source)
+        };
+        let record_draw = recording::is_active();
+        if record_draw {
+            if let Some(key) = key {
+                recording::raster_recipe(&pixels, (key, sample, bounds, visible));
+            } else {
+                recording::raster_resource(&pixels);
+            }
+        }
+        if projection.is_none() && mask.is_none() && base.is_identity()
+            && bounds.intersect(&visible) == Some(bounds) && bounds.x.fract() == 0. && bounds.y.fract() == 0.
+            && sample.x == 0. && sample.y == 0.
+            && sample.width == pixels.width() as f32 && sample.height == pixels.height() as f32
+            && bounds.width == sample.width && bounds.height == sample.height
+            && layers::copy_opaque(pixmap, &pixels, bounds.x as i32, bounds.y as i32)
+        {
+            return Some(());
+        }
+        if record_draw {
+            let transform = device.pre_translate(bounds.x, bounds.y)
+                .pre_scale(bounds.width / sample.width, bounds.height / sample.height)
+                .pre_translate(-sample.x, -sample.y);
+            let quality = if nearest { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+            let paint = tiny_skia::PixmapPaint { quality, ..Default::default() };
+            let clip = projection.map_or(mask, |(_, outer)| outer);
+            if recording::observe_raster(pixmap.as_ref(), tiny_skia::draw_observer::Draw::Image(
+                0, 0, pixels.as_ref().as_ref(), &paint, transform, clip,
+            )) {
+                return Some(());
+            }
+        }
+        image_resample::decoded::draw(pixmap, &pixels, sample, bounds, base, visible, mask, projection, nearest)
+    }
+}
+
+fn uses_composited_raster(style: &crate::LayoutStyle) -> bool {
+    style.will_change_transform || style.backface_hidden || style.transform_ops.iter().any(|op| {
+        use crate::{TransformAxis::Z, TransformOp::*};
+        matches!(op, Translate3d(_) | Scale3d(_) | Rotate3d(..) | Matrix3d(_)
+            | TranslateAxis(Z, _) | ScaleAxis(Z, _))
+            || matches!(op, RotateAxis(axis, _) if *axis != Z)
+    })
+}
+
+#[cfg(feature = "skia")]
+struct ProjectedImages {
+    surface: usize,
+    bytes: usize,
+    parts: Vec<(Pixmap, DecodedImageDraw, Option<tiny_skia::Mask>)>,
+}
+
+#[cfg(feature = "skia")]
+impl ProjectedImages {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn in_group(root: NodeId, order: &PaintOrder, images: &HashMap<NodeId, SelectedImage>,
+                may_descend: impl Fn(NodeId) -> bool) -> bool {
+        if images.is_empty() {
+            return false;
+        }
+        let mut pending = vec![root];
+        while let Some(group) = pending.pop() {
+            let Some(steps) = order.groups.get(&group) else { continue };
+            for &(_, step) in steps {
+                match step {
+                    PaintStep::Box(id) if images.contains_key(&id) => return true,
+                    PaintStep::Group(id) if may_descend(id) => pending.push(id),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn new(surface: &Pixmap) -> Self {
+        Self { surface: surface.data().as_ptr() as usize, bytes: 0, parts: Vec::new() }
+    }
+
+    fn split(&mut self, surface: &mut Pixmap, mask: Option<&tiny_skia::Mask>) -> Option<Pixmap> {
+        if self.surface != surface.data().as_ptr() as usize {
+            return None;
+        }
+        let size = surface.data().len() + mask.map_or(0, |mask| mask.data().len());
+        if self.bytes + size > Self::MAX_BYTES {
+            return None;
+        }
+        let next = Pixmap::new(surface.width(), surface.height())?;
+        recording::replace_surface(surface, &next);
+        self.surface = next.data().as_ptr() as usize;
+        self.bytes += size;
+        Some(std::mem::replace(surface, next))
+    }
+
+    fn paint(self, dest: &mut Pixmap, cache: &mut RenderResourceCache, projection: crate::Matrix4,
+             target: crate::Rect, paint: &tiny_skia::PixmapPaint, clip: Option<&tiny_skia::Mask>, video: bool) {
+        let Some(matrix) = projection.planar_affine() else { return };
+        let matrix = Transform::from_row(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
+        for (prefix, image, mask) in self.parts {
+            let prefix = Arc::new(prefix);
+            recording::raster_resource(&prefix);
+            projected_layer::composite(&prefix, projection, target, dest, paint, clip, None, video);
+            image.paint(dest, &mut cache.decoded_rasters, mask.as_ref(), Some((matrix, clip)));
+        }
+    }
 }
 
 /// The destination sub-rect for replaced image content within its box. The
@@ -12577,6 +14127,12 @@ fn paint_image_with_options(
 #[cfg(test)]
 fn object_fit_dest(box_rect: &crate::Rect, iw: f32, ih: f32, fit: crate::ObjectFit) -> crate::Rect {
     object_fit_dest_positioned(box_rect, iw, ih, fit, crate::ObjectPosition::default())
+}
+
+fn fitted_image_rects(rect: &crate::Rect, size: (f32, f32), fit: crate::ObjectFit, position: crate::ObjectPosition,
+    view: Option<&ViewBox>) -> (crate::Rect, crate::Rect) {
+    view.and_then(|v| v.destination(rect, size, fit, position))
+        .unwrap_or_else(|| (object_fit_dest_positioned(rect, size.0, size.1, fit, position), *rect))
 }
 
 fn object_fit_dest_positioned(
@@ -12648,19 +14204,29 @@ fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic
 }
 
 
-fn intersect_clip_masks(
-    mut first: Option<tiny_skia::Mask>,
-    second: Option<&tiny_skia::Mask>,
-) -> Option<tiny_skia::Mask> {
-    match (first.as_mut(), second) {
-        (Some(first_mask), Some(second)) => {
-            for (a, b) in first_mask.data_mut().iter_mut().zip(second.data()) {
-                *a = ((*a as u16 * *b as u16 + 127) / 255) as u8;
-            }
-            first
+enum ClipMask {
+    Owned(tiny_skia::Mask),
+    Shared(Arc<tiny_skia::Mask>),
+}
+
+impl AsRef<tiny_skia::Mask> for ClipMask {
+    fn as_ref(&self) -> &tiny_skia::Mask {
+        match self {
+            Self::Owned(mask) => mask,
+            Self::Shared(mask) => mask,
         }
-        (None, Some(second)) => Some(second.clone()),
-        _ => first,
+    }
+}
+
+fn intersect_clip_masks(first: &tiny_skia::Mask, second: &tiny_skia::Mask) -> ClipMask {
+    let mut mask = first.clone();
+    mask.intersect_mask(second);
+    if recording::is_active() {
+        let mask = Arc::new(mask);
+        recording::mask_intersection(first, second, &mask);
+        ClipMask::Shared(mask)
+    } else {
+        ClipMask::Owned(mask)
     }
 }
 
@@ -12691,6 +14257,7 @@ fn polygon_clip_mask(
     em: f32,
     rem: f32,
     viewport: (f32, f32),
+    raster_scale: f32,
 ) -> Option<tiny_skia::Mask> {
     let resolve = |coordinate: crate::Dimension, basis: f32| match coordinate.resolve(
         em,
@@ -12723,7 +14290,7 @@ fn polygon_clip_mask(
     // area. Keep the newly zeroed mask in that case: treating it as "no mask"
     // would incorrectly reveal the whole element.
     if let Some(path) = path {
-        mask.fill_path(&path, fill_rule, true, Transform::identity());
+        mask.fill_path(&path, fill_rule, true, raster_transform(raster_scale));
     }
     Some(mask)
 }
@@ -12753,7 +14320,8 @@ fn render_svg_image(bytes: &[u8], width: u32, height: u32, viewport: (f32, f32),
         return foreign_object::image_document(bytes, width, height);
     }
     let fonts = svg_font_database();
-    render_svg_region(bytes, width, height, &fonts, false, &HashMap::new(), None, viewport, 1.).map(|(pixmap, _, _)| pixmap)
+    render_svg_region(bytes, width, height, &fonts, false, &HashMap::new(), None, viewport, 1.,
+        Some(Transform::identity())).map(|(pixmap, _, _)| pixmap)
 }
 
 #[cfg(test)]
@@ -12765,7 +14333,158 @@ fn render_svg_with_font_database(
     inline_viewport: bool,
     images: &HashMap<String, Arc<[u8]>>,
 ) -> Option<Pixmap> {
-    render_svg_region(bytes, width, height, fonts, inline_viewport, images, None, (width as f32, height as f32), 1.).map(|(pixels, _, _)| pixels)
+    render_svg_region(bytes, width, height, fonts, inline_viewport, images, None,
+        (width as f32, height as f32), 1., Some(Transform::identity())).map(|(pixels, _, _)| pixels)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct InlineSvgViewport {
+    snapped: crate::Rect,
+    css_size: (f32, f32),
+    origin: (f32, f32),
+    overflow: Option<crate::Rect>,
+}
+
+impl InlineSvgViewport {
+    fn new(style: &crate::LayoutStyle, layout_box: &crate::Rect, offset: (f32, f32), surface: (f32, f32)) -> Self {
+        let css = crate::style::transform_box::content_rect(style, layout_box);
+        let snapped = pixel_snapped_rect(&css);
+        let origin = (snapped.x + offset.0, snapped.y + offset.1);
+        let (visible_x, visible_y) = inline_svg_visible_overflow(style);
+        let overflow = (visible_x || visible_y).then(|| crate::Rect {
+            x: if visible_x { -origin.0 } else { 0. },
+            y: if visible_y { -origin.1 } else { 0. },
+            width: if visible_x { surface.0 } else { snapped.width },
+            height: if visible_y { surface.1 } else { snapped.height },
+        });
+        Self { snapped, css_size: (css.width, css.height), origin, overflow }
+    }
+
+    fn placed_ink(self, bounds: SvgLayerBounds) -> crate::Rect {
+        let (ox, oy) = (self.origin.0 as i32, self.origin.1 as i32);
+        let box_ink = crate::Rect { x: ox as f32, y: oy as f32, ..self.snapped };
+        let Some((x, y, width, height)) = self.overflow.and_then(|clip| bounds.clipped(clip)) else { return box_ink };
+        box_ink.union(&crate::Rect {
+            x: ox.saturating_add(x) as f32, y: oy.saturating_add(y) as f32,
+            width: width as f32, height: height as f32,
+        })
+    }
+}
+
+#[derive(PartialEq)]
+struct SvgInkInputs {
+    rect: crate::Rect,
+    geometry: InlineSvgViewport,
+    zoom: f32,
+    color: Option<[u8; 4]>,
+    text_transform: Option<Transform>,
+    root_font_size: f32,
+    viewport: (f32, f32),
+}
+
+struct SavedSvgInk {
+    inputs: SvgInkInputs,
+    fonts: Arc<usvg::fontdb::Database>,
+    ink: crate::Rect,
+}
+
+struct PreparedInlineSvg {
+    markup: Arc<Vec<u8>>,
+    images: HashMap<String, Arc<[u8]>>,
+    text_device_transform: Option<Transform>,
+}
+
+fn prepare_inline_svg(
+    tree: &DomTree,
+    nid: NodeId,
+    laid: &mut crate::DomLayout,
+    base_url: Option<&str>,
+    image_cache: &mut RenderResourceCache,
+    selected_images: &HashMap<NodeId, SelectedImage>,
+    canvas_surfaces: &dyn CanvasSurfaceSource,
+    svg_fonts: &Option<Arc<usvg::fontdb::Database>>,
+    suppress_opacity_for: Option<NodeId>,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    svg_scale: f32,
+    sprite_cache: &mut HashMap<String, Option<String>>,
+) -> PreparedInlineSvg {
+    let mut effects = Vec::new();
+    let embedded = foreign_object::rasterize(tree, nid, &mut laid.foreign_objects, base_url,
+        image_cache, selected_images, canvas_surfaces, svg_fonts);
+    let mut markup = String::new();
+    serialize_svg_node_with_effects(tree, nid, true, Some(&laid.styles), Some(&laid.custom_properties),
+        (suppress_opacity_for == Some(nid)).then_some(nid), &mut markup, &mut effects, Some(&embedded), None);
+    svg_effect::apply(
+        &mut markup,
+        tree,
+        &laid.styles,
+        effects,
+        root_font_size,
+        viewport,
+    );
+    // Resolve referenced symbols before carrying the host color into
+    // the standalone document. A document-level/external symbol may
+    // itself contain `currentColor`, and therefore has to be present
+    // when the root color is established.
+    inject_external_sprites(
+        tree,
+        nid,
+        Some(&laid.styles),
+        Some(&laid.custom_properties),
+        base_url,
+        &mut markup,
+        image_cache,
+        sprite_cache,
+    );
+    // resvg parses the serialized subtree as a standalone SVG
+    // document, outside the page's author stylesheet. Preserve the
+    // host element's computed `color` so paths using `currentColor`
+    // (the standard framework-logo/icon pattern) do not fall back to
+    // black.
+    if let Some(color) = laid.styles[&nid].foreground_rgba() {
+        inject_svg_current_color(&mut markup, color);
+    }
+    // `<use href="url#id">` pointing at an EXTERNAL sprite file resolves
+    // to nothing in resvg (the symbol lives in another document). Fetch
+    // the sprite, splice the referenced `<symbol>` into a local `<defs>`,
+    // and rewrite the href to a same-document `#id`. Same-document
+    // `<use href="#id">` (empty url) is untouched.
+    let mut images = HashMap::new();
+    if markup.contains("<image") {
+        for child in tree.descendants(nid) {
+            let Some(node) = tree.get_node(child) else { continue };
+            if node.as_element().is_none_or(|element| element.local.as_ref() != "image") { continue; }
+            let Some(href) = node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")) else { continue };
+            if href.starts_with("data:") || images.contains_key(href) { continue; }
+            if let Some(data) = fetch_bytes(href, base_url, image_cache) {
+                images.insert(href.to_owned(), data);
+            }
+        }
+    }
+    for image in embedded.into_values() {
+        images.insert(image.url, image.bytes);
+    }
+    let text_device_transform = markup.contains("<text").then(||
+        svg_text_device_transform(laid, nid, image_cache.image_device_scale.0 / svg_scale)).flatten();
+    PreparedInlineSvg { markup: Arc::new(markup.into_bytes()), images, text_device_transform }
+}
+
+pub(crate) fn inline_svg_visible_overflow(style: &crate::LayoutStyle) -> (bool, bool) {
+    (style.overflow_axes_set && !style.clips_overflow_x(), style.overflow_axes_set && !style.clips_overflow_y())
+}
+
+fn svg_text_device_transform(layout: &crate::DomLayout, id: NodeId, scale: f32) -> Option<Transform> {
+    let affine = layout.transforms.get(&id).copied().unwrap_or_default().planar_affine()?;
+    Some(Transform::from_row(affine.a * scale, affine.b * scale, affine.c * scale, affine.d * scale, 0., 0.))
+}
+
+pub(crate) fn svg_text_device_key(layout: &crate::DomLayout, id: NodeId, scale: f32) -> Option<[u32; 4]> {
+    svg_text_device_transform(layout, id, scale).map(svg_transform_bits)
+}
+
+fn svg_transform_bits(transform: Transform) -> [u32; 4] {
+    [transform.sx, transform.ky, transform.kx, transform.sy].map(f32::to_bits)
 }
 
 fn render_svg_region(
@@ -12778,7 +14497,119 @@ fn render_svg_region(
     overflow: Option<crate::Rect>,
     viewport: (f32, f32),
     zoom: f32,
+    text_device_transform: Option<Transform>,
 ) -> Option<(Pixmap, i32, i32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let viewport_svg = svg_with_root_viewport(bytes, viewport.0, viewport.1, inline_viewport)?;
+    prepare_svg_region(&viewport_svg, width, height, fonts, inline_viewport, images, overflow, zoom,
+        text_device_transform)?.raster()
+}
+
+struct PreparedSvgRegion {
+    tree: usvg::Tree,
+    transform: Transform,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+}
+
+impl PreparedSvgRegion {
+    fn draw(&self, target: &mut Pixmap) -> Option<()> {
+        if (target.width(), target.height()) != (self.width, self.height) {
+            return None;
+        }
+        crate::raster::svg_paths(|| resvg::render(&self.tree, self.transform, &mut target.as_mut()));
+        Some(())
+    }
+
+    fn raster(self) -> Option<(Pixmap, i32, i32)> {
+        let mut pixmap = Pixmap::new(self.width, self.height)?;
+        self.draw(&mut pixmap)?;
+        Some((pixmap, self.x, self.y))
+    }
+}
+
+fn prepare_svg_region(
+    viewport_svg: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &Arc<usvg::fontdb::Database>,
+    inline_viewport: bool,
+    images: &HashMap<String, Arc<[u8]>>,
+    overflow: Option<crate::Rect>,
+    zoom: f32,
+    text_device_transform: Option<Transform>,
+) -> Option<PreparedSvgRegion> {
+    parse_svg_tree(viewport_svg, width, height, fonts, inline_viewport, images, zoom, text_device_transform)?
+        .region(width, height, overflow)
+}
+
+#[derive(Clone, Copy)]
+struct SvgLayerBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl SvgLayerBounds {
+    fn clipped(self, clip: crate::Rect) -> Option<(i32, i32, u32, u32)> {
+        let x = self.left.max(clip.x).floor() as i32;
+        let y = self.top.max(clip.y).floor() as i32;
+        let right = self.right.min(clip.x + clip.width).ceil() as i32;
+        let bottom = self.bottom.min(clip.y + clip.height).ceil() as i32;
+        Some((x, y, right.checked_sub(x)?.try_into().ok()?, bottom.checked_sub(y)?.try_into().ok()?))
+    }
+}
+
+struct ParsedSvg {
+    tree: usvg::Tree,
+    scale: (f32, f32),
+}
+
+impl ParsedSvg {
+    fn layer_bounds(&self) -> SvgLayerBounds {
+        let bounds = self.tree.root().abs_layer_bounding_box();
+        let (sx, sy) = self.scale;
+        let (x0, x1) = (bounds.left() * sx, bounds.right() * sx);
+        let (y0, y1) = (bounds.top() * sy, bounds.bottom() * sy);
+        SvgLayerBounds { left: x0.min(x1), top: y0.min(y1), right: x1.max(x0), bottom: y1.max(y0) }
+    }
+
+    fn geometry(&self, width: u32, height: u32, overflow: Option<crate::Rect>)
+        -> Option<(i32, i32, u32, u32, Transform)>
+    {
+        let (x, y, w, h) = match overflow {
+            Some(clip) => self.layer_bounds().clipped(clip)?,
+            None => (0, 0, width, height),
+        };
+        if w > MAX_CAPTURE_DIMENSION || h > MAX_CAPTURE_DIMENSION || u64::from(w) * u64::from(h) > MAX_CAPTURE_PIXELS {
+            return None;
+        }
+        let (sx, sy) = self.scale;
+        let transform = Transform::from_scale(sx, sy).post_translate(-(x as f32), -(y as f32));
+        Some((x, y, w, h, transform))
+    }
+
+    fn region(self, width: u32, height: u32, overflow: Option<crate::Rect>) -> Option<PreparedSvgRegion> {
+        let (x, y, width, height, transform) = self.geometry(width, height, overflow)?;
+        Some(PreparedSvgRegion { tree: self.tree, transform, width, height, x, y })
+    }
+}
+
+fn parse_svg_tree(
+    viewport_svg: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &Arc<usvg::fontdb::Database>,
+    inline_viewport: bool,
+    images: &HashMap<String, Arc<[u8]>>,
+    zoom: f32,
+    text_device_transform: Option<Transform>,
+) -> Option<ParsedSvg> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -12792,41 +14623,36 @@ fn render_svg_region(
     // Author `preserveAspectRatio` still controls fitting inside this viewport.
     // usvg resolves root dimensions before an injected stylesheet can
     // override them, so provide the used viewport as actual root attributes.
-    let viewport_svg = svg_with_root_viewport(bytes, viewport.0, viewport.1, inline_viewport)?;
     opts.default_size = usvg::Size::from_wh(width as f32, height as f32)?;
+    opts.ignore_outer_transform = inline_viewport;
     opts.font_family = fonts.family_name(&usvg::fontdb::Family::Serif).to_owned();
     opts.fontdb = std::sync::Arc::clone(fonts);
-    opts.font_resolver.select_font = crate::inline::platform_fonts::svg_font_selector();
+    opts.font_resolver = crate::inline::platform_fonts::svg_font_resolver();
+    let raster_size = (!inline_viewport).then_some(opts.default_size);
+    let transform = text_device_transform.map_or_else(|| Transform::from_scale(0.0, 0.0),
+        |transform| transform.pre_scale(zoom, zoom));
+    let mut outlines = crate::inline::svg_outline::resolver(transform, raster_size, svg_font_database());
+    let hinted_outline = outlines.outline;
+    outlines.outline = Box::new(move |database, glyph, size, variations, optical_sizing| {
+        crate::fonts::synthesized_svg_outline(database, glyph, size, variations, optical_sizing)
+            .or_else(|| text_device_transform.and_then(|_| hinted_outline(database, glyph, size, variations, optical_sizing)))
+    });
+    opts.stroke_outline_resolver = Some(outlines);
     opts.image_href_resolver.resolve_string = Box::new(|href, options| {
         let data = images.get(href)?;
         (options.image_href_resolver.resolve_data)("text/plain", Arc::new(data.to_vec()), options)
     });
-    let tree = svg_view::tree(&viewport_svg, &opts)?;
+    let tree = svg_view::tree(viewport_svg, &opts)?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         return None;
     }
-    let sx = width as f32 / size.width() * zoom;
-    let sy = height as f32 / size.height() * zoom;
-    let (mut x, mut y, mut w, mut h) = (0, 0, width, height);
-    if let Some(clip) = overflow {
-        let bounds = tree.root().abs_layer_bounding_box();
-        let (x0, x1) = (bounds.left() * sx, bounds.right() * sx);
-        let (y0, y1) = (bounds.top() * sy, bounds.bottom() * sy);
-        x = x0.min(x1).max(clip.x).floor() as i32;
-        y = y0.min(y1).max(clip.y).floor() as i32;
-        let right = x1.max(x0).min(clip.x + clip.width).ceil() as i32;
-        let bottom = y1.max(y0).min(clip.y + clip.height).ceil() as i32;
-        w = right.checked_sub(x)?.try_into().ok()?;
-        h = bottom.checked_sub(y)?.try_into().ok()?;
-    }
-    if w > MAX_CAPTURE_DIMENSION || h > MAX_CAPTURE_DIMENSION || u64::from(w) * u64::from(h) > MAX_CAPTURE_PIXELS {
-        return None;
-    }
-    let mut svg_pixmap = Pixmap::new(w, h)?;
-    let transform = Transform::from_scale(sx, sy).post_translate(-(x as f32), -(y as f32));
-    resvg::render(&tree, transform, &mut svg_pixmap.as_mut());
-    Some((svg_pixmap, x, y))
+    let (sx, sy) = if inline_viewport {
+        (zoom, zoom)
+    } else {
+        (width as f32 / size.width() * zoom, height as f32 / size.height() * zoom)
+    };
+    Some(ParsedSvg { tree, scale: (sx, sy) })
 }
 
 fn svg_font_database() -> std::sync::Arc<usvg::fontdb::Database> {
@@ -13137,8 +14963,17 @@ fn serialize_svg_node_with_effects(
     buf.push('<');
     buf.push_str(tag);
     let style = styles.and_then(|all| all.get(&nid));
+    let weight_synthesis = matches!(tag, "svg" | "text" | "textPath" | "textpath" | "tspan")
+        .then(|| style.and_then(|s| s.font_properties.as_ref()?.get("font-synthesis-weight")))
+        .flatten();
+    if let Some(mode) = weight_synthesis {
+        buf.push_str(if mode == "none" { " font-synthesis=\"none\"" } else { " font-synthesis=\"weight\"" });
+    }
     let transform = style.filter(|_| !is_root).and_then(|s| s.svg_transform_reference.as_deref())
         .and_then(|reference| reference.matrix);
+    let transform_in_css_box = is_root && style.is_some();
+    let measure_target = measurement.is_some_and(|geometry| geometry.targets.contains(&nid));
+    let measure_viewport = !is_root && tag == "svg" && measure_target;
     let rect_size = style.filter(|_| tag == "rect" && foreign_rect.is_none());
     let sizes = [
         ("width", rect_size.map_or(crate::Dimension::Auto, |s| s.width)),
@@ -13155,6 +14990,7 @@ fn serialize_svg_node_with_effects(
             // `href`): resvg reads both, and a bare local avoids needing an
             // `xmlns:xlink` declaration in the standalone document.
             let aname = attr.name.local.as_ref();
+            if aname == "font-synthesis" && weight_synthesis.is_some() { continue; }
             if foreign_rect.is_some() && matches!(aname, "x" | "y" | "width" | "height") { continue; }
             if aname == "d" && path_data.is_some() { continue; }
             if aname == "transform" && transform.is_some() { continue; }
@@ -13172,7 +15008,8 @@ fn serialize_svg_node_with_effects(
             if sizes.iter().any(|&(key, value)| key == aname && value != crate::Dimension::Auto) {
                 continue;
             }
-            if animated.is_some_and(|values| values.contains_key(aname)) { continue; }
+            if !(transform_in_css_box && aname == "transform")
+                && animated.is_some_and(|values| values.contains_key(aname)) { continue; }
             if aname.contains(':') || (crate::svg_style::GEOMETRY.contains(&aname) && geometry.is_some_and(|m| m.contains_key(aname))) {
                 continue;
             }
@@ -13233,9 +15070,10 @@ fn serialize_svg_node_with_effects(
         buf.push('"');
     }
     for (name, value) in animated.into_iter().flatten() {
+        if name == "#motion" { continue; }
         if foreign_rect.is_some() && matches!(name.as_str(), "x" | "y" | "width" | "height") { continue; }
         if name == "d" && path_data.is_some() { continue; }
-        if name == "transform" && transform.is_some() { continue; }
+        if name == "transform" && (transform.is_some() || transform_in_css_box) { continue; }
         if sizes.iter().any(|&(key, size)| key == name && size != crate::Dimension::Auto) {
             continue;
         }
@@ -13322,17 +15160,42 @@ fn serialize_svg_node_with_effects(
                     let mode = if mode == crate::WritingMode::SidewaysRl { "vertical-rl" } else { mode.css() };
                     append("writing-mode", mode);
                 }
-                if let Some(value) = computed.font_size {
-                    append("font-size", &format!("{value}px"));
-                }
                 if let Some(value) = computed.font_weight.as_deref() {
                     append("font-weight", value);
                 }
                 if let Some(value) = computed.font_family.as_deref() {
-                    append("font-family", value);
+                    append("font-family", if value == "initial" { "serif" } else { value });
                 }
                 if computed.font_style_italic == Some(true) {
                     append("font-style", "italic");
+                }
+                for key in ["font-stretch", "font-variant", "font-kerning"] {
+                    let property = if key == "font-variant" { "font-variant-caps" } else { key };
+                    if let Some(value) = computed.font_properties.as_ref().and_then(|fields| fields.get(property)) {
+                        append(key, value);
+                    }
+                }
+            }
+            if computed.local_font_size || is_root {
+                let size = match computed.font_size_raw {
+                    Some(crate::Dimension::Em(em)) if !is_root => format!("{em}em"),
+                    Some(crate::Dimension::Percent(percent)) if !is_root => format!("{}%", percent * 100.0),
+                    _ => css_px(computed.font_size.unwrap_or(16.)),
+                };
+                append("font-size", &size);
+            }
+            for (index, (property, spacing, raw, fraction)) in [
+                ("letter-spacing", computed.letter_spacing, computed.letter_spacing_raw, computed.letter_spacing_fraction),
+                ("word-spacing", computed.word_spacing, computed.word_spacing_raw, computed.word_spacing_fraction),
+            ].into_iter().enumerate() {
+                if computed.local_text_spacing[index] || is_root && spacing.is_some_and(|value| value != 0.)
+                    || fraction != 0. && matches!(tag, "text" | "textPath" | "textpath" | "tspan")
+                {
+                    let spacing = match raw {
+                        Some(crate::Dimension::Em(em)) if !is_root => format!("{em}em"),
+                        _ => css_px(spacing.unwrap_or(0.)),
+                    };
+                    append(property, &spacing);
                 }
             }
             if let Some(color) = computed.foreground_rgba() {
@@ -13353,7 +15216,7 @@ fn serialize_svg_node_with_effects(
             }
         }
         let scoped = !is_root
-            && (measurement.is_some_and(|g| g.targets.contains(&nid))
+            && (measure_target && !measure_viewport
                 || style.is_some_and(|s| s.clip_shape.is_some() || s.mask_images.is_some()));
         let scope_id = scoped.then(|| {
             node.get_attribute("id")
@@ -13392,6 +15255,12 @@ fn serialize_svg_node_with_effects(
         return;
     }
     buf.push('>');
+    if measure_viewport {
+        let id = svg_effect::free_id(tree, nid, "viewport");
+        buf.push_str(&format!("<g id=\"{id}\" style=\""));
+        effects.push(svg_effect::Effect { node: nid, id, offset: buf.len() });
+        buf.push_str("\">");
+    }
     for child in tree.children(nid) {
         serialize_svg_node_with_effects(
             tree,
@@ -13405,6 +15274,9 @@ fn serialize_svg_node_with_effects(
             embedded,
             measurement,
         );
+    }
+    if measure_viewport {
+        buf.push_str("</g>");
     }
     buf.push_str("</");
     buf.push_str(tag);
@@ -14101,10 +15973,63 @@ fn paint_mask(
 
 #[cfg(test)]
 mod tests {
+    mod font_config { include!("../tests/support/font_config.rs"); }
+
     use super::*;
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    #[test]
+    fn a_layer_is_listed_as_changed_only_when_its_raster_grid_can_change() {
+        let tree = parse_html(r#"<style>body{margin:0} div{position:absolute}</style>
+            <div id="scaled" style="transform:scale(1.25)"><span id="a">A</span></div>
+            <div id="moved" style="transform:translate(3.5px,2.25px)"><span id="b">B</span></div>
+            <div id="kept" style="transform:scale(1.25);will-change:transform"><span id="c">C</span></div>
+            <div id="current" style="transform:scale(1.5);will-change:transform"><span id="d">D</span></div>"#);
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let mut cache = RenderResourceCache::default();
+        let prepared = prepare_dom(&tree, (64., 32.), None, &mut cache).unwrap();
+        let layers = crate::VideoLayers::default();
+        for (root, kept) in [("scaled", false), ("moved", false), ("kept", true), ("current", false)] {
+            cache.raster_densities.insert(id(root), RasterGrid {
+                allocation: tree.node_allocation_generation(id(root)).unwrap(), outer: 1., density: 2., phase: (0., 0.), kept,
+            });
+        }
+        let changes: HashMap<_, _> = ["a", "b", "c", "d"].map(|name| (id(name), crate::frame_change::RasterChange::Content)).into();
+        let mut listed = cache.invalidate_raster_densities(&tree, Some(&changes), Some((&layers, prepared.layout())));
+        listed.sort_unstable_by_key(|node| node.index());
+        assert_eq!(listed, [id("moved"), id("kept")]);
+        assert!(cache.raster_densities.contains_key(&id("scaled")) && cache.raster_densities.contains_key(&id("current")));
+        assert!(cache.invalidate_raster_densities(&tree, None, None).is_empty());
+        assert_eq!(cache.raster_densities.len(), 2);
+    }
+
+    #[test]
+    fn intersected_mask_record_compares_both_recipes() {
+        let draw = |alpha| recording::capture(|| {
+            let mut target = Pixmap::new(64, 32).unwrap();
+            recording::begin(&target, Color::TRANSPARENT);
+            let mut ancestor = tiny_skia::Mask::new(64, 32).unwrap();
+            ancestor.data_mut().fill(alpha);
+            let ancestor = Arc::new(ancestor);
+            recording::mask_resource(&ancestor, &Arc::new(alpha));
+            let rect = crate::Rect { x: 5., y: 5., width: 20., height: 20. };
+            let own = box_clip_mask(64, 32, &rect).unwrap();
+            let mask = intersect_clip_masks(&ancestor, &own);
+            let mut paint = Paint::default();
+            paint.set_color(Color::WHITE);
+            target.fill_rect(Rect::from_xywh(8., 8., 8., 8.).unwrap(), &paint,
+                Transform::identity(), Some(mask.as_ref()));
+            target
+        });
+        let (_, before) = draw(255);
+        let (_, repeat) = draw(255);
+        assert!(repeat.damage(Some(&before)).is_empty());
+        let (target, changed) = draw(128);
+        assert_eq!(target.pixel(10, 10).unwrap().alpha(), 128);
+        assert_eq!(changed.replay_regions(Some(&before)), [tiny_skia::IntRect::from_xywh(7, 7, 10, 10).unwrap()]);
+    }
 
     #[test]
     fn clipped_text_retains_only_the_background_ink_and_reuses_its_storage() {
@@ -14229,6 +16154,185 @@ mod tests {
         // A square destination stays square.
         let (rw, rh) = bounded_raster_size(30_000, 30_000);
         assert_eq!(rw, rh);
+    }
+
+    fn png_data_url(image: image::RgbImage) -> String {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        format!("data:image/png;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+    }
+
+    fn red_blue_halves(width: u32, height: u32) -> String {
+        png_data_url(image::RgbImage::from_fn(width, height, |x, _| {
+            if x < width / 2 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) }
+        }))
+    }
+
+    #[test]
+    fn positioned_generated_boxes_paint_in_tree_order_among_positioned_boxes() {
+        let red = png_data_url(image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])));
+        let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#fff}}
+            .host{{position:absolute;top:0;width:40px;height:40px;overflow:hidden;background:#000}}
+            .host img{{position:absolute;inset:0;width:100%;height:100%}}
+            .flow{{width:40px;height:40px;background:rgb(0,255,0)}}
+            #after::after,#before::before,#flow::before,#tall::after,#low::after,#framed::after,#hidden::after{{content:"";position:absolute;inset:0;background:rgb(0,0,255)}}
+            #tall::after{{z-index:1}} #low{{z-index:0}} #low::after{{z-index:-1}}</style>
+            <div class="host" id="after" style="left:0"><img src="{red}"></div>
+            <div class="host" id="before" style="left:50px"><img src="{red}"></div>
+            <div class="host" id="flow" style="left:100px"><div class="flow"></div></div>
+            <div class="host" id="tall" style="left:150px"><img src="{red}" style="z-index:2"></div>
+            <div class="host" id="low" style="left:200px"><div class="flow"></div></div>
+            <div class="host" id="framed" style="left:250px;overflow:visible;border:10px solid rgb(255,255,0)"></div>
+            <div class="host" id="hidden" style="left:330px;visibility:hidden"></div>"#));
+        let pixmap = paint_dom(&tree, (380., 70.), None).unwrap();
+        let rgb = |x: u32| { let p = pixmap.pixel(x, 20).unwrap(); [p.red(), p.green(), p.blue()] };
+        assert_eq!(rgb(20), [0, 0, 255], "::after over an earlier positioned image");
+        assert_eq!(rgb(70), [255, 0, 0], "a later positioned image over ::before");
+        assert_eq!(rgb(120), [0, 0, 255], "positioned ::before over in-flow content");
+        assert_eq!(rgb(170), [255, 0, 0], "z-index orders a generated box like any other");
+        assert_eq!(rgb(220), [0, 255, 0], "negative z-index paints below in-flow content");
+        assert_eq!(rgb(255), [255, 255, 0], "the containing block is the padding box");
+        assert_eq!(rgb(270), [0, 0, 255]);
+        assert_eq!(rgb(350), [255, 255, 255], "a hidden host hides its generated boxes");
+    }
+
+    fn dashed_box_coverage(style: &str) -> impl Fn(u32, u32) -> f32 {
+        let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#fff}}</style>
+            <div style="position:absolute;left:0;top:0;width:180px;height:120px;box-sizing:border-box;{style}"></div>"#));
+        let pixmap = paint_dom(&tree, (200., 140.), None).unwrap();
+        move |x, y| 1. - f32::from(pixmap.pixel(x, y).unwrap().red()) / 255.
+    }
+
+    // Expected coverages are Chrome 152's; the tolerance covers tiny-skia's coarser edge anti-aliasing.
+    #[test]
+    fn dashed_sides_fit_two_width_dashes_between_the_corners() {
+        let coverage = dashed_box_coverage("border:3px dashed #000");
+        for x in [0, 3, 5, 10, 14, 178, 179] {
+            assert!(coverage(x, 1) > 0.95, "top dash at {x}: {}", coverage(x, 1));
+        }
+        for x in [6, 7, 8, 16, 17] {
+            assert!(coverage(x, 1) < 0.05, "top gap at {x}: {}", coverage(x, 1));
+        }
+        assert!((coverage(9, 1) - 0.84).abs() < 0.12, "fitted gap end: {}", coverage(9, 1));
+        assert!((coverage(15, 1) - 0.16).abs() < 0.12, "fitted dash end: {}", coverage(15, 1));
+        assert!((coverage(1, 8) - 0.23).abs() < 0.12, "left side fits its own length: {}", coverage(1, 8));
+        assert!(coverage(1, 9) > 0.95 && coverage(1, 7) < 0.05);
+    }
+
+    #[test]
+    fn rounded_dashed_borders_start_after_the_top_left_corner() {
+        let coverage = dashed_box_coverage("border:3px dashed #000;border-radius:20px");
+        for x in 20..26 {
+            assert!(coverage(x, 1) > 0.9, "dash at {x}: {}", coverage(x, 1));
+        }
+        for x in [26, 27] {
+            assert!(coverage(x, 1) < 0.1, "gap at {x}: {}", coverage(x, 1));
+        }
+        assert!(coverage(29, 1) > 0.9);
+    }
+
+    #[test]
+    fn replaced_images_snap_their_object_fit_rectangle_to_pixels() {
+        let halves = red_blue_halves(40, 20);
+        let wide = red_blue_halves(300, 100);
+        let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#fff}} img{{display:block}}</style>
+            <div style="position:absolute;left:0;top:0;width:100.6px;height:50px;overflow:hidden">
+              <img src="{wide}" style="width:100%;height:100%;object-fit:cover"></div>
+            <img src="{halves}" style="position:absolute;left:10.5px;top:60px">
+            <img src="{wide}" style="position:absolute;left:150px;top:100px;width:151.3px;height:50px;object-fit:contain;object-position:70% 0">"#));
+        let pixmap = paint_dom(&tree, (400., 300.), None).unwrap();
+        let rgb = |x: u32, y: u32| { let p = pixmap.pixel(x, y).unwrap(); [p.red(), p.green(), p.blue()] };
+        for (row, red_end, blue_start) in [(25, 49, 50), (70, 30, 31), (125, 225, 226)] {
+            assert_eq!(rgb(red_end, row), [255, 0, 0], "row {row}");
+            assert_eq!(rgb(blue_start, row), [0, 0, 255], "row {row}");
+        }
+        assert_eq!(rgb(10, 70), [255, 255, 255]);
+        assert_eq!(rgb(11, 70), [255, 0, 0]);
+    }
+
+    #[test]
+    fn a_vector_image_is_laid_out_at_its_unsnapped_size() {
+        let sprite = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='800' height='20' viewBox='0 0 800 20'%3E%3Crect width='800' height='20' fill='red'/%3E%3Crect width='20' height='20' fill='lime'/%3E%3C/svg%3E";
+        for (width, height) in [(804., 20.1), (818., 20.45), (836., 20.9), (1332., 33.3)] {
+            let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#fff}}</style>
+                <img src="{sprite}" style="display:block;width:{width}px;height:{height}px">"#));
+            let pixmap = paint_dom(&tree, (60., 40.), None).unwrap();
+            for x in 1..19 {
+                let p = pixmap.pixel(x, 10).unwrap();
+                assert!(p.green() > 200 && p.red() < 60, "{width}x{height} at x={x}: {:?}", (p.red(), p.green()));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_point_filters_keep_clamps_and_intermediate_rounding() {
+        use crate::FilterOperation::*;
+        let mut source = Pixmap::new(256, 256).unwrap();
+        for (alpha, row) in source.data_mut().chunks_exact_mut(256 * 4).enumerate() {
+            for (c, pixel) in row.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[c.min(alpha) as u8, (alpha / 2) as u8, (c / 3).min(alpha) as u8, alpha as u8]);
+            }
+        }
+        for chain in [
+            vec![Brightness(2.), Brightness(0.5)], vec![Saturate(0.8), Brightness(0.5)],
+            vec![Invert(1.), Invert(1.)], vec![Invert(1.), Brightness(0.), Invert(1.), Contrast(1.)],
+            vec![Opacity(0.), Invert(1.), HueRotate(0.)], vec![HueRotate(360.), Invert(1.)], vec![Invert(1.), Brightness(0.37)],
+            vec![Invert(1.), HueRotate(0.), Invert(0.625)],
+            vec![Invert(1.), Invert(1.), Invert(0.625)],
+            (0..11).flat_map(|_| [Invert(1.), Saturate(0.8), Brightness(0.5)]).collect(),
+        ] {
+            let mut sequential = source.clone();
+            let mut retained = source.clone();
+            #[cfg(feature = "skia")]
+            let native = apply_native_color_filters(&mut sequential, chain.iter().map(Some));
+            #[cfg(not(feature = "skia"))]
+            let native = false;
+            if !native {
+                for op in &chain { apply_filter_color(&mut sequential, op.clone()); }
+            }
+            apply_point_filters(&mut retained, &chain);
+            if let Some((index, (actual, expected))) = retained.pixels().iter().zip(sequential.pixels()).enumerate().find(|(_, (a, b))| a != b) {
+                panic!("{chain:?} at ({}, {}): {actual:?} != {expected:?}", index % 256, index / 256);
+            }
+        }
+        let mut clamped = source.clone();
+        apply_point_filters(&mut clamped, &[Brightness(2.), Brightness(0.5)]);
+        assert_eq!((source.pixel(204, 255).unwrap().red(), clamped.pixel(204, 255).unwrap().red()), (204, 128));
+        let mut fractional = Pixmap::new(1, 1).unwrap();
+        fractional.data_mut().copy_from_slice(&[3, 0, 0, 255]);
+        apply_point_filters(&mut fractional, &[Saturate(0.8), Brightness(0.5)]);
+        #[cfg(feature = "skia")]
+        let expected = if Class::ColorFilters.backend() == raster::Backend::Skia { 1 } else { 2 };
+        #[cfg(not(feature = "skia"))]
+        let expected = 2;
+        assert_eq!(fractional.data(), &[expected, 0, 0, 255]);
+    }
+
+    #[test]
+    fn image_downscaling_reduces_through_the_mip_level_before_bilinear_sampling() {
+        let stripes = png_data_url(image::RgbImage::from_fn(40, 8, |x, _| {
+            if x % 4 < 2 { image::Rgb([255, 255, 255]) } else { image::Rgb([0, 0, 0]) }
+        }));
+        let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#888}}</style>
+            <img src="{stripes}" style="display:block;width:20px;height:4px">"#));
+        let pixmap = paint_dom(&tree, (40., 10.), None).unwrap();
+        let row: Vec<u8> = (0..20).map(|x| pixmap.pixel(x, 2).unwrap().red()).collect();
+        assert_eq!(row, [255, 0].repeat(10));
+    }
+
+    #[test]
+    fn a_fractionally_translated_image_is_sampled_between_pixels() {
+        let halves = red_blue_halves(40, 20);
+        let tree = parse_html(&format!(r#"<style>body{{margin:0;background:#fff}}</style>
+            <img src="{halves}" style="position:absolute;left:100px;top:0;transform:translateX(0.5px)">"#));
+        let pixmap = paint_dom(&tree, (200., 30.), None).unwrap();
+        let p = |x: u32| { let p = pixmap.pixel(x, 10).unwrap(); [p.red(), p.green(), p.blue()] };
+        assert_eq!(p(110), [255, 0, 0]);
+        assert_eq!(p(130), [0, 0, 255]);
+        let [r, _, b] = p(120);
+        assert!((110..=145).contains(&r) && (110..=145).contains(&b), "boundary pixel {:?}", p(120));
     }
 
     #[test]
@@ -14429,11 +16533,11 @@ mod tests {
             let group = tiny_skia::PixmapPaint { opacity, quality, ..Default::default() };
             let mask = masked.then_some(&mask);
             let mut whole = backdrop.clone();
-            layers::draw_group(&mut whole, offset.0, offset.1, layer.as_ref(), &group, mask, None);
+            layers::draw_group(&mut whole, offset.0, offset.1, layer.as_ref(), &group, mask, None, None);
             let (occupied, x, y) = crop_isolated_layer(layer, 0).unwrap();
             assert!(occupied.width() * occupied.height() < width * height / 2);
             let mut part = backdrop.clone();
-            layers::draw_group(&mut part, offset.0 + x as i32, offset.1 + y as i32, occupied.as_ref(), &group, mask, None);
+            layers::draw_group(&mut part, offset.0 + x as i32, offset.1 + y as i32, occupied.as_ref(), &group, mask, None, None);
             assert_eq!(whole.data(), part.data(), "opacity={opacity} masked={masked} offset={offset:?}");
         }
     }
@@ -14451,7 +16555,7 @@ mod tests {
             }
             let mut reference = layer.clone();
             gaussian_blur_pixmap(&mut reference, sigma);
-            let (actual, left, top) = blur_isolated_layer(layer, sigma).unwrap();
+            let (actual, left, top) = blur_isolated_layer(layer, sigma, crop_isolated_layer).unwrap();
             for y in 0u32..96 {
                 for x in 0u32..128 {
                     let got = x.checked_sub(left).zip(y.checked_sub(top))
@@ -14713,6 +16817,69 @@ mod tests {
         cache.retry_html_image_request(node, "https://assets.test/second.svg", ImageRequestProfile::CorsSameOrigin);
         assert!(!cache.cached_image_element_metadata(&tree, node, viewport, base).unwrap().2,
             "explicit retries must forget a completed request even without retained bytes");
+    }
+
+    #[test]
+    fn pending_html_image_keeps_pixels_until_failure_and_stays_broken_after_eviction() {
+        let tree = parse_html(r#"<body style="margin:0"><img id="image" src="first.svg" width="20" height="20" alt=""></body>"#);
+        let node = tree.get_element_by_id("image").unwrap();
+        let base = Some("https://assets.test/");
+        let viewport = (40.0, 40.0);
+        let profile = ImageRequestProfile::NoCorsInclude;
+        let mut cache = RenderResourceCache::with_loader(|_: &str| None);
+        cache.set_document_scoped(true);
+        cache.set_sync_loading_enabled(false);
+        cache.seed_image("https://assets.test/first.svg".into(), profile,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>"#.to_vec());
+        let pixel = |cache: &mut RenderResourceCache| {
+            let mut prepared = prepare_dom(&tree, viewport, base, cache).unwrap();
+            let pixmap = paint_prepared(&tree, &mut prepared, cache, (0.0, 0.0)).unwrap();
+            pixmap.pixel(10, 10).unwrap()
+        };
+        assert_eq!(pixel(&mut cache).green(), 0);
+        tree.with_node_mut(node, |element| element.set_attribute("src", "missing.svg".into()));
+        assert_eq!(pixel(&mut cache).green(), 0, "the previous pixels remain while the request is pending");
+        let url = "https://assets.test/missing.svg";
+        let generation = cache.begin_html_image_request(url, profile);
+        assert!(generation.is_some(), "painting the old image must leave the pending request intact");
+        cache.seed_image_missing_for_request(url.into(), profile, generation);
+        cache.remove(&image_resource_key(url, profile));
+        assert_eq!(pixel(&mut cache).green(), 255, "the broken image never revives the previous pixels");
+        assert!(cache.failed_html_image(&tree, node, url, profile));
+    }
+
+    #[test]
+    fn completed_html_image_replaces_the_retained_intrinsic_ratio() {
+        let tree = parse_html(r#"<img id="image" style="display:block" src="first.svg">"#);
+        let image = tree.get_element_by_id("image").unwrap();
+        let base = Some("https://assets.test/");
+        let viewport = (160.0, 120.0);
+        let profile = ImageRequestProfile::NoCorsInclude;
+        let mut resources = RenderResourceCache::with_loader(|_: &str| None);
+        resources.set_document_scoped(true);
+        resources.set_sync_loading_enabled(false);
+        let mut styles = crate::css::StylesheetCache::default();
+        resources.seed_image("https://assets.test/first.svg".into(), profile,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="37" height="19"/>"#.to_vec());
+        let previous = prepare_dom_with_dynamic_fonts_and_stylesheet_cache(
+            &tree, viewport, base, &mut resources, &[], &mut styles,
+        ).unwrap();
+        tree.with_node_mut(image, |element| element.set_attribute("src", "second.svg".into()));
+        let pending = prepare_dom_with_retained_attribute_styles(
+            &tree, viewport, base, &mut resources, &[], &mut styles, previous,
+            &[crate::dom::AttributeStyleMutation { node: image, name: "src".into(),
+                old_value: Some("first.svg".into()), new_value: Some("second.svg".into()) }],
+        ).unwrap();
+        let rect = pending.layout.rects[&image];
+        assert_eq!((rect.width, rect.height), (37.0, 19.0));
+        resources.seed_image("https://assets.test/second.svg".into(), profile,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="61" height="29"/>"#.to_vec());
+        let complete = prepare_dom_with_retained_styles(
+            &tree, viewport, base, &mut resources, &[], &mut styles, pending,
+            &[crate::dom::RetainedStyleMutation::Resource],
+        ).unwrap();
+        let rect = complete.layout.rects[&image];
+        assert_eq!((rect.width, rect.height), (61.0, 29.0));
     }
 
     #[test]
@@ -16098,7 +18265,7 @@ mod tests {
         }.into()], 1.0);
         assert_eq!(case.previous.as_ref().unwrap().layout.styles[&item].width, crate::Dimension::Px(40.0));
         tree.remove_child(item);
-        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right}.into()], 2.0);
+        case.flush(&tree, &[crate::dom::TreeStyleMutation::Remove {node:item, old_parent:right, removed_ids: Vec::new()}.into()], 2.0);
         let seed = case.previous.as_ref().unwrap().query_seed.as_ref().unwrap();
         assert!(!seed.styles.contains_key(&item));
         assert!(!seed.styles.contains_key(&leaf));
@@ -16115,8 +18282,8 @@ mod tests {
         tree.remove_child(kept);
         tree.remove_child(item);
         case.flush(&tree, &[
-            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right}.into(),
-            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:kept, old_parent:right, removed_ids: Vec::new()}.into(),
+            crate::dom::TreeStyleMutation::Remove {node:item, old_parent:left, removed_ids: Vec::new()}.into(),
         ], 4.0);
         assert!(case.previous.as_ref().unwrap().query_seed.is_none());
         tree.append_child(right, item);
@@ -16680,6 +18847,9 @@ mod tests {
             let relative = draw("../images/image.png", &mut cache);
             let absolute = draw(url, &mut cache);
             assert_eq!(relative.data(), absolute.data());
+            #[cfg(feature = "skia")]
+            assert_eq!(cache.decoded_rasters.len(), 1);
+            #[cfg(not(feature = "skia"))]
             assert_eq!(cache.raster_paints.len(), 1);
             assert_eq!(relative.pixel(0, 0).unwrap().alpha(), 127);
         }
@@ -16727,6 +18897,80 @@ mod tests {
         let cors = cache.raster_paint(&cors_key, bytes, 12, 18).unwrap();
         assert!(!Arc::ptr_eq(&first, &cors));
         assert_eq!(first.data(), cors.data());
+    }
+
+    #[test]
+    fn retained_image_generation_includes_local_fit_crop_and_density() {
+        let source = StaticImage { version: 7, intrinsic: (16., 7.) };
+        let mut style = crate::LayoutStyle { object_fit: crate::ObjectFit::Cover, ..Default::default() };
+        let rect = crate::Rect { x: 5., y: 11., width: 9., height: 9. };
+        let key = |style: &crate::LayoutStyle, box_rect, density| source.key(style, box_rect, 16., (80., 60.), density);
+        let initial = key(&style, rect, 1.);
+        assert!(initial == key(&style, crate::Rect { x: 19.75, y: -7.5, ..rect }, 1.));
+        assert!(initial != key(&style, rect, 2.));
+        style.object_position = crate::ObjectPosition::new(
+            crate::BackgroundPositionAxis::percentage(0.), crate::BackgroundPositionAxis::percentage(0.));
+        assert!(initial != key(&style, rect, 1.));
+        style.object_fit = crate::ObjectFit::Contain;
+        assert!(initial != key(&style, rect, 1.));
+    }
+
+    #[test]
+    fn retained_image_generation_rejects_a_second_gif_frame() {
+        for frames in [1, 2] {
+            let mut data = Vec::new();
+            let mut encoder = gif::Encoder::new(&mut data, 3, 2, &[0, 0, 0, 255, 0, 0]).unwrap();
+            for i in 0..frames {
+                let frame = gif::Frame {
+                    width: 3, height: 2, buffer: vec![i; 6].into(), ..Default::default()
+                };
+                encoder.write_frame(&frame).unwrap();
+            }
+            drop(encoder);
+            assert_eq!(static_raster_cacheable(&data), frames == 1);
+        }
+    }
+
+    #[test]
+    fn magnified_image_uses_levels_of_its_intrinsic_raster() {
+        let tree = parse_html("<img style='position:absolute;left:12.25px;top:7.5px;width:16.125px;height:12.125px'>");
+        let node = tree.query_selector("img").unwrap().unwrap();
+        let viewport = (80., 60.);
+        let layout = crate::dom::layout_dom(&tree, viewport);
+        let image = SelectedImage {
+            resolved_url: "https://example.test/frame.bmp".into(), density: 1., profile: ImageRequestProfile::NoCorsInclude,
+        };
+        let mut cache = RenderResourceCache::default();
+        cache.seed_image_raster_for_request(image.resolved_url.clone(), image.profile, Arc::new(Pixmap::new(96, 72).unwrap()), None);
+        let mut density = |scale, prior| cache.projected_density(&tree, &layout, node, &layout.styles[&node], &layout.rects[&node],
+            Some(&image), crate::Matrix4::scale(scale, scale, 1.), 1., 16., viewport, prior);
+        assert_eq!(density(1.1, None), (1.5, Some((12., 8.))));
+        assert_eq!(density(1.4, Some(1.5)), (1.5, Some((12., 8.))));
+        assert_eq!(density(1.6, Some(1.5)), (1.5, Some((12., 8.))));
+        assert_eq!(density(1.2, Some(3.)), (3., Some((12., 8.))));
+        assert_eq!(density(0.9, Some(3.)), (3., Some((12., 8.))));
+        assert_eq!(density(9., None), (6., Some((12., 8.))));
+    }
+
+    #[test]
+    fn retained_image_generation_follows_decoded_replacements_at_the_same_url() {
+        let tree = parse_html("<img>");
+        let node = tree.query_selector("img").unwrap().unwrap();
+        let image = SelectedImage {
+            resolved_url: "https://example.test/frame.bmp".into(), density: 1., profile: ImageRequestProfile::NoCorsInclude,
+        };
+        let mut cache = RenderResourceCache::default();
+        let first = Arc::new(Pixmap::new(7, 5).unwrap());
+        cache.seed_image_raster_for_request(image.resolved_url.clone(), image.profile, Arc::clone(&first), None);
+        let version = cache.static_image(&tree, node, &image).unwrap().version;
+        assert_eq!(cache.static_image(&tree, node, &image).unwrap().version, version);
+        let mut next = (*first).clone();
+        next.fill(tiny_skia::Color::WHITE);
+        let next = Arc::new(next);
+        cache.seed_image_raster_for_request(image.resolved_url.clone(), image.profile, Arc::clone(&next), None);
+        assert_ne!(cache.static_image(&tree, node, &image).unwrap().version, version);
+        cache.release_image_raster(&image.resolved_url, image.profile, &next);
+        assert!(cache.static_image(&tree, node, &image).is_none());
     }
 
     #[test]
@@ -16835,6 +19079,9 @@ mod tests {
             surface
         };
         let cold = draw(&mut cache);
+        #[cfg(feature = "skia")]
+        assert_eq!(cache.decoded_rasters.len(), 1);
+        #[cfg(not(feature = "skia"))]
         assert_eq!(cache.raster_paints.len(), 1);
         let warm = draw(&mut cache);
         assert_eq!(cold.data(), warm.data());
@@ -16967,6 +19214,45 @@ mod tests {
                 fixed.green() > 240 && fixed.red() < 15 && fixed.blue() < 15,
                 "{name} viewport should keep fixed subtree at the viewport origin: {fixed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn text_uses_the_clip_of_its_transformed_paint_surface() {
+        let tree = parse_html(include_str!("../../../render-repros/transform-overflow-text.html"));
+        let viewport = (900.0, 450.0);
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, viewport, None, &mut resources).unwrap();
+        let pixels = paint_prepared(&tree, &mut prepared, &mut resources, (0.0, 0.0)).unwrap();
+
+        for (left, top, right, bottom) in [(166, 123, 326, 171), (390, 244, 519, 270), (604, 360, 735, 387)] {
+            let ink = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixels.pixel(x, y).is_some_and(|p|
+                    p.red() > 175 && p.green() > 175 && p.blue() > 175))
+                .count();
+            assert!(ink > 40, "label at ({left}, {top}) has {ink} bright pixels");
+        }
+        assert!(!pixels.pixels().iter().any(|p| p.red() > 175 && p.green() < 80 && p.blue() > 175));
+    }
+
+    #[test]
+    fn forced_break_stays_on_the_line_of_an_overflowing_inline_box() {
+        let tree = parse_html(include_str!("../../../render-repros/inline-break-after-overflow.html"));
+        let layout = crate::dom::layout_dom(&tree, (300.0, 220.0));
+        for id in ["narrow", "wide"] {
+            let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect.height, 40., "{id} should have two lines");
+        }
+    }
+
+    #[test]
+    fn flex_cross_size_measures_text_at_the_used_content_box() {
+        let tree = parse_html(include_str!("../../../render-repros/flex-text-content-box.html"));
+        let layout = crate::dom::layout_dom(&tree, (900.0, 450.0));
+        for id in ["row", "reverse", "vertical"] {
+            let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+            let cross = if id == "vertical" { rect.width } else { rect.height };
+            assert_eq!(cross, 68., "{id} should include two lines plus padding and borders");
         }
     }
 
@@ -17636,7 +19922,7 @@ mod tests {
         );
         assert_eq!(rounded.clip.radii.top_left, (20.0, 20.0));
         let direct_mask =
-            overflow_clip_mask(130, 130, child_clip, (130.0, 130.0)).expect("rounded mask");
+            overflow_clip_mask(130, 130, child_clip, (130.0, 130.0), 1.0).expect("rounded mask");
         assert_eq!(direct_mask.data()[(23 * 130 + 23) as usize], 0);
         let pixmap = paint_prepared(&tree, &mut prepared, &mut resources, (0.0, 0.0))
             .expect("rounded overflow paint");
@@ -18160,6 +20446,175 @@ mod tests {
             right.blue() > right.red() + 80,
             "the later top-right radial layer must remain beneath the authored top layer: {right:?}"
         );
+    }
+
+    #[test]
+    fn gradient_colour_compositing_replays_canvas_with_the_same_samples() {
+        let style = crate::LayoutStyle::default();
+        let source = crate::style::image_values::source(
+            "linear-gradient(140deg, #162431, #3d5972)", &style,
+        ).unwrap();
+        let canvas = crate::Rect { x: 0., y: 0., width: 91., height: 67. };
+        let damage = crate::Rect { x: 7., y: 5., width: 39., height: 13. };
+        for blended in [false, true] {
+            let mut style = style.clone();
+            if blended {
+                style.background_images = Some(vec![source.clone(), source.clone()].into());
+                style.image_longhands = Some(Arc::new(std::collections::BTreeMap::from([
+                    ("background-blend-mode", "normal, multiply".into()),
+                ])));
+            } else {
+                style.background_images = Some(vec![source.clone()].into());
+            }
+            for height in [27.5, canvas.height] {
+                let positioning = crate::Rect { height, ..canvas };
+                let paint = |clip| {
+                    let mut pixmap = Pixmap::new(91, 67).unwrap();
+                    paint_canvas_background(
+                        &mut pixmap, &style, &style, &positioning, &clip, 16., (91., 67.),
+                        None, &mut RenderResourceCache::default(), 1.,
+                    );
+                    pixmap
+                };
+                let full = paint(canvas);
+                let replayed = paint(damage);
+                for y in 5..18 {
+                    for x in 7..46 {
+                        assert_eq!(full.pixel(x, y), replayed.pixel(x, y),
+                            "pixel {x}, {y}, tile height {height}, blended {blended}");
+                    }
+                }
+                assert_eq!(replayed.pixel(6, 5).unwrap().alpha(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_preserves_premultiplied_css_stops() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                html, body { margin: 0; width: 640px; height: 360px }
+                body { background: #0c0d10 }
+                div { position: absolute; inset: 0; background: linear-gradient(160deg, rgba(60,45,30,.28), rgba(8,10,14,.9) 70%) }
+            </style><div></div>"#,
+        );
+        let image = paint_dom(&tree, (640.0, 360.0), None).unwrap();
+        for (x, expected) in [(160, [15, 15, 16]), (320, [13, 13, 16]), (480, [11, 12, 15])] {
+            let pixel = image.pixel(x, 180).unwrap();
+            let actual = [pixel.red(), pixel.green(), pixel.blue()];
+            assert!(actual.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1),
+                "x={x}, expected {expected:?}, got {actual:?}");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_matches_dithered_ramps() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom(&tree, (320.0, 320.0), None).unwrap();
+        for (x, y, rgb) in [
+            (1, 1, [56, 35, 78]), (2, 3, [56, 35, 78]), (4, 4, [55, 35, 77]),
+            (0, 8, [55, 35, 77]), (63, 8, [47, 37, 73]), (128, 8, [37, 37, 67]),
+            (63, 24, [28, 23, 17]), (128, 24, [21, 18, 15]), (128, 40, [21, 18, 15]),
+            (17, 25, [31, 25, 17]), (67, 26, [27, 23, 17]),
+            (16, 56, [25, 23, 19]), (128, 56, [45, 52, 71]), (128, 72, [45, 52, 70]),
+            (132, 57, [46, 54, 74]), (173, 74, [27, 21, 13]), (93, 89, [21, 18, 11]),
+            (191, 88, [16, 14, 9]), (240, 88, [13, 11, 7]), (128, 104, [21, 18, 15]),
+            (128, 120, [116, 115, 114]), (128, 136, [199, 209, 233]),
+            (128, 152, [116, 114, 114]), (128, 168, [25, 23, 22]), (128, 184, [35, 46, 67]),
+        ] {
+            let pixel = image.pixel(x, y).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], rgb, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_preserves_float_alpha_on_transparent_surfaces() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom_scrolled_at_animation_time_with_surface_color(
+            &tree, (320., 320.), None, (0., 0.), Default::default(), [0; 4],
+        ).unwrap();
+        for (x, y, rgba) in [
+            (3, 121, [17, 12, 8, 74]), (63, 120, [15, 12, 10, 111]),
+            (128, 120, [11, 10, 10, 151]), (240, 120, [7, 9, 12, 220]),
+            (16, 136, [3, 5, 8, 11]), (128, 136, [30, 40, 63, 86]), (255, 136, [61, 81, 128, 171]),
+        ] {
+            let pixel = image.pixel(x, y).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()], rgba, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_rounds_opacity_groups_after_blending() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom(&tree, (320.0, 320.0), None).unwrap();
+        for (y, mixed, solid) in [
+            (200, [28, 22, 20], [34, 21, 17]),
+            (216, [66, 48, 77], [112, 36, 55]),
+            (232, [89, 63, 110], [157, 44, 77]),
+            (248, [98, 70, 124], [177, 48, 86]),
+            (264, [3, 2, 1], [3, 2, 1]),
+        ] {
+            for (x, rgb) in [(63, mixed), (128, solid)] {
+                let pixel = image.pixel(x, y).unwrap();
+                assert_eq!([pixel.red(), pixel.green(), pixel.blue()], rgb, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_folds_a_single_gradient_draw() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom(&tree, (320.0, 368.0), None).unwrap();
+        for (x, y, rgb) in [
+            (2, 320, [30, 24, 15]), (63, 320, [27, 22, 16]), (191, 320, [18, 16, 14]),
+            (2, 336, [30, 24, 16]), (63, 336, [27, 22, 16]), (191, 336, [18, 16, 14]),
+            (17, 352, [23, 19, 14]), (63, 352, [22, 18, 14]), (240, 352, [28, 22, 14]),
+        ] {
+            let pixel = image.pixel(x, y).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], rgb, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_resolves_container_relative_geometry() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom(&tree, (320.0, 464.0), None).unwrap();
+        for (x, y, rgb) in [(9, 380, [0, 0, 255]), (29, 405, [0, 32, 191]),
+            (40, 430, [0, 37, 179]), (100, 415, [0, 0, 255])] {
+            let actual = image.pixel(x, y).unwrap();
+            let equivalent = image.pixel(x + 160, y).unwrap();
+            assert_eq!(actual, equivalent, "({x}, {y})");
+            assert_eq!([actual.red(), actual.green(), actual.blue()], rgb, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_places_background_tiles_using_the_selected_font() {
+        let tree = parse_html(include_str!("../../../render-repros/gradient-colour-compositing.html"));
+        let image = paint_dom(&tree, (320.0, 520.0), None).unwrap();
+        for (x, rgb) in [(82, [0, 128, 0]), (86, [255, 0, 0]), (118, [255, 0, 0]), (122, [0, 128, 0])] {
+            let pixel = image.pixel(x, 470).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], rgb, "x={x}");
+        }
+    }
+
+    #[test]
+    fn gradient_colour_compositing_resolves_short_conic_periods() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                html, body { margin: 0 }
+                body { background: #0a0b0e }
+                div { position: absolute; inset: 0; opacity: .06; background: repeating-conic-gradient(white 0% .0001%, black 0% .0002%) 0 0 / 5px 5px }
+            </style><div></div>"#,
+        );
+        let image = paint_dom(&tree, (25.0, 25.0), None).unwrap();
+        for (y, black) in [0b11000, 0b01001, 0b00000, 0b10010, 0b00011].into_iter().enumerate() {
+            for x in 0..5 {
+                let expected = if black & (1 << x) == 0 { [25, 26, 28] } else { [9, 10, 13] };
+                let pixel = image.pixel(x, y as u32).unwrap();
+                assert_eq!([pixel.red(), pixel.green(), pixel.blue()], expected, "({x}, {y})");
+            }
+        }
     }
 
     #[test]
@@ -19436,6 +21891,29 @@ mod tests {
     }
 
     #[test]
+    fn composited_rotated_layer_rasters_from_its_visual_bounds() {
+        let interior = |shadow: &str, scale: &str| {
+            let tree = parse_html(&format!(
+                r#"<html><body style="margin:0;background:#17201f">
+                  <div style="position:absolute;left:20px;top:30px;width:200px;height:60px;background:#f3f0e6;
+                              box-shadow:{shadow};transform:translate3d(6.5px,-4.25px,0) rotate(.5deg) scale({scale})">
+                    <span style="font:40px sans-serif;color:#20251f">Crossing</span>
+                  </div>
+                </body></html>"#
+            ));
+            let pixmap = paint_dom(&tree, (260.0, 140.0), None).expect("pixmap");
+            (40..200).flat_map(|x| (40..85).map(move |y| (x, y)))
+                .map(|(x, y)| pixmap.pixel(x, y).expect("interior").red()).collect::<Vec<_>>()
+        };
+        let none = "0 0 transparent";
+        let spread = "0 0 0 5px rgba(0,0,0,.3)";
+        assert_ne!(interior(none, "1.1"), interior(spread, "1.1"),
+            "a 5 px shadow spread moves the layer origin by half a raster pixel at scale 1.1");
+        assert_eq!(interior(none, "1"), interior(spread, "1"),
+            "at scale 1 an integer layer origin keeps the raster grid");
+    }
+
+    #[test]
     fn transform_function_order_nested_world_matrices_and_cssom_aabbs() {
         let tree = parse_html(
             r#"<html><body style="margin:0">
@@ -19792,6 +22270,7 @@ mod tests {
 
     #[test]
     fn native_text_metrics_match_css_em_sizes_and_font_weights() {
+        if font_config::rerun("paint::tests::native_text_metrics_match_css_em_sizes_and_font_weights", &["hintfull.conf"]) { return; }
         // Chrome at 14 CSS px with the same Liberation/DejaVu faces.
         for (family, bold, text, expected) in [
             ("Arial", false, "abcdefghij", 65.0),
@@ -19944,6 +22423,7 @@ mod tests {
 
     #[test]
     fn word_measurement_honors_generic_font_family() {
+        if font_config::rerun("paint::tests::word_measurement_honors_generic_font_family", &["hintslight.conf"]) { return; }
         let sans = measure_text("iiiiiiii", 16.0, false, Some("sans-serif"));
         let mono = measure_text("iiiiiiii", 16.0, false, Some("monospace"));
         assert!(
@@ -20613,6 +23093,194 @@ mod tests {
     }
 
     #[test]
+    fn svg_text_geometry_follows_cascaded_letter_spacing() {
+        let span = |css: &str| {
+            let tree = parse_html(&format!(r#"<style>body{{margin:0}} text{{font:20px sans-serif}} {css}</style>
+                <svg width="400" height="40"><text id="t" class="t" y="30">Spacing</text></svg>"#));
+            let prepared = prepare_dom(&tree, (400., 40.), None, &mut RenderResourceCache::default()).unwrap();
+            let text = tree.get_element_by_id("t").unwrap();
+            let cells = prepared.svg_text_cells(&tree, tree.children(text)[0]);
+            cells.last().unwrap()[6] - cells[0][4]
+        };
+        let plain = span("");
+        assert!(span(".t{letter-spacing:10px}") - plain > 50., "plain {plain}");
+    }
+
+    #[test]
+    fn svg_tracked_text_geometry_includes_the_last_character_in_anchoring() {
+        let tree = parse_html(
+            r#"<style>body{margin:0}text{font:700 34px Arial;letter-spacing:3px}</style>
+               <svg width="560" height="180">
+                 <text id="start" x="24" y="65">DOOR VISITS</text>
+                 <text id="end" x="530" y="130" text-anchor="end">SHARED SCALE</text>
+               </svg>"#,
+        );
+        let prepared = prepare_dom(&tree, (560., 180.), None, &mut RenderResourceCache::default()).unwrap();
+        for (id, count, left, width) in [("start", 11, 24., 252.140625), ("end", 12, 225.75, 304.25)] {
+            let cells = prepared.svg_text_cells(&tree, tree.get_element_by_id(id).unwrap());
+            assert_eq!(cells.len(), count, "{id}");
+            let advance: f32 = cells.iter().map(|cell| cell[2] - cell[0]).sum();
+            assert!((advance - width).abs() < 0.1, "{id}: advance {advance}");
+            assert!((cells[0][0] - left).abs() < 0.1, "{id}: left {}", cells[0][0]);
+            assert!((cells.last().unwrap()[2] - (left + width)).abs() < 0.1, "{id}: right {}", cells.last().unwrap()[2]);
+        }
+    }
+
+    #[test]
+    fn svg_tracking_keeps_css_advances_separate_from_position_adjustments() {
+        let tree = parse_html(r#"<style>body{margin:0}svg{font:700 34px Arial}
+          .track{letter-spacing:3px}.words{word-spacing:6px}</style><svg width="900" height="300">
+          <text id="track" x="40" y="42" class="track">AV OO</text>
+          <text id="span" x="360" y="42">A<tspan class="track">V O</tspan>O</text>
+          <text id="words" x="830" y="98" class="track words" text-anchor="end">AV<tspan> </tspan>OO</text>
+          <text id="length" x="40" y="154" class="track" textLength="190">AV OO</text>
+          <text id="scale" x="460" y="154" class="track" textLength="190" lengthAdjust="spacingAndGlyphs" text-anchor="middle">AV OO</text>
+          <text id="dx" x="830" y="210" class="track" dx="4 -3 8 0 -2" text-anchor="end">AV OO</text>
+          <text id="length-dx" x="830" y="266" class="track" dx="4 -3 8 0 -2" textLength="190" text-anchor="end">AV OO</text>
+          <text id="length-parent" x="40" y="266" class="track" textLength="190">A<tspan>V O</tspan>O</text>
+          <text id="length-child" x="360" y="266" class="track">A<tspan textLength="110">V O</tspan>O</text>
+          <text id="dx-box" x="420" y="210" class="track" dx="0 -65 9" text-anchor="middle">AV OO</text>
+          </svg>"#);
+        let prepared = prepare_dom(&tree, (900., 300.), None, &mut RenderResourceCache::default()).unwrap();
+        for (id, expected) in [
+            ("track", [122.0469, 40., 162.0469]),
+            ("span", [118.5938, 360., 478.5938]),
+            ("words", [128.0781, 701.9219, 830.]),
+            ("length", [122.0781, 40., 230.]),
+            ("scale", [190., 365., 555.]),
+            ("dx", [122.0781, 708.9219, 834.]),
+            ("length-dx", [122.0781, 644., 834.]),
+            ("length-parent", [122.0781, 40., 230.]),
+            ("length-child", [122.0781, 360., 545.6875]),
+            ("dx-box", [122.0625, 406.9531, 473.0156]),
+        ] {
+            let cells = prepared.svg_text_cells(&tree, tree.get_element_by_id(id).unwrap());
+            assert_eq!(cells.len(), 5, "{id}");
+            let actual = [cells.iter().map(|cell| cell[8]).sum(), cells[0][0], cells[4][2]];
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 0.1, "{id}: {actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn svg_symbol_inherits_spacing_from_the_instance_after_a_cached_draw() {
+        let tree = parse_html(r##"<style>body{margin:0}svg{font:700 34px Arial}
+          .track{letter-spacing:3px;word-spacing:6px}</style><svg width="200" height="70">
+          <defs><symbol id="label" viewBox="0 0 200 70"><text id="source" x="20" y="44">AV OO</text></symbol></defs>
+          <use id="instance" href="#label" width="200" height="70"/></svg>"##);
+        let mut resources = RenderResourceCache::default();
+        let draw = |resources: &mut RenderResourceCache| {
+            let mut prepared = prepare_dom(&tree, (200., 70.), None, resources).unwrap();
+            paint_prepared(&tree, &mut prepared, resources, (0., 0.)).unwrap()
+        };
+        let before = draw(&mut resources);
+        let instance = tree.get_element_by_id("instance").unwrap();
+        tree.with_node_mut(instance, |node| node.set_attribute("class", "track".into()));
+        let inherited = draw(&mut resources);
+        assert!(inherited.data() != before.data());
+        tree.with_node_mut(instance, |node| node.set_attribute("class", "".into()));
+        assert!(draw(&mut resources).data() == before.data());
+        let source = tree.get_element_by_id("source").unwrap();
+        tree.with_node_mut(source, |node| node.set_attribute("class", "track".into()));
+        assert!(draw(&mut resources).data() == inherited.data());
+    }
+
+    #[test]
+    fn svg_character_fallback_refreshes_a_retained_raster_when_the_family_changes() {
+        let tree = parse_html(r#"<style>body{margin:0}text{font:700 30px Arial,sans-serif}
+            .named{font-family:Arial,DejaVu Sans,sans-serif}</style>
+            <svg width="180" height="65"><text id="label" x="10" y="43">A نص Z</text></svg>"#);
+        let draw = |resources: &mut RenderResourceCache| {
+            let mut prepared = prepare_dom(&tree, (180., 65.), None, resources).unwrap();
+            paint_prepared(&tree, &mut prepared, resources, (0., 0.)).unwrap()
+        };
+        let mut resources = RenderResourceCache::default();
+        let automatic = draw(&mut resources);
+        let label = tree.get_element_by_id("label").unwrap();
+        tree.with_node_mut(label, |node| node.set_attribute("class", "named".into()));
+        let named = draw(&mut resources);
+        assert_ne!(named.data(), automatic.data());
+        assert_eq!(named.data(), draw(&mut RenderResourceCache::default()).data());
+        tree.with_node_mut(label, |node| node.set_attribute("class", "".into()));
+        assert_eq!(automatic.data(), draw(&mut resources).data());
+    }
+
+    #[test]
+    fn svg_text_stroke_uses_the_device_sized_glyph_outline() {
+        for (size, scale, mode, expected_top) in [
+            (246, "1 1", "auto", 98),
+            (246, "1 1", "geometricPrecision", 99),
+            (257, "1 1", "auto", 91),
+            (123, "2 2", "auto", 96),
+            (246, "1.2 0.8", "auto", 133),
+        ] {
+            let tree = parse_html(&format!(r##"<style>
+                body{{margin:0;background:#eff8dc}}
+                text{{font:900 {size}px sans-serif;fill:#ef7652;stroke:#a94d39;
+                      stroke-width:3px;stroke-linejoin:round;paint-order:stroke}}
+              </style>
+              <svg width="240" height="300">
+                  <g transform="translate(16 270) scale({scale})">
+                      <text text-rendering="{mode}">4</text>
+                  </g>
+              </svg>"##));
+            let image = paint_dom(&tree, (240., 300.), None).unwrap();
+            let top = image.pixels().chunks_exact(image.width() as usize)
+                .position(|row| row.iter().any(|pixel| pixel.green() < 232));
+            assert_eq!(top, Some(expected_top), "{size}, {scale}, {mode}");
+        }
+    }
+
+    #[test]
+    fn svg_text_stroke_uses_the_rendering_mode_of_each_span() {
+        let tree = parse_html(r##"<style>
+            body{margin:0;background:#eff8dc}
+            text{font:900 246px sans-serif;fill:#ef7652;stroke:#a94d39;
+                 stroke-width:3px;stroke-linejoin:round;paint-order:stroke}
+          </style>
+          <svg width="600" height="560">
+            <text><tspan x="16" y="270">4</tspan><tspan x="316" y="270" text-rendering="geometricPrecision">4</tspan></text>
+            <text text-rendering="geometricPrecision"><tspan x="16" y="540" text-rendering="auto">4</tspan><tspan x="316" y="540">4</tspan></text>
+          </svg>"##);
+        let pixels = paint_dom(&tree, (600., 560.), None).unwrap();
+        for (x, y, expected_top) in [(0, 0, 98), (300, 0, 99), (0, 270, 98), (300, 270, 99)] {
+            let top = (y + 10..y + 270).find(|&row| {
+                (x..x + 300).any(|column| pixels.pixel(column, row).unwrap().green() < 232)
+            });
+            assert_eq!(top, Some(y + expected_top), "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn svg_text_takes_cascaded_font_weight_and_spacing() {
+        let render = |css: &str, contents: &str| {
+            let page = format!(r#"<style>body{{margin:0}} text{{font:24px sans-serif}} {css}</style>
+                <svg width="420" height="60"><g class="g">{contents}</g></svg>"#);
+            paint_dom(&parse_html(&page), (420., 60.), None).unwrap()
+        };
+        let text = r#"<text class="t" y="40">Wavy tracking words</text>"#;
+        let regular = render("", r#"<text y="40" style="font-weight:400">Wavy tracking words</text>"#);
+        let bold = render("", r#"<text y="40" style="font-weight:700">Wavy tracking words</text>"#);
+        assert!(regular.data() != bold.data());
+        for (weight, expected) in [("1", &regular), ("250", &regular), ("599", &bold), ("650.5", &bold), ("801", &bold)] {
+            assert!(render(&format!(".t{{font-weight:{weight}}}"), text).data() == expected.data(), "weight {weight}");
+        }
+        assert!(render(".g{font-weight:650}.t{font-weight:bolder}", text).data() == bold.data());
+        assert!(render(".g{font-weight:300}.t{font-weight:lighter}", text).data() == regular.data());
+        for (css, attribute) in [
+            (".t{letter-spacing:4px}", r#"letter-spacing="4""#),
+            (".t{letter-spacing:-1.5px}", r#"letter-spacing="-1.5""#),
+            (".g{font-size:24px;letter-spacing:0.25em}", r#"letter-spacing="6""#),
+            (".t{word-spacing:12px}", r#"word-spacing="12""#),
+        ] {
+            let expected = render("", &format!(r#"<text y="40" {attribute}>Wavy tracking words</text>"#));
+            assert!(expected.data() != regular.data(), "{attribute}");
+            assert!(render(css, text).data() == expected.data(), "{css}");
+        }
+    }
+
+    #[test]
     fn paints_inline_svg_use_reference() {
         // The icon-sprite pattern: <use href="#id"> resolves against a <defs>
         // element in the same svg only because the whole subtree is serialized
@@ -20957,6 +23625,41 @@ mod tests {
         assert_eq!(*loads.lock().unwrap(), vec![
             "https://example.test/second.ttf", "https://example.test/first.ttf",
             "https://example.test/shadow.ttf"], "warm resources must not reload or discover unslotted fonts");
+    }
+
+    #[test]
+    fn web_font_rules_and_files_are_decoded_once_per_source() {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let (serif, sans) = (encode(SERIF_FONT_BYTES), encode(FONT_BYTES));
+        let face = |family: &str, font: &str, range: &str| format!("@font-face{{font-family:{family};src:url(data:font/ttf;base64,{font}){range}}}");
+        let tree = parse_html(&format!("<style id=faces>{}{}</style><p id=text>Text</p>",
+            face("Data", &serif, ""), face("Cyrillic", &sans, ";unicode-range:U+0400-04FF")));
+        let mut resources = RenderResourceCache::with_loader(|_: &str| -> Option<Vec<u8>> { panic!("data sources are not fetched") });
+        let collect = |resources: &mut RenderResourceCache| collect_web_fonts(&tree, Some("https://example.test/page"),
+            resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
+        let families = |fonts: &[crate::inline::WebFont]| fonts.iter().map(|f| f.family.clone().unwrap()).collect::<Vec<_>>();
+        let first = collect(&mut resources);
+        let second = collect(&mut resources);
+        assert_eq!(families(&first), ["Data"]);
+        assert!(Arc::ptr_eq(&first[0].data, &second[0].data), "an unchanged source must not be decoded again");
+
+        let text = tree.children(tree.get_element_by_id("text").unwrap())[0];
+        tree.with_node_mut(text, |node| if let obscura_dom::tree::NodeData::Text { contents } = &mut node.data {
+            *contents = "Текст".into();
+        });
+        let third = collect(&mut resources);
+        assert_eq!(families(&third), ["Data", "Cyrillic"], "a newly used range must load its face");
+        assert_eq!(third[1].data.as_slice(), FONT_BYTES);
+
+        let css = tree.children(tree.get_element_by_id("faces").unwrap())[0];
+        tree.with_node_mut(css, |node| if let obscura_dom::tree::NodeData::Text { contents } = &mut node.data {
+            *contents = face("Data", &sans, "");
+        });
+        let fourth = collect(&mut resources);
+        assert_eq!(families(&fourth), ["Data"]);
+        assert_eq!(fourth[0].data.as_slice(), FONT_BYTES, "a changed source must be decoded again");
+        assert!(Arc::ptr_eq(&fourth[0].data, &third[1].data));
     }
 
     #[test]
@@ -21937,7 +24640,7 @@ mod tests {
         let mut prepared =
             prepare_dom(&tree, (40.0, 30.0), None, &mut resources).expect("prepared render");
         assert!(
-            native_raster_scale_supported(&tree, &prepared.layout),
+            native_raster_scale_supported(&tree, &prepared.layout, false),
             "solid boxes and shaped text should use direct device-scale paint"
         );
         let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
@@ -22010,7 +24713,7 @@ mod tests {
         let mut prepared =
             prepare_dom(&tree, (30.0, 40.0), None, &mut resources).expect("prepared render");
         assert!(
-            native_raster_scale_supported(&tree, &prepared.layout),
+            native_raster_scale_supported(&tree, &prepared.layout, false),
             "direct non-repeating linear/radial gradients should use device-scale paint"
         );
         let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
@@ -22130,6 +24833,27 @@ mod tests {
     }
 
     #[test]
+    fn reduced_region_raster_paints_effects_and_clips_at_output_scale() {
+        let tree = parse_html(include_str!("../../../render-repros/video-draft-device-scale.html"));
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (160.0, 120.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let region = CaptureRegion::new(0.0, 0.0, 160.0, 120.0, 0.5);
+        let raster = CaptureRaster::resolve(&tree, &prepared.layout, region).unwrap();
+        assert_eq!((raster.width, raster.height, raster.scale), (80, 60, 0.5));
+        assert!(raster.resample_to.is_none());
+        let pixels = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources, &scroll, region).unwrap();
+        let rgb = |x, y| {
+            let p = pixels.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        assert_eq!(rgb(46, 26), [0, 204, 0]);
+        assert_eq!(rgb(75, 26), [255, 255, 255]);
+        assert_eq!(rgb(40, 40), [255, 0, 0]);
+        assert!(rgb(48, 47)[0] < 250);
+    }
+
+    #[test]
     fn effectful_region_capture_keeps_the_proven_bounded_resample_fallback() {
         let tree = parse_html(
             r#"<html style="margin:0"><body style="margin:0">
@@ -22140,7 +24864,7 @@ mod tests {
         let mut prepared =
             prepare_dom(&tree, (30.0, 30.0), None, &mut resources).expect("prepared render");
         assert!(
-            !native_raster_scale_supported(&tree, &prepared.layout),
+            !native_raster_scale_supported(&tree, &prepared.layout, false),
             "sampled conic gradients must retain the logical-pixel fallback"
         );
         let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
@@ -22280,6 +25004,75 @@ mod tests {
         let pixels = paint_dom(&tree, (24., 14.), None).unwrap();
         assert!((120..=136).contains(&pixels.pixel(4, 4).unwrap().red()));
         assert_eq!(pixels.pixel(6, 4).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn projected_gradient_dither_moves_with_its_full_source() {
+        let html = r#"<style>*{margin:0}p{position:absolute;top:3px;width:29px;height:17px;
+            transform-origin:0 0;transform:scale(2);background:linear-gradient(95deg,#808080,#8c8c8c)}
+            #first{left:6px}#second{left:79px}</style><p id="first"></p><p id="second"></p>"#;
+        let image = paint_dom(&parse_html(html), (150., 42.), None).unwrap();
+        for y in 5..34 {
+            for x in 8..61 {
+                assert_eq!(image.pixel(x, y), image.pixel(x + 73, y), "at ({x},{y})");
+            }
+        }
+        assert_ne!(image.pixel(8, 12), image.pixel(60, 12));
+    }
+
+    #[test]
+    fn projected_text_retains_glyphs_outside_a_short_line_box() {
+        let page = |position| {
+            let html = format!(r#"<style>*{{margin:0}}main{{position:absolute;{position};font:48px/12px sans-serif;
+                white-space:nowrap;color:black}}</style><main>gypQ</main>"#);
+            paint_dom(&parse_html(&html), (160., 105.), None).unwrap()
+        };
+        let direct = page("left:12px;top:30px");
+        let moved = page("left:11px;top:27px;transform:translate(1px,3px)");
+        let mut outside = 0;
+        for y in 42..100 {
+            for x in 0..150 {
+                let pixel = direct.pixel(x, y).unwrap();
+                if pixel.red() < 160 { outside += 1; }
+                assert_eq!(moved.pixel(x, y), Some(pixel), "at ({x},{y})");
+            }
+        }
+        assert!(outside > 0);
+    }
+
+    #[test]
+    fn projected_text_paints_on_the_destination_pixel_grid() {
+        let page = |position, group| {
+            let html = format!(r#"<style>*{{margin:0}}section{{position:absolute;inset:0;{group}}}
+                p{{position:absolute;{position};font:20px/24px sans-serif;color:black}}</style><section><p>Ink</p></section>"#);
+            paint_dom(&parse_html(&html), (80., 50.), None).unwrap()
+        };
+        for group in ["", "opacity:.8"] {
+            let positioned = page("left:5.25px;top:7.625px", group);
+            let translated = page("left:5px;top:7px;transform:translate(.25px,.625px)", group);
+            for y in 5..35 {
+                for x in 3..55 {
+                    assert_eq!(translated.pixel(x, y), positioned.pixel(x, y), "{group} at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnified_inline_svg_samples_its_layout_size_raster() {
+        let page = |scale: u32| {
+            let size = 12 * 3 / scale;
+            let html = format!(r#"<style>*{{margin:0}}div{{position:absolute;left:8px;top:8px;transform-origin:0 0;
+                transform:scale({scale})}}svg{{display:block}}</style><div><svg width="{size}" height="{size}" viewBox="0 0 12 12">
+                <path d="M2 1L10 11" fill="none" stroke="black"/></svg></div>"#);
+            paint_dom(&parse_html(&html), (64., 64.), None).unwrap()
+        };
+        let direct = page(1);
+        let magnified = page(3);
+        for (x, y, sharp, scaled) in [(12, 12, 255, 230), (14, 12, 0, 93), (27, 29, 15, 128)] {
+            assert_eq!(direct.pixel(x, y).unwrap().red(), sharp);
+            assert_eq!(magnified.pixel(x, y).unwrap().red(), scaled);
+        }
     }
 
     #[test]

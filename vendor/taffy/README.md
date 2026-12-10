@@ -130,3 +130,11 @@ Note that the table below contains multiple different units (milliseconds vs. mi
 [Contributions welcome](https://github.com/DioxusLabs/taffy/blob/main/CONTRIBUTING.md):
 if you'd like to use, improve or build `taffy`, feel free to join the conversation, open an [issue](https://github.com/DioxusLabs/taffy/issues) or submit a [PR](https://github.com/DioxusLabs/taffy/pulls).
 If you have questions about how to use `taffy`, open a [discussion](https://github.com/DioxusLabs/taffy/discussions) so we can answer your questions in a way that others can find.
+
+## Local layout changes
+
+Flexible lengths share the available space in 1/64 CSS pixel increments. Each unfrozen item receives its weighted share of the remaining space, starting with the last item on the line.
+
+When the engine supplies the width and height of a preferred aspect ratio, layout transfers sizes at double precision before converting the result to the native box size.
+
+Flex alignment gaps and line stretching use differences between cumulative shares rounded to the layout unit. Their sum equals the space being distributed.

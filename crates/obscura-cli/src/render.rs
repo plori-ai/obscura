@@ -29,8 +29,8 @@ const DEFAULT_FRAME_RATE: FrameRate = FrameRate::Constant;
 
 #[derive(Args)]
 #[command(
-    about = "Render a local seekable HTML page to H.264 video",
-    after_help = "Example: obscura render render-repros/video-seek.html out.mp4 --width 1920 --height 1080"
+    about = "Render a local seekable HTML page to H.264 video at 1 to 60 fps",
+    after_help = "Set window.AUDIO to an AudioBuffer or a promise of one. After READY, the renderer mixes the buffer from page time zero with any declared audio tracks.\n\nExample: obscura render render-repros/video-seek.html out.mp4 --width 1920 --height 1080"
 )]
 pub struct RenderArgs {
     #[arg(value_name = "INPUT")]
@@ -85,7 +85,7 @@ pub struct RenderArgs {
     #[arg(
         long,
         conflicts_with = "stills",
-        help = "Compare each delivered frame with a fresh repaint and its encoder input with a full conversion, and print each rendered frame’s RGBA hash"
+        help = "Compare each delivered frame with a fresh repaint and its encoder input with a full conversion, and print each frame’s RGBA hash and paint damage comparison"
     )]
     oracle: bool,
     #[arg(
@@ -147,13 +147,18 @@ struct Capture {
 }
 
 impl Capture {
-    async fn frame(&mut self, index: u64) -> Result<VideoFrame, Failure> {
+    async fn frame(&mut self, index: u64, require_delivery_match: bool) -> Result<VideoFrame, Failure> {
         let fps = self.session.fps();
         let clips = &mut self.clips;
-        let result = self.session.frame_after_seek(index, async |page, seconds| {
+        let update = async |page: &mut obscura_browser::VideoResources<'_>, seconds| {
             for clip in clips { clip.update(page, seconds, fps).await.map_err(|e| e.context("clip update"))?; }
             Ok(())
-        }).await;
+        };
+        let result = if require_delivery_match {
+            self.session.frame_after_seek(index, update).await
+        } else {
+            self.session.frame_report_after_seek(index, update).await
+        };
         result.map_err(|error| {
             let code = if error.chain().any(|e| e.to_string() == "clip update") { "clip_failed" }
                 else if error.chain().any(|e| {
@@ -266,6 +271,9 @@ async fn page_command(
         .map_err(|e| Failure::new("clip_failed", format!("{e:#}")))?;
     let tracks = video_media::tracks(page, &url)
         .map_err(|e| Failure::new("audio_failed", format!("{e:#}")))?;
+    let audio = page.js.as_mut().ok_or_else(|| Failure::new("audio_failed", "missing page runtime"))?
+        .video_audio().await.map_err(|e| Failure::new("audio_failed", e))?;
+    let has_audio = audio.is_some() || !tracks.is_empty();
     let size = if draft {
         (args.width.div_ceil(2), args.height.div_ceil(2))
     } else {
@@ -292,7 +300,7 @@ async fn page_command(
         let b = 3 * total / 4;
         let mut observed = std::collections::HashMap::new();
         for index in [a, b, b, a, a, b] {
-            let frame = match capture.frame(index).await {
+            let frame = match capture.frame(index, true).await {
                 Ok(frame) => frame,
                 Err(error) => {
                     network_finding(capture.session.page_mut(), found);
@@ -336,7 +344,7 @@ async fn page_command(
     let duration = frames as f64 / fps;
     let out = args.output.as_ref().unwrap();
     let temp = video_output::destination().map_err(Failure::encode)?;
-    let silent = (!tracks.is_empty())
+    let silent = has_audio
         .then(tempfile::NamedTempFile::new)
         .transpose()
         .map_err(Failure::encode)?;
@@ -355,11 +363,24 @@ async fn page_command(
     let mut totals = FrameStats::default();
     let mut classes = [0u64; 4];
     let mut converted = 0;
+    let mut recorded_misses = 0;
+    let mut oracle_failure = None;
     for index in first..stop {
-        let mut frame = capture.frame(index).await?;
+        let mut frame = capture.frame(index, false).await?;
         if args.oracle {
             use sha2::{Digest, Sha256};
             eprintln!("frame {index} rgba-sha256 {:x}", Sha256::digest(frame.premultiplied_rgba()));
+        }
+        if let Some(report) = frame.oracle {
+            eprintln!("frame {index} paint damage {report}");
+            recorded_misses += report.recorded_missed;
+            if oracle_failure.is_none() {
+                if let Err(error) = frame.verify_oracle_delivery() {
+                    let time = format!("{:.7}", index as f64 / fps);
+                    let time = time.trim_end_matches('0').trim_end_matches('.');
+                    oracle_failure = Some(Failure::new("frame_missing", format!("frame {index} at {time} s: {error}")));
+                }
+            }
         }
         let mut times = frame.stats.take().unwrap_or_default();
         classes[frame.change as usize] += 1;
@@ -376,8 +397,8 @@ async fn page_command(
         }
         if let Some(check) = &mut check {
             check.convert(frame.premultiplied_rgba(), &whole, false).map_err(|e| frame_error(index, e.to_string()))?;
-            if !check.same_bytes(&planes) {
-                return Err(frame_error(index, "encoder input differs from a full conversion of the frame".into()));
+            if !check.same_bytes(&planes) && oracle_failure.is_none() {
+                oracle_failure = Some(frame_error(index, "encoder input differs from a full conversion of the frame".into()));
             }
         }
         let start = args.stats.then(StageClock::now);
@@ -410,19 +431,38 @@ async fn page_command(
         eprintln!("frames {frames}, reused {nothing}, converted {converted}, written {written}");
         eprintln!("source rasters {} hits {} peak entries {} peak bytes {} damaged pixels {}",
             totals.source_rasters, totals.source_hits, totals.cached_layers, totals.cache_bytes, totals.damage_pixels);
+        eprintln!("svg trees parsed {}", totals.svg_trees_parsed);
+        eprintln!("svg rasters rendered {} pixels {} reused {} not stored {}",
+            totals.svg_rasters_rendered, totals.svg_raster_pixels, totals.svg_rasters_reused, totals.svg_rasters_not_stored);
+        eprintln!("{}", totals.svg_split_summary());
         eprintln!("replayed pixels {}", totals.replay_pixels);
         eprintln!("copied previous pixels {}", totals.copied_previous_pixels);
-        eprintln!("unanchored damage pixels {} full repaints caused by the anchored patch {}",
-            totals.unanchored_damage_pixels, totals.anchor_full_paints);
+        if args.quality == Quality::Draft {
+            eprintln!("directly scaled frames {}", totals.direct_scaled_frames);
+        }
+        eprintln!("unanchored damage pixels {}", totals.unanchored_damage_pixels);
+        if totals.recording.frames > 0 { eprintln!("paint damage totals {}", totals.recording); }
         eprintln!("composited group pixels {}", totals.group_pixels);
+        let reasons: Vec<_> = totals.full_repaints.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
+        eprintln!("full repaints by reason: {}", if reasons.is_empty() { "none".to_string() } else { reasons.join(", ") });
+        for (label, map) in [("unscoped layout changes by reason", &totals.unscoped), ("style probe declines", &totals.probe_declines)] {
+            let rows: Vec<_> = map.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
+            eprintln!("{label}: {}", if rows.is_empty() { "none".to_string() } else { rows.join(", ") });
+        }
         eprintln!("change\tnothing {nothing}\tcomposite {composite}\tpaint {paint}\tlayout {layout}");
+        eprint!("{}", totals.layer_totals());
         eprint!("{}", totals.mean_frame_times(frames));
         #[cfg(target_os = "linux")]
         video_output::print_engine_usage();
     }
-    if !tracks.is_empty() {
+    if let Some(error) = oracle_failure { return Err(error); }
+    if recorded_misses > 0 {
+        return Err(Failure::encode(format!("recorded damage missed {recorded_misses} changed pixels")));
+    }
+    if has_audio {
         video_output::mix(
             &tracks,
+            audio.as_ref(),
             video.path(),
             temp.path(),
             first as f64 / fps,
@@ -434,7 +474,7 @@ async fn page_command(
     video_output::publish(temp, out).map_err(Failure::encode)?;
     Ok(
         json!({"ok":true,"frames":frames,"duration_s":duration,"width":size.0,"height":size.1,
-        "wall_s":started.elapsed().as_secs_f64(),"out":out,"out_bytes":bytes,"audio":!tracks.is_empty()}),
+        "wall_s":started.elapsed().as_secs_f64(),"out":out,"out_bytes":bytes,"audio":has_audio}),
     )
 }
 

@@ -1,21 +1,47 @@
 use super::*;
-use crate::style::image_values::ImageSource;
+use crate::style::image_values::{GradientImage, ImageSource};
+use tiny_skia::Mask;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Attachment<'a> {
-    pub canvas: Option<crate::Rect>,
+    pub canvas: Option<CanvasArea>,
     pub canvas_root: Option<&'a crate::LayoutStyle>,
     pub fixed_containing_block: bool,
     pub surface_offset: (f32,f32),
     pub local: Option<((f32,f32),(f32,f32))>,
+    pub dither_offset: (i32, i32),
+    pub opacity: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CanvasArea {
+    pub bounds: crate::Rect,
+    pub clip: crate::Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TileAxis {
     offset: f32,
     length: f32,
     step: f32,
     repeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GradientSamples {
+    axes: (TileAxis, TileAxis),
+    origin: (usize, usize),
+    scale: f32,
+}
+
+impl GradientSamples {
+    pub(super) fn x(self, x: usize) -> Option<f32> {
+        self.axes.0.sample_position(((x + self.origin.0) as f32 + 0.5) / self.scale)
+    }
+
+    pub(super) fn y(self, y: usize) -> Option<f32> {
+        self.axes.1.sample_position(((y + self.origin.1) as f32 + 0.5) / self.scale)
+    }
 }
 
 impl TileAxis {
@@ -38,11 +64,32 @@ impl TileAxis {
         }
     }
     fn sample(self, p: f32) -> Option<f32> {
+        self.sample_position(p).map(|t| t / self.length)
+    }
+    fn needs_repetition(self, start: f32, extent: f32) -> bool {
+        self.repeat && (start < self.offset || start + extent > self.offset + self.length)
+    }
+    fn sample_position(self, p: f32) -> Option<f32> {
         let mut t = p - self.offset;
         if self.repeat {
             t = t.rem_euclid(self.step)
         }
-        (t >= 0.0 && t < self.length).then_some(t / self.length)
+        (t >= 0.0 && t < self.length).then_some(t)
+    }
+
+    fn cache_sampling(self, first: i32, end: i32, scale: f32) -> Option<super::layers::GradientAxis> {
+        let sample = |i| (i as f32 + 0.5) / scale - self.offset;
+        let start = sample(first);
+        let last = sample(end - 1);
+        if !(start >= 0. && last < self.length && (!self.repeat || last < self.step)) {
+            return None;
+        }
+        // Below 2^23, differences of integer origins and half-pixel centers are exact.
+        if scale == 1. && self.offset.fract() == 0. && end < 1 << 23 && last < (1 << 23) as f32 {
+            Some(super::layers::GradientAxis::PixelAligned(start))
+        } else {
+            Some(super::layers::GradientAxis::Device { first, offset: self.offset })
+        }
     }
 }
 
@@ -65,6 +112,29 @@ pub(super) fn bounds(box_name: &str, rect: &crate::Rect, style: &crate::LayoutSt
         _ => return *rect,
     };
     inset_rect(rect, inset)
+}
+
+// Blink paints a border-box image layer only inside the border edges that fully obscure it (BackgroundImageGeometry::ComputeDestRectAdjustments).
+fn unobscured_border_box(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate::Rect {
+    if style.border_image_css.as_deref().is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"))
+        || style.border_shape.is_some() || style.corner_shapes.is_some() || style.border_collapse == Some(true)
+        || !style.used_border_radii(rect.width, rect.height).resolve(rect.width, rect.height).is_zero()
+    {
+        return *rect;
+    }
+    let model = style.border_model;
+    let hidden_by = |width: f32, side: crate::BorderStyle, color: Option<crate::color::CssColor>| {
+        let opaque = color.or(style.border_color).or(style.color).unwrap_or(crate::color::BLACK).to_rgba8()[3] == 255;
+        if width > 0. && opaque && !matches!(side, crate::BorderStyle::None | crate::BorderStyle::Hidden
+            | crate::BorderStyle::Dotted | crate::BorderStyle::Dashed | crate::BorderStyle::Double) { width } else { 0. }
+    };
+    let b = style.border;
+    inset_rect(rect, crate::Sides {
+        top: hidden_by(b.top, model.styles.top, model.colors.top),
+        right: hidden_by(b.right, model.styles.right, model.colors.right),
+        bottom: hidden_by(b.bottom, model.styles.bottom, model.colors.bottom),
+        left: hidden_by(b.left, model.styles.left, model.colors.left),
+    })
 }
 
 fn layer_value<'a>(
@@ -159,41 +229,98 @@ pub(crate) fn tile(
         }
         ImageSource::Gradient(gradient) => {
             let key = super::layers::GradientTile {
-                gradient: gradient.clone(),
+                inputs: gradient_inputs(gradient, style, logical_size, rem, viewport),
                 raster: (w, h),
-                logical: logical_size,
-                font_size: style.font_size.unwrap_or(16.0),
-                dark: style.color_scheme_dark,
-                line_height: (!gradient.center.is_empty()).then(|| crate::inline::used_line_height(style)),
-                rem,
-                viewport,
+                direct: None,
             };
             cache.layers.gradient(key, || {
+                let gradient = gradient.with_container_lengths(style.image_container_bases);
                 let mut image = Pixmap::new(w, h)?;
-                let (width, height) = if gradient.ramp.is_some() { logical_size } else { (w as f32, h as f32) };
+                let (width, height) = logical_size;
                 let rect = crate::Rect { x: 0.0, y: 0.0, width, height };
-                let path = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, rect.width, rect.height)?);
-                if paint_sized_gradient(&mut image, gradient, &rect, &path, style, rem, viewport) {
-                    return Some(image);
+                if let Some(center) = gradient_center(&gradient, &rect, style, rem, viewport) {
+                    gradient_ramp::paint(&mut image, &gradient, &rect, center, style.font_size.unwrap_or(16.), rem, viewport);
                 }
-                paint_gradient_layer_stack(
-                    &mut image,
-                    &path,
-                    &rect,
-                    &rect,
-                    Default::default(),
-                    std::slice::from_ref(&gradient.layer),
-                    std::slice::from_ref(&gradient.radial),
-                    style.font_size.unwrap_or(16.0),
-                    rem,
-                    viewport,
-                    None,
-                    1.0,
-                );
                 Some(image)
             })
         }
     }
+}
+
+fn gradient_inputs(
+    gradient: &GradientImage,
+    style: &crate::LayoutStyle,
+    logical: (f32, f32),
+    rem: f32,
+    viewport: (f32, f32),
+) -> super::layers::GradientInputs {
+    super::layers::GradientInputs {
+        gradient: gradient.clone(),
+        logical,
+        font_size: style.font_size.unwrap_or(16.),
+        dark: style.color_scheme_dark,
+        line_height: (!gradient.center.is_empty()).then(|| crate::inline::used_line_height(style)),
+        container_bases: style.image_container_bases,
+        rem,
+        viewport,
+    }
+}
+
+fn opaque_gradient_tile(
+    gradient: &GradientImage,
+    style: &crate::LayoutStyle,
+    logical: (f32, f32),
+    center: (f32, f32),
+    (x_axis, y_axis): (TileAxis, TileAxis),
+    scale: f32,
+    bounds: tiny_skia::IntRect,
+    dither_offset: (i32, i32),
+    rem: f32,
+    viewport: (f32, f32),
+    cache: &mut RenderResourceCache,
+) -> Option<Arc<Pixmap>> {
+    use super::layers::{GradientSampling, GradientTile};
+
+    let phase = (
+        bounds.x().wrapping_sub(dither_offset.0) as usize & 7,
+        bounds.y().wrapping_sub(dither_offset.1) as usize & 7,
+    );
+    let direct = GradientSampling {
+        x: x_axis.cache_sampling(bounds.x(), bounds.right(), scale)?,
+        y: y_axis.cache_sampling(bounds.y(), bounds.bottom(), scale)?,
+        scale,
+        phase,
+    };
+    let raster = (bounds.width(), bounds.height());
+    let em = style.font_size.unwrap_or(16.);
+    let key = GradientTile {
+        inputs: gradient_inputs(gradient, style, logical, rem, viewport),
+        raster,
+        direct: Some(direct),
+    };
+    cache.layers.gradient(key, || {
+        let mut image = Pixmap::new(raster.0, raster.1)?;
+        let rect = crate::Rect { x: 0., y: 0., width: logical.0, height: logical.1 };
+        let tile_bounds = tiny_skia::IntRect::from_xywh(0, 0, raster.0, raster.1)?;
+        gradient_ramp::composite(
+            &mut image, gradient, &rect, center, em, rem, viewport, tile_bounds,
+            None, (-(phase.0 as i32), -(phase.1 as i32)), 1.,
+            GradientSamples { axes: (x_axis, y_axis), origin: (bounds.x() as usize, bounds.y() as usize), scale },
+        ).then_some(image)
+    })
+}
+
+fn copy_opaque_gradient(dest: &mut Pixmap, image: &Pixmap, bounds: tiny_skia::IntRect) {
+    let width = dest.width() as usize;
+    let start = bounds.y() as usize * width + bounds.x() as usize;
+    let tile_width = image.width() as usize;
+    let end = start + (image.height() as usize - 1) * width + tile_width;
+    for (dest, source) in dest.pixels_mut()[start..end].chunks_mut(width)
+        .zip(image.pixels().chunks_exact(tile_width))
+    {
+        dest[..tile_width].copy_from_slice(source);
+    }
+    crate::recording::opaque_copy(dest, image.as_ref(), bounds.x(), bounds.y(), bounds);
 }
 
 pub(super) fn separate_color(style: &crate::LayoutStyle) -> Option<[u8; 4]> {
@@ -206,8 +333,8 @@ pub(super) fn paint_blended(
     base: Option<&str>, cache: &mut RenderResourceCache, rem: f32,
     viewport: (f32, f32), external_clip: Option<&tiny_skia::Mask>, scale: f32,
 ) {
-    let canvas = attachment.canvas.as_ref();
-    let bounds = canvas.unwrap_or(rect);
+    let canvas = attachment.canvas;
+    let bounds = canvas.map_or(*rect, |canvas| canvas.clip);
     let x = (bounds.x * scale).floor().max(0.) as i32;
     let y = (bounds.y * scale).floor().max(0.) as i32;
     let right = ((bounds.x + bounds.width) * scale).ceil().min(pixmap.width() as f32) as i32;
@@ -215,7 +342,8 @@ pub(super) fn paint_blended(
     let Some(crop) = tiny_skia::IntRect::from_ltrb(x, y, right, bottom) else { return; };
     let Some(mut group) = Pixmap::new(crop.width(), crop.height()) else { return; };
     let origin = (x as f32 / scale, y as f32 / scale);
-    let local = crate::Rect { x: rect.x - origin.0, y: rect.y - origin.1, ..*rect };
+    let local_rect = |rect: crate::Rect| crate::Rect { x: rect.x - origin.0, y: rect.y - origin.1, ..rect };
+    let local = local_rect(*rect);
     if let Some([r, g, b, a]) = style.background_rgba() {
         let color = Color::from_rgba8(r, g, b, a);
         if canvas.is_some() {
@@ -236,11 +364,21 @@ pub(super) fn paint_blended(
             }
         }
     }
-    let positioning = positioning.map(|(rect, owner)| {
-        (crate::Rect { x: rect.x - origin.0, y: rect.y - origin.1, ..rect }, owner)
-    });
-    paint_layers(&mut group, &local, style, positioning, sources, false, base, cache, rem, viewport, None, scale, origin, true, Attachment { canvas: canvas.map(|_| crate::Rect { x: 0., y: 0., width: crop.width() as f32 / scale, height: crop.height() as f32 / scale }), ..attachment });
-    pixmap.draw_pixmap(x, y, group.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), external_clip);
+    let positioning = positioning.map(|(rect, owner)| (local_rect(rect), owner));
+    let attachment = Attachment {
+        canvas: canvas.map(|canvas| CanvasArea {
+            bounds: local_rect(canvas.bounds),
+            clip: paint_surface_rect(&group, scale),
+        }),
+        dither_offset: if canvas.is_some() {
+            (attachment.dither_offset.0.wrapping_sub(x), attachment.dither_offset.1.wrapping_sub(y))
+        } else {
+            attachment.dither_offset
+        },
+        ..attachment
+    };
+    paint_layers(&mut group, &local, style, positioning, sources, false, base, cache, rem, viewport, None, scale, origin, true, attachment);
+    raster::draw_pixmap(Class::Blend, &mut pixmap.as_mut(), (x, y), group.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), external_clip);
 }
 
 /// The style a text clip paints its fill layer with: a `border-area text` layer clips to the text alone.
@@ -263,7 +401,7 @@ pub(super) fn border_area_mask(surface: &Pixmap, rect: &crate::Rect, style: &cra
     if let Some(shape) = border_shape::Contours::for_box(style, rect, rem, viewport) {
         return shape.border_mask(surface, clip, scale);
     }
-    let mut mask = tiny_skia::Mask::new(surface.width(),surface.height())?;
+    let size = tiny_skia::IntSize::from_wh(surface.width(), surface.height())?;
     let x = (rect.x*scale).floor().clamp(0.,surface.width() as f32) as u32;
     let y = (rect.y*scale).floor().clamp(0.,surface.height() as f32) as u32;
     let right = ((rect.x+rect.width)*scale).ceil().clamp(0.,surface.width() as f32) as u32;
@@ -274,22 +412,28 @@ pub(super) fn border_area_mask(surface: &Pixmap, rect: &crate::Rect, style: &cra
         border.set_box_shadows(&[]);
         let local = crate::Rect { x: rect.x-x as f32/scale, y: rect.y-y as f32/scale, ..*rect };
         paint_css_border(&mut tile, &local,&border,None,scale);
-        let stride = surface.width() as usize;
-        for (dy,row) in tile.pixels().chunks_exact(tile.width() as usize).enumerate() {
-            let start = (y as usize+dy)*stride+x as usize;
-            for (dx,pixel) in row.iter().enumerate() {
-                let alpha = clip.map_or(255,|c| c.data()[start+dx]);
-                mask.data_mut()[start+dx] = ((u16::from(pixel.alpha())*u16::from(alpha)+127)/255) as u8;
-            }
-        }
+        let bounds = tiny_skia::IntRect::from_xywh(x as i32, y as i32, tile.width(), tile.height())?;
+        let coverage = tiny_skia::Mask::from_pixmap(tile.as_ref(), tiny_skia::MaskType::Alpha);
+        let mut mask = tiny_skia::Mask::from_region(coverage.take(), size, bounds)?;
+        if let Some(clip) = clip { mask.intersect_mask(clip); }
+        return Some(mask);
     }
-    Some(mask)
+    tiny_skia::Mask::new(size.width(), size.height())
 }
 
 pub(super) fn color_border_area_mask(surface: &Pixmap, rect: &crate::Rect, style: &crate::LayoutStyle,
     clip: Option<&tiny_skia::Mask>, scale: f32, rem: f32, viewport: (f32, f32)) -> Option<tiny_skia::Mask> {
     let count = style.background_images.as_deref().map_or_else(|| style.background_gradient_layers.len(), |v| v.len());
     border_area_mask(surface, rect, style, count.saturating_sub(1), clip, scale, rem, viewport)
+}
+
+fn image_clip_mask(dest: &Pixmap, external: Option<&Mask>, owner: &tiny_skia::Path, scale: f32) -> Option<ClipMask> {
+    let mut mask = Mask::new(dest.width(), dest.height())?;
+    mask.fill_path(owner, FillRule::Winding, true, raster_transform(scale));
+    Some(match external {
+        Some(outer) => intersect_clip_masks(outer, &mask),
+        None => ClipMask::Owned(mask),
+    })
 }
 
 pub(super) fn paint(
@@ -340,6 +484,10 @@ fn paint_layers(
     attachment: Attachment,
 ) {
     let em = style.font_size.unwrap_or(16.0);
+    let ch = style.image_ch.unwrap_or(em * 0.5);
+    let length = |text: &str, basis| crate::style::used_font_length(
+        text, [em, rem, ch], [viewport.0 / 100., viewport.1 / 100.], basis,
+    );
     let mut accumulated = if masking {
         tiny_skia::Mask::new(pixmap.width(), pixmap.height())
     } else {
@@ -395,7 +543,9 @@ fn paint_layers(
         }
         let clip_name = layer_value(style, keys[1], index, "border-box");
         let clip_name = if mode == "local" && clip_name == "border-box" && (style.clips_overflow_x() || style.clips_overflow_y()) { "padding-box" } else { clip_name };
-        let clip = attachment.canvas.unwrap_or_else(|| bounds(clip_name, rect, style));
+        let clip = attachment.canvas.map_or_else(|| bounds(clip_name, rect, style), |canvas| canvas.clip);
+        let clip = if !masking && attachment.canvas.is_none() && positioning.is_none()
+            && matches!(clip_name, "border-box" | "stroke-box" | "view-box") { unobscured_border_box(&clip, style) } else { clip };
         let size = layer_value(style, keys[2], index, "auto");
         let components = split_background_size_components(size);
         let repeat = layer_value(style, keys[4], index, "repeat");
@@ -409,18 +559,7 @@ fn paint_layers(
         if iw <= 0.0 || ih <= 0.0 {
             continue;
         }
-        let dim = |i: usize, basis: f32| {
-            components.get(i).and_then(|v| {
-                crate::style::resolve_contextual_length(
-                    v,
-                    em,
-                    rem,
-                    viewport.0 / 100.0,
-                    viewport.1 / 100.0,
-                    basis,
-                )
-            })
-        };
+        let dim = |i: usize, basis| components.get(i).and_then(|v| length(v, basis));
         let (mut w, mut h) = match size {
             "cover" | "contain" => {
                 let x = origin.width / iw;
@@ -459,15 +598,14 @@ fn paint_layers(
         } else {
             let offset = |key, space: f32, fallback: crate::BackgroundPositionAxis| {
                 let value = layer_value(style, key, index, "");
-                let length = |text| crate::style::resolve_contextual_length(text, em, rem, viewport.0 / 100., viewport.1 / 100., space);
                 match value {
                     "" => fallback.resolve(space),
                     "left" | "top" => 0.,
                     "right" | "bottom" => space,
                     "center" => space * 0.5,
                     v => if let Some(n) = v.strip_prefix("right ").or_else(|| v.strip_prefix("bottom ")) {
-                        space - length(n).unwrap_or(0.)
-                    } else { length(v.strip_prefix("left ").or_else(|| v.strip_prefix("top ")).unwrap_or(v)).unwrap_or(0.) },
+                        space - length(n, space).unwrap_or(0.)
+                    } else { length(v.strip_prefix("left ").or_else(|| v.strip_prefix("top ")).unwrap_or(v), space).unwrap_or(0.) },
                 }
             };
             (offset("background-position-x", dx, style.background_position.x), offset("background-position-y", dy, style.background_position.y))
@@ -486,16 +624,6 @@ fn paint_layers(
             y_offset,
             yr,
         );
-        let image = tile(
-            source,
-            (w, h),
-            ((w * scale).ceil() as u32, (h * scale).ceil() as u32),
-            base,
-            cache,
-            style,
-            rem,
-            viewport,
-        );
         let mode = layer_value(style, "mask-mode", index, "match-source");
         let composite = layer_value(style, "mask-composite", index, "add");
         let mut offscreen = if masking {
@@ -506,11 +634,25 @@ fn paint_layers(
         if masking && offscreen.is_none() {
             return;
         }
+        let record_mask = offscreen.as_ref().map(|layer| crate::recording::layer(layer, (0., 0.), scale));
         let dest = offscreen.as_mut().unwrap_or(pixmap);
-        if let Some(image) = image {
-            let blend = if blended {
-                pixmap_blend_mode(Some(layer_value(style, "background-blend-mode", index, "normal")))
-            } else { tiny_skia::BlendMode::SourceOver };
+        let blend = if blended {
+            pixmap_blend_mode(Some(layer_value(style, "background-blend-mode", index, "normal")))
+        } else { tiny_skia::BlendMode::SourceOver };
+        let paint_area = attachment.canvas.map_or(clip, |canvas| canvas.bounds);
+        let tiled = x_axis.needs_repetition(paint_area.x, paint_area.width)
+            || y_axis.needs_repetition(paint_area.y, paint_area.height);
+        let gradient_pattern = matches!(source, ImageSource::Gradient(_)) && tiled;
+        let opacity = attachment.opacity.unwrap_or(1.);
+        let gradient = match source {
+            ImageSource::Gradient(g) if !masking && !tiled && blend == tiny_skia::BlendMode::SourceOver => Some(g),
+            _ => None,
+        };
+        let image = if gradient.is_none() {
+            tile(source, (w, h), ((w * scale).ceil() as u32, (h * scale).ceil() as u32),
+                base, cache, style, rem, viewport)
+        } else { None };
+        if gradient.is_some() || image.is_some() {
             let radii = style.used_border_radii(rect.width, rect.height)
                 .resolve(rect.width, rect.height)
                 .inset(crate::Sides {
@@ -530,15 +672,68 @@ fn paint_layers(
             let Some(owner) = owner else {
                 continue;
             };
+            let antialias = shaped || !radii.is_zero() || scale > 1. && [clip.x, clip.y, clip.x + clip.width, clip.y + clip.height]
+                .into_iter().any(|edge| (edge * scale).fract() != 0.);
+            if let Some(gradient) = gradient {
+                let gradient = gradient.with_container_lengths(style.image_container_bases);
+                let gradient_rect = crate::Rect { x: 0., y: 0., width: w, height: h };
+                let Some(center) = gradient_center(&gradient, &gradient_rect, style, rem, viewport) else { continue; };
+                let surface = tiny_skia::IntRect::from_xywh(0, 0, dest.width(), dest.height()).unwrap();
+                let owner_bounds = owner.bounds();
+                let clip_bounds = Rect::from_xywh(
+                    owner_bounds.x() * scale, owner_bounds.y() * scale,
+                    owner_bounds.width() * scale, owner_bounds.height() * scale,
+                );
+                let Some(bounds) = clip_bounds.and_then(|bounds| {
+                    if antialias { bounds.round_out() } else { bounds.round() }
+                }).and_then(|bounds| bounds.intersect(&surface)) else { continue; };
+                let shape_mask = if antialias {
+                    let Some(mask) = image_clip_mask(dest, external_clip, &owner, scale) else { continue; };
+                    Some(mask)
+                } else {
+                    None
+                };
+                let mask = shape_mask.as_ref().map(AsRef::as_ref).or(external_clip);
+                #[cfg(feature = "skia")]
+                if x_axis.cache_sampling(bounds.x(), bounds.right(), scale).is_some()
+                    && y_axis.cache_sampling(bounds.y(), bounds.bottom(), scale).is_some()
+                    && gradient_ramp::paint_native(dest, &gradient, &gradient_rect, center, em, rem, viewport, bounds,
+                        Transform::from_row(scale, 0., 0., scale, x_axis.offset * scale, y_axis.offset * scale),
+                        opacity, mask).is_some() { continue; }
+                if mask.is_none() && opacity == 1.
+                    && gradient.ramp.colors.iter().all(|color| color.channels().1[3] == Some(1.))
+                {
+                    if let Some(tile) = opaque_gradient_tile(
+                        &gradient, style, (w, h), center, (x_axis, y_axis), scale, bounds,
+                        attachment.dither_offset, rem, viewport, cache,
+                    ) {
+                        crate::recording::raster_resource(&tile);
+                        copy_opaque_gradient(dest, &tile, bounds);
+                        continue;
+                    }
+                }
+                gradient_ramp::composite(
+                    dest, &gradient, &gradient_rect, center, em, rem, viewport, bounds,
+                    mask,
+                    attachment.dither_offset,
+                    opacity,
+                    GradientSamples { axes: (x_axis, y_axis), origin: (0, 0), scale },
+                );
+                continue;
+            }
+            let Some(image) = image else { continue; };
+            crate::recording::raster_resource(&image);
+            let class = if blend == tiny_skia::BlendMode::SourceOver { Class::Patterns } else { Class::Blend };
             if x_axis.length == x_axis.step && y_axis.length == y_axis.step {
                 let mut paint = Paint::default();
-                paint.anti_alias = shaped || !radii.is_zero();
+                paint.anti_alias = antialias;
                 paint.blend_mode = blend;
+                paint.force_hq_pipeline = gradient_pattern && !masking;
                 paint.shader = Pattern::new(
                     image.as_ref().as_ref(),
                     SpreadMode::Repeat,
                     FilterQuality::Bilinear,
-                    1.0,
+                    opacity,
                     Transform::from_row(
                         w / image.width() as f32,
                         0.0,
@@ -571,31 +766,13 @@ fn paint_layers(
                 if let Some(draw) = Rect::from_ltrb(x, y, right, bottom) {
                     let trim = !x_axis.repeat || !y_axis.repeat;
                     if trim && (shaped || !radii.is_zero()) {
-                        if let Some(mut mask) = external_clip
-                            .cloned()
-                            .or_else(|| tiny_skia::Mask::new(dest.width(), dest.height()))
-                        {
-                            if external_clip.is_none() {
-                                mask.fill_path(
-                                    &owner,
-                                    FillRule::Winding,
-                                    true,
-                                    raster_transform(scale),
-                                );
-                            } else {
-                                mask.intersect_path(
-                                    &owner,
-                                    FillRule::Winding,
-                                    true,
-                                    raster_transform(scale),
-                                );
-                            }
-                            dest.fill_rect(draw, &paint, raster_transform(scale), Some(&mask));
+                        if let Some(mask) = image_clip_mask(dest, external_clip, &owner, scale) {
+                            raster::fill_rect(class, &mut dest.as_mut(), draw, &paint, raster_transform(scale), Some(mask.as_ref()));
                         }
                     } else if trim {
-                        dest.fill_rect(draw, &paint, raster_transform(scale), external_clip);
+                        raster::fill_rect(class, &mut dest.as_mut(), draw, &paint, raster_transform(scale), external_clip);
                     } else {
-                        dest.fill_path(
+                        raster::fill_path(class, &mut dest.as_mut(),
                             &owner,
                             &paint,
                             FillRule::Winding,
@@ -636,11 +813,12 @@ fn paint_layers(
                 }
                 let mut paint = Paint::default();
                 paint.blend_mode = blend;
+                paint.force_hq_pipeline = gradient_pattern && !masking;
                 paint.shader = Pattern::new(
                     strip.as_ref(),
                     SpreadMode::Pad,
                     FilterQuality::Nearest,
-                    1.0,
+                    opacity,
                     Transform::from_row(
                         1.0 / scale,
                         0.0,
@@ -650,7 +828,7 @@ fn paint_layers(
                         ymin as f32 / scale,
                     ),
                 );
-                dest.fill_path(
+                raster::fill_path(class, &mut dest.as_mut(),
                     &owner,
                     &paint,
                     FillRule::Winding,
@@ -659,7 +837,20 @@ fn paint_layers(
                 );
             }
         }
+        drop(record_mask);
         if let Some(mask) = accumulated.as_mut() {
+            if crate::recording::active_for(pixmap) {
+                use crate::recording::MaskOperation;
+                let op = if index == sources.len() - 1 { MaskOperation::Replace } else {
+                    match composite {
+                        "subtract" => MaskOperation::Subtract,
+                        "intersect" => MaskOperation::Intersect,
+                        "exclude" => MaskOperation::Exclude,
+                        _ => MaskOperation::Add,
+                    }
+                };
+                crate::recording::mask_layer(pixmap, op, mode == "luminance");
+            }
             let kind = if mode == "luminance" {
                 tiny_skia::MaskType::Luminance
             } else {
@@ -685,158 +876,88 @@ fn paint_layers(
         }
     }
     if let Some(mask) = accumulated {
-        pixmap.apply_mask(&mask)
+        if crate::recording::active_for(pixmap) {
+            crate::recording::apply_recorded_mask(pixmap, &mask);
+        } else {
+            raster::apply_mask(&mut pixmap.as_mut(), &mask);
+        }
     }
 }
 
-fn paint_sized_gradient(
-    image: &mut Pixmap,
-    g: &crate::style::image_values::GradientImage,
+fn gradient_center(
+    gradient: &crate::style::image_values::GradientImage,
     rect: &crate::Rect,
-    path: &tiny_skia::Path,
     style: &crate::LayoutStyle,
     rem: f32,
     viewport: (f32, f32),
-) -> bool {
-    let em = style.font_size.unwrap_or(16.0);
-    let (cx, cy) = if g.center.is_empty() {
-        (rect.width * 0.5, rect.height * 0.5)
-    } else {
-        let Some((x, y)) = crate::style::shape::center(&g.center, style, rem, viewport) else { return false };
-        let resolve = |value: &str, basis| crate::style::resolve_contextual_length(
-            value, em, rem, viewport.0 / 100.0, viewport.1 / 100.0, basis,
-        );
-        let (Some(x), Some(y)) = (resolve(&x, rect.width), resolve(&y, rect.height)) else { return false };
-        (x, y)
-    };
-    if let Some(ramp) = &g.ramp { return gradient_ramp::paint(image,g,ramp,rect,(cx,cy),em,rem,viewport); }
-    let (stops, radii, angle) = match &g.layer {
-        crate::BackgroundGradientLayer::Linear {
-            stops,
-            stop_positions,
-            repeating,
-            ..
-        } => {
-            let Some(corner) = &g.corner else {
-                return false;
-            };
-            let x = if corner.contains("left") {
-                -rect.height
-            } else {
-                rect.height
-            };
-            let y = if corner.contains("top") {
-                rect.width
-            } else {
-                -rect.width
-            };
-            paint_linear_gradient_layer(
-                image,
-                path,
-                rect,
-                x.atan2(y).to_degrees(),
-                stops,
-                stop_positions,
-                *repeating,
-                em,
-                rem,
-                viewport,
-                None,
-                1.0,
-            );
-            return true;
-        }
-        crate::BackgroundGradientLayer::Radial { stops, .. } => {
-            let Some(r) = resolve_radial_gradient_radii(
-                rect,
-                Point::from_xy(cx, cy),
-                g.radial.as_ref(),
-                em,
-                rem,
-                viewport,
-            ) else {
-                return true;
-            };
-            (stops, Some(r), 0.0)
-        }
-        crate::BackgroundGradientLayer::Conic { stops, angle, .. } => (stops, None, *angle),
-    };
-    let mut positions = stops
-        .iter()
-        .enumerate()
-        .map(|(i, (_, fraction))| {
-            radii
-                .and_then(|(r, _)| {
-                    g.positions
-                        .get(i)
-                        .and_then(Option::as_deref)
-                        .and_then(|v| {
-                            crate::style::resolve_contextual_length(
-                                v,
-                                em,
-                                rem,
-                                viewport.0 / 100.0,
-                                viewport.1 / 100.0,
-                                r,
-                            )
-                        })
-                        .map(|v| v / r)
-                })
-                .or(*fraction)
-        })
-        .collect::<Vec<_>>();
-    let last = positions.len() - 1;
-    fixup_stop_positions(&mut positions);
-    let colors = positions
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (v.unwrap_or(0.0), gradient_stop_color(stops, i)))
-        .collect::<Vec<_>>();
-    let (lo, hi) = (colors[0].0, colors[last].0);
-    let stride = image.width() as usize;
-    for (i, pixel) in image.pixels_mut().iter_mut().enumerate() {
-        let x = (i % stride) as f32 + 0.5 - cx;
-        let y = (i / stride) as f32 + 0.5 - cy;
-        let t = if let Some((rx, ry)) = radii {
-            (x / rx).hypot(y / ry)
-        } else {
-            (x.atan2(-y).to_degrees() - angle).rem_euclid(360.0) / 360.0
-        };
-        let t = if g.repeating && hi > lo {
-            (t - lo).rem_euclid(hi - lo) + lo
-        } else {
-            t
-        };
-        let right = colors.partition_point(|(v, _)| *v <= t);
-        let color = if right == 0 {
-            colors[0].1
-        } else if right > last || hi == lo {
-            colors[last].1
-        } else {
-            let (a, ca) = colors[right - 1];
-            let (b, cb) = colors[right];
-            let u = (t - a) / (b - a);
-            let alpha = ca[3] as f32 * (1.0 - u) + cb[3] as f32 * u;
-            std::array::from_fn(|k| {
-                if k == 3 {
-                    alpha.round() as u8
-                } else if alpha <= 0.0 {
-                    0
-                } else {
-                    ((ca[k] as f32 * ca[3] as f32 * (1.0 - u) + cb[k] as f32 * cb[3] as f32 * u)
-                        / alpha)
-                        .round() as u8
-                }
-            })
-        };
-        *pixel = premultiplied(color);
+) -> Option<(f32, f32)> {
+    if gradient.center.is_empty() {
+        return Some((rect.width * 0.5, rect.height * 0.5));
     }
-    true
+    let (x, y) = crate::style::shape::center(&gradient.center, style, rem, viewport)?;
+    let em = style.font_size.unwrap_or(16.0);
+    let resolve = |value: &str, basis: f32| crate::style::resolve_contextual_length(
+        value, em, rem, viewport.0 / 100.0, viewport.1 / 100.0, basis,
+    );
+    Some((resolve(&x, rect.width)?, resolve(&y, rect.height)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_gradients_reuse_the_device_phase_and_keep_one_tile_while_moving() {
+        let style = crate::LayoutStyle::default();
+        let ImageSource::Gradient(gradient) = crate::style::image_values::source(
+            "linear-gradient(90deg, #38234e, #132839)", &style,
+        ).unwrap() else { panic!() };
+        let mut cache = RenderResourceCache::default();
+        let draw = |x: i32, y: i32, offset: (i32, i32), cache: &mut RenderResourceCache| {
+            let x_axis = TileAxis::new(x as f32, 256., 256., 0., "repeat");
+            let y_axis = TileAxis::new(y as f32, 16., 16., 0., "repeat");
+            let bounds = tiny_skia::IntRect::from_xywh(x, y, 256, 16).unwrap();
+            opaque_gradient_tile(
+                &gradient, &style, (256., 16.), (128., 8.), (x_axis, y_axis), 1.,
+                bounds, offset, 16., (320., 100.), cache,
+            )
+        };
+        assert!(draw(0, 0, (0, 0), &mut cache).is_none());
+        let first = draw(0, 0, (0, 0), &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first, &draw(8, 16, (0, 0), &mut cache).unwrap()));
+        assert!(Arc::ptr_eq(&first, &draw(1, 2, (1, 2), &mut cache).unwrap()));
+        for y in 0..8 {
+            for x in 0..8 {
+                if (x, y) == (0, 0) { continue; }
+                assert!(draw(x, y, (0, 0), &mut cache).is_none());
+                assert!(draw(x, y, (0, 0), &mut cache).is_none());
+            }
+        }
+        let mut moved = RenderResourceCache::default();
+        assert!(draw(1, 2, (0, 0), &mut moved).is_none());
+        let shifted = draw(1, 2, (0, 0), &mut moved).unwrap();
+        assert_ne!(first.data(), shifted.data());
+        assert!(Arc::ptr_eq(&first, &draw(0, 0, (0, 0), &mut cache).unwrap()));
+    }
+
+    #[test]
+    fn cached_gradients_distinguish_float_alphas_that_round_to_the_same_byte() {
+        let style = crate::LayoutStyle::default();
+        let mut cache = RenderResourceCache::default();
+        let raster = |alpha: &str, cache: &mut RenderResourceCache| {
+            let source = crate::style::image_values::source(
+                &format!("linear-gradient(90deg, transparent, rgb(255 83 12 / {alpha}))"), &style,
+            ).unwrap();
+            tile(&source, (256., 8.), (256, 8), None, cache, &style, 16., (320., 180.)).unwrap()
+        };
+        let original = raster(".501", &mut cache);
+        let revised = raster(".502", &mut cache);
+        assert_ne!(original.data(), revised.data());
+        let original = raster(".501", &mut cache);
+        let revised = raster(".502", &mut cache);
+        assert!(Arc::ptr_eq(&original, &raster(".501", &mut cache)));
+        assert!(Arc::ptr_eq(&revised, &raster(".502", &mut cache)));
+    }
 
     #[test]
     fn a_reused_gradient_image_matches_one_generated_from_its_current_inputs() {
@@ -866,6 +987,26 @@ mod tests {
             if let Some(previous) = previous.replace(expected).filter(|_| changes) {
                 assert_ne!(previous.data(), images[0].data(), "case {case}");
             }
+        }
+    }
+
+    #[test]
+    fn cached_gradients_follow_the_query_container_size() {
+        let mut style = crate::LayoutStyle::default();
+        let source = crate::style::image_values::source(
+            "radial-gradient(circle at 35cqw 40%, red, blue 25cqi)",
+            &style,
+        ).unwrap();
+        let raster = |cache: &mut RenderResourceCache, style: &crate::LayoutStyle| {
+            tile(&source, (88., 40.), (88, 40), None, cache, style, 16., (320., 180.)).unwrap()
+        };
+        let mut cache = RenderResourceCache::default();
+        for width in [100., 100., 160., 160., 100.] {
+            style.image_container_bases = Some([width, 80., width, 80.]);
+            let current = raster(&mut cache, &style);
+            assert_eq!(current.data(), raster(&mut RenderResourceCache::default(), &style).data());
+            let center = (width * 0.35) as u32;
+            assert!(current.pixel(center, 16).unwrap().red() > 245);
         }
     }
 }

@@ -45,6 +45,69 @@ pub(crate) fn variant_shorthand<'a>(values: impl Iterator<Item=&'a str>) -> Stri
 
 pub(crate) type Properties = Option<Arc<BTreeMap<&'static str, String>>>;
 
+pub(crate) fn synthetic_weight_allowed(properties: &Properties) -> bool {
+    properties.as_ref().and_then(|p| p.get("font-synthesis-weight")).is_none_or(|mode| mode != "none")
+}
+
+pub(crate) fn synthetic_platform_weight(requested: u16, matched: u16) -> bool {
+    requested > matched.saturating_add(200)
+}
+
+#[cfg(feature = "paint")]
+pub(crate) fn synthesized_svg_outline(
+    database: &usvg::fontdb::Database,
+    glyph: &usvg::layout::PositionedGlyph,
+    size: f32,
+    variations: &[usvg::FontVariation],
+    optical_sizing: usvg::FontOpticalSizing,
+) -> Option<tiny_skia::Path> {
+    use cosmic_text::ttf_parser::{Face, Tag};
+    use swash::zeno::{Command, Point};
+    use tiny_skia::{PathBuilder, PathSegment};
+
+    let requested = glyph.synthetic_weight()?;
+    database.with_face_data(glyph.font, |data, index| {
+        let mut face = Face::parse(data, index).ok()?;
+        let weight = Tag::from_bytes(b"wght");
+        if face.variation_axes().into_iter().any(|axis| axis.tag == weight && axis.max_value >= f32::from(requested)) {
+            return None;
+        }
+        let optical_size = Tag::from_bytes(b"opsz");
+        if optical_sizing == usvg::FontOpticalSizing::Auto {
+            face.set_variation(optical_size, glyph.font_size());
+        }
+        for variation in variations {
+            face.set_variation(Tag::from_bytes(&variation.tag), variation.value);
+        }
+        let mut outline = crate::canvas::GlyphPath {
+            builder: PathBuilder::new(), x: 0.0, y: 0.0, scale: size / f32::from(face.units_per_em()),
+        };
+        face.outline_glyph(glyph.id, &mut outline)?;
+        let outline = outline.builder.finish()?;
+        let point = |p: tiny_skia::Point| Point::new(p.x, -p.y);
+        let outline: Vec<_> = outline.segments().map(|segment| match segment {
+            PathSegment::MoveTo(p) => Command::MoveTo(point(p)),
+            PathSegment::LineTo(p) => Command::LineTo(point(p)),
+            PathSegment::QuadTo(a, b) => Command::QuadTo(point(a), point(b)),
+            PathSegment::CubicTo(a, b, c) => Command::CurveTo(point(a), point(b), point(c)),
+            PathSegment::Close => Command::Close,
+        }).collect();
+        let mut expanded = Vec::new();
+        cosmic_text::embolden_outline(&outline, size, &mut expanded);
+        let mut builder = PathBuilder::new();
+        for edge in expanded {
+            match edge {
+                Command::MoveTo(p) => builder.move_to(p.x, p.y),
+                Command::LineTo(p) => builder.line_to(p.x, p.y),
+                Command::QuadTo(a, b) => builder.quad_to(a.x, a.y, b.x, b.y),
+                Command::CurveTo(a, b, c) => builder.cubic_to(a.x, a.y, b.x, b.y, c.x, c.y),
+                Command::Close => builder.close(),
+            }
+        }
+        builder.finish()
+    }).flatten()
+}
+
 pub(crate) fn descriptor(name: &str) -> Option<(&'static str, &'static str)> {
     let name = if name == "font-width" { "font-stretch" } else { name };
     INITIAL.iter().copied().find(|(n, _)| *n == name)

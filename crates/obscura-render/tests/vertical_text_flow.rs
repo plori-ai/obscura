@@ -3,6 +3,9 @@
 use obscura_dom::parse_html;
 use obscura_render::{prepare_dom, RenderResourceCache};
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 #[test]
 fn orthogonal_lines_use_the_logical_height_and_stack_across_the_block() {
     for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
@@ -30,6 +33,7 @@ fn mixed_physical_and_logical_sizes_use_the_final_inherited_axes() {
 
 #[test]
 fn vertical_lines_break_at_soft_hyphens_and_show_the_hyphen() {
+    if font_config::rerun("vertical_lines_break_at_soft_hyphens_and_show_the_hyphen", &["hintfull.conf"]) { return; }
     for (mode, orientation, character, shown) in [("vertical-rl", "mixed", "auto", "&#x2010;"), ("vertical-lr", "mixed", "auto", "&#x2010;"),
         ("vertical-rl", "upright", "auto", "&#x2010;"), ("vertical-rl", "upright", "'+='", "+=")] {
         let html = |text: &str| format!("<style>body{{margin:0}}div{{font:16px/20px monospace;writing-mode:{mode};
@@ -54,6 +58,7 @@ fn vertical_lines_break_at_soft_hyphens_and_show_the_hyphen() {
 
 #[test]
 fn soft_hyphens_without_a_break_stay_invisible_in_vertical_lines() {
+    if font_config::rerun("soft_hyphens_without_a_break_stay_invisible_in_vertical_lines", &["hintfull.conf"]) { return; }
     for orientation in ["mixed", "upright"] {
         let columns = |text: &str, height: &str| {
             let html = format!("<style>body{{margin:0}}div{{font:16px/20px monospace;writing-mode:vertical-rl;

@@ -161,8 +161,9 @@ pub(super) fn clip_covers_surface(
     clip: &crate::dom::OverflowClip,
     viewport: (f32, f32),
     surface: &Pixmap,
+    scale: f32,
 ) -> bool {
-    let r = clip.viewport_rect(viewport);
+    let r = super::raster_rect(clip.viewport_rect(viewport), scale);
     clip.rounded_chain().is_none()
         && r.x <= 0.
         && r.y <= 0.
@@ -311,8 +312,9 @@ pub(super) fn paint(
             .chunks_exact_mut(crop.width() as usize * 4)
             .enumerate()
         {
-            let start = (top as usize + y) * source.width() as usize + left as usize;
-            for (pixel, &coverage) in row.chunks_exact_mut(4).zip(&mask.data()[start..]) {
+            let (start, coverage) = mask.coverage_row(top + y as i32);
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let coverage = coverage.get((left as usize + x).wrapping_sub(start)).copied().unwrap_or(0);
                 for v in pixel {
                     *v = ((u16::from(*v) * u16::from(coverage) + 127) / 255) as u8;
                 }

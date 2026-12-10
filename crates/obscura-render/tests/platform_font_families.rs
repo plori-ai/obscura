@@ -4,9 +4,60 @@ use obscura_dom::parse_html;
 use obscura_render::{prepare_dom, RenderResourceCache};
 use std::{path::Path, process::Command};
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
+#[test]
+fn installed_weights_use_the_platform_distance_between_available_faces() {
+    if font_config::rerun("installed_weights_use_the_platform_distance_between_available_faces",
+        &["hintslight.conf"]) { return; }
+    let markup = [400, 500, 501, 525, 549, 550, 575, 700].into_iter().map(|weight| format!(
+        "<div><span id=w{weight} style='display:inline-block;font:{weight} 32px Liberation Sans'>Angles make text wider</span></div>"
+    )).collect::<String>();
+    let tree = parse_html(&markup);
+    let layout = prepare_dom(&tree, (600., 500.), None, &mut RenderResourceCache::default()).unwrap();
+    let width = |weight| layout.document_rect(tree.get_element_by_id(&format!("w{weight}")).unwrap()).unwrap().width;
+    let regular = width(400);
+    let bold = width(700);
+    assert_ne!(regular, bold);
+    for weight in [500, 501, 525, 549] { assert_eq!(width(weight), regular, "{weight}"); }
+    for weight in [550, 575] { assert_eq!(width(weight), bold, "{weight}"); }
+}
+
+#[test]
+fn named_families_match_installed_faces_before_using_the_next_family() {
+    if font_config::rerun("named_families_match_installed_faces_before_using_the_next_family",
+        &["named-font.conf"]) { return; }
+    let tree = parse_html(r#"<style>span{display:inline-block;font-size:24px}</style>
+        <p><span id=mono style="font-family:monospace">AAAA</span></p>
+        <p><span id=missing style='font-family:"Missing, Family",monospace'>AAAA</span></p>
+        <p><span id=alias style='font-family:"Times New Roman",monospace'>AAAA</span></p>
+        <p><span id=serif style='font-family:"Liberation Serif"'>AAAA</span></p>
+        <p><span id=named style='font-family:"Missing, Family","Rectangle Fixture",monospace'>AAAA</span></p>"#);
+    let layout = prepare_dom(&tree, (600., 300.), None, &mut RenderResourceCache::default()).unwrap();
+    let width = |id| layout.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
+    assert_eq!(width("missing"), width("mono"));
+    let platform = fontconfig::Fontconfig::new().is_some();
+    assert_eq!(width("named") != width("mono"), platform);
+    assert_eq!(width("alias"), width(if platform { "mono" } else { "serif" }));
+}
+
+#[test]
+fn initial_font_family_follows_the_platform_default() {
+    if font_config::rerun("initial_font_family_follows_the_platform_default", &["named-font.conf"]) { return; }
+    let tree = parse_html(r#"<style>span{display:inline-block;font-size:24px}</style>
+        <p><span id=default>Wi film</span></p>
+        <p><span id=reset style="font-family:initial">Wi film</span></p>"#);
+    let layout = prepare_dom(&tree, (600., 300.), None, &mut RenderResourceCache::default()).unwrap();
+    let reset = tree.get_element_by_id("reset").unwrap();
+    let default = tree.get_element_by_id("default").unwrap();
+    assert_eq!(layout.document_rect(reset).unwrap().width, layout.document_rect(default).unwrap().width);
+    assert_eq!(layout.computed_style(reset).unwrap()["font-family"], "\"Times New Roman\"");
+}
+
 #[test]
 fn initial_and_generic_families_follow_platform_selection() {
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fontconfig/fonts.conf");
+    let config = font_config::path("fonts.conf");
     if std::env::var_os("FONTCONFIG_FILE").as_deref() != Some(config.as_os_str()) {
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "initial_and_generic_families_follow_platform_selection", "--nocapture"])
@@ -18,7 +69,7 @@ fn initial_and_generic_families_follow_platform_selection() {
     }
 
     let families = ["", "initial", "serif", "sans-serif", "monospace", "system-ui",
-        "Liberation Mono", "Liberation Serif", "DejaVu Sans", "Liberation Sans"];
+        "Liberation Mono", "Liberation Serif", "DejaVu Sans", "Liberation Sans", "Times"];
     let mut html = String::from("<style>span{display:inline-block;font-size:16px}</style>");
     for (i, family) in families.iter().enumerate() {
         html.push_str(&format!("<p><span id='f{i}' style='font-family:{family}'>Wi film 01234567</span></p>"));
@@ -29,10 +80,12 @@ fn initial_and_generic_families_follow_platform_selection() {
         let rect = layout.document_rect(tree.get_element_by_id(&format!("f{i}")).unwrap()).unwrap();
         (rect.width, rect.height)
     };
-    for (i, expected) in [6, 6, 6, 7, 8, 9].into_iter().enumerate() {
+    let expected = if fontconfig::Fontconfig::new().is_some() { [6, 6, 6, 7, 8, 9] } else { [7, 7, 7, 9, 6, 8] };
+    for (i, expected) in expected.into_iter().enumerate() {
         assert_eq!(size(i), size(expected), "font-family {:?}", families[i]);
     }
     assert_ne!(size(6), size(7));
+    assert_eq!(size(10), size(2));
 }
 
 #[test]
@@ -67,8 +120,13 @@ fn generic_families_do_not_depend_on_how_long_the_font_scan_takes() {
         <p><span id=other style='font-family:Liberation Serif'>Wi film 01234567</span></p>");
     let layout = prepare_dom(&tree, (600., 300.), None, &mut RenderResourceCache::default()).unwrap();
     let width = |id| layout.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
-    assert_eq!(width("generic"), width("selected"));
-    assert_ne!(width("generic"), width("other"));
+    if fontconfig::Fontconfig::new().is_some() {
+        assert_eq!(width("generic"), width("selected"));
+        assert_ne!(width("generic"), width("other"));
+    } else {
+        assert_eq!(width("generic"), width("other"));
+        assert_ne!(width("generic"), width("selected"));
+    }
 }
 
 #[test]

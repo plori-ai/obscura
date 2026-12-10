@@ -51,7 +51,7 @@ where
             let aspect_ratio = if resolved_height.is_some() {
                 None
             } else {
-                style.aspect_ratio()
+                style.layout_aspect_ratio()
             };
             let [style_size, style_min_size, style_max_size] = super::resolve_preferred_sizes(
                 style, parent_size, box_sizing_adjustment, aspect_ratio_adjustment, &resolve_calc_value,
@@ -136,7 +136,9 @@ where
     // Measure node
     let measured_size = measure_function(
         match run_mode {
-            RunMode::ComputeSize => known_dimensions,
+            RunMode::ComputeSize => known_dimensions.zip_map(content_box_inset.sum_axes(), |known, inset| {
+                known.map(|size| f32_max(size - inset, 0.0))
+            }),
             RunMode::PerformLayout => Size::NONE,
             RunMode::PerformHiddenLayout => unreachable!(),
         },

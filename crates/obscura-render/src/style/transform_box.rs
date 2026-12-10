@@ -30,11 +30,18 @@ pub(crate) fn reference(style: &LayoutStyle, border: &Rect) -> Rect {
         return Rect { x: border.x + reference.x, y: border.y + reference.y, ..*reference };
     }
     if matches!(style.transform_box, TransformBox::Content | TransformBox::Fill) {
-        let left = style.padding.left + style.border.left;
-        let top = style.padding.top + style.border.top;
-        return Rect { x: border.x + left, y: border.y + top,
-            width: (border.width - left - style.padding.right - style.border.right).max(0.),
-            height: (border.height - top - style.padding.bottom - style.border.bottom).max(0.) };
+        return content_rect(style, border);
     }
     *border
+}
+
+pub(crate) fn content_rect(style: &LayoutStyle, border: &Rect) -> Rect {
+    let left = style.padding.left + style.border.left;
+    let top = style.padding.top + style.border.top;
+    Rect {
+        x: border.x + left,
+        y: border.y + top,
+        width: (border.width - left - style.padding.right - style.border.right).max(0.),
+        height: (border.height - top - style.padding.bottom - style.border.bottom).max(0.),
+    }
 }

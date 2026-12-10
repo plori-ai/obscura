@@ -113,13 +113,13 @@
   };
   globalThis.ValidityState = ValidityState;
   for (const [name, evaluate] of Object.entries(flags)) {
-    Object.defineProperty(ValidityState.prototype, name, {
-      get() { return evaluate(owners.get(this)); }, configurable: true, enumerable: true,
-    });
+    Object.defineProperty(ValidityState.prototype, name, Object.getOwnPropertyDescriptor({
+      get [name]() { return evaluate(owners.get(this)); },
+    }, name));
   }
-  Object.defineProperty(ValidityState.prototype, 'valid', {
-    get() { return !Object.keys(flags).some(key => this[key]); }, configurable: true, enumerable: true,
-  });
+  Object.defineProperty(ValidityState.prototype, 'valid', Object.getOwnPropertyDescriptor({
+    get valid() { return !Object.keys(flags).some(key => this[key]); },
+  }, 'valid'));
 
   function satisfiesConstraints(control) {
     return !candidate(control) || !Object.values(flags).some(evaluate => evaluate(control));

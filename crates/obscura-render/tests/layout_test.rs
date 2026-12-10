@@ -7,6 +7,9 @@ use obscura_dom::tree_sink::parse_html;
 use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 #[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>
@@ -1063,8 +1066,8 @@ fn list_indentation_is_reset_from_the_container() {
     assert!(
         (ex_box.x - 0.0).abs() < 0.01
             && (ex_box.y - 120.0).abs() < 0.01
-            && (ex_box.width - 44.0).abs() < 0.01
-            && (ex_box.height - 22.0).abs() < 0.01,
+            && ex_box.width == 43.65625
+            && ex_box.height == 21.8125,
         "ex padding: {ex_box:?}"
     );
 }
@@ -2193,7 +2196,7 @@ fn auto_block_wrapper_contains_percentage_replaced_child() {
     assert!(
         (image.x - 498.0).abs() < 0.01
             && (image.width - 354.0).abs() < 0.01
-            && (image.height - 208.0).abs() < 0.02,
+            && image.height == 208.453125,
         "image: {image:?}"
     );
 }
@@ -2308,8 +2311,8 @@ fn inline_svg_derives_auto_height_from_view_box() {
     let logo = layout.rects[&tree.get_element_by_id("logo").unwrap()];
     assert!((logo.width - 112.0).abs() < 0.01, "svg width: {logo:?}");
     assert!(
-        (logo.height - 101.0).abs() < 0.01,
-        "viewBox should supply the intrinsic auto-height (device-pixel rounded): {logo:?}"
+        logo.height == 100.796875,
+        "viewBox should supply the intrinsic auto-height: {logo:?}"
     );
 }
 
@@ -2914,7 +2917,7 @@ fn auto_width_flex_button_keeps_native_intrinsic_sizing() {
     assert!(
         button.width > 120.0
             && button.width < 220.0
-            && button.x == ((600.0 - button.width) / 2.0).round(),
+            && button.x == ((600.0 - button.width) * 32.0).floor() / 64.0,
         "the auto-width flex button should shrink-wrap and center: {button:?}"
     );
 }
@@ -4078,9 +4081,7 @@ fn both_auto_replaced_max_height_preserves_intrinsic_ratio() {
     let layout = layout_dom_with_images(&tree, (1000.0, 600.0), &intrinsic);
     let rect = layout.rects[&image];
 
-    // The layout result is pixel-snapped; the exact pre-snap result is
-    // independently covered by the inline constraint-table unit test.
-    assert_eq!((rect.width, rect.height), (203.0, 128.0), "{rect:?}");
+    assert_eq!((rect.width, rect.height), (202.890625, 128.0), "{rect:?}");
 }
 
 #[test]
@@ -4189,10 +4190,6 @@ fn percentage_max_replaced_items_shrink_in_a_flex_row() {
         "row={row:?}, columns={columns:?}, images={images:?}"
     );
     for (index, expected) in expected_widths.into_iter().enumerate() {
-        // Taffy exposes device-pixel-snapped border boxes; retain Chromium's
-        // fractional flex result above as the oracle, then compare its snapped
-        // width at this one-CSS-pixel device scale.
-        let expected = expected.round();
         assert!(
             (columns[index].width - expected).abs() < 0.01,
             "column {index}: {:?}",
@@ -4255,7 +4252,6 @@ fn functional_percentage_max_replaced_items_shrink_in_a_flex_row() {
         [233.328125, 154.0, 385.03125, 154.015625, 225.625];
 
     for (index, expected) in expected_widths.into_iter().enumerate() {
-        let expected = expected.round();
         assert_eq!(columns[index].width, expected, "column {index}: {:?}", columns[index]);
         assert_eq!(images[index].width, expected, "image {index}: {:?}", images[index]);
     }
@@ -4370,6 +4366,7 @@ fn cyclic_percentage_flex_row_keeps_its_intrinsic_content_width() {
 #[cfg(feature = "paint")]
 #[test]
 fn cyclic_functional_width_keeps_text_and_control_intrinsic_contributions() {
+    if font_config::rerun("cyclic_functional_width_keeps_text_and_control_intrinsic_contributions", &["hintfull.conf"]) { return; }
     let tree = parse_html(r#"<!doctype html><body style="margin:0;font:14px Arial">
         <div style="display:flex;width:1560px"><div id="textwrap"><div><span>
           <div id="text" style="width:calc(100% - 32px);height:20px">hello world</div>

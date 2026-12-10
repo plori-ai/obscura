@@ -8,6 +8,7 @@ fn page() -> Page {
     Page::new("xml".into(), Arc::new(context))
 }
 
+#[cfg(feature = "render")]
 #[tokio::test(flavor = "current_thread")]
 async fn xhtml_navigation_preserves_stylesheet_cdata_and_document_structure() {
     let mut page = page();

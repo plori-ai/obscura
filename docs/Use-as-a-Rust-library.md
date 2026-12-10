@@ -154,7 +154,7 @@ page.goto("https://example.com").await?;
 
 With the `render` feature, `obscura_browser::RenderSession` takes ownership of a loaded
 `obscura_browser::Page`. Set its viewport and network policy before navigation. The
-page supplies a positive finite duration in `window.DUR`, a rate from 24 through 60 in
+page supplies a positive finite duration in `window.DUR`, a rate from 1 through 60 in
 `window.FPS`, and a `window.READY` promise for its visual resources. The session waits
 for readiness once. At each absolute frame index it calls the current `window.seek`
 with the window receiver and the timestamp in seconds, then awaits completion.

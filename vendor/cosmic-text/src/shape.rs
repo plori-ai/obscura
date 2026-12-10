@@ -19,7 +19,7 @@ use justification::{opportunity, Edge};
 use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, AttrsList, CacheKeyFlags, Color, CssLineBreak, CssOverflowWrap, CssWordBreak,
-    Font, FontSystem, LayoutGlyph, LayoutLine, Metrics, Wrap,
+    Font, FontSystem, GlyphRendering, LayoutGlyph, LayoutLine, Metrics, Wrap,
 };
 
 /// The shaping strategy of some text.
@@ -177,12 +177,12 @@ fn cluster_allows_letter_spacing(line: &str, cluster_start: usize) -> bool {
     line[cluster_start..]
         .chars()
         .next()
-        .map_or(true, |base| !is_cursive_script(base.script()))
+        .map_or(true, |base| base != '\u{ad}' && !is_cursive_script(base.script()))
 }
 
-/// Fits a nominal advance in CSS pixels through FreeType's 26.6 grid.
-pub fn grid_fit_advance(pixels: f32) -> f32 {
-    math::roundf(math::roundf(pixels * 64.0) / 64.0)
+struct FallbackContext {
+    run: Range<usize>,
+    synthetic_bold: bool,
 }
 
 fn shape_fallback(
@@ -194,10 +194,14 @@ fn shape_fallback(
     start_run: usize,
     end_run: usize,
     span_rtl: bool,
+    rendering: GlyphRendering,
+    context: Option<FallbackContext>,
 ) -> Vec<usize> {
     let run = &line[start_run..end_run];
 
     let attrs = attrs_list.get_span(start_run);
+    let rendering = rendering.with_geometric_precision(attrs.cache_key_flags.contains(CacheKeyFlags::GEOMETRIC_PRECISION));
+    let rendering_flags = rendering.cache_key_flags();
     // A Font owns Rustybuzz's default face, which must remain immutable because
     // it is shared by every span using that font. Clone only when a span
     // requests non-default variation coordinates, then use the varied face for
@@ -271,6 +275,19 @@ fn shape_fallback(
     } else {
         buffer.push_str(run);
     }
+    if let Some(context) = &context {
+        buffer.set_pre_context(&line[context.run.start..start_run]);
+        buffer.set_post_context(&line[end_run..context.run.end]);
+        let script = |text: &str| {
+            text.chars().map(|ch| ch.script())
+                .find(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
+        };
+        if let Some(script) = script(run).or_else(|| script(&line[context.run.clone()])) {
+            if let Ok(script) = script.short_name().parse::<rustybuzz::Script>() {
+                buffer.set_script(script);
+            }
+        }
+    }
     if let Some(language) = &attrs.font_features.language {
         buffer.set_language(language.clone());
     }
@@ -320,6 +337,14 @@ fn shape_fallback(
         }
 
         let attrs = attrs_list.get_span(start_glyph);
+        let mut cache_key_flags = attrs.cache_key_flags
+            - (CacheKeyFlags::GEOMETRIC_PRECISION | CacheKeyFlags::DISABLE_BOLD_SYNTHESIS);
+        if let Some(context) = &context {
+            cache_key_flags.set(CacheKeyFlags::FAKE_BOLD, context.synthetic_bold
+                && !attrs.cache_key_flags.contains(CacheKeyFlags::DISABLE_BOLD_SYNTHESIS));
+        } else if attrs.font_id_opt != Some(font.id()) {
+            cache_key_flags.remove(CacheKeyFlags::FAKE_BOLD);
+        }
         // Rustybuzz can emit several glyphs for one character cluster (for
         // example a base plus combining marks). Apply tracking once, after the
         // final glyph in Rustybuzz's cluster order, instead of once per glyph.
@@ -355,19 +380,23 @@ fn shape_fallback(
         let mut y_offset = pos.y_offset as f32 / font_scale;
         let mut line_extents = None;
         let mut fitted_advance = None;
+        if let Some(size) = attrs.metrics_opt.map(|metrics| Metrics::from(metrics).font_size).filter(|&size| size > 0.0) {
+            if pos.x_advance != 0 {
+                let nominal = face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                    .unwrap_or_default() as f32 / font_scale;
+                let scaler = nominal * font.scaler_ppem(size);
+                let base = rendering.advance(nominal * size, || Some(math::roundf(scaler * 64.0) / 64.0));
+                let pixels = rendering.shaped_advance(base, (advance - nominal) * size);
+                fitted_advance = Some(pixels + size * (letter_spacing + word_spacing));
+                advance = pixels / size;
+            }
+            x_offset = rendering.offset(x_offset * size) / size;
+            y_offset = rendering.offset(y_offset * size) / size;
+        }
         if let (Some(strut), Some(metrics)) = (attrs.css_font_metrics, attrs.metrics_opt) {
             let metrics = Metrics::from(metrics);
             let size = metrics.font_size;
             if size > 0.0 {
-                if pos.x_advance != 0 {
-                    let nominal = face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
-                        .unwrap_or_default() as f32 / font_scale;
-                    let pixels = grid_fit_advance(nominal * size) + math::roundf((advance - nominal) * size);
-                    fitted_advance = Some(pixels + size * (letter_spacing + word_spacing));
-                    advance = pixels / size;
-                }
-                x_offset = math::roundf(x_offset * size) / size;
-                y_offset = math::roundf(y_offset * size) / size;
                 let mut above = strut.baseline as f32;
                 let mut below = metrics.line_height - above;
                 if strut.normal_line_height && Some(font.id()) != attrs.font_id_opt {
@@ -415,7 +444,7 @@ fn shape_fallback(
             //TODO: color should not be related to shaping
             color_opt: attrs.color_opt,
             metadata: attrs.metadata,
-            cache_key_flags: attrs.cache_key_flags,
+            cache_key_flags: cache_key_flags | rendering_flags,
             metrics_opt: attrs.metrics_opt.map(|x| x.into()),
         });
     }
@@ -449,6 +478,73 @@ fn shape_fallback(
     scratch.rustybuzz_buffer = Some(glyph_buffer.clear());
 
     missing
+}
+
+#[cfg(feature = "std")]
+fn shape_character_fallbacks(
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    missing: &mut Vec<usize>,
+    font_system: &mut FontSystem,
+    line: &str,
+    attrs_list: &AttrsList,
+    run: Range<usize>,
+    span_rtl: bool,
+) {
+    let attrs = attrs_list.get_span(run.start);
+    let size = attrs.metrics_opt.map_or(0.0, |metrics| Metrics::from(metrics).font_size);
+    let named: Vec<_> = attrs.named_fallbacks.as_deref().unwrap_or_default().iter()
+        .filter_map(|fallback| {
+            let font = font_system.get_font(fallback.font_id)?;
+            let rendering = font_system.glyph_rendering(fallback.font_id, size);
+            Some((font, rendering, fallback.synthetic_bold))
+        }).collect();
+    let mut ranges = Vec::<(Range<usize>, Range<usize>, Arc<Font>, GlyphRendering, bool)>::new();
+    let mut start = glyph_start;
+    while start < glyphs.len() {
+        let glyph = &glyphs[start];
+        let end = start + glyphs[start..].iter().take_while(|candidate| candidate.start == glyph.start).count();
+        if glyphs[start..end].iter().any(|glyph| glyph.glyph_id == 0) {
+            let fallback = named.iter().find(|(font, _, _)| {
+                font.id() != glyph.font_id && font.rustybuzz().glyph_index(glyph.character).is_some_and(|id| id.0 != 0)
+            }).cloned().or_else(|| {
+                let (font, rendering, weight) = font_system.character_fallback(glyph.character)?;
+                let desired = attrs.weight.0;
+                let synthesize = desired >= 600 && weight < 600
+                    && !font.rustybuzz().variation_axes().into_iter().any(|axis| {
+                        axis.tag == rustybuzz::ttf_parser::Tag::from_bytes(b"wght") && axis.max_value >= f32::from(desired)
+                    });
+                Some((font, rendering, synthesize))
+            });
+            if let Some((font, rendering, synthetic_bold)) = fallback {
+                let previous = ranges.last_mut().filter(|(indices, bytes, previous, _, _)| {
+                    indices.end == start && previous.id() == font.id()
+                        && (bytes.end == glyph.start || bytes.start == glyph.end)
+                });
+                if let Some((indices, bytes, ..)) = previous {
+                    indices.end = end;
+                    bytes.start = bytes.start.min(glyph.start);
+                    bytes.end = bytes.end.max(glyph.end);
+                } else {
+                    ranges.push((start..end, glyph.start..glyph.end, font, rendering, synthetic_bold));
+                }
+            }
+        }
+        start = end;
+    }
+
+    let mut replacement = Vec::new();
+    for (indices, bytes, font, rendering, synthetic_bold) in ranges.into_iter().rev() {
+        let context = FallbackContext { run: run.clone(), synthetic_bold };
+        replacement.clear();
+        if shape_fallback(&mut font_system.shape_buffer, &mut replacement, &font, line,
+            attrs_list, bytes.start, bytes.end, span_rtl, rendering, Some(context)).is_empty()
+        {
+            glyphs.splice(indices, replacement.drain(..));
+        }
+    }
+    missing.clear();
+    missing.extend(glyphs[glyph_start..].iter().filter(|glyph| glyph.glyph_id == 0).map(|glyph| glyph.start));
 }
 
 fn shape_run(
@@ -504,13 +600,21 @@ fn shape_run(
         .or_else(|| font_iter.next())
         .expect("no default font found");
 
+    let size = attrs.metrics_opt.map_or(0.0, |metrics| Metrics::from(metrics).font_size);
     let glyph_start = glyphs.len();
     let mut missing = {
+        let rendering = font_iter.glyph_rendering(font.id(), size);
         let scratch = font_iter.shape_caches();
         shape_fallback(
-            scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
+            scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl, rendering, None,
         )
     };
+
+    #[cfg(feature = "std")]
+    if !missing.is_empty() && (attrs.named_fallbacks.is_some() || font_iter.font_system().has_character_fallback()) {
+        shape_character_fallbacks(glyphs, glyph_start, &mut missing, font_iter.font_system(),
+            line, attrs_list, start_run..end_run, span_rtl);
+    }
 
     //TODO: improve performance!
     while !missing.is_empty() {
@@ -524,6 +628,7 @@ fn shape_run(
             font_iter.face_name(font.id())
         );
         let mut fb_glyphs = Vec::new();
+        let rendering = font_iter.glyph_rendering(font.id(), size);
         let scratch = font_iter.shape_caches();
         let fb_missing = shape_fallback(
             scratch,
@@ -534,6 +639,8 @@ fn shape_run(
             start_run,
             end_run,
             span_rtl,
+            rendering,
+            None,
         );
 
         // Insert all matching glyphs
@@ -1023,9 +1130,21 @@ impl ShapeWord {
             );
         }
 
+        self.glyphs = glyphs;
+        self.reset(blank);
+    }
+
+    /// Takes the glyphs of `range` from a shaping of the whole span, so kerning and other
+    /// contextual positioning across word boundaries stays as the shaper produced it.
+    fn assign(&mut self, span: &ShapeWord, range: Range<usize>, blank: bool) {
+        self.glyphs.clear();
+        self.glyphs.extend(span.glyphs.iter().filter(|glyph| range.contains(&glyph.start)).cloned());
+        self.reset(blank);
+    }
+
+    fn reset(&mut self, blank: bool) {
         self.blank = blank;
         self.hanging_space = false;
-        self.glyphs = glyphs;
         self.soft_breaks.clear();
         self.emergency_breaks.clear();
         self.min_content_breaks.clear();
@@ -1379,8 +1498,8 @@ impl ShapeSpan {
             may_join(default.font_id_opt, default.css_line_break.is_some()) || attrs_list.spans_iter().any(|(range, attrs)|
                 range.start < span_range.end && span_range.start < range.end && may_join(attrs.font_id_opt, attrs.css_line_break.is_some()))
         };
+        let shaped = ShapeWord::new(font_system, line, attrs_list, span_range.clone(), level, false, shaping);
         if joins_spaces {
-            let shaped = ShapeWord::new(font_system, line, attrs_list, span_range.clone(), level, false, shaping);
             let mut joined = shaped.glyphs.iter().filter(|glyph| {
                 glyph.end > glyph.start + 1 && line[glyph.start..glyph.end].contains(' ')
             }).map(|glyph| glyph.start..glyph.end).collect::<Vec<_>>();
@@ -1408,15 +1527,7 @@ impl ShapeSpan {
             }
             if start_word < start_lb {
                 let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                word.build(
-                    font_system,
-                    line,
-                    attrs_list,
-                    (span_range.start + start_word)..(span_range.start + start_lb),
-                    level,
-                    false,
-                    shaping,
-                );
+                word.assign(&shaped, (span_range.start + start_word)..(span_range.start + start_lb), false);
                 let absolute = (span_range.start + start_word)..(span_range.start + start_lb);
                 let custom = line[absolute.clone()]
                     .char_indices()
@@ -1468,8 +1579,7 @@ impl ShapeSpan {
                         .map_or(limit, |(i, _)| position + i)
                 } else { position + first.len_utf8() };
                 let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                word.build(font_system, line, attrs_list, position..end, level,
-                    spaces != Some(crate::CssSpaceWrap::BreakSpaces), shaping);
+                word.assign(&shaped, position..end, spaces != Some(crate::CssSpaceWrap::BreakSpaces));
                 word.hanging_space = spaces == Some(crate::CssSpaceWrap::Hang) ||
                     spaces == Some(crate::CssSpaceWrap::Collapse) && line[position..end].chars().any(|c| !c.is_ascii());
                 word.set_line_breaks(policy.is_some(), core::iter::empty(), core::iter::empty(), core::iter::empty());
@@ -1503,6 +1613,7 @@ impl ShapeSpan {
 #[derive(Clone, Debug)]
 pub struct ShapeLine {
     hyphens: Vec<(usize, Vec<ShapeGlyph>)>,
+    css_layout: bool,
     pub rtl: bool,
     pub spans: Vec<ShapeSpan>,
     pub metrics_opt: Option<Metrics>,
@@ -1531,6 +1642,7 @@ impl ShapeLine {
     pub(crate) fn empty() -> Self {
         Self {
             hyphens: Vec::new(),
+            css_layout: false,
             rtl: false,
             spans: Vec::default(),
             metrics_opt: None,
@@ -1682,6 +1794,7 @@ impl ShapeLine {
         }
         self.rtl = rtl;
         self.spans = spans;
+        self.css_layout = attrs_list.get_span(0).css_line_break.is_some();
         self.metrics_opt = attrs_list.defaults().metrics_opt.map(|x| x.into());
 
         // Return the buffer for later reuse.
@@ -1897,6 +2010,14 @@ impl ShapeLine {
         // that fits on a line.
         // let mut current_visual_line: Vec<VlRange> = Vec::with_capacity(1);
         let mut current_visual_line = cached_visual_lines.pop().unwrap_or_default();
+        let layout_advance = |width| if self.css_layout {
+            math::ceilf((width - 1.0 / 4096.0) * 64.0) / 64.0
+        } else {
+            width
+        };
+        let fits = |width, index| {
+            layout_advance(width) <= line_width_for(index).unwrap_or(f32::INFINITY)
+        };
 
         let hyphen_advance = |glyphs: &[ShapeGlyph]| -> f32 {
             if self.hyphens.is_empty() { return 0.0; }
@@ -1928,8 +2049,7 @@ impl ShapeLine {
 
                 if span.break_before && !current_visual_line.ranges.is_empty() {
                     let first = if self.rtl == span.level.is_rtl() { span.words.first() } else { span.words.last() };
-                    if first.is_some_and(|word| !word.blank && current_visual_line.w + word.width(font_size)
-                        > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)) {
+                    if first.is_some_and(|word| !word.blank && !fits(current_visual_line.w + word.width(font_size), visual_lines.len())) {
                         visual_lines.push(current_visual_line);
                         current_visual_line = cached_visual_lines.pop().unwrap_or_default();
                     }
@@ -1945,12 +2065,11 @@ impl ShapeLine {
                         // Addition in the same order used to compute the final width, so that
                         // relayouts with that width as the `line_width` will produce the same
                         // wrapping results.
-                        if current_visual_line.w + (word_range_width + word_width)
-                            <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                        if fits(current_visual_line.w + (word_range_width + word_width), visual_lines.len())
                             // Include one blank word over the width limit since it won't be
                             // counted in the final width
                             || (word.blank
-                                && (current_visual_line.w + word_range_width) <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY))
+                                && fits(current_visual_line.w + word_range_width, visual_lines.len()))
                         {
                             // fits
                             if word.blank {
@@ -1963,7 +2082,7 @@ impl ShapeLine {
                                 || (matches!(
                                     wrap,
                                     Wrap::WordOrGlyph | Wrap::WordOrGlyphMinContent
-                                ) && word_width > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY));
+                                ) && !fits(word_width, visual_lines.len()));
                             let break_indices = word.break_indices(wrap, emergency);
                             if !break_indices.is_empty() {
                             // Commit the current line so that the word starts on the next line.
@@ -1973,7 +2092,7 @@ impl ShapeLine {
                                     wrap,
                                     Wrap::WordOrGlyph | Wrap::WordOrGlyphMinContent
                                 )
-                                && word_width > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                                && !fits(word_width, visual_lines.len())
                             {
                                 add_to_visual_line(
                                     &mut current_visual_line,
@@ -2003,8 +2122,7 @@ impl ShapeLine {
                                     .map(|glyph| glyph.width(font_size))
                                     .sum::<f32>();
                                 let marker = hyphen_advance(&word.glyphs[start..end]);
-                                if current_visual_line.w + (word_range_width + chunk_width) + marker
-                                    <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                                if fits(current_visual_line.w + (word_range_width + chunk_width) + marker, visual_lines.len())
                                     || (current_visual_line.ranges.is_empty()
                                         && word_range_width == 0.)
                                 {
@@ -2083,12 +2201,11 @@ impl ShapeLine {
                     let mut fitting_start = (0, 0);
                     for (i, word) in span.words.iter().enumerate() {
                         let word_width = word.width(font_size);
-                        if current_visual_line.w + (word_range_width + word_width)
-                            <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                        if fits(current_visual_line.w + (word_range_width + word_width), visual_lines.len())
                             // Include one blank word over the width limit since it won't be
                             // counted in the final width.
                             || (word.blank
-                                && (current_visual_line.w + word_range_width) <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY))
+                                && fits(current_visual_line.w + word_range_width, visual_lines.len()))
                         {
                             // fits
                             if word.blank {
@@ -2101,7 +2218,7 @@ impl ShapeLine {
                                 || (matches!(
                                     wrap,
                                     Wrap::WordOrGlyph | Wrap::WordOrGlyphMinContent
-                                ) && word_width > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY));
+                                ) && !fits(word_width, visual_lines.len()));
                             let break_indices = word.break_indices(wrap, emergency);
                             if !break_indices.is_empty() {
                             // Commit the current line so that the word starts on the next line.
@@ -2111,7 +2228,7 @@ impl ShapeLine {
                                     wrap,
                                     Wrap::WordOrGlyph | Wrap::WordOrGlyphMinContent
                                 )
-                                && word_width > line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                                && !fits(word_width, visual_lines.len())
                             {
                                 add_to_visual_line(
                                     &mut current_visual_line,
@@ -2141,8 +2258,7 @@ impl ShapeLine {
                                     .map(|glyph| glyph.width(font_size))
                                     .sum::<f32>();
                                 let marker = hyphen_advance(&word.glyphs[start..end]);
-                                if current_visual_line.w + (word_range_width + chunk_width) + marker
-                                    <= line_width_for(visual_lines.len()).unwrap_or(f32::INFINITY)
+                                if fits(current_visual_line.w + (word_range_width + chunk_width) + marker, visual_lines.len())
                                     || (current_visual_line.ranges.is_empty()
                                         && word_range_width == 0.)
                                 {
@@ -2262,13 +2378,17 @@ impl ShapeLine {
             let mut line_extents: Option<(f32, f32)> = None;
             let mut max_ascent: f32 = 0.;
             let mut max_descent: f32 = 0.;
+            // CSS aligns the line's layout-unit width while retaining its shaped advances.
+            let alignment_width = layout_advance(visual_line.w);
+            let free = line_width - alignment_width;
             let alignment_correction = match (align, self.rtl) {
-                (Align::Left, true) => line_width - visual_line.w,
+                (Align::Left, true) => free,
                 (Align::Left, false) => 0.,
                 (Align::Right, true) => 0.,
-                (Align::Right, false) => line_width - visual_line.w,
-                (Align::Center, _) => (line_width - visual_line.w) / 2.0,
-                (Align::End, _) => line_width - visual_line.w,
+                (Align::Right, false) => free,
+                (Align::Center, _) if self.css_layout => math::truncf(free * 32.0) / 64.0,
+                (Align::Center, _) => free / 2.0,
+                (Align::End, _) => free,
                 (Align::Justified, _) => 0.,
             };
 
@@ -2279,7 +2399,7 @@ impl ShapeLine {
             }
 
             let justify = align == Align::Justified && (!last || last_align == Some(Align::Justified))
-                && justification != crate::Justification::None && line_width > visual_line.w;
+                && justification != crate::Justification::None && free > 0.0;
             let mut gaps = Vec::new();
             let mut previous = None;
             let mut process_range = |range: Range<usize>| {
@@ -2374,7 +2494,6 @@ impl ShapeLine {
             }
 
             if !gaps.is_empty() {
-                let free = line_width - visual_line.w;
                 justification::distribute(&mut glyphs, &gaps, free, false, self.rtl);
                 if self.rtl { x -= free; } else { x += free; }
             }
@@ -2467,6 +2586,21 @@ mod shape_run_cache_tests {
             shape_run(&mut glyphs, system, line, attrs, start, line.len(), rtl);
         }
         format!("{glyphs:?}")
+    }
+
+    #[test]
+    fn css_wrapping_uses_the_same_snapped_advance_as_intrinsic_layout() {
+        let mut shape = ShapeLine::new(&mut system(), "a a", &AttrsList::new(&Attrs::new()), Shaping::Advanced, 8);
+        for word in shape.spans.iter_mut().flat_map(|span| &mut span.words) {
+            for glyph in &mut word.glyphs {
+                glyph.fitted_advance = Some(if word.blank { 2.0 } else { 5.0 + 1.0 / 65536.0 });
+            }
+        }
+        let lines = |shape: &ShapeLine, width| shape.layout(16.0, Some(width), Wrap::Word, None, None).len();
+        assert_eq!(lines(&shape, 12.0), 2);
+        shape.css_layout = true;
+        assert_eq!(lines(&shape, 12.0), 1);
+        assert_eq!(lines(&shape, 12.0 - 1.0 / 64.0), 2);
     }
 
     #[test]
@@ -2647,7 +2781,7 @@ mod shape_plan_cache_tests {
         let attrs = Attrs::new().font_features(features);
         let mut scratch = ShapeBuffer::default();
         let mut glyphs = Vec::new();
-        shape_fallback(&mut scratch, &mut glyphs, &font, "AV", &AttrsList::new(&attrs), 0, 2, false);
+        shape_fallback(&mut scratch, &mut glyphs, &font, "AV", &AttrsList::new(&attrs), 0, 2, false, GlyphRendering::default(), None);
         assert!(!glyphs.is_empty());
         assert!(scratch.shape_plans.is_empty());
     }

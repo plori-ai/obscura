@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex cross size uses the text content box</title>
+<style>
+  body { margin: 0 }
+  section { display: flex; align-items: center; justify-content: center; width: 160px; margin: 16px }
+  p { max-width: 100%; box-sizing: border-box; margin: 0; padding: 8px 32px; border: 2px solid #345;
+    background: #dfedff; text-align: center; font: 20px/24px monospace }
+  .reverse { flex-direction: row-reverse; width: 180px }
+  .reverse p { padding-inline: 45px }
+  .vertical { writing-mode: vertical-rl; width: auto; height: 160px }
+  .vertical p { max-width: none; max-inline-size: 100%; padding: 32px 8px }
+</style>
+<section><p id="row">ABCDE FGHIJ</p></section>
+<section class="reverse"><p id="reverse">ABCDE FGHIJ</p></section>
+<section class="vertical"><p id="vertical">ABCDE FGHIJ</p></section>

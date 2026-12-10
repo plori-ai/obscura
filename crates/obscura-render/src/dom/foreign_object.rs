@@ -36,6 +36,12 @@ impl DomLayout {
             let Some(style) = styles.get_mut(&id) else {
                 continue;
             };
+            if style.svg_transform_reference.as_deref().is_some_and(|reference| reference.matrix.is_some()) {
+                style.transform_ops.clear();
+                style.individual_translate = None;
+                style.individual_rotate = None;
+                style.individual_scale = None;
+            }
             style.display = Display::Block;
             style.is_inline_block = false;
             style.flow_root = true;
@@ -124,13 +130,14 @@ impl DomLayout {
             .collect();
         let &svg = chain.last()?;
         let origin = *self.rects.get(&svg)?;
-        let mut size = (origin.width, origin.height);
+        let content = crate::style::transform_box::content_rect(self.styles.get(&svg)?, &origin);
+        let mut size = (content.width, content.height);
         let mut matrix = self
             .transforms
             .get(&svg)
             .copied()
             .unwrap_or_default()
-            .then(Matrix4::translate(origin.x, origin.y, 0.));
+            .then(Matrix4::translate(content.x, content.y, 0.));
         for node_id in chain.iter().rev().copied().chain(std::iter::once(id)) {
             let Some(node) = tree.borrow_node(node_id) else {
                 continue;
@@ -143,24 +150,26 @@ impl DomLayout {
                     .map(String::as_str)
                     .or_else(|| node.get_attribute(key))
             };
-            let css = self.styles.get(&node_id).and_then(|s| s.svg_transform_reference.as_deref())
-                .and_then(|reference| reference.matrix);
-            if let Some(css) = css {
-                matrix = matrix.then(css.into());
-            } else if let Some(t) =
-                value("transform").and_then(|v| v.parse::<svgtypes::Transform>().ok())
-            {
-                matrix = matrix.then(
-                    Affine2 {
-                        a: t.a as f32,
-                        b: t.b as f32,
-                        c: t.c as f32,
-                        d: t.d as f32,
-                        e: t.e as f32,
-                        f: t.f as f32,
-                    }
-                    .into(),
-                );
+            if node_id != svg {
+                let css = self.styles.get(&node_id).and_then(|s| s.svg_transform_reference.as_deref())
+                    .and_then(|reference| reference.matrix);
+                if let Some(css) = css {
+                    matrix = matrix.then(css.into());
+                } else if let Some(t) =
+                    value("transform").and_then(|v| v.parse::<svgtypes::Transform>().ok())
+                {
+                    matrix = matrix.then(
+                        Affine2 {
+                            a: t.a as f32,
+                            b: t.b as f32,
+                            c: t.c as f32,
+                            d: t.d as f32,
+                            e: t.e as f32,
+                            f: t.f as f32,
+                        }
+                        .into(),
+                    );
+                }
             }
             if !node
                 .as_element()

@@ -7,6 +7,7 @@ pub(super) fn paint(
     rem: f32, base_url: Option<&str>, resources: &mut RenderResourceCache, outer: f32, cuts: Option<&[crate::projection::scene::Line]>,
 ) {
     let Some(style) = generated.style(host) else { return };
+    let _record_group = recording::group();
     let matrix = crate::Matrix4::translate(offset.0, offset.1, 0.).then(matrix);
     let Some(inverse) = matrix.inverse() else { return };
     let target_bounds = paint_surface_rect(target, outer);
@@ -21,12 +22,15 @@ pub(super) fn paint(
     let extent = [(source.x + source.width).ceil() - left, (source.y + source.height).ceil() - top];
     let Some((density, [w,h])) = projected_layer::raster_size(extent, || matrix.visible_bounds(source), outer) else { return };
     let Some(mut layer) = Pixmap::new(w,h) else { return };
-    paint_in_flow_generated_box(tree, &mut layer, &generated, (-left,-top), None, Some(host), text,
-        (extent[0],extent[1]), viewport, rem, base_url, resources, density, (-left,-top));
+    {
+        let _record = recording::layer(&layer, (-left, -top), density);
+        paint_in_flow_generated_box(tree, &mut layer, &generated, (-left,-top), None, Some(host), text,
+            (extent[0],extent[1]), viewport, rem, base_url, resources, density, (-left,-top), false);
+    }
     let transform = crate::Matrix4::scale(outer,outer,1.).then(matrix)
         .then(crate::Matrix4::translate(left,top,0.)).then(crate::Matrix4::scale(1./density,1./density,1.));
     let mask = clip.as_ref().and_then(|c| cached_overflow_clip_mask(&mut resources.overflow_masks,
-        target.width(),target.height(),c,clip_extent));
+        target.width(),target.height(),c,clip_extent,outer));
     let target_bounds = crate::Rect {
         x: visible.x * outer, y: visible.y * outer, width: visible.width * outer, height: visible.height * outer,
     };

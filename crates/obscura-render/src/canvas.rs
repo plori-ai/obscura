@@ -1,4 +1,6 @@
+use crate::raster::{self, Class};
 use serde::Deserialize;
+use std::{cell::RefCell, rc::Rc};
 pub use tiny_skia::PathSegment;
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient,
@@ -256,6 +258,77 @@ impl Pen {
     }
 }
 
+struct ClipEntry {
+    clips: Vec<(Vec<f32>, bool)>,
+    size: (u32, u32),
+    mask: Rc<Mask>,
+    #[cfg(feature = "skia")]
+    image: Option<raster::skia::ClipImage>,
+}
+
+enum Clip {
+    Open,
+    Skip,
+    Shared(Rc<ClipEntry>),
+}
+
+const CLIP_CACHE_ENTRIES: usize = 4;
+
+thread_local! {
+    static CLIP_CACHE: RefCell<Vec<Rc<ClipEntry>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn build_clip(clips: &[(Vec<f32>, bool)], w: u32, h: u32) -> Option<Clip> {
+    let mut clip: Option<Mask> = None;
+    for (data, evenodd) in clips {
+        let Some(shape) = path(data) else {
+            return Some(Clip::Skip);
+        };
+        match clip {
+            None => {
+                let mut mask = Mask::new(w, h)?;
+                mask.fill_path(&shape, rule(*evenodd), true, Transform::identity());
+                clip = Some(mask);
+            }
+            Some(ref mut mask) => {
+                mask.intersect_path(&shape, rule(*evenodd), true, Transform::identity())
+            }
+        }
+    }
+    let mask = Rc::new(clip?);
+    #[cfg(feature = "skia")]
+    let image = (Class::Canvas.backend() == raster::Backend::Skia)
+        .then(|| raster::skia::ClipImage::new(&mask))
+        .flatten();
+    Some(Clip::Shared(Rc::new(ClipEntry {
+        clips: clips.to_vec(),
+        size: (w, h),
+        mask,
+        #[cfg(feature = "skia")]
+        image,
+    })))
+}
+
+fn cached_clip(clips: &[(Vec<f32>, bool)], w: u32, h: u32) -> Option<Clip> {
+    if clips.is_empty() {
+        return Some(Clip::Open);
+    }
+    CLIP_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(at) = cache.iter().position(|e| e.size == (w, h) && e.clips == clips) {
+            let entry = cache.remove(at);
+            cache.insert(0, entry.clone());
+            return Some(Clip::Shared(entry));
+        }
+        let built = build_clip(clips, w, h)?;
+        if let Clip::Shared(entry) = &built {
+            cache.insert(0, entry.clone());
+            cache.truncate(CLIP_CACHE_ENTRIES);
+        }
+        Some(built)
+    })
+}
+
 impl Drawing {
     pub fn text_raster(&self) -> Option<([u8; 4], f32, f32)> {
         let Brush::Solid { color } = self.style else {
@@ -286,9 +359,7 @@ impl Drawing {
         let mut destination = PixmapMut::from_bytes(bytes, w, h)?;
         if let Some(tiles) = text.and_then(|run| run.tiles.as_deref()) {
             for (x, y, tile) in tiles {
-                destination.draw_pixmap(
-                    *x,
-                    *y,
+                raster::draw_pixmap(Class::Canvas, &mut destination, (*x, *y),
                     tile.as_ref(),
                     &PixmapPaint::default(),
                     Transform::identity(),
@@ -325,22 +396,17 @@ impl Drawing {
             anti_alias: true,
             ..Paint::default()
         };
-        let mut clip = None;
-        for (data, evenodd) in self.clips {
-            let Some(shape) = path(&data) else {
-                return Some(());
-            };
-            match clip {
-                None => {
-                    let mut mask = Mask::new(w, h)?;
-                    mask.fill_path(&shape, rule(evenodd), true, Transform::identity());
-                    clip = Some(mask);
-                }
-                Some(ref mut mask) => {
-                    mask.intersect_path(&shape, rule(evenodd), true, Transform::identity())
-                }
-            }
-        }
+        let cached = match cached_clip(&self.clips, w, h)? {
+            Clip::Skip => return Some(()),
+            Clip::Open => None,
+            Clip::Shared(entry) => Some(entry),
+        };
+        let clip = cached.as_ref().map(|entry| entry.mask.as_ref());
+        #[cfg(feature = "skia")]
+        let _active = cached.as_ref().and_then(|entry| {
+            let image = entry.image.as_ref()?;
+            Some(raster::skia::ActiveClip::new(&entry.mask, image))
+        });
         let mode = blend(&self.composite);
         let full = matches!(
             mode,
@@ -359,7 +425,7 @@ impl Drawing {
             let height = (bounds.bottom() + dy + pad).ceil().min(h as f32 + pad) - top;
             if width > 0. && height > 0. && width * height <= 67_108_864. {
                 let mut shadow = Pixmap::new(width as u32, height as u32)?;
-                shadow.fill_path(
+                raster::fill_path(Class::Canvas, &mut shadow.as_mut(),
                     &shape,
                     &paint,
                     rule(self.evenodd),
@@ -374,16 +440,14 @@ impl Drawing {
                 if blur > 0. {
                     crate::paint::gaussian_blur_pixmap(&mut shadow, blur / 2.);
                 }
-                destination.draw_pixmap(
-                    left as i32,
-                    top as i32,
+                raster::draw_pixmap(Class::Canvas, &mut destination, (left as i32, top as i32),
                     shadow.as_ref(),
                     &PixmapPaint {
                         blend_mode: mode,
                         ..PixmapPaint::default()
                     },
                     Transform::identity(),
-                    clip.as_ref(),
+                    clip,
                 );
             }
         }
@@ -427,14 +491,19 @@ impl Drawing {
                 return None;
             }
             let mut layer = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
-            layer.fill_path(
+            raster::fill_path(Class::Canvas, &mut layer.as_mut(),
                 &shape,
                 &paint,
                 rule(self.evenodd),
                 Transform::from_translate(-left, -top),
                 None,
             );
-            for op in Vec::from(ops) {
+            let ops = Vec::from(ops);
+            #[cfg(feature = "skia")]
+            let composed = crate::paint::apply_native_color_filters(&mut layer, ops.iter().map(Some));
+            #[cfg(not(feature = "skia"))]
+            let composed = false;
+            for op in ops.into_iter().take_while(|_| !composed) {
                 match op {
                     Op::Blur(radius) => {
                         crate::paint::gaussian_blur_pixmap(&mut layer, length(radius))
@@ -449,47 +518,43 @@ impl Drawing {
                     color => crate::paint::apply_filter_color(&mut layer, color),
                 }
             }
-            destination.draw_pixmap(
-                left as i32,
-                top as i32,
+            raster::draw_pixmap(Class::Canvas, &mut destination, (left as i32, top as i32),
                 layer.as_ref(),
                 &PixmapPaint {
                     blend_mode: mode,
                     ..PixmapPaint::default()
                 },
                 Transform::identity(),
-                clip.as_ref(),
+                clip,
             );
             return Some(());
         }
         if full {
             let mut layer = Pixmap::new(w, h)?;
-            layer.fill_path(
+            raster::fill_path(Class::Canvas, &mut layer.as_mut(),
                 &shape,
                 &paint,
                 rule(self.evenodd),
                 Transform::identity(),
                 None,
             );
-            destination.draw_pixmap(
-                0,
-                0,
+            raster::draw_pixmap(Class::Canvas, &mut destination, (0, 0),
                 layer.as_ref(),
                 &PixmapPaint {
                     blend_mode: mode,
                     ..PixmapPaint::default()
                 },
                 Transform::identity(),
-                clip.as_ref(),
+                clip,
             );
         } else {
             paint.blend_mode = mode;
-            destination.fill_path(
+            raster::fill_path(Class::Canvas, &mut destination,
                 &shape,
                 &paint,
                 rule(self.evenodd),
                 Transform::identity(),
-                clip.as_ref(),
+                clip,
             );
         }
         Some(())
@@ -518,8 +583,99 @@ pub struct TextRun {
     pub(crate) path: Option<Path>,
     pub(crate) tiles: Option<Vec<(i32, i32, Pixmap)>>,
     pub(crate) width: f32,
-    pub(crate) ascent: f32,
-    pub(crate) descent: f32,
+    pub(crate) font_metrics: TextFontMetrics,
+}
+
+pub(crate) struct TextFontMetrics {
+    ascent: f32,
+    descent: f32,
+    em_ascent: f32,
+    em_descent: f32,
+    hanging: f32,
+    alphabetic: f32,
+    ideographic: f32,
+}
+
+impl TextFontMetrics {
+    pub(crate) fn new(
+        size: f32,
+        (mut ascent, mut descent): (f32, f32),
+        face: Option<&cosmic_text::ttf_parser::Face<'_>>,
+    ) -> Self {
+        if let Some(face) = face {
+            let scale = size / f32::from(face.units_per_em());
+            let raw_ascent = f32::from(face.ascender()) * scale;
+            let raw_descent = -f32::from(face.descender()) * scale;
+            if raw_ascent < 3. || raw_ascent + raw_descent < 2. {
+                (ascent, descent) = (raw_ascent, raw_descent);
+            }
+        }
+        let (typo_ascent, typo_descent) = face.and_then(|face| {
+            Some((f32::from(face.typographic_ascender()?), -f32::from(face.typographic_descender()?)))
+        }).filter(|&(a, d)| a > 0. && d >= 0.).unwrap_or((ascent, descent));
+        let typo_height = typo_ascent + typo_descent;
+        let (em_ascent, em_descent) = if typo_height > 0. && typo_ascent >= 0. && typo_descent >= 0. {
+            let em_ascent = (typo_ascent * size / typo_height * 64.).round() / 64.;
+            (em_ascent, (size * 64.).round() / 64. - em_ascent)
+        } else {
+            (0., 0.)
+        };
+        let [hanging, alphabetic, ideographic] = face
+            .and_then(|face| base_coordinates(face, size))
+            .unwrap_or([None; 3]);
+        Self {
+            ascent,
+            descent,
+            em_ascent,
+            em_descent,
+            hanging: hanging.unwrap_or(ascent * 80. / 100.),
+            alphabetic: alphabetic.unwrap_or(0.),
+            ideographic: ideographic.unwrap_or(-descent),
+        }
+    }
+
+    fn offset(&self, baseline: &str) -> f32 {
+        match baseline {
+            "top" => self.em_ascent,
+            "hanging" => self.hanging,
+            "middle" => (self.em_ascent - self.em_descent) / 2.,
+            "ideographic" => self.ideographic,
+            "bottom" => -self.em_descent,
+            _ => self.alphabetic,
+        }
+    }
+}
+
+fn base_coordinates(face: &cosmic_text::ttf_parser::Face<'_>, size: f32) -> Option<[Option<f32>; 3]> {
+    fn word(data: &[u8], index: usize) -> Option<u16> {
+        Some(u16::from_be_bytes(data.get(index..index + 2)?.try_into().ok()?))
+    }
+
+    fn subtable(data: &[u8], index: usize) -> Option<&[u8]> {
+        let offset = usize::from(word(data, index)?);
+        (offset != 0).then(|| data.get(offset..)).flatten()
+    }
+
+    let table = face.raw_face().table(cosmic_text::ttf_parser::Tag::from_bytes(b"BASE"))?;
+    let horizontal = subtable(table, 4)?;
+    let tags = subtable(horizontal, 0)?;
+    let scripts = subtable(horizontal, 2)?;
+    let script = scripts.get(2..2 + usize::from(word(scripts, 0)?) * 6)?
+        .chunks_exact(6).position(|record| &record[..4] == b"DFLT")?;
+    let values = subtable(subtable(scripts, 2 + script * 6 + 4)?, 0)?;
+    let tag_count = usize::from(word(tags, 0)?);
+    let coordinate_count = usize::from(word(values, 2)?);
+    let tags = tags.get(2..2 + tag_count * 4)?;
+    let scale = size / f32::from(face.units_per_em());
+    Some([b"hang", b"romn", b"ideo"].map(|tag| {
+        let index = tags.chunks_exact(4).position(|candidate| candidate == tag)?;
+        if index >= coordinate_count { return None; }
+        let coordinate = subtable(values, 4 + index * 2)?;
+        match word(coordinate, 0)? {
+            1..=3 => Some(f32::from(word(coordinate, 2)? as i16) * scale),
+            _ => None,
+        }
+    }))
 }
 
 impl Text {
@@ -529,27 +685,33 @@ impl Text {
             "right" => -run.width,
             _ => 0.,
         };
-        let y = match self.baseline.as_str() {
-            "top" => run.ascent,
-            "hanging" => run.ascent * 0.8,
-            "middle" => (run.ascent - run.descent) / 2.,
-            "bottom" | "ideographic" => -run.descent,
-            _ => 0.,
-        };
-        (x, y)
+        (x, run.font_metrics.offset(&self.baseline))
     }
 
     pub fn metrics(&self, run: &TextRun) -> Vec<f32> {
         let (x, y) = self.offset(run);
-        let bounds = run.path.as_ref().and_then(Path::compute_tight_bounds);
+        let [left, top, right, bottom] = run.path.as_ref().and_then(Path::compute_tight_bounds)
+            .map_or([0.; 4], |b| {
+                if self.size <= 4. {
+                    [b.left(), b.top(), b.right(), b.bottom()]
+                } else {
+                    [b.left().floor(), b.top().floor(), b.right().ceil(), b.bottom().ceil()]
+                }
+            });
+        let font = &run.font_metrics;
         vec![
             run.width,
-            bounds.map_or(0., |b| -(b.left() + x).floor()),
-            bounds.map_or(0., |b| (b.right() + x).ceil()),
-            bounds.map_or(0., |b| -(b.top() + y).floor()),
-            bounds.map_or(0., |b| (b.bottom() + y).ceil()),
-            run.ascent - y,
-            run.descent + y,
+            -left - x,
+            right + x,
+            -top - y,
+            bottom + y,
+            font.ascent - y,
+            font.descent + y,
+            font.em_ascent - y,
+            font.em_descent + y,
+            font.hanging - y,
+            font.alphabetic - y,
+            font.ideographic - y,
         ]
     }
 
@@ -607,5 +769,98 @@ impl cosmic_text::ttf_parser::OutlineBuilder for GlyphPath {
     }
     fn close(&mut self) {
         self.builder.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (160, 120);
+
+    fn triangle(x: f32) -> (Vec<f32>, bool) {
+        (vec![0., x, 10., 1., x + 120., 20., 1., x + 60., 110., 4.], false)
+    }
+
+    fn stroke(index: usize, clips: &[(Vec<f32>, bool)]) -> Drawing {
+        let x = (index * 9) as f32;
+        Drawing {
+            path: vec![0., x, 5., 1., x + 50., 115.],
+            text: None,
+            matrix: [1., 0., 0., 1., 0., 0.],
+            stroke: Some(pen()),
+            clips: clips.to_vec(),
+            evenodd: false,
+            style: Brush::Solid { color: [120, 100, 70, 90] },
+            alpha: 1.,
+            composite: "source-over".into(),
+            filter: None,
+            shadow: None,
+        }
+    }
+
+    fn pen() -> Pen {
+        Pen { width: 1., cap: "butt".into(), join: "miter".into(), miter: 10., dash: Vec::new(), offset: 0. }
+    }
+
+    fn background() -> Vec<u8> {
+        [203, 181, 145, 255].repeat((SIZE.0 * SIZE.1) as usize)
+    }
+
+    fn reference(index: usize, clips: &[(Vec<f32>, bool)], bytes: &mut [u8]) {
+        let drawing = stroke(index, clips);
+        let outline = pen().outline(path(&drawing.path).unwrap(), Transform::identity()).unwrap();
+        let mut mask = Mask::new(SIZE.0, SIZE.1).unwrap();
+        for (n, (data, evenodd)) in clips.iter().enumerate() {
+            let shape = path(data).unwrap();
+            if n == 0 {
+                mask.fill_path(&shape, rule(*evenodd), true, Transform::identity());
+            } else {
+                mask.intersect_path(&shape, rule(*evenodd), true, Transform::identity());
+            }
+        }
+        let paint = Paint {
+            shader: Shader::SolidColor(color([120, 100, 70, 90])),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let mut destination = PixmapMut::from_bytes(bytes, SIZE.0, SIZE.1).unwrap();
+        raster::fill_path(Class::Canvas, &mut destination, &outline, &paint, FillRule::Winding,
+            Transform::identity(), Some(&mask));
+    }
+
+    fn cached() -> Vec<*const ClipEntry> {
+        CLIP_CACHE.with(|cache| cache.borrow().iter().map(Rc::as_ptr).collect())
+    }
+
+    #[test]
+    fn many_strokes_share_one_clip_and_match_per_draw_masks() {
+        let clips = vec![triangle(10.)];
+        let mut actual = background();
+        let mut expected = background();
+        let mut first = None;
+        for index in 0..24 {
+            stroke(index, &clips).paint(&mut actual, SIZE.0, SIZE.1, None, None).unwrap();
+            reference(index, &clips, &mut expected);
+            let entries = cached();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(*first.get_or_insert(entries[0]), entries[0]);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_changed_clip_builds_a_new_mask() {
+        let mut actual = background();
+        let mut expected = background();
+        for round in 0..6 {
+            let clips = vec![triangle(10. + round as f32 * 7.)];
+            for index in 0..3 {
+                stroke(index, &clips).paint(&mut actual, SIZE.0, SIZE.1, None, None).unwrap();
+                reference(index, &clips, &mut expected);
+            }
+            assert_eq!(cached().len(), (round + 1).min(CLIP_CACHE_ENTRIES));
+        }
+        assert_eq!(actual, expected);
     }
 }

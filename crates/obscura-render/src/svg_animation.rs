@@ -313,6 +313,9 @@ impl SvgTimeline {
             let Some(node) = tree.borrow_node(id) else { continue; };
             let Some(tag) = node.as_element() else { continue; };
             let moving = tag.local.as_ref() == "animateMotion";
+            if moving && target.as_element().is_some_and(|el| el.local.as_ref() == "svg") {
+                continue;
+            }
             let Some(name) = (if moving {
                 Some("#motion")
             } else {
@@ -395,26 +398,15 @@ impl SvgTimeline {
         now: f64,
         style: &mut crate::LayoutStyle,
     ) -> bool {
-        let mut motion = None;
+        let mut property = None;
         let active = self.visit(tree, id, now, None, |name, value| {
-            if name == "#motion" {
-                motion = Some(value);
-                return;
+            if name == "transform" {
+                property = crate::style::svg_transform_ops(&value);
             }
-            style
-                .svg_animated
-                .get_or_insert_with(Default::default)
-                .insert(name.to_owned(), value);
+            style.svg_animated.get_or_insert_with(Default::default).insert(name.to_owned(), value);
         });
-        if let Some(motion) = motion {
-            let values = style.svg_animated.get_or_insert_with(Default::default);
-            let authored = tree.borrow_node(id);
-            let base = values
-                .get("transform")
-                .map(String::as_str)
-                .or_else(|| authored.as_ref()?.get_attribute("transform"))
-                .unwrap_or("");
-            values.insert("transform".into(), format!("{base} {motion}"));
+        if let Some(ops) = property {
+            crate::style::apply_svg_transform_ops(style, ops);
         }
         active
     }

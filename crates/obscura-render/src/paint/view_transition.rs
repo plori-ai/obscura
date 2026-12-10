@@ -180,7 +180,9 @@ impl ViewSnapshot {
             .then(crate::Matrix4::translate(scroll.0-region.x, scroll.1-region.y, 0.));
         let target = crate::Rect { width: surface.width() as f32, height: surface.height() as f32, ..Default::default() };
         if let Some([r,g,b,a]) = background {
-            surface.fill(tiny_skia::Color::from_rgba8(r,g,b,a));
+            let color = tiny_skia::Color::from_rgba8(r,g,b,a);
+            surface.fill(color);
+            crate::recording::clear(surface, color);
             if let Some(canvas) = next.unwrap_or(self).canvas.as_ref() {
                 SnapshotImage::at(canvas.rect).draw(canvas, surface, target, to_surface);
             }

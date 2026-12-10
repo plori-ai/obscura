@@ -52,7 +52,7 @@ fn scroll_padding_insets_the_snapport_after_resolving_percentages_and_logical_ed
     let area = tree.get_element_by_id("area").unwrap();
     let prepared = prepare_dom(&tree, (280., 240.), None, &mut RenderResourceCache::default()).unwrap();
     let scroll = prepared.resolve_scroll_state(&tree, (0., 0.), &HashMap::from([(port, (0., 120.))]));
-    assert_eq!(prepared.element_scroll_metrics(port, &scroll).unwrap().offset, (0., 107.));
+    assert_eq!(prepared.element_scroll_metrics(port, &scroll).unwrap().offset, (0., 78.));
     assert_eq!(prepared.computed_style(port).unwrap()["scroll-padding-top"], "25%");
     assert_eq!(prepared.computed_style(area).unwrap()["scroll-margin-top"], "11px");
 }

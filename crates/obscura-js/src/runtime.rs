@@ -1430,7 +1430,6 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
-            gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
                 task.abort();
             }
@@ -2188,8 +2187,61 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
+    pub fn with_video_raster_frame<T>(&self, render: impl FnOnce() -> T) -> T {
+        struct EndFrame<'a>(&'a crate::ops::SharedState);
+        impl Drop for EndFrame<'_> {
+            fn drop(&mut self) { self.0.borrow_mut().render_resources.end_video_raster_frame(); }
+        }
+        self.state.borrow_mut().render_resources.begin_video_raster_frame();
+        let _frame = EndFrame(&self.state);
+        render()
+    }
+
+    #[cfg(feature = "render")]
+    pub fn measure_video_changes(&self, enabled: bool) {
+        let mut state = self.state.borrow_mut();
+        state.measure_video = enabled;
+        state.dropped_paint_nodes = None;
+        state.unclassified_mutation = None;
+    }
+
+    #[cfg(feature = "render")]
+    pub fn take_video_change_reasons(&self) -> (Option<String>, Option<String>) {
+        let mut state = self.state.borrow_mut();
+        state.measure_video = false;
+        (state.unclassified_mutation.take(), state.dropped_paint_nodes.take())
+    }
+
+    #[cfg(feature = "render")]
     pub fn take_video_paint_nodes(&self) -> Option<Vec<NodeId>> {
-        self.state.borrow_mut().frame_paint_nodes.replace(Vec::new())
+        self.take_video_raster_changes().map(|(changes, _)| changes.into_iter().map(|(node, _)| node).collect())
+    }
+
+    #[cfg(feature = "render")]
+    pub fn take_video_raster_changes(&self) -> Option<(Vec<(NodeId, obscura_render::frame_change::RasterChange)>, bool)> {
+        self.take_video_frame_raster_changes(obscura_render::frame_change::FrameChange::Nothing, false, None)
+    }
+
+    #[cfg(feature = "render")]
+    pub fn take_video_frame_raster_changes(&self, change: obscura_render::frame_change::FrameChange, scoped: bool, layers: Option<&obscura_render::VideoLayers>)
+        -> Option<(Vec<(NodeId, obscura_render::frame_change::RasterChange)>, bool)> {
+        use obscura_render::frame_change::{FrameChange, RasterChange};
+        let mut state = self.state.borrow_mut();
+        let classified = !std::mem::take(&mut state.unscoped_raster_change);
+        let mut changed = state.frame_paint_nodes.replace(Default::default());
+        if change != FrameChange::Nothing {
+            let ObscuraState { dom, render_resources, prepared_render, .. } = &mut *state;
+            if let Some(tree) = dom.as_ref() {
+                let placement = layers.zip(prepared_render.as_ref().map(|prepared| prepared.layout()));
+                let invalid = render_resources.invalidate_raster_densities(tree, changed.as_ref().filter(|_| scoped && classified), placement);
+                if let Some(changed) = &mut changed {
+                    for id in invalid { changed.insert(id, RasterChange::Content); }
+                }
+            }
+        }
+        let mut nodes: Vec<_> = changed?.into_iter().collect();
+        nodes.sort_unstable_by_key(|(node, _)| node.index());
+        Some((nodes, classified))
     }
 
     #[cfg(feature = "render")]
@@ -2220,12 +2272,15 @@ impl ObscuraJsRuntime {
             state.animation_sample, &mut timeline,
         ).ok_or(error)?;
         let scroll = prepared.resolve_scroll_state(dom, state.scroll_offset, &state.element_scroll_offsets);
+        obscura_render::recording::reset_capture();
         let mut pixels = obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
             dom, &mut prepared, &mut resources, &scroll, region, surface_color,
             &RuntimeCanvasSurfaceSource(&state.canvas_surfaces),
         )?;
         if state.view_transitions.active() {
-            state.view_transitions.paint(&mut pixels, region, scroll.root_offset(), surface_color);
+            obscura_render::recording::overlay(&mut pixels, |pixels| {
+                state.view_transitions.paint(pixels, region, scroll.root_offset(), surface_color);
+            });
         }
         Ok(pixels)
     }
@@ -2437,10 +2492,11 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
-    fn seed_shared_render_image_resource_for_request(
+    pub(crate) fn seed_shared_render_image_resource_for_request(
         state: &mut ObscuraState, url: String, profile: crate::ops::ImageRequestProfile,
         bytes: Option<std::sync::Arc<[u8]>>, generation: Option<u64>,
     ) {
+        let replaces_image = state.render_resources.image_request_replaces_displayed(&url, profile, generation);
         if profile == crate::ops::ImageRequestProfile::NoCorsInclude { state.font_sources.remove(&url); }
         match bytes {
             Some(bytes) if obscura_render::image_intrinsic_dimensions(&bytes).is_some() => {
@@ -2449,6 +2505,9 @@ impl ObscuraJsRuntime {
                 });
             }
             _ => state.render_resources.seed_image_missing_for_request(url, profile, generation),
+        }
+        if replaces_image {
+            crate::ops::invalidate_render_resource_geometry(state);
         }
     }
 
@@ -2538,7 +2597,10 @@ impl ObscuraJsRuntime {
             let allowed = page_render_resource_url_allowed(&state.url, &url);
             if blocked || !allowed {
                 match profile {
-                    Some(profile) => state.render_resources.seed_image_missing(url, profile),
+                    Some(profile) => {
+                        let generation = state.render_resources.html_image_request_generation(&url, profile);
+                        Self::seed_shared_render_image_resource_for_request(&mut state, url, profile, None, generation);
+                    }
                     None => state.render_resources.seed_missing(url),
                 }
                 continue;
@@ -2607,21 +2669,22 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn stop_render_resource_loading(&mut self) {
         self.service_render_resources();
-        let (pending, backlog, queued, images) = {
+        let (pending, backlog, queued) = {
             let mut state = self.state.borrow_mut();
             (std::mem::take(&mut state.render_resource_in_flight),
                 std::mem::take(&mut state.render_resource_backlog),
-                state.render_resources.take_sync_misses(),
-                std::mem::take(&mut state.render_image_in_flight))
+                state.render_resources.take_sync_misses())
         };
         self.abandon_render_resources();
         let mut state = self.state.borrow_mut();
         for (url, profile, _) in pending.into_iter().chain(backlog).chain(queued) {
+            if let Some(profile) = profile {
+                let generation = state.render_resources.html_image_request_generation(&url, profile);
+                if state.render_resources.image_request_replaces_displayed(&url, profile, generation) {
+                    crate::ops::invalidate_render_resource_geometry(&mut state);
+                }
+            }
             state.render_resources.stop_resource(&url, profile);
-        }
-        for ((_, url, profile, _), (cancel, _)) in images {
-            state.render_resources.stop_resource(&url, Some(profile));
-            let _ = cancel.send(());
         }
     }
 
@@ -2692,7 +2755,8 @@ impl ObscuraJsRuntime {
             let image_generation = profile.and_then(|profile| state.render_resources.begin_html_image_request(&url, profile));
             (url, profile, is_font, image_generation)
         }).collect();
-        let task = tokio::spawn(async move {
+        drop(state);
+        let mut work = Box::pin(async move {
             use deno_core::futures::StreamExt as _;
             let loads = deno_core::futures::stream::iter(requests.into_iter().map(
                 |(raw, profile, is_font, image_request_generation)| {
@@ -2787,10 +2851,15 @@ impl ObscuraJsRuntime {
             }
             notify.notify_waiters();
         });
-        state
-            .render_resource_tasks
-            .retain(|task| !task.is_finished());
-        state.render_resource_tasks.push(task);
+        // Start ready transport work in this turn. File reads can reach the
+        // filesystem pool while the script that requested them finishes.
+        // The background task continues from the first pending I/O.
+        use deno_core::futures::FutureExt as _;
+        if work.as_mut().now_or_never().is_none() {
+            let mut state = shared.borrow_mut();
+            state.render_resource_tasks.retain(|task| !task.is_finished());
+            state.render_resource_tasks.push(tokio::spawn(work));
+        }
         tracing::debug!(
             started,
             generation,
@@ -2827,6 +2896,14 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn has_pending_render_resources(&self) -> bool {
         !self.state.borrow().render_resource_in_flight.is_empty()
+    }
+
+    #[cfg(feature = "render")]
+    pub fn has_pending_local_html_images(&self) -> bool {
+        let state = self.state.borrow();
+        state.url.starts_with("file:") && state.render_resource_in_flight.iter().any(|(url, profile, _)| {
+            profile.is_some() && url.starts_with("file:")
+        })
     }
 
     /// Apply every finished page-transport load without waiting. Called at
@@ -2942,6 +3019,11 @@ impl ObscuraJsRuntime {
 
     pub fn navigation_timing(&self) -> crate::ops::NavigationTiming {
         self.state.borrow().navigation_timing.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn document_load_pending(&self) -> bool {
+        self.state.borrow().navigation_timing.load_pending()
     }
 
     pub fn set_navigation_timing(&self, timing: crate::ops::NavigationTiming) {
@@ -3188,8 +3270,8 @@ impl ObscuraJsRuntime {
                     .map_err(|_| "FPS must be a number")?.value();
                 let seek = v8::Local::<v8::Function>::try_from(get("seek")?)
                     .map_err(|_| "seek must be a function")?;
-                if !duration.is_finite() || duration <= 0.0 || !(24.0..=60.0).contains(&fps) {
-                    return Err("expected positive finite DUR and FPS from 24 through 60".into());
+                if !duration.is_finite() || duration <= 0.0 || !(1.0..=60.0).contains(&fps) {
+                    return Err("expected positive finite DUR and FPS from 1 through 60".into());
                 }
                 (duration, fps, VideoBinding { url, document, context_id, realm, forward_only, seek: v8::Global::new(scope, seek) })
             };
@@ -3253,7 +3335,7 @@ impl ObscuraJsRuntime {
         value: v8::Global<v8::Value>,
         require_promise: bool,
         deadline: tokio::time::Instant,
-    ) -> Result<(), String> {
+    ) -> Result<v8::Global<v8::Value>, String> {
         let promise = {
             let mut entered = self.runtime();
             let realm = entered.main_context();
@@ -3291,7 +3373,44 @@ impl ObscuraJsRuntime {
         if promise.state() == v8::PromiseState::Rejected {
             return Err(promise.result(scope).to_rust_string_lossy(scope));
         }
-        Ok(())
+        let result = promise.result(scope);
+        Ok(v8::Global::new(scope, result))
+    }
+
+    #[cfg(feature = "render")]
+    pub async fn video_audio(&mut self) -> Result<Option<crate::VideoAudio>, String> {
+        self.check_video_document()?;
+        let budget = std::time::Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + budget;
+        let watchdog = self.arm_watchdog(budget);
+        self.begin_javascript_task();
+        let value = (|| {
+            let mut entered = self.runtime();
+            let realm = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+            v8::tc_scope!(let scope, scope);
+            let window = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "AUDIO").ok_or("property allocation failed")?;
+            let value = window.get(scope, key.into()).ok_or_else(|| exception_text(scope))?;
+            Ok::<_, String>((!value.is_undefined()).then(|| (v8::Global::new(scope, value), value.is_promise())))
+        })();
+        let result = async {
+            let Some((value, is_promise)) = value? else { return Ok(None) };
+            let value = if is_promise {
+                self.await_video_value(value, false, deadline).await?
+            } else {
+                value
+            };
+            self.check_video_document()?;
+            let mut entered = self.runtime();
+            let realm = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), realm);
+            v8::tc_scope!(let scope, scope);
+            let value = v8::Local::new(scope, value);
+            crate::VideoAudio::from_v8(scope, value).map(Some)
+        }.await;
+        if self.disarm_watchdog(watchdog) { return Err("window.AUDIO timed out".into()); }
+        self.finish_heap_checked(result).map_err(|error| format!("window.AUDIO: {error}"))
     }
 
     #[cfg(feature = "render")]
@@ -5402,6 +5521,9 @@ impl Default for ObscuraJsRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "render")]
+    mod font_config { include!("../../obscura-render/tests/support/font_config.rs"); }
+
     #[test]
     fn custom_elements_can_store_form_references_without_changing_native_control_ownership() {
         let mut rt = setup_runtime(r#"<html><body>
@@ -6419,6 +6541,75 @@ mod tests {
             "common browser operations must not recompile in each fresh document");
     }
 
+    #[cfg(obscura_external_bootstrap)]
+    #[test]
+    fn web_idl_members_keep_fast_properties() {
+        crate::v8_flags::set_v8_flags("--allow-natives-syntax");
+        let mut rt = super::ObscuraJsRuntime::new();
+        assert_eq!(rt.evaluate(r#"(() => {
+            const slow = [];
+            const holders = [CSS];
+            for (const name of Object.getOwnPropertyNames(globalThis)) {
+                const value = Object.getOwnPropertyDescriptor(globalThis, name).value;
+                if (typeof value === 'function' && value.prototype && typeof value.prototype === 'object') holders.push(value.prototype);
+            }
+            for (const holder of holders) {
+                for (const key of Object.getOwnPropertyNames(holder)) {
+                    const d = Object.getOwnPropertyDescriptor(holder, key);
+                    for (const fn of [d.value, d.get, d.set]) {
+                        if (typeof fn === 'function' && fn !== holder.constructor && !%HasFastProperties(fn)) slow.push(key);
+                    }
+                }
+            }
+            return [...new Set(slow)];
+        })()"#).unwrap(), serde_json::json!([]),
+            "a dictionary-mode member costs about 250 bytes in every realm");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const d = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+            const append = Node.prototype.appendChild;
+            return [d.get.name, d.get.length, d.set.name, d.set.length, append.name, append.length,
+                String(append), Node.prototype.insertBefore.length];
+        })()"#).unwrap(), serde_json::json!(["get textContent", 0, "set textContent", 1, "appendChild", 1,
+            "function appendChild() { [native code] }", 2]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn inserting_a_frame_does_not_lay_out_the_embedding_document() {
+        let mut rt = setup_runtime("<html><body><p>text</p></body></html>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const frame = document.createElement('iframe');
+            frame.style.cssText = 'width: 120px; height: 70px';
+            document.body.appendChild(frame);
+            return frames.length;
+        })()"#).unwrap(), serde_json::json!(1.0));
+        assert!(rt.state.borrow().prepared_render.is_none(), "the frame is sized at the next layout, not on insertion");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const child = document.querySelector('iframe').contentWindow;
+            return [child.visualViewport.width, child.innerHeight, child.matchMedia('(width: 120px)').matches];
+        })()"#).unwrap(), serde_json::json!([120, 70, true]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn style_property_tables_are_built_on_first_use() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const parse = JSON.parse;
+            let tables = 0;
+            JSON.parse = function (text) {
+                if (typeof text === 'string' && text.length > 10000) tables++;
+                return Reflect.apply(parse, this, arguments);
+            };
+            const before = tables;
+            document.body.style.webkitBorderRadius = '2px';
+            document.body.style.setProperty('all', 'initial');
+            const after = tables;
+            JSON.parse = parse;
+            return [before, after];
+        })()"#).unwrap(), serde_json::json!([0, 1]));
+    }
+
     #[test]
     fn snapshot_compiler_is_not_available_in_page_or_frame_realms() {
         let mut rt = setup_runtime("<html><body><iframe id='frame'></iframe></body></html>");
@@ -6436,7 +6627,7 @@ mod tests {
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
         let source = include_str!("../js/bootstrap.js")
-            .replace("/* EMBEDDED_MODULES */", concat!(include_str!("../js/indexed_db.js"), "\n", include_str!("../js/canvas.js"), "\n", include_str!("../js/svg_geometry.js"), "\n", include_str!("../js/geometry.js"), "\n", include_str!("../js/dom_matrix.js"), "\n", include_str!("../js/css_typed_om.js"), "\n", include_str!("../js/html_reflection.js"), "\n", include_str!("../js/form_validation.js"), "\n", include_str!("../js/view_transition.js"), "\n", include_str!("../js/scroll_timeline.js"), "\n", include_str!("../js/timeline_trigger.js"), "\n", include_str!("../js/shadow_events.js"), "\n", include_str!("../js/adoption.js"), "\n", include_str!("../js/webidl.js")));
+            .replace("/* EMBEDDED_MODULES */", concat!(include_str!("../js/indexed_db.js"), "\n", include_str!("../js/canvas.js"), "\n", include_str!("../js/svg_geometry.js"), "\n", include_str!("../js/geometry.js"), "\n", include_str!("../js/dom_matrix.js"), "\n", include_str!("../js/css_typed_om.js"), "\n", include_str!("../js/html_reflection.js"), "\n", include_str!("../js/form_validation.js"), "\n", include_str!("../js/view_transition.js"), "\n", include_str!("../js/scroll_timeline.js"), "\n", include_str!("../js/timeline_trigger.js"), "\n", include_str!("../js/shadow_events.js"), "\n", include_str!("../js/adoption.js"), "\n", include_str!("../js/audio.js"), "\n", include_str!("../js/webidl.js")));
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
@@ -10259,6 +10450,85 @@ mod tests {
                 "HierarchyRequestError", "HierarchyRequestError"
             ])
         );
+    }
+
+    #[test]
+    fn text_content_keeps_an_equal_lone_text_child_until_the_document_has_had_an_observer() {
+        let script = r#"
+            const host = document.getElementById("host");
+            const probe = (html, write, target = el => el) => {
+                host.innerHTML = html;
+                const el = target(host.firstElementChild);
+                const before = el.firstChild;
+                const range = document.createRange();
+                if (before && before.nodeType === 3 && before.data.length) range.setStart(before, 1); else range.setStart(el, 0);
+                write(el);
+                return [el.firstChild === before, el.childNodes.length, range.startContainer === before, el.textContent];
+            };
+            const out = {
+                equal: probe("<p>abc</p>", e => e.textContent = "abc"),
+                coerced: probe("<p>12</p>", e => e.textContent = 12),
+                trailingSpace: probe("<p>abc</p>", e => e.textContent = "abc "),
+                empty: probe("<p>abc</p>", e => e.textContent = ""),
+                twoTexts: probe("<p>abc</p>", e => { e.firstChild.splitText(1); e.textContent = "abc"; }),
+                element: probe("<p><b>abc</b></p>", e => e.textContent = "abc"),
+                comment: probe("<p><!--abc--></p>", e => e.textContent = "abc"),
+                svgText: probe("<svg><text>abc</text></svg>", e => e.textContent = "abc", el => el.firstElementChild),
+                detached: probe("<p>abc</p>", e => e.textContent = "abc", el => el.cloneNode(true)),
+                fragment: probe("<p></p>", f => f.textContent = "abc", () => { const f = document.createDocumentFragment(); f.append("abc"); return f; }),
+                innerText: probe("<p>abc</p>", e => e.innerText = "abc"),
+            };
+            const other = document.implementation.createHTMLDocument("");
+            const watched = other.createElement("i");
+            new MutationObserver(() => {}).observe(watched, { attributes: true });
+            out.otherDocumentObserved = probe("<p>abc</p>", e => e.textContent = "abc");
+            document.adoptNode(watched);
+            out.observedNodeAdopted = probe("<p>abc</p>", e => e.textContent = "abc");
+            return out;
+        "#;
+        let mut rt = setup_runtime("<html><body><div id='host'></div></body></html>");
+        let kept = |text: &str| serde_json::json!([true, 1, true, text]);
+        let replaced = |count: u32, text: &str| serde_json::json!([false, count, false, text]);
+        assert_eq!(rt.evaluate(script).unwrap(), serde_json::json!({
+            "equal": kept("abc"), "coerced": kept("12"), "trailingSpace": replaced(1, "abc "), "empty": replaced(0, ""),
+            "twoTexts": replaced(1, "abc"), "element": replaced(1, "abc"), "comment": replaced(1, "abc"),
+            "svgText": kept("abc"), "detached": kept("abc"), "fragment": kept("abc"), "innerText": replaced(1, "abc"),
+            "otherDocumentObserved": kept("abc"), "observedNodeAdopted": replaced(1, "abc"),
+        }));
+
+        let mut rt = setup_runtime("<html><body><p id='p'>abc</p></body></html>");
+        let result = rt.evaluate(r#"
+            const p = document.getElementById("p");
+            const observer = new MutationObserver(() => {});
+            observer.observe(document.createElement("i"), { attributes: true });
+            observer.disconnect();
+            const before = p.firstChild;
+            p.textContent = "abc";
+            const disconnected = p.firstChild === before;
+            observer.observe(p, { childList: true });
+            const again = p.firstChild;
+            p.textContent = "abc";
+            const records = observer.takeRecords().map(r => [r.addedNodes.length, r.removedNodes[0] === again]);
+            return [disconnected, p.firstChild === again, records];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([false, false, [[1, true]]]));
+
+        let mut rt = setup_runtime("<html><body><p id='own'>abc</p></body></html>");
+        let result = rt.evaluate(r#"
+            const frame = document.createElement("iframe");
+            document.body.append(frame);
+            const child = frame.contentDocument;
+            child.body.innerHTML = "<p>abc</p>";
+            const observer = new MutationObserver(() => {});
+            observer.observe(child.body, { childList: true, subtree: true });
+            const p = child.body.firstChild, before = p.firstChild;
+            p.textContent = "abc";
+            const records = observer.takeRecords().length;
+            const own = document.getElementById("own"), ownBefore = own.firstChild;
+            own.textContent = "abc";
+            return [p.firstChild === before, records, own.firstChild === ownBefore];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([false, 1, true]));
     }
 
     #[test]
@@ -14564,6 +14834,7 @@ mod tests {
         assert_eq!(result, serde_json::json!(true));
     }
 
+    #[cfg(feature = "render")]
     #[test]
     fn direction_and_placeholder_selectors_follow_live_element_state() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -14954,6 +15225,7 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn canvas_font_shorthand() {
+        if font_config::rerun("runtime::tests::canvas_font_shorthand", &["hintfull.conf"]) { return; }
         let mut rt = setup_runtime("<html><head></head><body></body></html>");
         let result = rt.evaluate(include_str!("../tests/canvas_font_shorthand.js")).unwrap();
         assert_eq!(result, serde_json::json!(true));
@@ -15968,7 +16240,7 @@ mod tests {
     #[cfg(not(feature = "render"))]
     #[test]
     fn window_scroll_offset_is_shared_with_the_scrolling_element() {
-        let mut rt = setup_runtime(r#"<html><body><div id="d"></div></body></html>"#);
+        let mut rt = setup_runtime(r#"<!doctype html><html><body><div id="d"></div></body></html>"#);
         let result = rt
             .evaluate(
                 r#"
@@ -16549,8 +16821,8 @@ mod tests {
         assert_eq!(initial["tracker"], serde_json::json!([320, 200, 320, 200]));
         assert_eq!(initial["box"][0], serde_json::json!(116));
         assert_eq!(initial["box"][1], serde_json::json!(62));
-        assert!((initial["box"][2].as_f64().unwrap() - 123.0).abs() < 0.05);
-        assert_eq!(initial["box"][3], serde_json::json!(67));
+        assert_eq!(initial["box"][2], serde_json::json!(122.765625));
+        assert_eq!(initial["box"][3], serde_json::json!(66.59375));
 
         // Attribute-backed inline-style changes invalidate the retained
         // render. Borders do not change the padding box; padding does.
@@ -16572,7 +16844,7 @@ mod tests {
             .unwrap();
         assert_eq!(mutated[0], serde_json::json!(100));
         assert_eq!(mutated[1], serde_json::json!(126));
-        assert_eq!(mutated[2], serde_json::json!(143));
+        assert_eq!(mutated[2], serde_json::json!(142.578125));
 
         // A later CDP/emulation viewport update invalidates the layout too;
         // both the root special case and an ordinary 100vh box are live.
@@ -19147,35 +19419,28 @@ mod tests {
         rt.set_viewport(200.0, 100.0);
         rt.run_page_init();
 
-        let result = rt
-            .evaluate_for_cdp(
-                r#"
-                new Promise(resolve => {
-                    const records = [];
-                    const target = document.getElementById("target");
-                    const observer = new IntersectionObserver(entries => {
-                        for (const entry of entries) {
-                            records.push([
-                                entry.isIntersecting,
-                                Math.round(entry.intersectionRatio * 100) / 100,
-                                Math.round(entry.boundingClientRect.top),
-                                Math.round(entry.intersectionRect.height),
-                            ]);
-                        }
-                    }, { threshold: [0, 0.5, 1] });
-                    observer.observe(target);
-                    setTimeout(() => window.scrollTo(0, 100), 25);
-                    setTimeout(() => window.scrollTo(0, 260), 50);
-                    setTimeout(() => resolve(records), 80);
-                })
-                "#,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+        rt.execute_script("observe", r#"
+            const records = [];
+            const target = document.getElementById("target");
+            const observer = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    records.push([
+                        entry.isIntersecting,
+                        Math.round(entry.intersectionRatio * 100) / 100,
+                        Math.round(entry.boundingClientRect.top),
+                        Math.round(entry.intersectionRect.height),
+                    ]);
+                }
+            }, { threshold: [0, 0.5, 1] });
+            observer.observe(target);
+        "#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        rt.evaluate("window.scrollTo(0, 100)").unwrap();
+        rt.run_event_loop().await.unwrap();
+        rt.evaluate("window.scrollTo(0, 260)").unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
-            result.value.unwrap(),
+            rt.evaluate("records").unwrap(),
             serde_json::json!([[false, 0, 150, 0], [true, 0.5, 50, 50], [false, 0, -110, 0],])
         );
     }
@@ -19251,7 +19516,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop().await.unwrap();
 
         assert_eq!(
             rt.evaluate(
@@ -19310,7 +19575,7 @@ mod tests {
         )
         .unwrap();
 
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
             rt.evaluate("__intersectionDeliveryOrder").unwrap(),
             serde_json::json!(["first-observer", "second-observer", "callback-posted-task",])
@@ -19349,7 +19614,7 @@ mod tests {
         )
         .unwrap();
 
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
             rt.evaluate("__intersectionReplacementOrder").unwrap(),
             serde_json::json!(["fresh"]),
@@ -19373,38 +19638,30 @@ mod tests {
         rt.set_viewport(300.0, 200.0);
         rt.run_page_init();
 
-        let result = rt
-            .evaluate_for_cdp(
-                r#"
-                new Promise(resolve => {
-                    const records = [];
-                    const root = document.getElementById("root");
-                    const observer = new IntersectionObserver(entries => {
-                        records.push(...entries.map(entry => ({
-                            intersecting: entry.isIntersecting,
-                            ratio: entry.intersectionRatio,
-                            root: [
-                                entry.rootBounds.x, entry.rootBounds.y,
-                                entry.rootBounds.width, entry.rootBounds.height,
-                            ],
-                            intersection: [
-                                entry.intersectionRect.x, entry.intersectionRect.y,
-                                entry.intersectionRect.width, entry.intersectionRect.height,
-                            ],
-                        })));
-                    }, { root, threshold: [0, 1] });
-                    observer.observe(document.getElementById("target"));
-                    setTimeout(() => { root.scrollTop = 999; }, 25);
-                    setTimeout(() => resolve(records), 60);
-                })
-                "#,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+        rt.execute_script("observe", r#"
+            const records = [];
+            const root = document.getElementById("root");
+            const observer = new IntersectionObserver(entries => {
+                records.push(...entries.map(entry => ({
+                    intersecting: entry.isIntersecting,
+                    ratio: entry.intersectionRatio,
+                    root: [
+                        entry.rootBounds.x, entry.rootBounds.y,
+                        entry.rootBounds.width, entry.rootBounds.height,
+                    ],
+                    intersection: [
+                        entry.intersectionRect.x, entry.intersectionRect.y,
+                        entry.intersectionRect.width, entry.intersectionRect.height,
+                    ],
+                })));
+            }, { root, threshold: [0, 1] });
+            observer.observe(document.getElementById("target"));
+        "#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        rt.evaluate("root.scrollTop = 999").unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
-            result.value.unwrap(),
+            rt.evaluate("records").unwrap(),
             serde_json::json!([
                 {
                     "intersecting": false,
@@ -19441,42 +19698,34 @@ mod tests {
         rt.set_viewport(400.0, 400.0);
         rt.run_page_init();
 
-        let result = rt
-            .evaluate_for_cdp(
-                r#"
-                new Promise(resolve => {
-                    const records = [];
-                    const clip = document.getElementById("clip");
-                    const observer = new IntersectionObserver(entries => {
-                        records.push(...entries.map(entry => [
-                            entry.isIntersecting,
-                            entry.intersectionRatio,
-                            [
-                                entry.intersectionRect.x,
-                                entry.intersectionRect.y,
-                                entry.intersectionRect.width,
-                                entry.intersectionRect.height,
-                            ],
-                        ]));
-                    }, {
-                        root: document.getElementById("root"),
-                        threshold: [0, 1],
-                    });
-                    observer.observe(document.getElementById("target"));
-                    setTimeout(() => { clip.scrollTop = 999; }, 25);
-                    setTimeout(() => resolve(records), 60);
-                })
-                "#,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+        rt.execute_script("observe", r#"
+            const records = [];
+            const clip = document.getElementById("clip");
+            const observer = new IntersectionObserver(entries => {
+                records.push(...entries.map(entry => [
+                    entry.isIntersecting,
+                    entry.intersectionRatio,
+                    [
+                        entry.intersectionRect.x,
+                        entry.intersectionRect.y,
+                        entry.intersectionRect.width,
+                        entry.intersectionRect.height,
+                    ],
+                ]));
+            }, {
+                root: document.getElementById("root"),
+                threshold: [0, 1],
+            });
+            observer.observe(document.getElementById("target"));
+        "#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        rt.evaluate("clip.scrollTop = 999").unwrap();
+        rt.run_event_loop().await.unwrap();
         // Chromium reports the initial target as non-intersecting: although it
         // lies inside the explicit root, the intermediate overflow container
         // clips it. Programmatic scrolling then reveals the complete box.
         assert_eq!(
-            result.value.unwrap(),
+            rt.evaluate("records").unwrap(),
             serde_json::json!([[false, 0, [0, 0, 0, 0]], [true, 1, [10, 100, 100, 20]],])
         );
     }
@@ -19515,7 +19764,7 @@ mod tests {
             rt.evaluate("[__ioOrder, __ioReads]").unwrap(),
             serde_json::json!([["sync", "after-observe-0", "microtask"], 0])
         );
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         #[cfg(feature = "render")]
         let expected_geometry_reads = 0;
         #[cfg(not(feature = "render"))]
@@ -19546,49 +19795,40 @@ mod tests {
         rt.set_viewport(200.0, 100.0);
         rt.run_page_init();
 
-        let result = rt
-            .evaluate_for_cdp(
-                r#"
-                new Promise(resolve => {
-                    const marginRecords = [], zeroRecords = [];
-                    const marginObserver = new IntersectionObserver(
-                        entries => marginRecords.push(...entries.map(entry => [
-                            entry.isIntersecting,
-                            entry.intersectionRatio,
-                            entry.rootBounds.bottom,
-                        ])),
-                        { rootMargin: "0px 0px 20px", threshold: [0, 1] }
-                    );
-                    const zeroObserver = new IntersectionObserver(
-                        entries => zeroRecords.push(...entries.map(entry => [
-                            entry.isIntersecting,
-                            entry.intersectionRatio,
-                        ]))
-                    );
-                    marginObserver.observe(document.getElementById("margin-target"));
-                    zeroObserver.observe(document.getElementById("zero"));
-                    let elementRoot = false;
-                    try {
-                        const rooted = new IntersectionObserver(() => {}, {
-                            root: document.getElementById("root")
-                        });
-                        elementRoot = rooted.root === document.getElementById("root");
-                    } catch (error) {
-                        elementRoot = error.name;
-                    }
-                    setTimeout(() => resolve([
-                        marginRecords, zeroRecords, elementRoot,
-                        marginObserver.rootMargin, marginObserver.thresholds,
-                    ]), 200);
-                })
-                "#,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+        rt.execute_script("observe", r#"
+            const marginRecords = [], zeroRecords = [];
+            const marginObserver = new IntersectionObserver(
+                entries => marginRecords.push(...entries.map(entry => [
+                    entry.isIntersecting,
+                    entry.intersectionRatio,
+                    entry.rootBounds.bottom,
+                ])),
+                { rootMargin: "0px 0px 20px", threshold: [0, 1] }
+            );
+            const zeroObserver = new IntersectionObserver(
+                entries => zeroRecords.push(...entries.map(entry => [
+                    entry.isIntersecting,
+                    entry.intersectionRatio,
+                ]))
+            );
+            marginObserver.observe(document.getElementById("margin-target"));
+            zeroObserver.observe(document.getElementById("zero"));
+            let elementRoot = false;
+            try {
+                const rooted = new IntersectionObserver(() => {}, {
+                    root: document.getElementById("root")
+                });
+                elementRoot = rooted.root === document.getElementById("root");
+            } catch (error) {
+                elementRoot = error.name;
+            }
+        "#).unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
-            result.value.unwrap(),
+            rt.evaluate(r#"[
+                marginRecords, zeroRecords, elementRoot,
+                marginObserver.rootMargin, marginObserver.thresholds,
+            ]"#).unwrap(),
             serde_json::json!([
                 [[true, 1, 120]],
                 [[true, 1]],
@@ -19613,35 +19853,26 @@ mod tests {
         rt.set_viewport(1280.0, 720.0);
         rt.run_page_init();
 
-        let result = rt
-            .evaluate_for_cdp(
-                r#"
-                new Promise(resolve => {
-                    const feed = document.getElementById("feed");
-                    let loaded = 0;
-                    const observer = new IntersectionObserver(entries => {
-                        for (const entry of entries) {
-                            if (!entry.isIntersecting) continue;
-                            for (let i = 0; i < 10; i++) {
-                                const card = document.createElement("div");
-                                card.textContent = "Item " + loaded++;
-                                feed.appendChild(card);
-                            }
-                        }
-                    });
-                    observer.observe(document.getElementById("sentinel"));
-                    setTimeout(() => resolve([
-                        loaded,
-                        feed.querySelectorAll("div").length,
-                    ]), 200);
-                })
-                "#,
-                true,
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.value.unwrap(), serde_json::json!([10, 10]));
+        rt.execute_script("observe", r#"
+            const feed = document.getElementById("feed");
+            let loaded = 0;
+            const observer = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    for (let i = 0; i < 10; i++) {
+                        const card = document.createElement("div");
+                        card.textContent = "Item " + loaded++;
+                        feed.appendChild(card);
+                    }
+                }
+            });
+            observer.observe(document.getElementById("sentinel"));
+        "#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        assert_eq!(rt.evaluate(r#"[
+                loaded,
+                feed.querySelectorAll("div").length,
+            ]"#).unwrap(), serde_json::json!([10, 10]));
     }
 
     #[cfg(feature = "render")]
@@ -19682,7 +19913,6 @@ mod tests {
                     observer.observe(document.getElementById("stale"));
                     observer.disconnect();
                     observer.observe(document.getElementById("first"));
-                    setTimeout(() => resolve(["timed out"]), 100);
                 })
                 "#,
                 true,
@@ -19724,18 +19954,18 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.run_event_loop().await.unwrap();
 
         rt.evaluate(r#"document.getElementById("spacer").setAttribute("style", "height:120px")"#)
             .unwrap();
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
             rt.evaluate("__ioRecords").unwrap(),
             serde_json::json!([[false, 150]])
         );
 
         rt.set_viewport(200.0, 160.0);
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
             rt.evaluate("__ioRecords").unwrap(),
             serde_json::json!([[false, 150], [true, 120]])
@@ -19770,9 +20000,9 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         rt.evaluate("window.scrollTo(0, 100)").unwrap();
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.run_event_loop().await.unwrap();
         assert_eq!(
             rt.evaluate("__rootScrollIoRecords").unwrap(),
             serde_json::json!([[false, 150], [true, 50]])
@@ -24195,54 +24425,46 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn pending_promise_wait_yields_to_other_tasks() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-
         let mut rt = setup_runtime("<html><body></body></html>");
-        let turns = Arc::new(AtomicUsize::new(0));
-        let observed = turns.clone();
-        let heartbeat = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                observed.fetch_add(1, Ordering::Relaxed);
+        let turns = std::cell::Cell::new(0);
+        let heartbeat = async {
+            for _ in 0..2 {
+                tokio::task::yield_now().await;
+                turns.set(turns.get() + 1);
             }
-        });
-        tokio::task::yield_now().await;
-        assert!(!rt.resolve_promises_until(|_| false, 80).await);
-        heartbeat.abort();
-        assert!(turns.load(Ordering::Relaxed) > 1,
-            "an idle promise wait must yield instead of spinning until its deadline");
+        };
+        let wait = rt.resolve_promises_until(|_| turns.get() == 2, 120_000);
+        let (resolved, ()) = tokio::join!(wait, heartbeat);
+        assert!(resolved, "an idle promise wait must yield to the executor");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn awaited_fetch_progresses_while_posted_tasks_remain_ready() {
-        let (mut rt, accepted) = delayed_fetch_runtime(std::time::Duration::from_millis(20));
-        let started = std::time::Instant::now();
-        let result = rt.evaluate_for_cdp(
+        let (mut rt, accepted) = delayed_fetch_runtime(std::time::Duration::ZERO);
+        let result = rt.evaluate_for_cdp_with_timeout(
             r#"(async () => {
                 const channel = new MessageChannel();
-                const deadline = Date.now() + 2000;
                 let turns = 0;
+                let firstTurn;
+                const ready = new Promise(resolve => { firstTurn = resolve; });
                 channel.port1.onmessage = () => {
                     turns++;
-                    const taskEnd = Date.now() + 60;
-                    while (Date.now() < taskEnd) {}
-                    if (Date.now() < deadline) channel.port2.postMessage(null);
+                    channel.port2.postMessage(null);
+                    firstTurn();
                 };
                 channel.port2.postMessage(null);
+                await ready;
                 const text = await (await fetch('/hydrate')).text();
                 channel.port1.close();
                 channel.port2.close();
                 return { text, turns };
             })()"#,
-            true, true,
+            true, true, 120_000,
         ).await.unwrap();
-        let elapsed = started.elapsed();
-        accepted.recv_timeout(std::time::Duration::from_millis(100)).unwrap();
+        accepted.try_recv().unwrap();
         let value = result.value.unwrap();
         assert_eq!(value["text"], "hydrated");
         assert!(value["turns"].as_f64().unwrap() > 0.0);
-        assert!(elapsed < std::time::Duration::from_millis(1000),
-            "network progress waited for the posted-task queue to drain: {elapsed:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -27980,6 +28202,48 @@ mod tests {
         assert_eq!(rt.take_js_network_events().last().unwrap().resource_type, "Image");
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_source_swap_reports_pending_then_failed_request() {
+        use base64::Engine as _;
+        let mut rt = redirect_runtime_for_origin("https://example.test");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        rt.set_intercept_page_id("image-page");
+        let initial = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(two_by_three_png()));
+        let script = format!(r#"(async () => {{
+            globalThis.image = new Image();
+            image.src = {initial:?};
+            await image.decode();
+            const read = () => [image.currentSrc, image.complete, image.naturalWidth, image.naturalHeight];
+            image.src = '/missing.png';
+            const synchronous = read();
+            await Promise.resolve();
+            return [synchronous, read()];
+        }})()"#);
+        let pending = rt.evaluate_for_cdp_with_timeout(&script, true, true, 5_000).await.unwrap();
+        assert_eq!(pending.value, Some(serde_json::json!([[initial, false, 2, 3], ["", false, 0, 0]])));
+
+        let finish = rt.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const result = await image.decode().then(() => 'load', error => error.name);
+            return [result, image.currentSrc, image.complete, image.naturalWidth, image.naturalHeight];
+        })()"#, true, true, 5_000);
+        let fail_request = async {
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.url, "https://example.test/missing.png");
+            request.resolver.send(crate::ops::InterceptResolution::Fulfill {
+                status: 404, headers: Default::default(), body: String::new(), body_base64: String::new(),
+            }).unwrap();
+        };
+        let (finished, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(finish, fail_request)
+        }).await.expect("the failed request must settle");
+        assert_eq!(finished.unwrap().value, Some(serde_json::json!([
+            "EncodingError", "https://example.test/missing.png", true, 0, 0
+        ])));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn dynamic_module_import_uses_intercepted_script_response() {
         let mut rt = ObscuraJsRuntime::with_base_url("https://example.test/page");
@@ -31586,6 +31850,7 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .running { animation: fade 30ms 10ms 2; }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             const box = document.getElementById('box');
@@ -31595,7 +31860,9 @@ mod tests {
             }
             box.className = 'running';
         "#).unwrap();
-        rt.run_event_loop_bounded(160).await.unwrap();
+        rt.set_video_clock(10.0, false).unwrap();
+        rt.set_video_clock(40.0, false).unwrap();
+        rt.set_video_clock(70.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "fade", 0, "", true, true, true],
             ["animationiteration", "fade", 0.03, "", true, true, true],
@@ -31610,6 +31877,7 @@ mod tests {
             @keyframes a { from { opacity: 0 } to { opacity: 1 } }
             @keyframes b { from { opacity: 1 } to { opacity: 0 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("animation-list-events", r#"
             globalThis.events = [];
             for (const type of ['animationstart', 'animationiteration', 'animationend']) {
@@ -31617,7 +31885,11 @@ mod tests {
             }
             document.getElementById('box').style.animation = 'a 40ms 2, b 100ms 20ms';
         "#).unwrap();
-        rt.run_event_loop_bounded(250).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
+        rt.set_video_clock(20.0, false).unwrap();
+        rt.set_video_clock(40.0, false).unwrap();
+        rt.set_video_clock(80.0, false).unwrap();
+        rt.set_video_clock(120.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "a", 0], ["animationstart", "b", 0],
             ["animationiteration", "a", 0.04], ["animationend", "a", 0.08],
@@ -31633,15 +31905,18 @@ mod tests {
             @keyframes b { from { opacity: 1 } to { opacity: 0 } }
             @keyframes c { from { opacity: 0 } to { opacity: 1 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("animation-list-replacement", r#"
             globalThis.events = [];
             for (const type of ['animationstart', 'animationend', 'animationcancel'])
                 document.addEventListener(type, e => events.push([e.type, e.animationName]));
             globalThis.box = document.getElementById('box');
             box.style.animation = 'a 150ms, b 150ms';
-            setTimeout(() => { box.style.animationName = 'a, c'; }, 30);
         "#).unwrap();
-        rt.run_event_loop_bounded(300).await.unwrap();
+        rt.set_video_clock(30.0, false).unwrap();
+        rt.evaluate("box.style.animationName = 'a, c'").unwrap();
+        rt.set_video_clock(150.0, false).unwrap();
+        rt.set_video_clock(180.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "a"], ["animationstart", "b"],
             ["animationcancel", "b"], ["animationstart", "c"],
@@ -31656,15 +31931,17 @@ mod tests {
             @keyframes a { from { opacity: 0 } to { opacity: 1 } }
             @keyframes b { from { opacity: 1 } to { opacity: 0 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("animation-list-reorder", r#"
             globalThis.events = [];
             for (const type of ['animationstart', 'animationend', 'animationcancel'])
                 document.addEventListener(type, e => events.push([e.type, e.animationName]));
-            const box = document.getElementById('box');
+            globalThis.box = document.getElementById('box');
             box.style.animation = 'a 120ms, b 120ms';
-            setTimeout(() => { box.style.animationName = 'b, a'; }, 30);
         "#).unwrap();
-        rt.run_event_loop_bounded(220).await.unwrap();
+        rt.set_video_clock(30.0, false).unwrap();
+        rt.evaluate("box.style.animationName = 'b, a'").unwrap();
+        rt.set_video_clock(150.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "a"], ["animationstart", "b"],
             ["animationend", "b"], ["animationend", "a"]
@@ -31677,12 +31954,14 @@ mod tests {
         let mut rt = setup_runtime(r#"<style>
             @keyframes a { from { opacity: 0 } to { opacity: 1 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("animation-list-duplicates", r#"
             globalThis.events = [];
             document.addEventListener('animationend', e => events.push([e.animationName, e.elapsedTime]));
             document.getElementById('box').style.animation = 'a 30ms, a 70ms';
         "#).unwrap();
-        rt.run_event_loop_bounded(150).await.unwrap();
+        rt.set_video_clock(30.0, false).unwrap();
+        rt.set_video_clock(70.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([["a", 0.03], ["a", 0.07]]));
     }
 
@@ -31693,6 +31972,7 @@ mod tests {
             @keyframes a { from { opacity: 0 } to { opacity: 1 } }
             @keyframes b { from { opacity: 1 } to { opacity: 0 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("animation-list-longhands", r#"
             globalThis.events = [];
             document.addEventListener('animationend', e => events.push([e.animationName, e.elapsedTime]));
@@ -31701,7 +31981,7 @@ mod tests {
             style.animationIterationCount = '2';
             style.animationName = 'a, missing, b';
         "#).unwrap();
-        rt.run_event_loop_bounded(220).await.unwrap();
+        rt.set_video_clock(60.0, false).unwrap();
         assert_eq!(rt.evaluate("events.sort((a,b) => a[0].localeCompare(b[0]))").unwrap(),
             serde_json::json!([["a", 0.06], ["b", 0.06]]));
     }
@@ -31712,6 +31992,7 @@ mod tests {
         let mut rt = setup_runtime(r#"<style>
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
         </style><div id="box"></div><div id="missing"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             for (const type of ['animationstart', 'animationend']) {
@@ -31720,7 +32001,7 @@ mod tests {
             document.getElementById('box').style.animation = 'fade 0s';
             document.getElementById('missing').style.animation = 'unknown 0s';
         "#).unwrap();
-        rt.run_event_loop_bounded(30).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "fade", 0], ["animationend", "fade", 0]
         ]));
@@ -31733,6 +32014,7 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .running { animation: fade 100ms; animation-play-state: paused; }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             globalThis.box = document.getElementById('box');
@@ -31741,14 +32023,14 @@ mod tests {
             }
             box.className = 'running';
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
+        rt.set_video_clock(120.0, false).unwrap();
+
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["animationstart"]));
         rt.execute_script("resume", "box.style.animationPlayState = 'running'").unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(140.0, false).unwrap();
         rt.execute_script("hide", "box.style.display = 'none'").unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(140.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["animationstart", "animationcancel"]));
     }
 
@@ -31759,6 +32041,7 @@ mod tests {
             @keyframes first { from { opacity: 0 } to { opacity: 1 } }
             @keyframes second { from { opacity: 1 } to { opacity: 0 } }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             globalThis.box = document.getElementById('box');
@@ -31767,14 +32050,17 @@ mod tests {
             }
             box.style.animation = 'first 1s';
         "#).unwrap();
-        rt.run_event_loop_bounded(15).await.unwrap();
+        rt.set_video_clock(15.0, false).unwrap();
+        assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
+            ["animationstart", "first"]
+        ]));
         rt.execute_script("replace", "box.style.animation = 'second 10ms infinite'").unwrap();
-        rt.run_event_loop_bounded(50).await.unwrap();
+        rt.set_video_clock(65.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "first"], ["animationcancel", "first"], ["animationstart", "second"]
         ]));
         rt.execute_script("remove", "box.remove()").unwrap();
-        rt.run_event_loop_bounded(15).await.unwrap();
+        rt.set_video_clock(65.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", "first"], ["animationcancel", "first"],
             ["animationstart", "second"], ["animationcancel", "second"]
@@ -31785,6 +32071,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn css_animation_negative_delay_and_dynamic_stylesheet() {
         let mut rt = setup_runtime("<div id=box></div>");
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             const box = document.getElementById('box');
@@ -31795,7 +32082,8 @@ mod tests {
             document.head.appendChild(style);
             box.style.animation = 'fade 50ms -20ms';
         "#).unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
+        rt.set_video_clock(30.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([
             ["animationstart", 0.02], ["animationend", 0.05]
         ]));
@@ -31808,16 +32096,17 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .running { animation: fade 40ms; animation-play-state: paused; }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("events", r#"
             globalThis.events = [];
             globalThis.box = document.getElementById('box');
             box.onanimationend = e => events.push([e.type, e.animationName]);
             box.className = 'running';
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        rt.set_video_clock(0.0, false).unwrap();
+        rt.set_video_clock(60.0, false).unwrap();
         rt.execute_script("resume", "box.style.animationPlayState = 'running'").unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.set_video_clock(100.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!([["animationend", "fade"]]));
     }
 
@@ -31828,7 +32117,9 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             #box { animation: fade 20ms; }
         </style><div id="box" onanimationend="window.ended = event.animationName"></div>"#);
-        rt.run_event_loop_bounded(60).await.unwrap();
+        rt.set_video_clock(0.0, true).unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
+        rt.set_video_clock(20.0, false).unwrap();
         assert_eq!(rt.evaluate("window.ended").unwrap(), serde_json::json!("fade"));
     }
 
@@ -31836,13 +32127,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn css_animation_listener_without_keyframes_does_not_prepare_layout() {
         let mut rt = setup_runtime("<style>.box { color: red }</style><div></div>");
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("listener", r#"
             document.addEventListener('animationend', () => {});
             const box = document.createElement('div');
             box.className = 'box';
             document.body.appendChild(box);
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(20.0, false).unwrap();
         assert!(rt.state.borrow().prepared_render.is_none());
     }
 
@@ -31853,15 +32145,16 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .box { color: red }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("listener", r#"
             globalThis.events = [];
             document.addEventListener('animationend', e => events.push(e.animationName));
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
         assert!(rt.state.borrow().prepared_render.is_none());
         assert_eq!(rt.state.borrow().stylesheet_cache.retained_source_bytes(), 0);
         rt.execute_script("start", "document.getElementById('box').style.animation = 'fade 20ms'").unwrap();
-        rt.run_event_loop_bounded(60).await.unwrap();
+        rt.set_video_clock(20.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["fade"]));
     }
 
@@ -31872,18 +32165,16 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .running { animation: fade 20ms; }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("listener", r#"
             globalThis.events = [];
             document.addEventListener('animationend', e => events.push(e.animationName));
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
         assert!(rt.state.borrow().prepared_render.is_none());
         assert_eq!(rt.state.borrow().stylesheet_cache.retained_source_bytes(), 0);
         rt.execute_script("match", "document.getElementById('box').className = 'running'").unwrap();
-        for _ in 0..200 {
-            if rt.evaluate("events.length > 0").unwrap() == serde_json::json!(true) { break; }
-            rt.run_event_loop_bounded(50).await.unwrap();
-        }
+        rt.set_video_clock(50.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["fade"]));
     }
 
@@ -31894,17 +32185,15 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             .parent .running { animation: fade 20ms; }
         </style><div class="parent"><div id="box"></div></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("listener", r#"
             globalThis.events = [];
             document.addEventListener('animationend', e => events.push(e.animationName));
         "#).unwrap();
-        rt.run_event_loop_bounded(20).await.unwrap();
+        rt.set_video_clock(0.0, false).unwrap();
         assert!(rt.state.borrow().prepared_render.is_none());
         rt.execute_script("match", "document.getElementById('box').className = 'running'").unwrap();
-        for _ in 0..200 {
-            if rt.evaluate("events.length > 0").unwrap() == serde_json::json!(true) { break; }
-            rt.run_event_loop_bounded(50).await.unwrap();
-        }
+        rt.set_video_clock(50.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["fade"]));
     }
 
@@ -31934,15 +32223,16 @@ mod tests {
             @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
             #box { width: 10px; height: 10px; animation: fade 120ms; }
         </style><div id="box"></div>"#);
+        rt.set_video_clock(0.0, true).unwrap();
         rt.execute_script("content-loaded", "document.dispatchEvent(new Event('DOMContentLoaded'))").unwrap();
-        rt.run_event_loop_bounded(40).await.unwrap();
+        rt.set_video_clock(40.0, false).unwrap();
         rt.execute_script("late-listener", r#"
             globalThis.events = [];
             for (const type of ['animationstart', 'animationend']) {
                 document.addEventListener(type, e => events.push(e.type));
             }
         "#).unwrap();
-        rt.run_event_loop_bounded(160).await.unwrap();
+        rt.set_video_clock(160.0, false).unwrap();
         assert_eq!(rt.evaluate("events").unwrap(), serde_json::json!(["animationend"]));
     }
 

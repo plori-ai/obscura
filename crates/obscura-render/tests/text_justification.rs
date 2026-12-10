@@ -3,6 +3,9 @@
 use obscura_dom::parse_html;
 use obscura_render::{prepare_dom, Rect, RenderResourceCache};
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 fn character_rects(text: &str, width: usize, declarations: &str) -> Vec<Rect> {
     let tree = parse_html(&format!(
         "<style>body,p{{margin:0}}p{{font:17px/1 monospace;width:{width}px;{declarations}}}</style><p>{text}</p>"
@@ -55,4 +58,18 @@ fn paragraph_justification_leaves_the_final_line_at_start() {
     assert!(rects[6].y > rects[4].y);
     assert_eq!(rects[6].x, 0.);
     assert!(rects[7].x + rects[7].width < 63.);
+}
+
+#[test]
+fn wrapped_lines_align_using_layout_units() {
+    if font_config::rerun("wrapped_lines_align_using_layout_units", &["hintslight.conf", "hintfull.conf"]) { return; }
+    let text = "Quiet wide letters are easy to read when each line has enough space.";
+    let offset = text.find("read").unwrap() + 3;
+    for (alignment, left) in [("center", 99.109375), ("right", 104.234375), ("justify", 99.109375)] {
+        let rects = character_rects(text, 212, &format!(
+            "font:19px/25px 'Liberation Sans';text-rendering:geometricPrecision;text-align:{alignment}"
+        ));
+        assert!(rects[offset].y > rects[0].y);
+        assert_eq!(rects[offset].x, left, "{alignment}");
+    }
 }

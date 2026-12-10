@@ -378,6 +378,7 @@ pub(crate) struct DomTreeInner {
     // Whether the document was parsed in (full) quirks mode. In quirks mode CSS
     // class and id selectors match ASCII-case-insensitively.
     pub(crate) quirks: bool,
+    live_mutations: u64,
 }
 
 impl DomTreeInner {
@@ -393,6 +394,12 @@ impl DomTreeInner {
             let idx = self.nodes.len() as u32;
             self.nodes.push(None);
             NodeId(idx)
+        }
+    }
+
+    fn changed(&mut self, node: NodeId) {
+        if self.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(|node| node.connected) {
+            self.live_mutations = self.live_mutations.wrapping_add(1);
         }
     }
 
@@ -442,12 +449,18 @@ impl DomTree {
                 shadow_roots_by_host: HashMap::new(),
                 allow_declarative_shadow_roots: false,
                 quirks: false,
+                live_mutations: 0,
             }),
         }
     }
 
     pub fn document(&self) -> NodeId {
         self.inner.borrow().document
+    }
+
+    /// Counts changes to connected nodes and to document state; detached construction does not count.
+    pub fn live_mutations(&self) -> u64 {
+        self.inner.borrow().live_mutations
     }
 
     pub fn replace_external_stylesheet(
@@ -474,6 +487,7 @@ impl DomTree {
             },
         );
         inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        inner.changed(owner);
         true
     }
 
@@ -503,6 +517,7 @@ impl DomTree {
         sheet.sources.push(Arc::from(source));
         sheet.origin_clean &= origin_clean;
         inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        inner.changed(owner);
         true
     }
 
@@ -511,6 +526,7 @@ impl DomTree {
         let removed = inner.external_stylesheets.remove(&owner).is_some();
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+            inner.changed(owner);
         }
         removed
     }
@@ -525,6 +541,8 @@ impl DomTree {
         if properties.contains_key(&name) { return false; }
         Arc::make_mut(properties).insert(name, registration);
         inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        let document = inner.document;
+        inner.changed(document);
         true
     }
 
@@ -557,6 +575,7 @@ impl DomTree {
             if index > existing.len() || delete_count > existing.len() - index { return false; }
             existing.splice(index..index + delete_count, rules.into_iter().map(Arc::from));
         }
+        inner.changed(owner);
         true
     }
 
@@ -576,6 +595,7 @@ impl DomTree {
             .is_some_and(|sheet| sheet.cssom_rules.take().is_some());
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+            inner.changed(owner);
             if inner.external_stylesheets.get(&owner).is_some_and(|sheet| sheet.sources.is_empty()) {
                 inner.external_stylesheets.remove(&owner);
             }
@@ -619,10 +639,12 @@ impl DomTree {
             states.remove(name);
             if states.is_empty() { inner.custom_states.remove(&node); }
         }
+        inner.changed(node);
     }
 
     pub fn clear_custom_states(&self, node: NodeId) {
-        self.inner.borrow_mut().custom_states.remove(&node);
+        let mut inner = self.inner.borrow_mut();
+        if inner.custom_states.remove(&node).is_some() { inner.changed(node); }
     }
 
     pub fn form_control_state(&self, node: NodeId) -> Option<FormControlState> {
@@ -663,6 +685,8 @@ impl DomTree {
         if inner.focused == node && inner.focus_visible == visible { return false; }
         inner.focused = node;
         inner.focus_visible = visible;
+        let document = inner.document;
+        inner.changed(document);
         true
     }
 
@@ -686,6 +710,8 @@ impl DomTree {
             let Some(index) = list.iter().position(|&entry| entry == (node, kind)) else { return false };
             list.remove(index);
         }
+        let document = inner.document;
+        inner.changed(document);
         true
     }
 
@@ -734,6 +760,7 @@ impl DomTree {
                 inner.is_values.insert(node, value);
             }
         } else { inner.is_values.remove(&node); }
+        inner.changed(node);
     }
 
     /// Whether an upgraded custom element's definition is form-associated (listed, labelable and disableable).
@@ -746,6 +773,7 @@ impl DomTree {
         let mut inner = self.inner.borrow_mut();
         if inner.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(Node::is_element)
             && inner.form_associated.insert(node) {
+            inner.changed(node);
             drop(inner);
             self.invalidate_form_caches();
         }
@@ -758,6 +786,8 @@ impl DomTree {
             return false;
         }
         inner.hovered = node;
+        let document = inner.document;
+        inner.changed(document);
         true
     }
 
@@ -769,12 +799,18 @@ impl DomTree {
         let mut inner = self.inner.borrow_mut();
         if inner.nodes.get(node.index()).is_some_and(|entry| entry.as_ref().is_some_and(Node::is_element)) {
             update(inner.form_controls.entry(node).or_default());
+            inner.changed(node);
         }
     }
 
     /// Record whether the document was parsed in (full) quirks mode.
     pub fn set_quirks(&self, quirks: bool) {
-        self.inner.borrow_mut().quirks = quirks;
+        let mut inner = self.inner.borrow_mut();
+        if inner.quirks != quirks {
+            inner.quirks = quirks;
+            let document = inner.document;
+            inner.changed(document);
+        }
     }
 
     /// Whether the document is in (full) quirks mode, in which CSS class and id
@@ -939,12 +975,16 @@ impl DomTree {
             .and_then(|node| node.as_ref())
             .is_some_and(|node| node.connected);
         Self::set_subtree_connected(&mut inner, root, connected);
+        inner.changed(host);
         Ok(())
     }
 
     pub fn set_shadow_options(&self, root: NodeId, options: ShadowRootOptions) {
-        if let Some(info) = self.inner.borrow_mut().shadow_roots.get_mut(&root) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(info) = inner.shadow_roots.get_mut(&root) {
             info.options = options;
+            let host = info.host;
+            inner.changed(host);
         }
     }
 
@@ -1253,6 +1293,7 @@ impl DomTree {
         }
         let ownership_changed = form_cache_active
             && inner.nodes.get(id.index()).and_then(Option::as_ref).map(FormOwnershipKey::of) != old_key;
+        inner.changed(id);
         drop(inner);
         if ownership_changed { self.invalidate_form_caches(); }
         result
@@ -1343,6 +1384,7 @@ impl DomTree {
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, child_id, true);
         }
+        inner.changed(parent_id);
     }
 
     pub fn insert_before(&self, existing_id: NodeId, new_sibling_id: NodeId) {
@@ -1428,6 +1470,7 @@ impl DomTree {
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, new_sibling_id, true);
         }
+        inner.changed(parent_id);
     }
 
     pub fn detach(&self, node_id: NodeId) {
@@ -1457,6 +1500,9 @@ impl DomTree {
                 !Self::ordinary_ancestor(nodes, node_id, *control)
                     && !Self::ordinary_ancestor(nodes, node_id, *form)
             });
+        }
+        if parent_id.is_some() {
+            inner.changed(node_id);
         }
         if disconnect && inner
             .nodes
@@ -2427,6 +2473,7 @@ impl DomTree {
                 if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
                     if let NodeData::Text { contents } = &mut node.data {
                         contents.push_str(text);
+                        inner.changed(last_child_id);
                         return;
                     }
                 }
@@ -2795,6 +2842,30 @@ mod tests {
         tree.detach(first);
         assert_eq!(tree.find_child(parent, Node::is_element), Some(last));
         assert_eq!(tree.find_child(NodeId::new(u32::MAX), |_| true), None);
+    }
+
+    #[test]
+    fn live_mutations_count_changes_to_the_connected_document_only() {
+        let tree = crate::parse_html("<!doctype html><main id='root'><p>text</p><template id='t'></template></main>");
+        let root = tree.get_element_by_id("root").unwrap();
+        let template = tree.get_element_by_id("t").unwrap();
+        let start = tree.live_mutations();
+        assert!(tree.is_inclusive_ancestor(tree.document(), root));
+        assert!(tree.next_in_subtree(tree.document(), root).is_some());
+        let _ = (tree.children(root), tree.form_owner(root), tree.template_contents(template));
+        let detached = element(&tree, "div");
+        let child = element(&tree, "span");
+        tree.append_child(detached, child);
+        tree.with_node_mut(child, |node| node.set_attribute("class", "x".into()));
+        tree.set_custom_state(detached, "on", true);
+        tree.detach(child);
+        assert_eq!(tree.live_mutations(), start);
+        tree.append_child(root, detached);
+        assert_eq!(tree.live_mutations(), start + 1);
+        tree.with_node_mut(detached, |node| node.set_attribute("class", "y".into()));
+        tree.set_quirks(true);
+        tree.detach(detached);
+        assert_eq!(tree.live_mutations(), start + 4);
     }
 
     #[test]

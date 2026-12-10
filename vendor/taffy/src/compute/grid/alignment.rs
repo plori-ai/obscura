@@ -87,7 +87,7 @@ pub(super) fn align_and_position_item(
 
     let overflow = style.overflow();
     let scrollbar_width = style.scrollbar_width();
-    let aspect_ratio = style.aspect_ratio();
+    let aspect_ratio = style.layout_aspect_ratio();
     let justify_self = style.justify_self();
     let align_self = style.align_self();
 

@@ -1,4 +1,4 @@
-use ab_glyph::{Font, FontRef, GlyphId};
+use ab_glyph::{Font, FontRef};
 use obscura_dom::{DomTree, tree::NodeId};
 use tiny_skia::Point;
 
@@ -53,7 +53,7 @@ impl PreparedRender {
         Some(rect)
     }
 
-    pub fn svg_text_cells(&self, tree: &DomTree, id: NodeId) -> Vec<[f32; 8]> {
+    pub fn svg_text_cells(&self, tree: &DomTree, id: NodeId) -> Vec<[f32; 9]> {
         let Some(text) = std::iter::once(id).chain(tree.ancestors(id)).find(|&node| {
             tree.with_node(node, |n| {
                 n.as_element().is_some_and(|e| e.local.as_ref() == "text")
@@ -94,8 +94,13 @@ impl PreparedRender {
         let Some(selected) = selected else {
             return Vec::new();
         };
+        let inherited = tree.borrow_node(text).and_then(|node| node.parent)
+            .and_then(|parent| self.layout.styles.get(&parent));
+        let letter = inherited.and_then(|style| style.letter_spacing).unwrap_or(0.);
+        let word = inherited.and_then(|style| style.word_spacing).unwrap_or(0.);
+        let size = inherited.and_then(|style| style.font_size).unwrap_or(16.);
         let mut markup = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\">",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" font-size=\"{size}\" letter-spacing=\"{letter}\" word-spacing=\"{word}\">",
             self.viewport.0.max(1.),
             self.viewport.1.max(1.)
         );
@@ -121,7 +126,7 @@ impl PreparedRender {
         let mut options = usvg::Options::default();
         options.fontdb = self.svg_fonts.clone().unwrap_or_else(super::svg_font_database);
         options.font_family = options.fontdb.family_name(&usvg::fontdb::Family::Serif).to_owned();
-        options.font_resolver.select_font = crate::inline::platform_fonts::svg_font_selector();
+        options.font_resolver = crate::inline::platform_fonts::svg_font_resolver();
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         let Ok(svg) = usvg::Tree::from_str(&markup, &options) else {
             return Vec::new();
@@ -149,49 +154,47 @@ impl PreparedRender {
                         if !selected.contains(&byte) {
                             continue;
                         }
-                        let Some((advance, ascent, descent)) = svg
+                        let Some((ascent, descent)) = svg
                             .fontdb()
                             .with_face_data(glyph.font, |data, index| {
                                 let font = FontRef::try_from_slice_and_index(data, index).ok()?;
-                                Some((
-                                    font.h_advance_unscaled(GlyphId(glyph.id.0)),
-                                    font.ascent_unscaled(),
-                                    font.descent_unscaled(),
-                                ))
+                                Some((font.ascent_unscaled(), font.descent_unscaled()))
                             })
                             .flatten()
                         else {
                             continue;
                         };
-                        let ts = glyph.transform();
-                        let mut corners = [
-                            Point::from_xy(0., -ascent),
-                            Point::from_xy(advance, -ascent),
-                            Point::from_xy(0., -descent),
-                            Point::from_xy(advance, -descent),
-                        ];
-                        let mut pen = [Point::from_xy(0., 0.), Point::from_xy(advance, 0.)];
-                        let mode = modes.get(modes.partition_point(|(end, _)| *end <= byte)).map(|m| m.1);
-                        if matches!(mode, Some(crate::WritingMode::VerticalRl | crate::WritingMode::VerticalLr | crate::WritingMode::SidewaysRl)) {
-                            let center = -(ascent + descent) / 2.;
-                            for p in &mut pen { p.y = center; }
+                        let count = glyph.text.encode_utf16().count();
+                        if count == 0 {
+                            continue;
                         }
-                        ts.map_points(&mut corners);
-                        ts.map_points(&mut pen);
-                        let left = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-                        let right = corners
-                            .iter()
-                            .map(|p| p.x)
-                            .fold(f32::NEG_INFINITY, f32::max);
-                        let top = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-                        let bottom = corners
-                            .iter()
-                            .map(|p| p.y)
-                            .fold(f32::NEG_INFINITY, f32::max);
-                        let cell = [
-                            pen[0].x, pen[0].y, pen[1].x, pen[1].y, left, top, right, bottom,
-                        ];
-                        cells.extend(glyph.text.encode_utf16().map(|_| cell));
+                        let advance = glyph.advance() / count as f32;
+                        let ts = glyph.transform();
+                        let mode = modes.get(modes.partition_point(|(end, _)| *end <= byte)).map(|m| m.1);
+                        let pen_y = if matches!(mode, Some(crate::WritingMode::VerticalRl | crate::WritingMode::VerticalLr | crate::WritingMode::SidewaysRl)) {
+                            -(ascent + descent) / 2.
+                        } else {
+                            0.
+                        };
+                        for index in 0..count {
+                            let x = index as f32 * advance;
+                            let x0 = x.min(x + advance);
+                            let x1 = x.max(x + advance);
+                            let mut points = [
+                                Point::from_xy(x0, pen_y), Point::from_xy(x1, pen_y),
+                                Point::from_xy(x0, -ascent), Point::from_xy(x1, -ascent),
+                                Point::from_xy(x0, -descent), Point::from_xy(x1, -descent),
+                            ];
+                            ts.map_points(&mut points);
+                            let [start, end, ..] = points;
+                            let corners = &points[2..];
+                            let left = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                            let right = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                            let top = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                            let bottom = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                            let length = (end.x - start.x).hypot(end.y - start.y).copysign(advance);
+                            cells.push([start.x, start.y, end.x, end.y, left, top, right, bottom, length]);
+                        }
                     }
                 }
             }

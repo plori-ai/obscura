@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG text stroke outline and paint order</title>
+<style>
+  body { margin: 0; background: #eff8dc }
+  text {
+    font: 900 246px sans-serif;
+    fill: #ef7652;
+    stroke: #a94d39;
+    stroke-width: 3px;
+    stroke-linejoin: round;
+    paint-order: stroke;
+  }
+  .larger { font-size: 257px }
+  .scaled { font-size: 123px }
+  .miter { stroke-linejoin: miter; stroke-width: 12px; stroke-miterlimit: 8 }
+</style>
+<svg width="820" height="580">
+  <text><tspan x="16" y="270">4</tspan><tspan x="276" y="270" text-rendering="geometricPrecision">4</tspan></text>
+  <text x="536" y="270" class="larger">4</text>
+  <g transform="translate(16 550) scale(2)">
+    <text class="scaled">4</text>
+  </g>
+  <text x="276" y="550" class="miter">4</text>
+  <text x="536" y="550" style="paint-order:fill">6</text>
+</svg>

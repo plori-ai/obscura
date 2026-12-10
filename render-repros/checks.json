@@ -548,5 +548,14 @@
     {"name": "functional percentage row retains its fixed math basis", "color": "#c2255c", "x": 20, "y": 100, "width": 300, "height": 20},
     {"name": "fixed percentage table keeps its first declared column", "color": "#e8590c", "x": 20, "y": 180, "width": 80, "height": 20},
     {"name": "fixed percentage table keeps its second declared column", "color": "#0b7285", "x": 100, "y": 180, "width": 120, "height": 20}
+  ],
+  "svg-root-transform-cascade": [
+    {"name": "CSS transform replaces the root attribute", "color": "#e7bd6b", "x": 95, "y": 88, "width": 130, "height": 50},
+    {"name": "Individual translate composes with the root attribute", "color": "#2dd4bf", "x": 291, "y": 52, "width": 54, "height": 29},
+    {"name": "CSS none cancels the root attribute", "color": "#93c5fd", "x": 480, "y": 54, "width": 26, "height": 40},
+    {"name": "An important inline matrix moves the root once", "color": "#fda4af", "x": 482, "y": 148, "width": 28, "height": 26},
+    {"name": "The default nested view reference has zero origin", "color": "#fde68a", "x": 242, "y": 244, "width": 15, "height": 24},
+    {"name": "The inner viewport applies its element transform once", "color": "#c084fc", "x": 488, "y": 247, "width": 54, "height": 29},
+    {"name": "The foreign object transform maps its HTML contents once", "color": "#34d399", "x": 519, "y": 367, "width": 31, "height": 17}
   ]
 }

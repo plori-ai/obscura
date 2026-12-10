@@ -116,6 +116,19 @@ pub(super) struct Context<'a> {
     checking: bool,
 }
 
+fn container_scale(unit: &str, context: Context) -> Option<f32> {
+    let size = match unit {
+        "cqw" => context.container_size?[0],
+        "cqh" => context.container_size?[1],
+        "cqi" => context.container_logical?[0],
+        "cqb" => context.container_logical?[1],
+        "cqmin" => { let [i, b] = context.container_logical?; i.min(b) }
+        "cqmax" => { let [i, b] = context.container_logical?; i.max(b) }
+        _ => return None,
+    };
+    Some(size / 100.)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Expr {
     Literal(f64, String),
@@ -202,19 +215,14 @@ impl Expr {
                     "rch" => context.glyphs.map(|g| g[1][0]), "rex" => context.glyphs.map(|g| g[1][1]),
                     "lh" => context.line, "rlh" => context.root_line, _ => None,
                 };
-                if let Some(scale) = line { return Self::Literal(n * f64::from(scale), "px".into()); }
+                if let Some(scale) = line.or_else(|| container_scale(&unit, context)) {
+                    return Self::Literal(n * f64::from(scale), "px".into());
+                }
                 if let Some(cx) = context.lengths {
                     let scale = match unit.as_str() {
                         "%" if context.resolve_percent => {
                             return Self::Literal(((n as f32 / 100.) * cx.percent_base) as f64, "px".into());
                         }
-                        "cqw" | "cqh" => context.container_size.map(|size| size[usize::from(unit == "cqh")] / 100.),
-                        "cqi" | "cqb" | "cqmin" | "cqmax" => context.container_logical.map(|[i, b]| {
-                            (match unit.as_str() {
-                                "cqi" => i, "cqb" => b,
-                                "cqmin" => i.min(b), _ => i.max(b),
-                            }) / 100.
-                        }),
                         "rem" => Some(cx.rem_px), "em" => Some(cx.em_px),
                         "ch" => Some(cx.ch_px), "ex" => Some(cx.em_px * 0.528_320_3),
                         "vw" | "svw" | "lvw" | "dvw" => Some(cx.vw),
@@ -551,13 +559,15 @@ fn nested_grammar(name: &str) -> Option<Grammar> {
 fn components(p: &mut cssparser::Parser, grammar: Option<Grammar>, specified: bool, context: Context, depth: usize) -> Option<String> {
     use cssparser::Token;
     if depth >= super::MAX_CSS_MATH_NESTING { return None; }
+    let relative_lengths = context.line.is_some() || context.container_size.is_some();
     let mut out = String::new();
     loop {
         let state = p.state();
         let Ok(token) = p.next_including_whitespace_and_comments().cloned() else { break };
-        if context.line.is_some() {
+        if relative_lengths {
             if let Token::Dimension { unit, .. } = &token {
-                if unit.eq_ignore_ascii_case("lh") || unit.eq_ignore_ascii_case("rlh") {
+                if (context.line.is_some() && (unit.eq_ignore_ascii_case("lh") || unit.eq_ignore_ascii_case("rlh")))
+                    || (context.container_size.is_some() && unit.as_bytes().get(..2).is_some_and(|p| p.eq_ignore_ascii_case(b"cq"))) {
                     let (value, unit) = parser::numeric_token(&token, p.slice_from(state.position()))?;
                     out.push_str(&Expr::literal(value, &unit)?.simplify(context).css(false));
                     continue;
@@ -585,8 +595,8 @@ fn components(p: &mut cssparser::Parser, grammar: Option<Grammar>, specified: bo
                 continue;
             }
             let nested = nested_grammar(&name);
-            (nested.is_some() || context.siblings.is_some() || context.line.is_some()).then_some((nested, ')'))
-        } else if context.line.is_some() {
+            (nested.is_some() || context.siblings.is_some() || relative_lengths).then_some((nested, ')'))
+        } else if relative_lengths {
             match token {
                 Token::ParenthesisBlock => Some((grammar, ')')),
                 Token::SquareBracketBlock => Some((None, ']')),
@@ -690,6 +700,12 @@ pub(super) fn resolve_line_units(text: &str, line: f32, root_line: f32) -> Optio
     let mut input = cssparser::ParserInput::new(text);
     components(&mut cssparser::Parser::new(&mut input), None, false,
         Context { line: Some(line), root_line: Some(root_line), ..Default::default() }, 0)
+}
+
+pub(super) fn resolve_container_units(text: &str, [w, h, i, b]: [f32; 4]) -> Option<String> {
+    let mut input = cssparser::ParserInput::new(text);
+    components(&mut cssparser::Parser::new(&mut input), None, false,
+        Context { container_size: Some([w, h]), container_logical: Some([i, b]), ..Default::default() }, 0)
 }
 
 pub(super) fn image_with_siblings(value: &str, siblings: (usize, usize)) -> Option<String> {

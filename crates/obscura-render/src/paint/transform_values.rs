@@ -2,7 +2,8 @@ use crate::{Dimension, LayoutStyle, Rect, TransformLength, TransformOp};
 use super::{css_number, PreparedRender};
 
 impl PreparedRender {
-    pub fn offset_parent(&self, tree: &obscura_dom::DomTree, element: obscura_dom::NodeId) -> Option<obscura_dom::NodeId> {
+    /// `filtered` skips ancestors outside the element's ancestor trees, open or closed, as Chrome's offsetParent does.
+    pub fn offset_parent(&self, tree: &obscura_dom::DomTree, element: obscura_dom::NodeId, filtered: bool) -> Option<obscura_dom::NodeId> {
         let style = self.layout.styles.get(&element)?;
         if style.display_contents || !self.layout.rects.contains_key(&element) { return None; }
         let html_name = |id| tree.with_node(id, |node| node.as_element().and_then(|name|
@@ -13,7 +14,7 @@ impl PreparedRender {
             ancestor = crate::dom::rendered_parent(tree, id);
             let Some(parent) = self.layout.styles.get(&id) else { continue };
             if parent.display_contents { continue; }
-            if tree.has_shadow_roots() && closed_shadow_hidden(tree, id, element) {
+            if filtered && tree.has_shadow_roots() && outside_ancestor_trees(tree, id, element) {
                 if parent.position_fixed && self.viewport_fixed.contains(&id) { return None; }
                 continue;
             }
@@ -40,15 +41,8 @@ impl PreparedRender {
     }
 }
 
-fn closed_shadow_hidden(tree: &obscura_dom::DomTree, mut ancestor: obscura_dom::NodeId, element: obscura_dom::NodeId) -> bool {
-    while let Some(root) = tree.containing_shadow_root(ancestor) {
-        let Some(info) = tree.shadow_root_info(root) else { break };
-        if info.mode == obscura_dom::tree::ShadowRootMode::Closed && !tree.is_host_including_inclusive_ancestor(root, element) {
-            return true;
-        }
-        ancestor = info.host;
-    }
-    false
+fn outside_ancestor_trees(tree: &obscura_dom::DomTree, ancestor: obscura_dom::NodeId, element: obscura_dom::NodeId) -> bool {
+    tree.containing_shadow_root(ancestor).is_some_and(|root| !tree.is_host_including_inclusive_ancestor(root, element))
 }
 
 fn function(op: &TransformOp, style: &LayoutStyle, rect: &Rect, root: f32, viewport: (f32,f32)) -> Option<String> {

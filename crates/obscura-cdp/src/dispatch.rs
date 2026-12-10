@@ -100,6 +100,7 @@ pub struct CdpContext {
     /// Reached phases of the current main-frame document, retained for late
     /// subscribers even when no session was listening at completion time.
     pub(crate) lifecycle_timestamps: HashMap<String, [Option<f64>; 5]>,
+    pub(crate) pending_navigation_loads: HashMap<String, (Option<String>, bool)>,
     // Legacy direct-embedder configuration. Protocol-created worlds live only
     // in `page_isolated_worlds`, so this vector does not grow with page churn.
     pub isolated_worlds: Vec<String>,
@@ -211,6 +212,7 @@ impl CdpContext {
             network_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),
             lifecycle_timestamps: HashMap::new(),
+            pending_navigation_loads: HashMap::new(),
             preload_counter: 0,
             fetch_intercept: FetchInterceptState::new(),
             intercept_tx: None,
@@ -391,6 +393,7 @@ impl CdpContext {
         self.pages.retain(|p| p.id != id);
         self.current_loader_ids.remove(id);
         self.lifecycle_timestamps.remove(id);
+        self.pending_navigation_loads.remove(id);
         self.nav_events_emitted.remove(id);
         self.announced_frames.remove(id);
         self.binding_sessions.retain(|_, owners| {
@@ -976,6 +979,7 @@ pub(crate) async fn dispatch_with_deferred(
 }
 
 pub(crate) fn drain_runtime_events(ctx: &mut CdpContext) {
+    domains::page::drain_navigation_loads(ctx);
     let mut drained = Vec::new();
     for page in &mut ctx.pages {
         let runtime_events = page.take_pending_runtime_events();

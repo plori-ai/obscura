@@ -1,5 +1,6 @@
 Obscura
-Copyright 2026 the Obscura authors and contributors.
+Copyright 2026 Plori AI.
+Portions copyright the original Obscura authors (see below).
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 It is based on Obscura by its original authors,
@@ -10,3 +11,8 @@ This product includes third-party software, fonts and data, among them V8,
 the Liberation, DejaVu and Noto Color Emoji fonts, Unicode CLDR data and
 material derived from W3C specifications. Their copyright notices and licence
 texts are reproduced in THIRD-PARTY-LICENSES.
+
+The raster backend includes Skia and SkCMS. The Linux build includes libpng
+and zlib and is based in part on the work of the FreeType Team.
+Portions of this software are copyright © 2026 The FreeType Project
+(https://freetype.org). All rights reserved.

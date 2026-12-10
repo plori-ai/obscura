@@ -747,22 +747,24 @@ class IDBFactory {
 }
 for (const [klass, events] of [[IDBRequest,['success','error']], [IDBOpenDBRequest,['blocked','upgradeneeded']],
   [IDBTransaction,['complete','abort','error']], [IDBDatabase,['versionchange','close','error','abort']]]) {
-  for (const type of events) Object.defineProperty(klass.prototype,'on'+type,{
-    get(){return _idbSlot(this).handlers[type] || null;},
-    set(value){
-      const slot = _idbSlot(this);
-      slot.handlers[type] = typeof value === 'function' ? value : null;
-      if (!slot.handlers[type]) {
-        if (slot.handlerListeners[type]) _eventTargetRemove(this,type,slot.handlerListeners[type],false);
-        delete slot.handlerListeners[type];
-      } else if (!slot.handlerListeners[type]) {
-        const callback = event => {if (slot.handlers[type]?.call(this,event) === false) event.preventDefault();};
-        slot.handlerListeners[type] = callback;
-        _eventTargetAdd(this,type,callback,false);
-      }
-    },
-    configurable:true,enumerable:true,
-  });
+  for (const type of events) {
+    const key = 'on' + type;
+    Object.defineProperty(klass.prototype,key,Object.getOwnPropertyDescriptor({
+      get [key](){return _idbSlot(this).handlers[type] || null;},
+      set [key](value){
+        const slot = _idbSlot(this);
+        slot.handlers[type] = typeof value === 'function' ? value : null;
+        if (!slot.handlers[type]) {
+          if (slot.handlerListeners[type]) _eventTargetRemove(this,type,slot.handlerListeners[type],false);
+          delete slot.handlerListeners[type];
+        } else if (!slot.handlerListeners[type]) {
+          const callback = event => {if (slot.handlers[type]?.call(this,event) === false) event.preventDefault();};
+          slot.handlerListeners[type] = callback;
+          _eventTargetAdd(this,type,callback,false);
+        }
+      },
+    },key));
+  }
 }
 for (const klass of [IDBRequest,IDBTransaction,IDBDatabase]) {
   Object.setPrototypeOf(klass.prototype,EventTarget.prototype);

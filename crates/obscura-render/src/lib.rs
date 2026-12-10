@@ -141,7 +141,13 @@ pub mod frame_change;
 #[cfg(feature = "paint")]
 pub mod damage;
 #[cfg(feature = "paint")]
+pub mod recording;
+#[cfg(feature = "paint")]
+mod capture_resample;
+#[cfg(feature = "paint")]
 mod paint;
+#[cfg(feature = "paint")]
+mod raster;
 #[cfg(feature = "paint")]
 pub use paint::{frame_stats, set_image_user_agent};
 #[cfg(feature = "paint")]
@@ -351,6 +357,10 @@ pub mod inline {
 
         pub(crate) fn measure_word(&mut self, _idx: usize) -> (f32, f32) {
             (0.0, 0.0)
+        }
+
+        pub(crate) fn orthogonal_width(&mut self, _idx: usize, _inline: Option<f32>) -> Option<f32> {
+            None
         }
     }
 
@@ -1357,6 +1367,8 @@ pub struct LayoutStyle {
     pub(crate) background_image_css: Option<std::sync::Arc<str>>,
     pub(crate) inherited_image_sources: u8,
     pub(crate) image_uses_line_units: bool,
+    pub(crate) image_container_bases: Option<[f32; 4]>,
+    pub(crate) image_ch: Option<f32>,
     pub(crate) mask_image_css: Option<std::sync::Arc<str>>,
     pub(crate) image_longhands: Option<std::sync::Arc<std::collections::BTreeMap<&'static str, String>>>,
     pub(crate) box_shadow_css: Option<std::sync::Arc<str>>,
@@ -1439,6 +1451,7 @@ pub struct LayoutStyle {
     /// eagerly treating `9vw` as the number 9 made responsive headings pin to
     /// the minimum arm of their clamp.
     pub font_size_expression: Option<String>,
+    pub(crate) local_font_size: bool,
     /// Computed `letter-spacing` in CSS pixels. This inherited property is
     /// resolved top-down because `em` is relative to the element's own
     /// computed font size while `rem` and viewport units need live context.
@@ -1452,12 +1465,14 @@ pub struct LayoutStyle {
     /// Keeping this provenance distinguishes an explicit zero from the
     /// `normal` initial value while resolving the inherited property.
     pub letter_spacing_non_normal: Option<bool>,
+    pub(crate) geometric_text_rendering: Option<bool>,
     /// Additional used advance per word separator in CSS pixels.
     pub word_spacing: Option<f32>,
     /// Relative length retained until the element's font size is resolved.
     pub word_spacing_raw: Option<Dimension>,
     pub(crate) word_spacing_expression: Option<String>,
     pub(crate) word_spacing_fraction: f32,
+    pub(crate) local_text_spacing: [bool; 2],
     /// Specified CSS font weight during cascade (`1..1000`, `bolder`, or
     /// `lighter`), normalized to its numeric computed value by the inheritance
     /// pass before layout and shaping.
@@ -1596,6 +1611,8 @@ pub struct LayoutStyle {
     pub inset: [Option<Dimension>; 4], // top, right, bottom, left
     /// Deferred functional inset expressions in top/right/bottom/left order.
     pub inset_expressions: [Option<String>; 4],
+    /// Percentage inset expressions that layout resolves against the used containing block size.
+    pub(crate) inset_calc: [Option<std::sync::Arc<crate::style::GridCalcExpression>>; 4],
 
     /// `overflow`/-x/-y other than `visible`: clips this element's descendants
     /// to its border box during paint. This is what makes the ubiquitous
@@ -2018,6 +2035,15 @@ pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 pub(crate) const CB_TRIGGER_PRESERVE_3D: u16 = 1 << 10;
 
 impl LayoutStyle {
+    pub(crate) fn point_filters(&self) -> Option<&[FilterOperation]> {
+        let filters = self.filter_color_ops.as_deref().unwrap_or_default();
+        (self.filter_blur.as_deref().is_none_or(|blur| blur.is_empty()) && !self.has_css_mask_or_clip() && self.backdrop_filter.is_none()
+            && self.mix_blend_mode.is_none() && filters.iter().map(crate::style::filter_math::used).all(|op| matches!(op,
+                FilterOperation::Brightness(_) | FilterOperation::Contrast(_) | FilterOperation::Grayscale(_)
+                | FilterOperation::Invert(_) | FilterOperation::Sepia(_) | FilterOperation::Saturate(_)
+                | FilterOperation::HueRotate(_) | FilterOperation::Opacity(_)))).then_some(filters)
+    }
+
     pub(crate) fn replaced_box_adjustment(&self) -> taffy::Size<f32> {
         if self.box_sizing == BoxSizing::BorderBox {
             taffy::Size {
@@ -3204,11 +3230,26 @@ fn initialize_grid_calc_contexts(
     }
 }
 
+// Box geometry is represented in units of 1/64 CSS px.
+pub(crate) fn box_layout_unit(value: f32) -> f32 {
+    (value * 64.).trunc() / 64.
+}
+
+fn local_border_box(layout: &taffy::Layout) -> Rect {
+    Rect {
+        x: box_layout_unit(layout.location.x),
+        y: box_layout_unit(layout.location.y),
+        width: box_layout_unit(layout.size.width),
+        height: box_layout_unit(layout.size.height),
+    }
+}
+
 pub(crate) fn new_taffy_tree<NodeContext>() -> TaffyTree<NodeContext> {
     let mut tree = TaffyTree::new();
     // Every opaque handle is backed by an Arc retained in the LayoutStyle
     // map/input tree, which outlives all computations on `tree`.
     tree.set_calc_resolver(crate::style::resolve_grid_calc);
+    tree.disable_rounding();
     tree
 }
 
@@ -3226,12 +3267,7 @@ fn build_node(tree: &mut TaffyTree, node: &LayoutNode) -> NodeId {
 fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
     let layout = tree.layout(id).expect("taffy layout");
     NodeRect {
-        border_box: Rect {
-            x: layout.location.x,
-            y: layout.location.y,
-            width: layout.size.width,
-            height: layout.size.height,
-        },
+        border_box: local_border_box(layout),
         children: tree
             .children(id)
             .unwrap_or_default()
@@ -3390,6 +3426,10 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         if let Some(ar) = style.aspect_ratio {
             if ar.is_finite() && ar > 0.0 {
                 s.aspect_ratio = Some(ar);
+                let natural = style.replaced_intrinsic.and_then(|size| size.width.zip(size.height));
+                s.aspect_ratio_dimensions = natural.filter(|&(w, h)| w / h == ar)
+                    .or(style.preferred_ratio.pair)
+                    .map(|(width, height)| taffy::Size { width, height });
             }
         }
     }
@@ -3497,12 +3537,11 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     if let Some(pos) = style.position {
         s.position = pos;
         if !style.position_sticky {
-            s.inset = taffy::Rect {
-                top: inset_lpa(style.inset[0]),
-                right: inset_lpa(style.inset[1]),
-                bottom: inset_lpa(style.inset[2]),
-                left: inset_lpa(style.inset[3]),
+            let inset = |index: usize| match (&style.inset_calc[index], style.inset[index]) {
+                (Some(calc), Some(_)) => taffy::style::LengthPercentageAuto::calc(std::sync::Arc::as_ptr(calc).cast()),
+                (_, value) => inset_lpa(value),
             };
+            s.inset = taffy::Rect { top: inset(0), right: inset(1), bottom: inset(2), left: inset(3) };
         }
     }
 
@@ -3535,7 +3574,7 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
 
 fn inset_lpa(v: Option<Dimension>) -> taffy::style::LengthPercentageAuto {
     match v {
-        Some(Dimension::Px(px)) => taffy::style::LengthPercentageAuto::length(px),
+        Some(Dimension::Px(px)) => taffy::style::LengthPercentageAuto::length(box_layout_unit(px)),
         Some(Dimension::Percent(p)) => taffy::style::LengthPercentageAuto::percent(p),
         // Relative units are resolved to Px before layout; unresolved leftovers
         // and `auto`/absent both map to Auto.
@@ -3545,7 +3584,7 @@ fn inset_lpa(v: Option<Dimension>) -> taffy::style::LengthPercentageAuto {
 
 fn dimension(v: Dimension) -> taffy::style::Dimension {
     match v {
-        Dimension::Px(px) => taffy::style::Dimension::length(px),
+        Dimension::Px(px) => taffy::style::Dimension::length(box_layout_unit(px)),
         Dimension::Percent(p) => taffy::style::Dimension::percent(p),
         Dimension::Auto => taffy::style::Dimension::auto(),
         // Relative units are resolved to Px before layout; if one slips
@@ -3575,7 +3614,7 @@ fn rect_lp_percent(
 ) -> taffy::Rect<taffy::style::LengthPercentage> {
     let side = |value, percent| match percent {
         Some(percent) => taffy::style::LengthPercentage::percent(percent),
-        None => taffy::style::LengthPercentage::length(value),
+        None => taffy::style::LengthPercentage::length(box_layout_unit(value)),
     };
     taffy::Rect {
         top: side(e.top, percent[0]),
@@ -3590,7 +3629,7 @@ fn rect_auto(e: Edges, auto: [bool; 4]) -> taffy::Rect<taffy::style::LengthPerce
         if is_auto {
             taffy::style::LengthPercentageAuto::auto()
         } else {
-            taffy::style::LengthPercentageAuto::length(value)
+            taffy::style::LengthPercentageAuto::length(box_layout_unit(value))
         }
     };
     taffy::Rect {

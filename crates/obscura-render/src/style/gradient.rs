@@ -390,11 +390,6 @@ impl<'a> Gradient<'a> {
         })
     }
 
-    pub(super) fn needs_color_ramp(&self) -> bool {
-        self.method.map_or_else(|| self.default_space(), |m| m.space) != ColorSpace::Srgb.into()
-            || self.stops.iter().any(|s| s.color.is_none() || matches!(s.color, Some((CssColor::Legacy(c), _)) if !c.flags.missing().is_empty()))
-    }
-
     fn default_space(&self) -> InterpolationSpace {
         if self.stops.iter().all(Stop::legacy) {
             ColorSpace::Srgb.into()
@@ -478,9 +473,9 @@ impl Gradient<'_> {
         let stops = colors.iter().zip(&positions)
             .map(|(color, pos)| (color.to_rgba8(), pos.as_deref().and_then(fraction))).collect();
         let mut lengths = positions;
-        let ramp = self.needs_color_ramp().then(|| super::image_values::ColorRamp {
+        let ramp = super::image_values::ColorRamp {
             colors, hints: hints.into_iter().map(|(index, pos)| (index, pos.clone())).collect(), space, hue,
-        });
+        };
         let (shape, at) = self
             .geometry
             .split_once("at ")

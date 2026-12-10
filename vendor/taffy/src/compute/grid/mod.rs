@@ -102,10 +102,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let style = tree.get_grid_container_style(node);
     let direction = style.direction();
     let vertical_axis_reversed = style.vertical_axis_reversed();
+    let inline_axis = if style.vertical_writing_mode() { AbstractAxis::Block } else { AbstractAxis::Inline };
 
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
-    let aspect_ratio = style.aspect_ratio();
+    let aspect_ratio = style.layout_aspect_ratio();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border = padding + border;
@@ -130,7 +131,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
             .maybe_add(box_sizing_adjustment)
-            .transfer_ratio(style.aspect_ratio(), aspect_ratio_adjustment)
+            .transfer_ratio(style.layout_aspect_ratio(), aspect_ratio_adjustment)
     } else {
         Size::NONE
     };
@@ -180,6 +181,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     let outer_node_size =
         known_dimensions.or(preferred_size).maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+
+    // The track sizing algorithm operates on the grid container's content box, so the min/max sizes
+    // (which are border-box sizes) need converting to content-box sizes before being passed to it
+    let inner_min_size = min_size.maybe_sub(content_box_inset.sum_axes());
+    let inner_max_size = max_size.maybe_sub(content_box_inset.sum_axes());
     let mut inner_node_size = Size {
         width: outer_node_size.width.map(|space| space - content_box_inset.horizontal_axis_sum()),
         height: outer_node_size.height.map(|space| space - content_box_inset.vertical_axis_sum()),
@@ -372,8 +378,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     track_sizing_algorithm(
         tree,
         AbstractAxis::Inline,
-        min_size.get(AbstractAxis::Inline),
-        max_size.get(AbstractAxis::Inline),
+        inline_axis,
+        inner_min_size.get(AbstractAxis::Inline),
+        inner_max_size.get(AbstractAxis::Inline),
         justify_content,
         align_content,
         available_grid_space,
@@ -395,8 +402,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     track_sizing_algorithm(
         tree,
         AbstractAxis::Block,
-        min_size.get(AbstractAxis::Block),
-        max_size.get(AbstractAxis::Block),
+        inline_axis,
+        inner_min_size.get(AbstractAxis::Block),
+        inner_max_size.get(AbstractAxis::Block),
         align_content,
         justify_content,
         available_grid_space,
@@ -519,8 +527,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         track_sizing_algorithm(
             tree,
             AbstractAxis::Inline,
-            min_size.get(AbstractAxis::Inline),
-            max_size.get(AbstractAxis::Inline),
+            inline_axis,
+            inner_min_size.get(AbstractAxis::Inline),
+            inner_max_size.get(AbstractAxis::Inline),
             justify_content,
             align_content,
             available_grid_space,
@@ -581,8 +590,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             track_sizing_algorithm(
                 tree,
                 AbstractAxis::Block,
-                min_size.get(AbstractAxis::Block),
-                max_size.get(AbstractAxis::Block),
+                inline_axis,
+                inner_min_size.get(AbstractAxis::Block),
+                inner_max_size.get(AbstractAxis::Block),
                 align_content,
                 justify_content,
                 available_grid_space,

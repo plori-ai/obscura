@@ -496,6 +496,52 @@ fn sharp_gradient_hints_are_sampled_at_device_pixel_centers() {
 }
 
 #[test]
+fn gradient_background_edges_cover_device_pixels_like_a_color_fill() {
+    use obscura_render::{paint_prepared_region_with_scroll, CaptureRegion};
+    let edges = |declarations: &str, scale: f32, points: [(u32, u32); 4]| {
+        let html = format!("<style>*{{margin:0}}body{{background:white}}div{{position:absolute;left:1px;top:1px;width:6px;height:6px;{declarations}}}</style><div></div>");
+        let tree = parse_html(&html);
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (12., 12.), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0., 0.), &Default::default());
+        let image = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources, &scroll, CaptureRegion::new(0., 0., 12., 12., scale)).unwrap();
+        points.map(|(x, y)| image.pixel(x, y).unwrap().red())
+    };
+    let gradient = "background:linear-gradient(160deg, black, #010101)";
+    for (border, half_covered) in [("", [(1, 5), (5, 1), (10, 5), (5, 10)]), (";border:1px solid transparent", [(1, 7), (7, 1), (13, 7), (7, 13)])] {
+        let color = edges(&format!("background:black{border}"), 1.5, half_covered);
+        let painted = edges(&format!("{gradient}{border}"), 1.5, half_covered);
+        assert!(color.iter().all(|value| (100..=155).contains(value)), "{border}: {color:?}");
+        assert!(color.iter().zip(&painted).all(|(a, b)| a.abs_diff(*b) <= 2), "{border}: color {color:?} gradient {painted:?}");
+    }
+    assert_eq!(edges(gradient, 2., [(1, 5), (5, 1), (14, 5), (5, 14)]), [255; 4]);
+    assert!(edges(gradient, 2., [(2, 5), (5, 2), (13, 5), (5, 13)]).iter().all(|&value| value <= 1));
+}
+
+#[test]
+fn image_backgrounds_stop_at_borders_that_hide_them() {
+    use obscura_render::{paint_prepared_region_with_scroll, CaptureRegion};
+    let green = |declarations: &str| {
+        let html = format!("<style>*{{margin:0}}body{{background:white}}div{{position:absolute;left:1px;top:1px;width:6px;height:6px;{declarations}}}</style><div></div>");
+        let tree = parse_html(&html);
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (12., 12.), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0., 0.), &Default::default());
+        let image = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources, &scroll, CaptureRegion::new(0., 0., 12., 12., 1.5)).unwrap();
+        [(1, 7), (7, 1), (13, 7), (7, 13), (7, 7)].map(|(x, y)| image.pixel(x, y).unwrap().green())
+    };
+    let gradient = "background:linear-gradient(160deg, blue, #0000fe)";
+    let border_only = green("border:1px solid red");
+    let hidden = green(&format!("{gradient};border:1px solid red"));
+    assert!(border_only[..4].iter().zip(&hidden).all(|(a, b)| a.abs_diff(*b) <= 2), "border {border_only:?} gradient {hidden:?}");
+    assert_eq!(hidden[4], 0);
+    let color = green("background:blue;border:1px solid red");
+    assert!(color[..4].iter().zip(&border_only).all(|(a, b)| *a + 40 < *b), "color {color:?} border {border_only:?}");
+    let translucent = green(&format!("{gradient};border:1px solid rgba(255,0,0,.99)"));
+    assert!(translucent[..4].iter().zip(&color).all(|(a, b)| a.abs_diff(*b) <= 3), "translucent {translucent:?} color {color:?}");
+}
+
+#[test]
 fn collapsed_table_boxes_keep_their_computed_radius_and_paint_square_corners() {
     let draw = |mode: &str, radii: &str| {
         let tree = parse_html(&format!("<style>*{{margin:0}}table{{border-spacing:0;border-collapse:{mode}}}table,td{{border:3px solid black;border-radius:{radii};background:green}}td{{border-collapse:separate;width:42px;height:30px}}</style><table><tr><td id=c></td></tr></table>"));

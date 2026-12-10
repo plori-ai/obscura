@@ -3,13 +3,22 @@
 use obscura_dom::parse_html;
 use obscura_render::{paint_dom, prepare_dom, RenderResourceCache};
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 #[test]
 fn hinted_advances_preserve_kerning_and_fractional_tracking() {
+    if font_config::rerun("hinted_advances_preserve_kerning_and_fractional_tracking", &["hintfull.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-grid-fit.html"));
     let id = tree.get_element_by_id("run").unwrap();
     let prepared = prepare_dom(&tree, (300.0, 100.0), None, &mut RenderResourceCache::default()).unwrap();
     let rect = prepared.document_rect(id).unwrap();
-    assert!((rect.width - 131.5).abs() < 0.01, "{rect:?}");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let full = fontconfig::Fontconfig::new().is_some();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let full = false;
+    let expected = if full { 131.5 } else { 131.96875 };
+    assert!((rect.width - expected).abs() < 0.01, "{rect:?}");
 }
 
 #[test]
@@ -32,6 +41,7 @@ fn line_baselines_snap_after_accumulating_fractional_line_heights() {
 
 #[test]
 fn grayscale_glyph_edges_follow_the_foreground_luminance() {
+    if font_config::rerun("grayscale_glyph_edges_follow_the_foreground_luminance", &["hintslight.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-mask-coverage.html"));
     let image = paint_dom(&tree, (80.0, 88.0), None).unwrap();
     let light = image.pixel(3, 15).unwrap().red();
@@ -55,6 +65,7 @@ fn author_face_precedes_installed_face_with_matching_descriptors() {
 
 #[test]
 fn grid_fitting_preserves_the_fractional_advance_at_half_a_pixel() {
+    if font_config::rerun("grid_fitting_preserves_the_fractional_advance_at_half_a_pixel", &["hintfull.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-hinted-advance.html"));
     let prepared = prepare_dom(&tree, (300.0, 100.0), None, &mut RenderResourceCache::default()).unwrap();
     let width = |id| prepared.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
@@ -64,6 +75,7 @@ fn grid_fitting_preserves_the_fractional_advance_at_half_a_pixel() {
 
 #[test]
 fn inline_marker_bottom_meets_the_shaped_text_baseline() {
+    if font_config::rerun("inline_marker_bottom_meets_the_shaped_text_baseline", &["hintfull.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-marker-baseline.html"));
     let prepared = prepare_dom(&tree, (300.0, 100.0), None, &mut RenderResourceCache::default()).unwrap();
     let marker = prepared.document_rect(tree.get_element_by_id("marker").unwrap()).unwrap();
@@ -80,6 +92,7 @@ fn one_pixel_text_shadow_softens_edges_at_an_integral_offset() {
 
 #[test]
 fn blurred_text_shadow_preserves_the_outer_penumbra() {
+    if font_config::rerun("blurred_text_shadow_preserves_the_outer_penumbra", &["hintslight.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-shadow-coverage.html"));
     let image = paint_dom(&tree, (320.0, 100.0), None).unwrap();
     let edge = image.pixel(140, 64).unwrap().red();
@@ -108,6 +121,7 @@ fn sibling_spans_composite_their_own_shaped_glyphs() {
 
 #[test]
 fn curved_glyph_edges_cover_the_snapped_outline() {
+    if font_config::rerun("curved_glyph_edges_cover_the_snapped_outline", &["hintfull.conf"]) { return; }
     let tree = parse_html(include_str!("../../../render-repros/text-curve-coverage.html"));
     let image = paint_dom(&tree, (300.0, 90.0), None).unwrap();
     let samples = [
@@ -122,6 +136,8 @@ fn curved_glyph_edges_cover_the_snapped_outline() {
 
 #[test]
 fn ch_tracks_the_used_advance_across_a_line_of_zero_glyphs() {
+    if font_config::rerun("ch_tracks_the_used_advance_across_a_line_of_zero_glyphs",
+        &["hintfull.conf", "hintslight.conf"]) { return; }
     for font in ["monospace", "sans-serif", "serif"] {
         for size in [10, 13, 19] {
             let zeroes = "0".repeat(53);

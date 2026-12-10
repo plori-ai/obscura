@@ -116,6 +116,9 @@ impl RangeGeometry {
             previous = Some((s.line, s.level));
             rects.push(rect);
         }
+        for rect in &mut rects {
+            (rect.x, rect.width) = super::text_fragment_extent(rect.x, rect.x + rect.width);
+        }
         if self.vertical { for rect in &mut rects { *rect = physical(*rect); } }
         rects
     }
