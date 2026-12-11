@@ -88,14 +88,46 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$installation) { throw 'Visual Studio C++ build tools were not found' }
+          # The Visual Studio 18 C++ library accepts only Clang 22 or newer;
+          # Skia is compiled with clang-cl from this LLVM.
+          choco upgrade llvm -y --no-progress | Out-Null
+          $clang = & 'C:\Program Files\LLVM\bin\clang-cl.exe' --version | Select-Object -First 1
+          Write-Host $clang
+          if (!($clang -match 'version (\d+)\.') -or [int]$Matches[1] -lt 22) { throw "clang-cl is older than 22: $clang" }
           "VCINSTALLDIR=$(Join-Path $installation 'VC')" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # With VCINSTALLDIR set, rustc expects a developer prompt: it takes
+          # LIB from the environment and link.exe from PATH, where Git's
+          # link.exe comes first. Export the vcvars64 library and include paths
+          # and name the MSVC linker explicitly.
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $exported = 0
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^(INCLUDE|LIB|LIBPATH|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion|VCToolsInstallDir)=(.*)$') {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
+              $exported++
+            }
+          }
+          if ($exported -lt 3) { throw "vcvars64.bat exported $exported variables" }
+          $tools = (Get-Content (Join-Path $installation 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+          $linker = Join-Path $installation "VC\Tools\MSVC\$tools\bin\Hostx64\x64\link.exe"
+          if (!(Test-Path $linker)) { throw "MSVC linker not found at $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # Some Skia dependency checkouts have paths longer than 260 characters.
+          git config --global core.longpaths true
+          # clang-cl opens each Skia source as the build directory plus a relative
+          # path to the source tree; under the default roots that exceeds 260
+          # characters. Build into a short root.
+          "CARGO_TARGET_DIR=C:/t" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Provision pinned raster source
         shell: bash
         run: |
           PYTHON=$(command -v python3 || command -v python)
-          "$PYTHON" scripts/ci/provision_skia.py "$RUNNER_TEMP/obscura-native" >> "$GITHUB_ENV"
+          NATIVE="$RUNNER_TEMP/obscura-native"
+          # A short root keeps Skia source paths under the Windows path limit.
+          [ "$RUNNER_OS" = Windows ] && NATIVE=C:/n
+          "$PYTHON" scripts/ci/provision_skia.py "$NATIVE" >> "$GITHUB_ENV"
 
       # Reads the dependency graph for THIRD-PARTY-LICENSES. Not linked into
       # the binaries. Built from source because no prebuilt 0.9 binary exists
@@ -110,7 +142,7 @@ jobs:
       - name: Stage no-render release binary
         shell: bash
         run: |
-          BIN_DIR=target/${{ matrix.target }}/release-dist
+          BIN_DIR=${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release-dist
           mkdir -p dist/no-render
           if [ -f "$BIN_DIR/obscura.exe" ]; then
             cp "$BIN_DIR/obscura.exe" "$BIN_DIR/obscura-worker.exe" dist/no-render/
@@ -124,7 +156,7 @@ jobs:
       - name: Stage no-render stealth release binary
         shell: bash
         run: |
-          BIN_DIR=target/${{ matrix.target }}/release-dist
+          BIN_DIR=${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release-dist
           mkdir -p dist/no-render-stealth
           if [ -f "$BIN_DIR/obscura.exe" ]; then
             cp "$BIN_DIR/obscura.exe" "$BIN_DIR/obscura-worker.exe" dist/no-render-stealth/
@@ -138,7 +170,7 @@ jobs:
       - name: Stage default release binary
         shell: bash
         run: |
-          BIN_DIR=target/${{ matrix.target }}/release-dist
+          BIN_DIR=${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release-dist
           mkdir -p dist/default
           if [ -f "$BIN_DIR/obscura.exe" ]; then
             cp "$BIN_DIR/obscura.exe" "$BIN_DIR/obscura-worker.exe" dist/default/
@@ -163,7 +195,7 @@ jobs:
       - name: Stage stealth release binary
         shell: bash
         run: |
-          BIN_DIR=target/${{ matrix.target }}/release-dist
+          BIN_DIR=${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release-dist
           mkdir -p dist/stealth
           if [ -f "$BIN_DIR/obscura.exe" ]; then
             cp "$BIN_DIR/obscura.exe" "$BIN_DIR/obscura-worker.exe" dist/stealth/
