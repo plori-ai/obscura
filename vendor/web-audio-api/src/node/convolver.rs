@@ -1,6 +1,6 @@
 use std::any::Any;
 
-use fft_convolver::FFTConvolver;
+use fft_convolver::{FFTConvolver, FFTConvolverError};
 
 use crate::buffer::AudioBuffer;
 use crate::context::{AudioContextRegistration, BaseAudioContext};
@@ -50,6 +50,145 @@ fn normalize_buffer(buffer: &AudioBuffer) -> f32 {
     }
 
     scale
+}
+
+/// Block size of the head partition: one render quantum, so the head adds no latency.
+const HEAD_BLOCK_SIZE: usize = RENDER_QUANTUM_SIZE;
+
+/// Each tail stage uses a block size this many times larger than the previous one.
+///
+/// Chosen by measurement for impulse responses of 0.9 s and 1.9 s at 48 kHz, called once per
+/// render quantum. After a 128-sample head, these were compared: one tail stage with a block
+/// from 1024 to 16384; growth 2 (256, 512, ..., 8192 or 32768); growth 4 (512, 2048, 8192 or
+/// 32768, and 256, 1024, 4096, 16384); growth 8 (1024, 8192 and 1024, 8192, 65536); and
+/// mixed layouts such as 512, 4096. Growth 8 with the stage rule below had the lowest median
+/// CPU time at both lengths. The best growth 4 layout (512, 2048, 8192) was 3 and 6 percent
+/// slower, within the run-to-run spread; other growth 4 layouts were 11 to 21 percent
+/// slower, growth 2 was 1.4 to 1.95 times slower and the best single tail stage 1.3 to 1.5
+/// times slower.
+const STAGE_GROWTH: usize = 8;
+
+/// Zero-latency convolution with non-uniform partitions, every stage computed in the
+/// calling thread.
+///
+/// A single uniformly partitioned convolver needs a small block to add no latency, and then
+/// pays one forward and one inverse FFT per block plus one complex multiply-accumulate per
+/// partition of the whole impulse response. Here only the start of the impulse response is
+/// convolved at the small head block size; later parts of it use larger blocks, which cost
+/// fewer FFTs and partitions per sample.
+///
+/// Layout, for an impulse response `h` of length `L` and stage blocks `B1 < B2 < ...`
+/// (`B1 = HEAD_BLOCK_SIZE * STAGE_GROWTH`, each next block `STAGE_GROWTH` times larger):
+///
+/// - the head convolves `h[0..B1)` with block `HEAD_BLOCK_SIZE`;
+/// - stage `i` convolves `h[Bi..B(i+1))` (the last stage up to `L`) with block `Bi`.
+///
+/// A stage with block `B` exists only when `L >= 2 * B`, so that it holds at least one full
+/// partition. Measured at `L = k * B` for `B` = 1024, 8192 and 65536, adding the stage was
+/// faster from about `k = 2` on.
+///
+/// Why a stage that starts at offset `B` needs no extra delay: when input block `b` of a
+/// stage is complete, the stage's uniform convolver returns `y[bB..(b+1)B)` with
+/// `y = x * h[B..)`. That part of `y` belongs at output times `(b+1)B..(b+2)B`, which is the
+/// next block, so the stage plays the block it just computed during the next block.
+///
+/// This follows the two-stage design of HiFi-LoFi's `TwoStageFFTConvolver` (MIT,
+/// <https://github.com/HiFi-LoFi/FFTConvolver>), extended to more stages as in W. G. Gardner,
+/// "Efficient Convolution without Input-Output Delay", J. Audio Eng. Soc. 43(3), 127-136,
+/// 1995. HiFi-LoFi computes its tail on a background thread during the following block, so
+/// its tail result is one block late: the tail starts at offset `2B` and an extra stage at
+/// the head block size covers `h[B..2B)`. Here every stage is computed synchronously at its
+/// block boundary, so a stage can start at `B` and that extra stage is not needed.
+struct StagedConvolver {
+    head: FFTConvolver<f32>,
+    stages: Vec<ConvolverStage>,
+    /// Samples processed, modulo the largest stage block size
+    position: usize,
+}
+
+struct ConvolverStage {
+    block_size: usize,
+    convolver: FFTConvolver<f32>,
+    /// Input of the current block
+    input: Vec<f32>,
+    /// Output computed from the previous block, played during the current block
+    output: Vec<f32>,
+}
+
+impl StagedConvolver {
+    fn new(impulse_response: &[f32]) -> Result<Self, FFTConvolverError> {
+        let length = impulse_response.len();
+
+        // stage block sizes, all powers of two (`HEAD_BLOCK_SIZE` is one), so every stage
+        // boundary is also a boundary of every smaller stage
+        let mut blocks = Vec::new();
+        let mut block_size = HEAD_BLOCK_SIZE * STAGE_GROWTH;
+        while length >= 2 * block_size {
+            blocks.push(block_size);
+            block_size *= STAGE_GROWTH;
+        }
+
+        let head_length = blocks.first().map_or(length, |&b| b);
+        let mut head = FFTConvolver::default();
+        head.init(HEAD_BLOCK_SIZE, &impulse_response[..head_length])?;
+
+        let mut stages = Vec::with_capacity(blocks.len());
+        for (i, &block_size) in blocks.iter().enumerate() {
+            let end = blocks.get(i + 1).map_or(length, |&b| b);
+            let mut convolver = FFTConvolver::default();
+            convolver.init(block_size, &impulse_response[block_size..end])?;
+            stages.push(ConvolverStage {
+                block_size,
+                convolver,
+                input: vec![0.; block_size],
+                output: vec![0.; block_size],
+            });
+        }
+
+        Ok(Self {
+            head,
+            stages,
+            position: 0,
+        })
+    }
+
+    fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), FFTConvolverError> {
+        self.head.process(input, output)?;
+
+        let (smallest, largest) = match (self.stages.first(), self.stages.last()) {
+            (Some(first), Some(last)) => (first.block_size, last.block_size),
+            _ => return Ok(()),
+        };
+
+        let mut processed = 0;
+        while processed < input.len() {
+            // advance at most to the next block boundary of the smallest stage
+            let count = (smallest - self.position % smallest).min(input.len() - processed);
+            let range = processed..processed + count;
+
+            for stage in &mut self.stages {
+                let offset = self.position % stage.block_size;
+                let current = offset..offset + count;
+
+                output[range.clone()]
+                    .iter_mut()
+                    .zip(&stage.output[current.clone()])
+                    .for_each(|(o, s)| *o += *s);
+                stage.input[current].copy_from_slice(&input[range.clone()]);
+
+                if offset + count == stage.block_size {
+                    // one call with exactly one block: one FFT pair and the stage's
+                    // partition products, output aligned with the block
+                    stage.convolver.process(&stage.input, &mut stage.output)?;
+                }
+            }
+
+            self.position = (self.position + count) % largest;
+            processed += count;
+        }
+
+        Ok(())
+    }
 }
 
 /// `ConvolverNode` options
@@ -281,9 +420,7 @@ impl ConvolverNode {
             1.
         };
 
-        let mut convolvers = Vec::<FFTConvolver<f32>>::new();
-        // @note - value defined by "rule of thumb", to be explored further
-        let partition_size = RENDER_QUANTUM_SIZE * 8;
+        let mut convolvers = Vec::<StagedConvolver>::new();
 
         // Handle multichannel IR
         // cf. https://webaudio.github.io/web-audio-api/#Convolution-channel-configurations
@@ -298,9 +435,7 @@ impl ConvolverNode {
                 .zip(buffer.get_channel_data(channel))
                 .for_each(|(o, i)| *o = *i * scale);
 
-            let mut convolver = FFTConvolver::<f32>::default();
-            convolver
-                .init(partition_size, &scaled_channel)
+            let convolver = StagedConvolver::new(&scaled_channel)
                 .expect("Unable to initialize convolution engine");
 
             convolvers.push(convolver);
@@ -339,13 +474,13 @@ impl ConvolverNode {
 }
 
 struct ConvolverInfosMessage {
-    convolvers: Option<Vec<FFTConvolver<f32>>>,
+    convolvers: Option<Vec<StagedConvolver>>,
     impulse_length: usize,
     impulse_number_of_channels: usize,
 }
 
 struct ConvolverRenderer {
-    convolvers: Option<Vec<FFTConvolver<f32>>>,
+    convolvers: Option<Vec<StagedConvolver>>,
     impulse_length: usize,
     impulse_number_of_channels: usize,
     tail_count: usize,
@@ -1042,6 +1177,327 @@ mod tests {
             result.get_channel_data(1)[..],
             expected_right[..],
             abs_all <= 1e-7
+        );
+    }
+
+    /// Deterministic noise in [-1, 1)
+    fn noise(length: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as f32 / (1u64 << 23) as f32 - 1.
+            })
+            .collect()
+    }
+
+    /// Decaying noise, shaped like a room response
+    fn decaying_noise(length: usize, seed: u64) -> Vec<f32> {
+        noise(length, seed)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * (1. - i as f32 / length as f32).powi(2))
+            .collect()
+    }
+
+    /// Direct time-domain convolution in f64 at the given output indices
+    fn direct_convolution(signal: &[f32], response: &[f32], indices: &[usize]) -> Vec<f64> {
+        indices
+            .iter()
+            .map(|&n| {
+                let first = n.saturating_sub(signal.len() - 1);
+                (first..=n.min(response.len() - 1))
+                    .map(|k| response[k] as f64 * signal[n - k] as f64)
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// Assert that `actual` matches the direct convolution of `signal` and `response` at
+    /// `indices`, with a maximum absolute error of 1e-5 times the peak of the expected output.
+    fn assert_matches_direct(
+        actual: &[f32],
+        signal: &[f32],
+        response: &[f32],
+        indices: &[usize],
+        label: &str,
+    ) {
+        let expected = direct_convolution(signal, response, indices);
+        assert_matches_expected(actual, &expected, indices, label);
+    }
+
+    fn assert_matches_expected(actual: &[f32], expected: &[f64], indices: &[usize], label: &str) {
+        let peak = expected.iter().fold(0f64, |m, v| m.max(v.abs()));
+        assert!(peak > 0., "{label}: expected output is silent");
+        let (worst, at) = indices
+            .iter()
+            .zip(expected)
+            .map(|(&n, e)| ((actual[n] as f64 - e).abs(), n))
+            .fold((0., 0), |m, v| if v.0 > m.0 { v } else { m });
+        assert!(
+            worst <= 1e-5 * peak,
+            "{label}: error {worst:e} at sample {at} exceeds 1e-5 of peak {peak:e}"
+        );
+    }
+
+    /// Output indices to check: every index for short signals; otherwise a stride plus every
+    /// index within 300 samples of each multiple of the head block size times the stage growth
+    /// (all stage boundaries), to bound the cost of the direct reference.
+    fn check_indices(length: usize) -> Vec<usize> {
+        if length <= 40_000 {
+            return (0..length).collect();
+        }
+        let boundary = HEAD_BLOCK_SIZE * STAGE_GROWTH;
+        (0..length)
+            .filter(|&n| {
+                let d = n % boundary;
+                n % 61 == 0 || d < 300 || d > boundary - 300
+            })
+            .collect()
+    }
+
+    /// Impulse response lengths below the head block size, at every stage boundary (±1) and
+    /// longer than two blocks of the largest stage the length creates.
+    fn boundary_lengths() -> Vec<usize> {
+        let b1 = HEAD_BLOCK_SIZE * STAGE_GROWTH;
+        let b2 = b1 * STAGE_GROWTH;
+        let b3 = b2 * STAGE_GROWTH;
+        let mut lengths = vec![1, 2, 77, HEAD_BLOCK_SIZE - 1, HEAD_BLOCK_SIZE, HEAD_BLOCK_SIZE + 1];
+        for edge in [b1, 2 * b1, b2, 2 * b2, b3, 2 * b3] {
+            lengths.extend([edge - 1, edge, edge + 1]);
+        }
+        // more than two blocks of the largest stage
+        lengths.extend([3 * b1 + 77, 3 * b2 + 77]);
+        lengths
+    }
+
+    /// Run `convolver` over `signal` followed by enough silence to flush the response, with
+    /// calls of the given sizes (cycled).
+    fn run_staged(
+        convolver: &mut StagedConvolver,
+        signal: &[f32],
+        total: usize,
+        calls: &[usize],
+    ) -> Vec<f32> {
+        let mut input = signal.to_vec();
+        input.resize(total, 0.);
+        let mut output = vec![0.; total];
+        let mut done = 0;
+        for &size in calls.iter().cycle() {
+            if done == total {
+                break;
+            }
+            let size = size.min(total - done);
+            convolver
+                .process(&input[done..done + size], &mut output[done..done + size])
+                .unwrap();
+            done += size;
+        }
+        output
+    }
+
+    #[test]
+    fn staged_convolver_matches_direct_convolution() {
+        for length in boundary_lengths() {
+            let response = decaying_noise(length, 4102 + length as u64);
+            // the signal spans several blocks of each stage up to 8192 (capped at about
+            // 20000 samples to bound the reference cost); the run continues for the response
+            // length after it, so every stage completes blocks that contain the signal
+            let signal = noise(length.min(20_000) + 3 * HEAD_BLOCK_SIZE + 5, 99);
+            let total = signal.len() + length;
+            let indices = check_indices(total);
+            let expected = direct_convolution(&signal, &response, &indices);
+
+            for (calls, pattern) in [
+                (vec![RENDER_QUANTUM_SIZE], "render quanta"),
+                (vec![total], "one call"),
+                (vec![1, 127, 300, 5, 1027], "irregular calls"),
+            ] {
+                let mut convolver = StagedConvolver::new(&response).unwrap();
+                let output = run_staged(&mut convolver, &signal, total, &calls);
+                assert_matches_expected(
+                    &output,
+                    &expected,
+                    &indices,
+                    &format!("length {length}, {pattern}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staged_convolver_with_empty_response_is_silent() {
+        let mut convolver = StagedConvolver::new(&[]).unwrap();
+        let output = run_staged(&mut convolver, &noise(300, 1), 300, &[RENDER_QUANTUM_SIZE]);
+        assert_eq!(output, vec![0.; 300]);
+    }
+
+    /// Render `signal` (one buffer per channel) through a `ConvolverNode` holding `response`
+    /// (one buffer per channel), without normalization.
+    fn render_convolver_node(
+        signal: &[Vec<f32>],
+        response: &[Vec<f32>],
+        length: usize,
+    ) -> AudioBuffer {
+        let sample_rate = 48000.;
+        let mut context = OfflineAudioContext::new(2, length, sample_rate);
+        let mut src = AudioBufferSourceNode::new(
+            &context,
+            AudioBufferSourceOptions {
+                buffer: Some(AudioBuffer::from(signal.to_vec(), sample_rate)),
+                ..AudioBufferSourceOptions::default()
+            },
+        );
+        let conv = ConvolverNode::new(
+            &context,
+            ConvolverOptions {
+                buffer: Some(AudioBuffer::from(response.to_vec(), sample_rate)),
+                disable_normalization: true,
+                ..ConvolverOptions::default()
+            },
+        );
+        src.connect(&conv);
+        conv.connect(&context.destination());
+        src.start();
+        context.start_rendering_sync()
+    }
+
+    #[test]
+    fn convolver_node_matches_direct_convolution() {
+        let b1 = HEAD_BLOCK_SIZE * STAGE_GROWTH;
+        let b2 = b1 * STAGE_GROWTH;
+        for length in [
+            HEAD_BLOCK_SIZE + 1,
+            2 * b1 - 1,
+            2 * b1 + 1,
+            2 * b2 + 1,
+            3 * b2 + 77,
+        ] {
+            let response = vec![
+                decaying_noise(length, 11 + length as u64),
+                decaying_noise(length, 13 + length as u64),
+            ];
+            let signal = vec![noise(length + 1000, 21), noise(length + 1000, 23)];
+            let total = signal[0].len() + length;
+            let output = render_convolver_node(&signal, &response, total);
+            let indices = check_indices(total);
+            for channel in 0..2 {
+                assert_matches_direct(
+                    output.get_channel_data(channel),
+                    &signal[channel],
+                    &response[channel],
+                    &indices,
+                    &format!("length {length}, channel {channel}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn convolver_node_resumes_after_silence_longer_than_response() {
+        // a burst, silence longer than the response (the node stops calling the
+        // convolver), then a second burst that does not start on a stage block boundary
+        let sample_rate = 48000.;
+        let length = 2 * HEAD_BLOCK_SIZE * STAGE_GROWTH + 1;
+        let response = decaying_noise(length, 5);
+        let first = noise(3000, 31);
+        let second = noise(2500, 37);
+        let resume = 3000 + length + 5 * RENDER_QUANTUM_SIZE + 3;
+        let total = resume + second.len() + length;
+
+        let mut context = OfflineAudioContext::new(1, total, sample_rate);
+        let conv = ConvolverNode::new(
+            &context,
+            ConvolverOptions {
+                buffer: Some(AudioBuffer::from(vec![response.clone()], sample_rate)),
+                disable_normalization: true,
+                ..ConvolverOptions::default()
+            },
+        );
+        for (signal, start) in [(&first, 0), (&second, resume)] {
+            let mut src = AudioBufferSourceNode::new(
+                &context,
+                AudioBufferSourceOptions {
+                    buffer: Some(AudioBuffer::from(vec![signal.clone()], sample_rate)),
+                    ..AudioBufferSourceOptions::default()
+                },
+            );
+            src.connect(&conv);
+            src.start_at(start as f64 / sample_rate as f64);
+        }
+        conv.connect(&context.destination());
+        let output = context.start_rendering_sync();
+
+        let mut signal = vec![0.; resume + second.len()];
+        signal[..first.len()].copy_from_slice(&first);
+        signal[resume..].copy_from_slice(&second);
+        assert_matches_direct(
+            output.get_channel_data(0),
+            &signal,
+            &response,
+            &check_indices(total),
+            "burst, silence, burst",
+        );
+    }
+
+    #[test]
+    fn replacing_response_during_rendering_starts_from_empty_state() {
+        // after `set_buffer`, the output is the new response applied to the input from the
+        // replacement on; the previous response's tail is discarded
+        let sample_rate = 48000.;
+        let length = 2 * HEAD_BLOCK_SIZE * STAGE_GROWTH + 1;
+        let old_response = decaying_noise(length, 41);
+        let new_response = decaying_noise(length, 43);
+        let swap = 20 * RENDER_QUANTUM_SIZE;
+        let signal = noise(swap + 4000, 47);
+        let total = signal.len() + length;
+
+        let mut context = OfflineAudioContext::new(1, total, sample_rate);
+        let mut src = AudioBufferSourceNode::new(
+            &context,
+            AudioBufferSourceOptions {
+                buffer: Some(AudioBuffer::from(vec![signal.clone()], sample_rate)),
+                ..AudioBufferSourceOptions::default()
+            },
+        );
+        let conv = Arc::new(Mutex::new(ConvolverNode::new(
+            &context,
+            ConvolverOptions {
+                buffer: Some(AudioBuffer::from(vec![old_response.clone()], sample_rate)),
+                disable_normalization: true,
+                ..ConvolverOptions::default()
+            },
+        )));
+        src.connect(&*conv.lock().unwrap());
+        conv.lock().unwrap().connect(&context.destination());
+        let replacing = Arc::clone(&conv);
+        let replacement = new_response.clone();
+        context.suspend_sync(swap as f64 / sample_rate as f64, move |_| {
+            replacing
+                .lock()
+                .unwrap()
+                .set_buffer(AudioBuffer::from(vec![replacement], sample_rate));
+        });
+        src.start();
+        let output = context.start_rendering_sync();
+        let output = output.get_channel_data(0);
+
+        assert_matches_direct(
+            &output[..swap],
+            &signal[..swap],
+            &old_response,
+            &check_indices(swap),
+            "before replacement",
+        );
+        let after = &output[swap..];
+        assert_matches_direct(
+            after,
+            &signal[swap..],
+            &new_response,
+            &check_indices(after.len()),
+            "after replacement",
         );
     }
 }
