@@ -738,6 +738,16 @@ pub fn null_fn(_: &mut Pipeline) {
     // Just for unsupported functions in STAGES.
 }
 
+#[cfg(all(feature = "simd", target_feature = "avx2"))]
+#[inline(always)]
+fn load_8888(
+    data: &[PremultipliedColorU8; STAGE_WIDTH],
+    r: &mut u16x16, g: &mut u16x16, b: &mut u16x16, a: &mut u16x16,
+) {
+    [*r, *g, *b, *a] = u16x16::load_8888(bytemuck::cast_ref(data));
+}
+
+#[cfg(not(all(feature = "simd", target_feature = "avx2")))]
 #[inline(always)]
 fn load_8888(
     data: &[PremultipliedColorU8; STAGE_WIDTH],
@@ -784,6 +794,16 @@ fn load_8888_tail(
     load_8888(&tmp, r, g, b, a);
 }
 
+#[cfg(all(feature = "simd", target_feature = "avx2"))]
+#[inline(always)]
+fn store_8888(
+    r: &u16x16, g: &u16x16, b: &u16x16, a: &u16x16,
+    data: &mut [PremultipliedColorU8; STAGE_WIDTH],
+) {
+    u16x16::store_8888(&[*r, *g, *b, *a], bytemuck::cast_mut(data));
+}
+
+#[cfg(not(all(feature = "simd", target_feature = "avx2")))]
 #[inline(always)]
 fn store_8888(
     r: &u16x16, g: &u16x16, b: &u16x16, a: &u16x16,
@@ -817,25 +837,18 @@ fn store_8888_tail(
     r: &u16x16, g: &u16x16, b: &u16x16, a: &u16x16,
     tail: usize, data: &mut [PremultipliedColorU8],
 ) {
-    let r = r.as_slice();
-    let g = g.as_slice();
-    let b = b.as_slice();
-    let a = a.as_slice();
-
-    // This is better than `for i in 0..tail`, because this way the compiler
-    // knows that we have only 16 steps and slices access is guarantee to be valid.
-    // This removes bounds checking and a possible panic call.
-    for i in 0..STAGE_WIDTH {
-        data[i] = PremultipliedColorU8::from_rgba_unchecked(
-            r[i] as u8, g[i] as u8, b[i] as u8, a[i] as u8,
-        );
-
-        if i + 1 == tail {
-            break;
-        }
-    }
+    let mut tmp = [PremultipliedColorU8::TRANSPARENT; STAGE_WIDTH];
+    store_8888(r, g, b, a, &mut tmp);
+    data[0..tail].copy_from_slice(&tmp[0..tail]);
 }
 
+#[cfg(all(feature = "simd", target_feature = "avx2"))]
+#[inline(always)]
+fn load_8(data: &[u8; STAGE_WIDTH], a: &mut u16x16) {
+    *a = u16x16::load_u8(data);
+}
+
+#[cfg(not(all(feature = "simd", target_feature = "avx2")))]
 #[inline(always)]
 fn load_8(data: &[u8; STAGE_WIDTH], a: &mut u16x16) {
     *a = u16x16([
