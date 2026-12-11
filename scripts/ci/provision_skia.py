@@ -25,6 +25,12 @@ LINUX_GN_ARGS = " ".join([
     "skia_use_freetype_zlib=false",
 ])
 
+WINDOWS_KEPT = {
+    "skia_use_wuffs=false",
+    "skia_use_expat=false",
+    "skia_use_libpng_decode=false",
+}
+
 
 def provision(cache):
     cache.mkdir(parents=True, exist_ok=True)
@@ -52,6 +58,10 @@ def provision(cache):
     args = GN_ARGS
     if sys.platform.startswith("linux"):
         args = f"{args} {LINUX_GN_ARGS}"
+    elif os.name == "nt":
+        # The MSVC linker resolves every symbol the bindings reference, used or
+        # not, so Windows keeps the PNG, GIF and SVG canvas support they name.
+        args = " ".join(arg for arg in GN_ARGS.split() if arg not in WINDOWS_KEPT)
     return {
         "SKIA_SOURCE_DIR": str(source),
         "SKIA_GN_COMMAND": str(gn),
