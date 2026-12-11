@@ -7,6 +7,10 @@
 // browser APIs below close over this reference.
 const __obscuraCore = globalThis.Deno.core;
 
+// ECMAScript and host built-ins: what the global holds before this script runs.
+const _baselineGlobals = new Map(Object.getOwnPropertyNames(globalThis)
+  .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+
 // Pre-declare all internal globals as non-enumerable so they are invisible
 // to Object.keys(window) / for-in enumeration. Must run before any var
 // declarations or property assignments below: once a property is defined
@@ -19,14 +23,13 @@ const __obscuraCore = globalThis.Deno.core;
   var _names = [
     // runtime-set by Rust (runtime.rs / page.rs)
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
-    '__obscura_objects', '__obscura_oid', '__obscura_ua',
-    '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
-    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_objects', '__obscura_oid', '__obscura_ua', '__obscura_language', '__obscura_ua_override',
+    '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
-    '__obscura_viewport_w', '__obscura_viewport_h',
+    '__obscura_viewport_w', '__obscura_viewport_h', '__obscura_window_w', '__obscura_window_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
@@ -37,17 +40,17 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
     '__markParserScripts', '__obscura_hasPendingDynamicScripts',
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
+    '__obscura_finishDocumentLoad',
     '__obscura_nextPendingTimeoutDelay',
-    '__obscura_hw', '__obscura_mem',
     '__documentReadyState__', '__currentUrl',
     // internal helpers (var-declared throughout the file)
     '__processDynScriptQueue', '_decodeDataScriptUrl', '_markNative', '_fpRand', '_fpNoise',
     '_fpCache', '_getFp', '_fp', '_splitAsciiWhitespace',
     '_getElementsByClassName', '_docEncoding', '_docIsUtf8', '_docContentType',
-    '_isSpecialScheme', '_applyDocQueryEncoding', '_anchorBase',
+    '_anchorBase',
     '_elemHrefURL', '_setElemHrefPart', '_pad', '_daysInMonth',
     '_isoWeek1Monday', '_inputParseNumber', '_inputFormatNumber',
-    '_htmlAttrName', '_convertNodes', '_fragmentContextPayload', '_parseHTMLFragment', '_xmlWellFormed', '_elementClassFor', '_wrap', '_wrapEl',
+    '_htmlAttrName', '_convertNodes', '_fragmentContextPayload', '_parseHTMLFragment', '_elementClassFor', '_wrap', '_wrapEl',
     '_resolveUrl', '_registerIframe', '_base64ToUint8Array',
     '_bodyToUint8Array', '_arrayBufferFromBytes',
     '_installWasmStreamingFallback', '_urlParseOp', '_urlSetOp',
@@ -59,50 +62,6 @@ const __obscuraCore = globalThis.Deno.core;
     '_rngAncestors', '_rngOrder', '_rngCmp', '_rngCheckOffset',
     '_idbRequest', '_idbObjectStore', '_idbTransaction', '_idbDatabase',
     '_makeListenerBox',
-    // WebIDL interfaces. A real browser exposes these on the global as
-    // enumerable:false; here they were assigned with `globalThis.X = X`, which
-    // defaults to enumerable:true and is detectable in one line:
-    //   Object.getOwnPropertyDescriptor(window, 'Node').enumerable
-    // Pre-declaring them non-enumerable here is enough -- per the note above,
-    // the later `globalThis.X = X` assignments only update the value.
-    'Node', 'Element', 'Document', 'DocumentFragment', 'DocumentType',
-    'DOMImplementation', 'Navigator', 'PluginArray', 'Plugin', 'MimeType', 'MimeTypeArray',
-    'Animation', 'KeyframeEffect', 'DocumentTimeline',
-    'Text', 'Comment', 'CDATASection', 'ProcessingInstruction', 'CharacterData',
-    'CSSStyleDeclaration', 'CSSRule', 'CSSStyleRule', 'CSSGroupingRule',
-    'CSSRuleList', 'StyleSheet', 'StyleSheetList', 'CSSStyleSheet',
-    'DOMStringMap', 'DOMTokenList', 'NamedNodeMap', 'Screen', 'NetworkInformation',
-    'MessageChannel', 'MessagePort', 'BroadcastChannel', 'CustomElementRegistry',
-    'Scheduler',
-    'XMLHttpRequestEventTarget', 'HTMLMediaElement', 'HTMLVideoElement',
-    'HTMLAudioElement', 'WebGL2RenderingContext',
-    'SVGElement', 'SVGGraphicsElement', 'SVGGeometryElement', 'SVGPathElement',
-    'MutationRecord', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule',
-    'IntersectionObserverEntry', 'XMLDocument',
-    'SVGSVGElement', 'SVGGElement', 'SVGDefsElement', 'SVGSymbolElement',
-    'SVGUseElement', 'SVGMarkerElement', 'SVGAElement', 'SVGSwitchElement',
-    'SVGImageElement', 'SVGForeignObjectElement', 'SVGRectElement',
-    'SVGCircleElement', 'SVGEllipseElement', 'SVGLineElement',
-    'SVGPolylineElement', 'SVGPolygonElement', 'SVGTextElement',
-    'SVGTSpanElement', 'SVGTextPathElement',
-    'SVGTextContentElement', 'SVGTextPositioningElement', 'SVGGradientElement',
-    'SVGLinearGradientElement', 'SVGRadialGradientElement', 'SVGStopElement',
-    'SVGClipPathElement', 'SVGMaskElement', 'SVGPatternElement',
-    'SVGFilterElement', 'SVGScriptElement', 'SVGStyleElement', 'SVGViewElement',
-    'SVGTitleElement', 'SVGDescElement', 'SVGMetadataElement',
-    'SVGAnimationElement', 'SVGAnimateElement',
-    'SVGAnimateMotionElement', 'SVGAnimateTransformElement', 'SVGSetElement',
-    'SVGComponentTransferFunctionElement',
-    'SVGFEFuncRElement', 'SVGFEFuncGElement', 'SVGFEFuncBElement',
-    'SVGFEFuncAElement', 'SVGFEBlendElement', 'SVGFEColorMatrixElement',
-    'SVGFEComponentTransferElement', 'SVGFECompositeElement',
-    'SVGFEConvolveMatrixElement', 'SVGFEDiffuseLightingElement',
-    'SVGFEDisplacementMapElement', 'SVGFEDistantLightElement',
-    'SVGFEDropShadowElement', 'SVGFEFloodElement', 'SVGFEGaussianBlurElement',
-    'SVGFEImageElement', 'SVGFEMergeElement', 'SVGFEMergeNodeElement',
-    'SVGFEMorphologyElement', 'SVGFEOffsetElement', 'SVGFEPointLightElement',
-    'SVGFESpecularLightingElement', 'SVGFESpotLightElement', 'SVGFETileElement',
-    'SVGFETurbulenceElement',
   ];
   var _desc = { value: undefined, writable: true, enumerable: false, configurable: true };
   for (var _i = 0; _i < _names.length; _i++) {
@@ -149,10 +108,12 @@ globalThis.dispatchEvent = function(event) {
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
 const _DOM_MUTATION_COMMANDS = new Set([
+  "add_custom_state", "delete_custom_state", "clear_custom_states", "set_focused",
+  "set_form_value", "set_form_checked", "set_form_indeterminate",
   "append_child", "insert_before", "remove_child",
   "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
   "set_text_content", "set_inner_html", "set_inner_html_context",
-  "set_fragment_html_executable", "document_write", "document_write_close",
+  "set_fragment_html_executable", "document_write", "document_write_close", "reset_form_control",
 ]);
 const _DOM_TREE_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
@@ -165,16 +126,22 @@ const _DOM_TREE_MUTATION_COMMANDS = new Set([
 // makes `iframe.contentDocument.title` read the frame's document rather than
 // the caller's. Set by __obscura_init; 0 is the page.
 let _realmFrameId = 0;
+const _progressClients = new Set();
 let _cssAnimationWatching = false;
 let _cssAnimationHasRules = false;
 let _cssAnimationCheckRules = true;
 let _cssAnimationRefreshPending = false;
 let _cssAnimationGeneration = 0;
 let _cssAnimationInstances = null;
+let _transitionWatching = false;
+let _transitionRefreshPending = false;
+let _transitionStyleCheckpointPending = false;
+let _transitionTimer;
+const _cssTransitions = new Map();
 let _realmContextId = 0;
 
-const _dom = (cmd, a1, a2) => {
-  let result = __obscuraCore.ops.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId);
+const _dom = (cmd, a1, a2, moving = false, declarative = false) => {
+  let result = __obscuraCore.ops.op_dom(moving ? "move_" + cmd : cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId, declarative);
   if (result.startsWith('{"__obscuraFrameRetirements":')) {
     const mutation = JSON.parse(result);
     result = mutation.result;
@@ -190,7 +157,22 @@ const _dom = (cmd, a1, a2) => {
         || cmd === 'document_write') && /\bonanimation(?:start|end|iteration|cancel)\b/i.test(String(a2 || a1 || ''))) {
       _watchCssAnimations();
     }
+    if (!_autofocusDone && cmd === "set_attribute" && String(a2).startsWith("autofocus\0")) {
+      (_pendingAutofocus ||= new Set()).add(_wrapEl(+a1));
+    }
+    if (!_autofocusDone && _pendingAutofocus && _DOM_TREE_MUTATION_COMMANDS.has(cmd)
+        && !_autofocusScheduled && document.readyState === "complete") {
+      _autofocusScheduled = true;
+      queueMicrotask(_flushAutofocus);
+    }
+    if (_progressClients.size) _scheduleAnimationUpdate();
     if (_cssAnimationWatching) _cssAnimationMutation(cmd, a1, a2);
+    if (_transitionWatching || _cssTransitions.size) _scheduleTransitionRefresh();
+    if (!_transitionStyleCheckpointPending && _frameClock === null
+        && __obscuraCore.ops.op_transition_update_pending?.(_realmFrameId)) {
+      _transitionStyleCheckpointPending = true;
+      _scheduleRenderingOpportunity();
+    }
     // Resize observation is tied to rendering-invalidating DOM work. The
     // hook is installed later in bootstrap, before page script can run.
     if (typeof globalThis.__obscura_recompute_resizes === "function") {
@@ -211,38 +193,85 @@ const _dom = (cmd, a1, a2) => {
     // HTML removal steps reset the focused area to the viewport without
     // dispatching blur/change events. Cover native replacement paths too.
     const focused = globalThis.__obscura_focused;
-    if (focused && !focused.isConnected) globalThis.__obscura_focused = null;
+    if (focused && !focused.isConnected) {
+      globalThis.__obscura_focused = null;
+      _dom("set_focused", "");
+    }
   }
   return result;
 };
 
-const _nativeFns = new WeakSet();
-const _nativeFnHas = _nativeFns.has.bind(_nativeFns);
-const _nativeFnAdd = _nativeFns.add.bind(_nativeFns);
-// Exact toString override for members whose native form is not just
-// `function <name>()`, e.g. accessors (`function get x() { [native code] }`)
-// or functions whose `.name` does not match the real builtin.
-const _nativeStr = new WeakMap();
-const _nativeStrHas = _nativeStr.has.bind(_nativeStr);
-const _nativeStrGet = _nativeStr.get.bind(_nativeStr);
-const _nativeStrSet = _nativeStr.set.bind(_nativeStr);
+// V8 prints a built-in as "function <name>() { [native code] }" with the name it was created with.
+const _nativeName = new WeakMap();
+const _nativeNameHas = _nativeName.has.bind(_nativeName);
+const _nativeNameGet = _nativeName.get.bind(_nativeName);
+const _nativeNameSet = _nativeName.set.bind(_nativeName);
+const _reflectApply = Reflect.apply;
+const _weakRefDeref = WeakRef.prototype.deref;
+const _arrayPush = Array.prototype.push;
+const _arraySplice = Array.prototype.splice;
+const _WeakRef = WeakRef;
+let _nativeTextRealms = [];
 const _origToString = Function.prototype.toString;
-// Method syntax matches the native function's non-constructible shape and
-// does not add an own `prototype` property.
+function _nativeNameOf(fn) {
+  const own = _nativeNameGet(fn);
+  if (own !== undefined) return own;
+  for (let i = 0; i < _nativeTextRealms.length; i++) {
+    const lookup = _reflectApply(_weakRefDeref, _nativeTextRealms[i], []);
+    const name = lookup === undefined || lookup === _nativeNameGet ? undefined : lookup(fn);
+    if (name !== undefined) return name;
+  }
+  return undefined;
+}
+// Method syntax: not constructible and without an own `prototype`, like the built-in.
 const _functionToString = {
   toString() {
-    if (_nativeStrHas(this)) { return _nativeStrGet(this); }
-    if (_nativeFnHas(this)) {
-      return `function ${this.name || ''}() { [native code] }`;
-    }
-    return _origToString.call(this);
+    const name = _nativeNameOf(this);
+    return name !== undefined ? `function ${name}() { [native code] }` : _reflectApply(_origToString, this, []);
   },
 }.toString;
 Function.prototype.toString = _functionToString;
-function _markNative(fn) { if (typeof fn === 'function') _nativeFnAdd(fn); return fn; }
-// Mark a function with an exact native-code toString (used for accessors).
-function _markNativeAs(fn, str) { if (typeof fn === 'function') _nativeStrSet(fn, str); return fn; }
-_nativeFnAdd(_functionToString);
+function _markNative(fn) {
+  if (typeof fn === 'function' && !_nativeNameHas(fn)) {
+    const name = fn.name;
+    _nativeNameSet(fn, typeof name === 'string' ? name : '');
+  }
+  return fn;
+}
+// `text` is the whole source text, "function <name>() { [native code] }".
+function _markNativeAs(fn, text) { if (typeof fn === 'function') _nativeNameSet(fn, text.slice(9, text.length - 20)); return fn; }
+_markNative(_functionToString);
+// A redefined `name` or `length` moves a function to V8 dictionary mode (about 250 more bytes in every realm).
+const _methodShapes = [
+  (name, invoke, a, b) => ({[name]() { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13) { return invoke(a, b, this, arguments); }})[name],
+  (name, invoke, a, b) => ({[name](p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14) { return invoke(a, b, this, arguments); }})[name],
+];
+function _shapedMethod(name, length, invoke, a, b) { return _methodShapes[length](name, invoke, a, b); }
+// The op functions are the only objects all realms of a page share and page script cannot reach.
+function _linkNativeTextRealms() {
+  const anchor = __obscuraCore.ops.op_dom;
+  if (typeof anchor !== 'function') return;
+  const realms = anchor.nativeTextRealms || (anchor.nativeTextRealms = []);
+  for (let i = realms.length - 1; i >= 0; i--) {
+    if (_reflectApply(_weakRefDeref, realms[i], []) === undefined) _reflectApply(_arraySplice, realms, [i, 1]);
+  }
+  _reflectApply(_arrayPush, realms, [new _WeakRef(_nativeNameGet)]);
+  _nativeTextRealms = realms;
+}
 
 // unusualWindowProperties: obscura's internal globals are made non-enumerable
 // (see _preHideInternals and __obscura_init), which hides them from
@@ -293,14 +322,6 @@ _nativeFnAdd(_functionToString);
   });
 })();
 
-[Error, TypeError, ReferenceError, SyntaxError, RangeError, URIError, EvalError].forEach(E => {
-  try {
-    Object.defineProperty(E.prototype, 'name', {
-      value: E.name, writable: true, enumerable: false, configurable: false,
-    });
-  } catch(e) {}
-});
-
 const _stackCache = new WeakMap();
 const _origStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
 if (_origStackDesc && _origStackDesc.get) {
@@ -325,6 +346,121 @@ let __dynScriptQueue = [];
 let __dynScriptBusy = false;
 let __dynClassicPending = 0;
 let __dynLoadDelayingPending = 0;
+const _loadDelayingImages = new Set();
+// Font faces that the document's text uses and that are loading delay the load event.
+let _documentFontLoadsPending = () => false;
+let _checkedParserImages = false;
+const _pendingImages = new Set();
+let _documentLoadDeferred = false;
+
+function _setImageQueueActive(active) {
+  __obscuraCore.ops.op_image_queue_active?.(_realmFrameId, active);
+}
+
+let _autofocusDone = false;
+let _pendingAutofocus = null;
+let _autofocusScheduled = false;
+
+function _flushAutofocus() {
+  _autofocusScheduled = false;
+  if (_autofocusDone || globalThis.__obscura_focused) return;
+  const parsed = _domParse("autofocus_candidates") || [];
+  const candidates = _pendingAutofocus || new Set();
+  _pendingAutofocus = null;
+  for (const id of parsed) candidates.add(_wrapEl(id));
+  for (const el of candidates) {
+    if (!el || !el.isConnected || !el.hasAttribute("autofocus") || !_focusableCandidate(el)) continue;
+    _autofocusDone = true;
+    el.focus();
+    return;
+  }
+}
+
+function _focusableCandidate(el) {
+  if (el.hidden || el.inert || _isActuallyDisabled(el) || el.localName === "input" && el.type === "hidden") return false;
+  return el.hasAttribute("tabindex") || el.tabIndex >= 0 || el.isContentEditable;
+}
+
+let _keyboardFocus = true;
+let _focusIndicator = true;
+let _pointerFocusing = false;
+function _supportsKeyboardInput(el) {
+  if (el.localName === "input") {
+    return ["text", "search", "url", "tel", "email", "password", "number", "date", "datetime-local", "month", "time", "week"].includes(el.type);
+  }
+  return el.localName === "textarea" || el.isContentEditable;
+}
+function _focusInputMode(event) {
+  const keyboard = event.type === "keydown";
+  if (keyboard && (event.metaKey || event.altKey || event.ctrlKey)) return;
+  _keyboardFocus = keyboard;
+  if (!keyboard && !_pointerFocusing) {
+    _pointerFocusing = true;
+    queueMicrotask(() => { _pointerFocusing = false; });
+  }
+  const el = globalThis.__obscura_focused;
+  const visible = keyboard || !!el && _supportsKeyboardInput(el);
+  if (el && _focusIndicator !== visible) _dom("set_focused", el._nid, visible ? "visible" : "hidden");
+  _focusIndicator = visible;
+}
+
+function _activeElementIn(root) {
+  let el = globalThis.__obscura_focused;
+  while (el) {
+    const scope = el.getRootNode();
+    if (scope === root) return el;
+    el = scope.host;
+  }
+  return null;
+}
+
+function _focusDelegate(root) {
+  const active = _activeElementIn(root);
+  if (active) return globalThis.__obscura_focused;
+  let first = null;
+  const stack = Array.from(root.children).reverse();
+  while (stack.length) {
+    const el = stack.pop();
+    if (el.hidden || el.inert) continue;
+    const shadow = _shadowRootForHost(el, true);
+    if (_focusableCandidate(el)) {
+      if (el.hasAttribute("autofocus")) return el;
+      if (!first) first = el;
+    }
+    const children = shadow ? (shadow.delegatesFocus ? shadow.children : []) : el.children;
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return first;
+}
+
+function _finishDocumentLoad() {
+  if (_loadDelayingImages.size || _documentFontLoadsPending()) {
+    _documentLoadDeferred = true;
+    return;
+  }
+  _documentLoadDeferred = false;
+  _flushAutofocus();
+  _dom('performance_lifecycle', 'domComplete');
+  globalThis.__documentReadyState__ = 'complete';
+  try { globalThis.__obscura_dispatchDomEvent(document, globalThis.__obscura_markTrusted(new Event('readystatechange'))); } catch (_) {}
+  _dom('performance_lifecycle', 'loadEventStart');
+  try { window.dispatchEvent(new Event('load', { bubbles: false, cancelable: false })); } catch (_) {}
+  _dom('performance_lifecycle', 'loadEventEnd');
+}
+
+function _finishQueuedImage(image) {
+  _loadDelayingImages.delete(image);
+  if (image._imageQueued) {
+    image._imageQueued = false;
+    if (_pendingImages.delete(image) && !_pendingImages.size) _setImageQueueActive(false);
+  }
+  if (_documentLoadDeferred && !_loadDelayingImages.size) {
+    queueMicrotask(() => { if (_documentLoadDeferred) _finishDocumentLoad(); });
+  }
+}
+
+Object.defineProperty(globalThis, '__obscura_finishDocumentLoad', { value: _finishDocumentLoad });
+
 let __parserBlockingScriptQueue = [];
 let __parserBlockingScriptBusy = false;
 let __parserBlockingScriptPending = 0;
@@ -343,7 +479,16 @@ Object.defineProperty(globalThis, '__obscura_hasPendingDynamicScripts', {
 // dynamic import() and scripts created by a load handler are post-load work.
 // Keep this bridge hidden for the same reason as the general queue status.
 Object.defineProperty(globalThis, '__obscura_hasPendingLoadDelayingScripts', {
-  value: function() { return __dynLoadDelayingPending > 0; },
+  value: function() {
+    if (!_checkedParserImages && globalThis.__documentReadyState__ === "interactive"
+        && typeof __obscuraCore.ops.op_load_image_metadata === "function") {
+      _checkedParserImages = true;
+      for (const image of _document.querySelectorAll("img[src],img[srcset],picture>img")) {
+        if (image.loading.toLowerCase() !== "lazy") image._queueImageRequest();
+      }
+    }
+    return __dynLoadDelayingPending > 0;
+  },
   writable: false,
   enumerable: false,
   configurable: false,
@@ -540,6 +685,7 @@ function _resolveResourceUrl(src) {
 }
 
 const _linkedStylesheetNodes = new WeakMap();
+const _linkedRequests = new WeakMap();
 const _linkElementSheets = new WeakMap();
 
 function _linkedStylesheetHref(link, explicitHref) {
@@ -690,28 +836,23 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
 // event before revealing their content; firing it while discarding the CSS
 // left the DOM loaded but unstyled. Issue #409.
 async function _loadLinkedStylesheet(c) {
-  // obscura does not yet reflect the `rel` IDL attribute back to the content
-  // attribute, so `link.rel = "stylesheet"` leaves getAttribute('rel') null.
-  // Read both so the property-assignment form (the common framework pattern)
-  // and the parsed-from-HTML form are both recognized.
-  const rel = (c.getAttribute('rel') || c.rel || '').toString().toLowerCase();
-  if (!rel.split(/\s+/).includes('stylesheet')) return;
-  const href = c.getAttribute('href');
-  if (!href) return;
-  if (!c.getAttribute('rel') && c.rel) c.setAttribute('rel', String(c.rel));
+  if (!c.isConnected || c.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
+  const href = c.getAttribute("href");
+  const rel = (c.getAttribute("rel") || "").toLowerCase().split(/\s+/);
+  const type = (c.getAttribute("type") || "").trim().toLowerCase();
+  if (!href || !rel.includes("stylesheet") || c.hasAttribute("disabled") || (type && type !== "text/css")) return;
+  const request = {};
+  _linkedRequests.set(c, request);
   if (Object.prototype.hasOwnProperty.call(c, 'media')) {
     if (c.media) c.setAttribute('media', String(c.media));
     else c.removeAttribute('media');
-  }
-  if (Object.prototype.hasOwnProperty.call(c, 'disabled')) {
-    if (c.disabled) c.setAttribute('disabled', '');
-    else c.removeAttribute('disabled');
   }
   const fullUrl = _resolveResourceUrl(href);
   let pageOrigin = "";
   try { pageOrigin = new URL(_domParse("document_url") || "about:blank").origin; } catch(e) {}
   try {
     const loaded = await _fetchLinkedCss(fullUrl, pageOrigin);
+    if (_linkedRequests.get(c) !== request || !c.isConnected) return;
     __obscuraCore.ops.op_external_stylesheet_set(
       c._nid, loaded.css, loaded.responseUrl, loaded.originClean,
       globalThis.__obscura_frameId || 0
@@ -720,6 +861,7 @@ async function _loadLinkedStylesheet(c) {
     _registerLinkedStylesheet(c, loaded.responseUrl);
     try { _fireResourceEvent(c, 'load'); } catch(e) {}
   } catch(e) {
+    if (_linkedRequests.get(c) !== request || !c.isConnected) return;
     try { _fireResourceEvent(c, 'error'); } catch(e) {}
   }
 }
@@ -738,7 +880,7 @@ var _fpCache = null;
 // Parenthesized helpers retain compiled bytecode in the startup snapshot.
 const _getFp = (function _getFp() {
   if (_fpCache) return _fpCache;
-  const _uaPlat = globalThis.__obscura_ua_platform || 'Windows';
+  const _uaPlat = _identity().uaPlatform;
   const isMac = _uaPlat === 'macOS';
   const isLinux = _uaPlat === 'Linux';
   const gpuPool = isMac ? [
@@ -786,7 +928,6 @@ const _getFp = (function _getFp() {
     'Google Inc. (Intel)','Google Inc. (AMD)','Google Inc. (NVIDIA)',
   ];
   const idx = Math.floor(_fpRand(42) * gpuPool.length);
-  const screenPool = [[1920,1080],[2560,1440],[1366,768],[1536,864],[1440,900],[1680,1050],[1280,720],[3840,2160]];
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let cfp = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg';
   for (let i = 0; i < 40; i++) cfp += chars[Math.floor(_fpRand(500 + i) * 64)];
@@ -798,9 +939,6 @@ const _getFp = (function _getFp() {
     compThreshold: -24 + (_fpRand(102) - 0.5) * 4,
     compKnee: 30 + (_fpRand(103) - 0.5) * 4,
     compRatio: 12 + (_fpRand(104) - 0.5) * 4,
-    batteryLevel: 0.5 + _fpRand(200) * 0.5,
-    batteryCharging: _fpRand(201) > 0.3,
-    screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
     canvasFingerprint: cfp,
   };
   return _fpCache;
@@ -814,6 +952,23 @@ const _eventRegistry = globalThis._eventRegistry;
 const _formValues = globalThis._formValues;
 const _formChecked = globalThis._formChecked;
 const _formIndeterminate = globalThis._formIndeterminate;
+function _setTopLayer(element, modal, showing) {
+  if (__obscuraCore.ops.op_set_top_layer(_realmFrameId, element._nid, modal, showing)) {
+    _domMutationEpoch++;
+    _scheduleCssAnimationRefresh(true);
+  }
+}
+
+// Web IDL conversion of a required selectors argument: any value becomes a string, a missing one is a TypeError.
+function _selectorsArgument(args, method) {
+  if (args.length < 1) throw new TypeError(`Failed to execute '${method}': 1 argument required, but only 0 present.`);
+  return `${args[0]}`;
+}
+function _selectorResult(cmd, a1, a2) {
+  const value = _dom(cmd, a1, a2);
+  if (value === "SyntaxError") throw new DOMException("Invalid selector", "SyntaxError");
+  return value;
+}
 const _domParse = (cmd, a1, a2) => { try { return JSON.parse(_dom(cmd, a1, a2)); } catch { return null; } };
 const _formStateLoaded = new Set();
 function _loadFormState(nid) {
@@ -1042,7 +1197,7 @@ const _scheduleAfter = (delay, fn) => {
         return;
       }
       if (state.cancelled) return;
-      __obscuraCore.ops.op_begin_render_task?.();
+      __obscuraCore.ops.op_begin_render_task?.(_realmFrameId);
       fn();
     });
     return frameTimerId;
@@ -1056,7 +1211,7 @@ const _scheduleAfter = (delay, fn) => {
     // HTML timer/observer/rAF delivery starts a new task. Freeze animation
     // time lazily on that task's first style/layout read so a callback that
     // waited in the host queue samples its actual delivery instant.
-    __obscuraCore.ops.op_begin_render_task?.();
+    __obscuraCore.ops.op_begin_render_task?.(_realmFrameId);
     return fn();
   }, d, undefined, false, true, false);
 };
@@ -1180,16 +1335,24 @@ globalThis.clearInterval = (id) => {
 // alias eventually used Promise.resolve(), so a normal animation loop formed
 // an unbounded microtask chain and pinned V8 until the watchdog terminated it.
 const _RAF_FRAME_DELAY_MS = 16;
+let _frameClock = null;
+let _frameClockCanRewind = true;
 let _rafPending = new Map();
 let _rafCurrentBatch = null;
 let _rafFrameScheduled = false;
+let _lastAnimationFrameTime = null;
+const _pendingAnimationEvents = [];
+let _animationUpdatePending = false;
+let _clockEventDeliveryPending = false;
+const _pendingReadyAnimations = new Set();
 let _rafRunningFrame = false;
 let _renderOpportunityScheduled = false;
 let _renderOpportunityRunning = false;
 
 function _renderOpportunityHasWork() {
-  return _rafFrameScheduled || _resizeRenderCheckpointPending
-    || _intersectionRenderCheckpointPending;
+  return (_rafFrameScheduled && _frameClock === null) || _resizeRenderCheckpointPending
+    || _intersectionRenderCheckpointPending || _transitionStyleCheckpointPending
+    || ((_transitionRefreshPending || _animationUpdatePending || _pendingAnimationEvents.length) && _frameClock === null);
 }
 
 // Gecko and the HTML rendering algorithm use one refresh opportunity for
@@ -1213,7 +1376,18 @@ function _runRenderingOpportunity() {
   _renderOpportunityScheduled = false;
   _renderOpportunityRunning = true;
   try {
-    if (_rafFrameScheduled) _runAnimationFrameBatch();
+    if (_frameViewportObservers.size) _reportFrameViewports();
+    if (_transitionStyleCheckpointPending) {
+      _transitionStyleCheckpointPending = false;
+      __obscuraCore.ops.op_update_transition_styles(_realmFrameId);
+    }
+    if (_cssAnimationRefreshPending && _frameClock === null) _refreshCssAnimations();
+    if (_transitionRefreshPending && _frameClock === null) {
+      _transitionRefreshPending = false;
+      _refreshTransitions();
+    }
+    if (_frameClock === null && (_rafFrameScheduled || _animationUpdatePending || _pendingAnimationEvents.length))
+      _runAnimationFrameBatch();
     if (_resizeRenderCheckpointPending) _runResizeRenderCheckpoint();
     if (_intersectionRenderCheckpointPending) _runIntersectionRenderCheckpoint();
   } finally {
@@ -1223,24 +1397,25 @@ function _runRenderingOpportunity() {
 }
 
 function _scheduleAnimationFrame() {
-  if (_rafFrameScheduled || _rafRunningFrame || _rafPending.size === 0) return;
+  if (_rafFrameScheduled || _rafRunningFrame || !(_rafPending.size || _pendingReadyAnimations.size)) return;
   _rafFrameScheduled = true;
   _scheduleRenderingOpportunity();
 }
 
 function _runAnimationFrameBatch() {
   _rafFrameScheduled = false;
-  if (_rafPending.size === 0) return;
-
-  // Swap before invoking anything. A callback requested while this batch is
-  // running therefore belongs to the next frame. Every callback in this
-  // batch receives the same rendering timestamp.
-  const batch = _rafPending;
-  _rafPending = new Map();
-  _rafCurrentBatch = batch;
   _rafRunningFrame = true;
-  const timestamp = performance.now();
+  const timestamp = _documentTime();
+  _lastAnimationFrameTime = timestamp;
   try {
+    for (const animation of _pendingReadyAnimations) {
+      _pendingReadyAnimations.delete(animation);
+      if (animation.timeline?.currentTime != null) animation._runPendingTask();
+    }
+    _updateAnimationEvents();
+    const batch = _rafPending;
+    _rafPending = new Map();
+    _rafCurrentBatch = batch;
     for (const [id, callback] of batch) {
       // cancelAnimationFrame() may remove a later callback while an earlier
       // callback in the same frame is running.
@@ -1248,6 +1423,7 @@ function _runAnimationFrameBatch() {
       batch.delete(id);
       try { callback(timestamp); }
       catch (e) { console.error("Animation frame error:", e); }
+      __obscuraCore.runMicrotasks();
     }
   } finally {
     _rafRunningFrame = false;
@@ -1342,7 +1518,7 @@ function _browserPostedTaskRunOne(currentGeneration = _invalidPostedTaskGenerati
   }
   if (!callback) return;
 
-  __obscuraCore.ops.op_begin_render_task?.();
+  __obscuraCore.ops.op_begin_render_task?.(_realmFrameId);
   try { callback(); }
   catch (error) { console.error("Posted task error:", error); }
   finally {
@@ -1686,7 +1862,6 @@ class MessagePort {
       ? callback : null;
     _messagePortInstallEventHandler(this, "messageerror", callback);
   }
-  get [Symbol.toStringTag]() { return "MessagePort"; }
 }
 
 class MessageChannel {
@@ -1707,10 +1882,11 @@ const _cssKebabToCamel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase()
 // property as an enumerable accessor, so feature-detection code (`'gap' in
 // el.style`) and enumeration (`Object.keys(el.style)`) see the whole set, not
 // just the ones that happen to be assigned (issue #356).
-const _CSS_PROPERTY_NAMES = [
-  "accentColor","alignContent","alignItems","alignSelf","all","animation","animationDelay",
+const _fallbackStyleProperties = [
+  "containIntrinsicSize","containIntrinsicWidth","containIntrinsicHeight","containIntrinsicInlineSize","containIntrinsicBlockSize",
+  "colorInterpolationFilters","floodColor","floodOpacity","lightingColor","accentColor","alignContent","alignItems","alignSelf","all","animation","animationDelay",
   "animationDirection","animationDuration","animationFillMode","animationIterationCount",
-  "animationName","animationPlayState","animationTimingFunction","appearance","aspectRatio",
+  "animationComposition","animationRange","animationRangeStart","animationRangeEnd","animationName","animationPlayState","animationTimingFunction","appearance","aspectRatio",
   "backdropFilter","backfaceVisibility","background","backgroundAttachment","backgroundBlendMode",
   "backgroundClip","backgroundColor","backgroundImage","backgroundOrigin","backgroundPosition",
   "backgroundPositionX","backgroundPositionY","backgroundRepeat","backgroundSize","blockSize",
@@ -1729,11 +1905,13 @@ const _CSS_PROPERTY_NAMES = [
   "boxSizing","breakAfter","breakBefore","breakInside","captionSide","caretColor","clear","clip",
   "clipPath","color","colorScheme","columnCount","columnFill","columnGap","columnRule","columnRuleColor",
   "columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","container",
-  "containerName","containerType","content","counterIncrement","counterReset","counterSet","cssFloat",
-  "cursor","direction","display","emptyCells","filter","flex","flexBasis","flexDirection","flexFlow",
+  "containerName","contentVisibility","containerType","content","counterIncrement","counterReset","counterSet","cssFloat",
+  "anchorName","anchorScope","boxDecorationBreak","bufferedRendering","columnHeight","columnWrap",
+  "fieldSizing","initialLetter","viewTransitionClass","viewTransitionName","viewTransitionScope",
+  "cursor","cx","cy","direction","display","emptyCells","filter","flex","flexBasis","flexDirection","flexFlow",
   "flexGrow","flexShrink","flexWrap","float","font","fontFamily","fontFeatureSettings","fontKerning",
   "fontOpticalSizing","fontSize","fontSizeAdjust","fontStretch","fontStyle","fontVariant",
-  "fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontWeight","gap","grid","gridArea",
+  "fontVariantEastAsian","fontVariantAlternates","fontVariantPosition","fontVariantEmoji","fontWidth","fontPalette","fontSynthesis","fontSynthesisWeight","fontSynthesisStyle","fontSynthesisSmallCaps","fontVariationSettings","fontLanguageOverride","fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontWeight","gap","grid","gridArea",
   "gridAutoColumns","gridAutoFlow","gridAutoRows","gridColumn","gridColumnEnd","gridColumnGap",
   "gridColumnStart","gridGap","gridRow","gridRowEnd","gridRowGap","gridRowStart","gridTemplate",
   "gridTemplateAreas","gridTemplateColumns","gridTemplateRows","height","hyphens","imageRendering",
@@ -1741,30 +1919,73 @@ const _CSS_PROPERTY_NAMES = [
   "insetInlineStart","isolation","justifyContent","justifyItems","justifySelf","left","letterSpacing",
   "lineBreak","lineHeight","listStyle","listStyleImage","listStylePosition","listStyleType","margin",
   "marginBlock","marginBlockEnd","marginBlockStart","marginBottom","marginInline","marginInlineEnd",
-  "marginInlineStart","marginLeft","marginRight","marginTop","mask","maxBlockSize","maxHeight",
+  "marginInlineStart","marginLeft","marginRight","marginTop","mask","maskImage","maskSize","maskRepeat","maskPosition",
+  "maskClip","maskOrigin","maskType","maskMode","maskComposite","clipRule","imageOrientation","maxBlockSize","maxHeight",
   "maxInlineSize","maxWidth","minBlockSize","minHeight","minInlineSize","minWidth","mixBlendMode",
-  "objectFit","objectPosition","offset","opacity","order","outline","outlineColor","outlineOffset",
+  "alignmentBaseline","baselineShift","colorInterpolation","colorInterpolationFilters","dominantBaseline","fillOpacity","fillRule",
+  "floodColor","floodOpacity","lightingColor","markerEnd","markerMid","markerStart","paintOrder","shapeRendering",
+  "stopColor","stopOpacity","strokeDasharray","strokeDashoffset","strokeLinecap","strokeLinejoin","strokeMiterlimit","strokeOpacity","textAnchor","vectorEffect",
+  "objectFit","objectPosition","objectViewBox","shapeOutside","shapeMargin","shapeImageThreshold","offset","offsetPath","offsetDistance","offsetRotate","offsetPosition","offsetAnchor","opacity","order","outline","outlineColor","outlineOffset",
   "outlineStyle","outlineWidth","overflow","overflowAnchor","overflowWrap","overflowX","overflowY",
   "overscrollBehavior","overscrollBehaviorBlock","overscrollBehaviorInline","overscrollBehaviorX",
   "overscrollBehaviorY","padding","paddingBlock","paddingBlockEnd","paddingBlockStart","paddingBottom",
   "paddingInline","paddingInlineEnd","paddingInlineStart","paddingLeft","paddingRight","paddingTop",
   "pageBreakAfter","pageBreakBefore","pageBreakInside","perspective","perspectiveOrigin","placeContent",
-  "placeItems","placeSelf","pointerEvents","position","quotes","resize","right","rotate","rowGap",
+  "placeItems","placeSelf","pointerEvents","position","quotes","r","resize","right","rotate","rowGap","rx","ry",
   "scale","scrollBehavior","scrollMargin","scrollPadding","scrollSnapAlign","scrollSnapStop",
   "scrollSnapType","tabSize","tableLayout","textAlign","textAlignLast","textCombineUpright",
   "textDecoration","textDecorationColor","textDecorationLine","textDecorationSkipInk",
-  "textDecorationStyle","textDecorationThickness","textEmphasis","textIndent","textJustify",
+  "textDecorationStyle","textDecorationThickness","textEmphasis","textEmphasisStyle","textEmphasisColor","textEmphasisPosition","textIndent","textJustify",
   "textOrientation","textOverflow","textRendering","textShadow","textTransform","textUnderlineOffset",
   "textUnderlinePosition","top","touchAction","transform","transformBox","transformOrigin",
   "transformStyle","transition","transitionDelay","transitionDuration","transitionProperty",
   "transitionTimingFunction","translate","unicodeBidi","userSelect","verticalAlign","visibility",
-  "whiteSpace","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","zIndex","zoom",
+  "whiteSpace","whiteSpaceCollapse","textWrap","textWrapMode","textWrapStyle","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","x","y","zIndex","zoom",
 ];
-const _CSS_PROP_SET = new Set(_CSS_PROPERTY_NAMES);
+const _fallbackStyleTables = {
+  attributes: new Set(_fallbackStyleProperties), enumerated: [], specified: new Set(), flow: Object.create(null),
+  surrogates: new Map(), numeric: new Map(), repeated: new Set(), shorthands: new Set(), longhands: null,
+};
+let _styleTables = null;
+// Built on first use in each realm: most frame and page realms never read them.
+function _styleProperties() {
+  if (_styleTables) return _styleTables;
+  if (typeof __obscuraCore.ops.op_css_property_names !== "function") return _fallbackStyleTables;
+  const [names, longhands, repeated, flow, enumerated, specified, surrogates, numeric] = JSON.parse(__obscuraCore.ops.op_css_property_names());
+  const attributes = new Set(["cssFloat"]);
+  for (const name of names) {
+    const camel = _cssKebabToCamel(name);
+    attributes.add(camel);
+    if (name.startsWith("-webkit-")) attributes.add(camel[0].toLowerCase() + camel.slice(1));
+  }
+  const flowMaps = Object.create(null);
+  for (const [mode, pair] of Object.entries(flow)) {
+    flowMaps[mode] = pair.map(entries => new Map(entries));
+  }
+  const canonicalLonghands = new Set(longhands);
+  return _styleTables = {
+    attributes,
+    enumerated,
+    specified: new Set(specified),
+    flow: flowMaps,
+    surrogates: new Map(surrogates),
+    numeric: new Map(numeric),
+    repeated: new Set(repeated),
+    shorthands: new Set(names.filter(name => !canonicalLonghands.has(name))),
+    longhands: longhands.filter(name => name !== "direction" && name !== "unicode-bidi" && !name.startsWith("-")),
+  };
+}
+const _webkitAlias = /^-webkit-(align-(?:content|items|self)|flex(?:-basis|-direction|-flow|-grow|-shrink|-wrap)?|justify-content|order|transform(?:-origin|-style)?|perspective(?:-origin)?|backface-visibility)$/;
+function _canonicalPropertyName(name) {
+  return name.startsWith("-webkit-") && _webkitAlias.test(name) ? name.slice(8) : name;
+}
 const _stylePropertyKey = (s) => {
   if (s.startsWith("--")) return s;
   const lower = s.toLowerCase();
-  return s.includes("-") || _CSS_PROP_SET.has(lower) ? lower : _cssCamelToKebab(s);
+  if (s === "cssFloat") return "float";
+  if (lower === "webkitborderradius") return "-webkit-border-radius";
+  const key = s.includes("-") || _styleProperties().attributes.has(lower) ? lower : _cssCamelToKebab(s);
+  return _canonicalPropertyName(key.startsWith("webkit-") ? "-" + key : key);
 };
 
 // Parse a `style` attribute string (`"color: red; margin: 5px"`) into the given
@@ -1787,21 +2008,445 @@ function _cssPriority(value) {
   if (quote || comment || depth || escaped) return [value, false];
   return [value.slice(0, match.index).trimEnd(), true];
 }
-function _parseCssInto(props, text, priorities) {
+function _specifiedImageValue(name, value) {
+  switch (name) {
+    case "image-resolution": return "";
+    case "cursor":
+      if (/image-set\(/i.test(value) && __obscuraCore.ops.op_specified_image_value) return __obscuraCore.ops.op_specified_image_value(name, value);
+      return value;
+    case "content":
+      if (!/^(?:-webkit-)?image-set\(/i.test(value)) return value;
+      name = "background-image";
+
+    case "background": case "mask": case "-webkit-mask": case "border-image":
+    case "background-image": case "mask-image": case "-webkit-mask-image":
+    case "background-size": case "mask-size": case "background-repeat": case "mask-repeat":
+    case "background-position": case "mask-position": case "background-position-x": case "background-position-y":
+    case "-webkit-border-radius": case "border-radius": case "border-top-left-radius": case "border-top-right-radius":
+    case "border-start-start-radius": case "border-start-end-radius": case "border-end-start-radius": case "border-end-end-radius":
+    case "border-bottom-left-radius": case "border-bottom-right-radius":
+    case "border-shape": case "corner-shape":
+    case "corner-top-shape": case "corner-right-shape": case "corner-bottom-shape": case "corner-left-shape":
+    case "corner-start-start-shape": case "corner-start-end-shape":
+    case "corner-end-end-shape": case "corner-end-start-shape":
+    case "corner-block-start-shape": case "corner-block-end-shape":
+    case "corner-inline-start-shape": case "corner-inline-end-shape":
+    case "corner-top-left-shape": case "corner-top-right-shape":
+    case "corner-bottom-right-shape": case "corner-bottom-left-shape":
+    case "box-decoration-break": case "-webkit-box-decoration-break":
+    case "clip": case "clip-path": case "-webkit-clip-path":
+    case "background-blend-mode": case "shape-outside": case "shape-margin": case "shape-image-threshold":
+    case "object-position": case "object-view-box": case "object-fit": case "background-clip": case "background-attachment": case "mask-clip": case "mask-origin":
+    case "mask-type": case "mask-mode": case "mask-composite": case "clip-rule":
+    case "image-rendering": case "image-orientation": case "border-image-slice":
+    case "border-image-width": case "border-image-repeat": case "border-image-outset":
+    case "box-shadow": case "background-origin": case "border-image-source":
+      if (typeof __obscuraCore.ops.op_specified_image_value === "function") {
+        return __obscuraCore.ops.op_specified_image_value(name, value);
+      }
+  }
+  return value;
+}
+const _imageLonghands = {
+  background: ["image", "size", "position", "position-x", "position-y", "repeat", "clip", "origin", "color", "attachment"],
+  mask: ["image", "size", "position", "repeat", "clip", "origin", "mode", "composite"],
+  "border-image": ["source", "slice", "width", "outset", "repeat"],
+};
+const _cssWideImageKeyword = /^(?:inherit|initial|unset|revert|revert-layer|revert-rule)$/i;
+function _imageFamily(key) {
+  const family = key.startsWith("background-") ? "background" : key.startsWith("mask-") ? "mask" : key.startsWith("border-image-") ? "border-image" : "";
+  return family && _imageLonghands[family].includes(key.slice(family.length + 1)) ? family : "";
+}
+function _imageComponent(props, key) {
+  const family = _imageFamily(key);
+  if (!family || !props[family]) return "";
+  if (_cssWideImageKeyword.test(props[family])) return props[family];
+  if (typeof __obscuraCore.ops.op_image_shorthand_components !== "function") return "";
+  const parts = __obscuraCore.ops.op_image_shorthand_components(family, props[family]);
+  return parts && parts[key] ? _specifiedImageValue(key, parts[key]) : "";
+}
+function _expandImageForRemoval(props, priorities, key) {
+  const family = _imageFamily(key);
+  const shorthand = props[family];
+  if (!shorthand) return;
+  const wide = _cssWideImageKeyword.test(shorthand);
+  const parts = wide ? null : __obscuraCore.ops.op_image_shorthand_components?.(family, shorthand);
+  if (!wide && !parts) return;
+  for (const suffix of _imageLonghands[family]) {
+    const property = family + "-" + suffix;
+    if (Object.hasOwn(props, property)) continue;
+    const value = wide ? shorthand : parts[property];
+    if (value) {
+      props[property] = value;
+      if (priorities[family]) priorities[property] = true;
+    }
+  }
+  delete props[family];
+  delete priorities[family];
+}
+function _resetImageComponents(props, priorities, family, important, cascading) {
+  if (!Object.hasOwn(_imageLonghands, family)) return;
+  const suffixes = _imageLonghands[family];
+  for (const suffix of suffixes) {
+    const k = family + "-" + suffix;
+    if (cascading && priorities[k] && !important) continue;
+    delete props[k];
+    delete priorities[k];
+  }
+}
+const _radiusCorners = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
+function _radiusAxes(value) {
+  if (!value || /(?:var|env)\(/i.test(value)) return null;
+  const axes = (_cssSplitTopLevel(value, "/") || [value]).map(axis => _cssSplitWhitespace(axis.trim()));
+  if (axes.length > 2 || axes.some(axis => !axis.length || axis.length > 4)) return null;
+  return axes.map(([a, b = a, c = a, d = b]) => [a, b, c, d]);
+}
+function _writeRadius(props, priorities, value, important, cascading) {
+  const axes = _radiusAxes(value);
+  if (!axes) return false;
+  for (let i = 0; i < 4; i++) {
+    const key = _radiusCorners[i];
+    if (cascading && priorities[key] && !important) continue;
+    const x = axes[0][i], y = (axes[1] || axes[0])[i];
+    props[key] = x === y ? x : x + " " + y;
+    if (important) priorities[key] = true;
+    else delete priorities[key];
+  }
+  delete props["border-radius"];
+  delete priorities["border-radius"];
+  return true;
+}
+function _radiusShorthand(props, priorities) {
+  if (!_radiusCorners.every(k => props[k] && !!priorities[k] === !!priorities[_radiusCorners[0]])) return "";
+  const corners = _radiusCorners.map(k => _cssSplitWhitespace(props[k]));
+  const compact = values => {
+    if (values[3] === values[1]) values.pop();
+    if (values.length === 3 && values[2] === values[0]) values.pop();
+    if (values.length === 2 && values[1] === values[0]) values.pop();
+    return values.join(" ");
+  };
+  const x = compact(corners.map(c => c[0])), y = compact(corners.map(c => c[1] || c[0]));
+  return x === y ? x : x + " / " + y;
+}
+const _borderSides = ["top", "right", "bottom", "left"];
+const _borderParts = ["width", "style", "color"];
+const _borderDefaults = ["medium", "none", "currentcolor"];
+const _borderImageDefaults = ["none", "100%", "1", "0", "stretch"];
+const _borderGroups = Object.create(null);
+for (const side of _borderSides) _borderGroups["border-" + side] = _borderParts.map(p => "border-" + side + "-" + p);
+for (const part of _borderParts) _borderGroups["border-" + part] = _borderSides.map(s => "border-" + s + "-" + part);
+const _borderImageKeys = _imageLonghands["border-image"].map(p => "border-image-" + p);
+_borderGroups.border = [..._borderSides.flatMap(s => _borderGroups["border-" + s]), ..._borderImageKeys];
+function _writePendingShorthand(props, priorities, name, keys, value, important, cascade) {
+  if (cascade && priorities[name] && !important) return false;
+  for (const key of keys) {
+    if (cascade && priorities[key] && !important) continue;
+    delete props[key]; delete priorities[key];
+  }
+  delete props[name];
+  props[name] = value;
+  if (important) priorities[name] = true;
+  else delete priorities[name];
+  return true;
+}
+function _writeBorder(props, priorities, name, value, important, cascading) {
+  if (/(?:var|env|attr)\(/i.test(value))
+    return _writePendingShorthand(props, priorities, name, _borderGroups[name], value, important, cascading);
+  const expanded = __obscuraCore.ops.op_image_shorthand_components(name, value);
+  if (!expanded || (cascading && priorities[name] && !important)) return false;
+  delete props[name]; delete priorities[name];
+  if (name === "border" && (!cascading || !priorities["border-image"] || important)) {
+    delete props["border-image"];
+    delete priorities["border-image"];
+  }
+  for (const key of _borderGroups[name]) {
+    if (cascading && priorities[key] && !important) continue;
+    props[key] = expanded[key];
+    if (important) priorities[key] = true;
+    else delete priorities[key];
+  }
+  return true;
+}
+function _borderShorthand(props, priorities, name) {
+  const keys = _borderGroups[name];
+  if (!keys.every(k => props[k] && !!priorities[k] === !!priorities[keys[0]])) return "";
+  const values = keys.map(k => props[k]);
+  if (values.some(v => _cssWideImageKeyword.test(v))) return values.every(v => v === values[0]) ? values[0] : "";
+  if (name === "border") {
+    if (_borderImageKeys.some((key,i) => props[key] !== _borderImageDefaults[i])) return "";
+    if (_borderParts.some((_,i) => _borderSides.some(s => props[_borderGroups["border-" + s][i]] !== values[i]))) return "";
+  }
+  if (keys.length === 4) {
+    if (values[1] === values[3]) values.pop();
+    if (values.length === 3 && values[0] === values[2]) values.pop();
+    if (values.length === 2 && values[0] === values[1]) values.pop();
+    return values.join(" ");
+  }
+  return values.slice(0, 3).filter((v,i) => v !== _borderDefaults[i]).join(" ");
+}
+function _rangeList(name, value, requested = name) {
+  if (/^(initial|inherit|unset|revert|revert-layer)$/i.test(value)) return value.toLowerCase();
+  return __obscuraCore.ops.op_animation_range(name, value, requested);
+}
+function _validAnimationDeclaration(name, value) {
+  return !/^(?:animation-(?:name|composition|duration|delay|timing-function|iteration-count|fill-mode|play-state|direction)|view-transition-(?:class|name|scope))$/.test(name)
+    || !__obscuraCore.ops.op_css_supports || __obscuraCore.ops.op_css_supports(name, value);
+}
+
+function _specifiedValue(name, value) {
+  return _styleProperties().specified.has(name) && __obscuraCore.ops.op_css_specified_value
+    ? __obscuraCore.ops.op_css_specified_value(name, value) : value;
+}
+const _templateTracks = ["grid-template-rows", "grid-template-columns", "grid-template-areas"];
+const _cornerPairs = {
+  "corner-block-start-shape": ["corner-start-start-shape", "corner-start-end-shape"],
+  "corner-block-end-shape": ["corner-end-start-shape", "corner-end-end-shape"],
+  "corner-inline-start-shape": ["corner-start-start-shape", "corner-end-start-shape"],
+  "corner-inline-end-shape": ["corner-start-end-shape", "corner-end-end-shape"],
+  "corner-top-shape": ["corner-top-left-shape", "corner-top-right-shape"],
+  "corner-right-shape": ["corner-top-right-shape", "corner-bottom-right-shape"],
+  "corner-bottom-shape": ["corner-bottom-left-shape", "corner-bottom-right-shape"],
+  "corner-left-shape": ["corner-top-left-shape", "corner-bottom-left-shape"],
+};
+const _layoutPairs = {
+  container: ["container-name", "container-type"],
+  "place-content": ["align-content", "justify-content"],
+  "place-items": ["align-items", "justify-items"],
+  "place-self": ["align-self", "justify-self"],
+  "contain-intrinsic-size": ["contain-intrinsic-width", "contain-intrinsic-height"],
+};
+for (const axis of ["block", "inline"]) {
+  for (const family of ["inset", "margin", "padding", "scroll-margin", "scroll-padding"]) {
+    const name = family + "-" + axis;
+    _layoutPairs[name] = [name + "-start", name + "-end"];
+  }
+}
+for (const family of ["scroll-margin", "scroll-padding"])
+  _layoutPairs[family] = ["top", "right", "bottom", "left"].map(side => family + "-" + side);
+const _decorationLonghands = {
+  "text-decoration": ["text-decoration-line", "text-decoration-thickness", "text-decoration-style", "text-decoration-color"],
+  "text-emphasis": ["text-emphasis-style", "text-emphasis-color"],
+};
+const _expandedLonghands = {
+  "list-style": ["list-style-position", "list-style-image", "list-style-type"],
+  ..._decorationLonghands,
+  ..._layoutPairs,
+  animation: ["animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count",
+    "animation-direction", "animation-fill-mode", "animation-play-state", "animation-name",
+    "animation-timeline", "animation-range-start", "animation-range-end"],
+  "animation-range": ["animation-range-start", "animation-range-end"],
+  ..._cornerPairs,
+  "corner-shape": ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"],
+  "grid-template": _templateTracks,
+  grid: [..._templateTracks, "grid-auto-flow", "grid-auto-rows", "grid-auto-columns"],
+  "grid-area": ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"],
+  "grid-row": ["grid-row-start", "grid-row-end"],
+  "grid-column": ["grid-column-start", "grid-column-end"],
+};
+function _isExpandedShorthand(name) {
+  if (name === "animation") return !!__obscuraCore.ops.op_expand_animation_shorthand;
+  if (name === "animation-range") return !!__obscuraCore.ops.op_animation_range;
+  if (name === "corner-shape" || Object.hasOwn(_cornerPairs, name)) return true;
+  return Object.hasOwn(_expandedLonghands, name) && !!__obscuraCore.ops.op_expand_layout_shorthand;
+}
+function _setExpandedShorthand(props, priorities, name, value, important, cascade) {
+  const keys = _expandedLonghands[name];
+  if (/(?:var|env|attr)\(/i.test(value))
+    return _writePendingShorthand(props, priorities, name, keys, value, important, cascade);
+  let parts;
+  if (_cssWideImageKeyword.test(value)) parts = keys.map(() => value);
+  else if (name === "animation") {
+    parts = __obscuraCore.ops.op_expand_animation_shorthand(value);
+    if (!parts) return false;
+  } else if (name === "animation-range") {
+    parts = keys.map(key => _rangeList(name, value, key));
+    if (parts.some(part => part == null)) return false;
+  } else if (name === "corner-shape" || Object.hasOwn(_cornerPairs, name)) {
+    const words = _cssSplitWhitespace(value);
+    if (!words.length || words.length > keys.length) return false;
+    const [topLeft, topRight = topLeft, bottomRight = topLeft, bottomLeft = topRight] = words;
+    parts = [topLeft, topRight, bottomRight, bottomLeft];
+  } else {
+    parts = __obscuraCore.ops.op_expand_layout_shorthand(name, value);
+    if (!parts) return false;
+  }
+  if (cascade && priorities[name] && !important) return false;
+  delete props[name]; delete priorities[name];
+  for (let i = 0; i < keys.length; i++) {
+    if (cascade && priorities[keys[i]] && !important) continue;
+    props[keys[i]] = parts[i];
+    if (important) priorities[keys[i]] = true;
+    else delete priorities[keys[i]];
+  }
+  return true;
+}
+function _expandedShorthandValue(props, priorities, name) {
+  const keys = _expandedLonghands[name], parts = keys.map(k => props[k]);
+  if (Object.hasOwn(props,name)) return parts.some(Boolean) ? "" : props[name];
+  if (parts.some(x => x && /(?:var|env|attr)\(/i.test(x))) return "";
+  if (!parts.every(Boolean) || keys.some(k => !!priorities[k] !== !!priorities[keys[0]])) return "";
+  if (parts.some(x => _cssWideImageKeyword.test(x)))
+    return parts.every(x => x === parts[0]) ? parts[0] : "";
+  if (name === "list-style") return __obscuraCore.ops.op_specified_text_paint_value(name, parts.join(" ")) || "";
+  if (Object.hasOwn(_decorationLonghands, name)) {
+    const initial = name === "text-emphasis" ? ["none","currentcolor"] : ["none","auto","solid","currentcolor"];
+    return parts.filter((p,i) => p !== initial[i]).join(" ") || parts[0];
+  }
+  if (name === "animation") {
+    if (props["animation-timeline"] !== "auto" || props["animation-range-start"] !== "normal"
+        || props["animation-range-end"] !== "normal") return "";
+    const columns = parts.slice(0, -3).map(part => _cssSplitTopLevel(part, ',') || [part]);
+    if (columns.some(column => !column || column.length !== columns[0].length)) return "";
+    return columns[0].map((_, index) => columns.map(column => column[index].trim()).join(" ")).join(", ");
+  }
+  if (name === "animation-range") {
+    const [starts, ends] = parts.map(part => part.split(", "));
+    if (starts.length !== ends.length) return "";
+    return _rangeList(name, starts.map((start, i) => start + " " + ends[i]).join(", ")) ?? "";
+  }
+  if (name === "corner-shape" || Object.hasOwn(_cornerPairs, name)) return _specifiedImageValue(name, parts.join(" "));
+  if (name === "container") return _specifiedValue(name, parts.join(" / ")) || "";
+  if (name === "scroll-margin" || name === "scroll-padding") return _specifiedValue(name, parts.join(" ")) || "";
+  if (Object.hasOwn(_layoutPairs, name)) return parts[0] === parts[1] ? parts[0] : parts.join(" ");
+  if (name === "grid" || name === "grid-template") return __obscuraCore.ops.op_serialize_grid?.(parts) || "";
+  const expanded = parts.join(" / ");
+  while (parts.length > 1 && __obscuraCore.ops.op_expand_layout_shorthand(name, parts.slice(0, -1).join(" / "))?.join(" / ") === expanded) parts.pop();
+  return parts.join(" / ");
+}
+function _cssDeclarationValueSyntax(value) {
+  let depth = 0, quote = "";
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === "\\") { i++; continue; }
+    if (quote) { if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === "!" && depth === 0) return false;
+  }
+  return true;
+}
+const _textPaintValues = new Set(["display", "contain", "content-visibility", "overflow-clip-margin", "quotes", "list-style", "list-style-type", "list-style-position", "list-style-image", "column-span", "break-before", "break-after", "text-orientation", "text-combine-upright", "text-underline-position", "text-decoration", "text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-skip-ink", "text-emphasis", "text-emphasis-style", "text-emphasis-color", "text-emphasis-position", "text-shadow", "accent-color", "text-decoration-thickness", "text-underline-offset", "text-align", "text-group-align", "hyphenate-character", "font-optical-sizing", "line-break", "color", "background-color", "-webkit-text-fill-color", "opacity", "hyphenate-limit-chars", "caret-color", "column-rule-color",
+  "white-space", "white-space-collapse", "text-wrap", "text-wrap-mode", "text-wrap-style",
+  "font", "font-variant", "font-family", "font-variation-settings", "font-variant-east-asian", "font-synthesis",
+  "font-stretch", "font-style", "font-width", "font-palette", "font-variant-alternates",
+  "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-variant-caps",
+  "font-kerning", "font-variant-ligatures", "font-variant-numeric", "font-variant-position", "font-variant-emoji",
+  "font-feature-settings", "font-language-override", "font-size-adjust", "letter-spacing", "word-spacing"]);
+function _retainsColorSource(name, value) {
+  return (name === "color" || name === "background-color" || name === "-webkit-text-fill-color" || name === "background-image") &&
+    /(?:color-mix|contrast-color|alpha|light-dark|sign)\(|\bfrom\s/i.test(value);
+}
+function _specifiedStyleText(name, value) {
+  if (_retainsColorSource(name, value)) {
+    if (name === "background-image") return _specifiedImageValue(name, value);
+    return __obscuraCore.ops.op_specified_text_paint_value?.(name, value) ?? value;
+  }
+  if (!value.includes("(") || name.startsWith("--") || !__obscuraCore.ops.op_specified_declaration_value) return value;
+  const css = __obscuraCore.ops.op_specified_declaration_value(name, value);
+  if (css == null || css === value) return value;
+  if (_styleProperties().specified.has(name)) return _specifiedValue(name, css) ?? css;
+  if (_textPaintValues.has(name)) return __obscuraCore.ops.op_specified_text_paint_value?.(name, css) ?? css;
+  return _specifiedImageValue(name, css) ?? css;
+}
+const _keyframeBlock = Symbol("keyframe");
+function _keyframeAllows(name, important) {
+  return !important && (name === 'animation-timing-function' || name === 'animation-composition' ||
+    !(name === 'animation' || name.startsWith('animation-')));
+}
+function _supportedStyleProperty(key) {
+  return key.startsWith("--") ? key.length > 2 : _styleProperties().attributes.has(_cssKebabToCamel(key)) || _cssSupportsDeclaration(key, "initial");
+}
+function _declaresSupportedProperty(style) {
+  for (let i = 0; i < style.length; i++) if (_supportedStyleProperty(style[i])) return true;
+  return false;
+}
+
+function _coveredByAll(name) {
+  return !!_styleProperties().longhands && name !== "all" && name !== "direction" && name !== "unicode-bidi"
+    && (name.startsWith("--") || _styleProperties().attributes.has(_cssKebabToCamel(name)));
+}
+function _allExpansion(props, priorities) {
+  const entries = [];
+  for (const [key, text] of Object.entries(props)) {
+    if (key !== "all") { entries.push([key, text, !!priorities[key]]); continue; }
+    for (const longhand of _styleProperties().longhands) {
+      if (!Object.hasOwn(props, longhand)) entries.push([longhand, text, !!priorities.all]);
+    }
+  }
+  return entries;
+}
+function _writeAll(props, priorities, value, important, cascade) {
+  if (cascade && priorities.all && !important) return;
+  for (const key of _styleProperties().longhands) {
+    if (cascade && priorities[key] && !important) continue;
+    delete props[key]; delete priorities[key];
+  }
+  delete props.all;
+  props.all = value;
+  if (important) priorities.all = true;
+  else delete priorities.all;
+}
+function _allValue(props, priorities) {
+  if (Object.hasOwn(props, "all")) return _styleProperties().longhands.some(key => Object.hasOwn(props, key)) ? "" : props.all;
+  const first = _styleProperties().longhands && props[_styleProperties().longhands[0]];
+  if (!first || !_cssWideImageKeyword.test(first)) return "";
+  const important = !!priorities[_styleProperties().longhands[0]];
+  return _styleProperties().longhands.every(key => props[key] === first && !!priorities[key] === important) ? first : "";
+}
+
+function _parseCssInto(props, text, priorities, keyframe = false) {
   for (const k in props) delete props[k];
   for (const k in priorities) delete priorities[k];
   if (text) _splitCssDeclarations(text).forEach((p) => {
+    if (keyframe && p.startsWith("/*")) p = p.replace(/^(?:\/\*[\s\S]*?\*\/\s*)+/, "");
     const i = p.indexOf(":");
     if (i > 0) {
-      const name = p.slice(0, i).trim();
-      let value = p.slice(i + 1).trim(), important = false;
+      let name = p.slice(0, i).trim(), value = p.slice(i + 1);
+      if ((name.includes("\\") || name.includes("/") || /[^-\w\u0080-\uffff]/.test(name)) && __obscuraCore.ops.op_css_declaration_parts) {
+        const parts = __obscuraCore.ops.op_css_declaration_parts(p);
+        if (!parts) return;
+        [name, value] = parts;
+      }
+      value = value.trim();
+      let important = false;
       if (value.includes("!")) [value, important] = _cssPriority(value);
-      if (!name || !value) return;
-      const k = _stylePropertyKey(name);
+      if (!name || name === "--" || (!value && !name.startsWith("--")) || (value.includes("!") && !_cssDeclarationValueSyntax(value))) return;
+      let k = _stylePropertyKey(name);
+      if (keyframe && !_keyframeAllows(k, important)) return;
+      if (k === "all" && _styleProperties().longhands) {
+        if (_cssWideImageKeyword.test(value)) _writeAll(props, priorities, value.toLowerCase(), important, true);
+        else if (/var\(/i.test(value)) _writeAll(props, priorities, value, important, true);
+        return;
+      }
+      if (!important && priorities.all && _coveredByAll(k) && !k.startsWith("--")) return;
+      if (!important && (priorities.background || priorities.mask || priorities["border-image"]) && priorities[_imageFamily(k)]) return;
+      if (Object.hasOwn(_borderGroups, k) && __obscuraCore.ops.op_image_shorthand_components) {
+        _writeBorder(props, priorities, k, value, important, true);
+        return;
+      }
+      const source = value;
+      if ((value.includes("(") || value.trimStart().startsWith("-")) && __obscuraCore.ops.op_specified_declaration_value) {
+        value = __obscuraCore.ops.op_specified_declaration_value(k, value);
+        if (value == null) return;
+      }
+      const calculated = value !== source;
+      value = _styleProperties().specified.has(k) ? _specifiedValue(k, value) : _specifiedImageValue(k, value);
+      if (value == null || (!value && !k.startsWith("--"))) return;
+      if (k === "-webkit-border-radius") k = "border-radius";
+      if (_isExpandedShorthand(k)) { _setExpandedShorthand(props, priorities, k, value, important, true); return; }
+      if (k === "border-radius" && _writeRadius(props, priorities, value, important, true)) return;
+      _resetImageComponents(props, priorities, k, important, true);
+      if (_textPaintValues.has(k) && __obscuraCore.ops.op_specified_text_paint_value) {
+        value = __obscuraCore.ops.op_specified_text_paint_value(k, value);
+        if (value == null) return;
+      }
+      if (_retainsColorSource(k, source)) value = source;
+      if ((k.startsWith("animation-") || k.startsWith("view-transition-")) && !_validAnimationDeclaration(k, value)) return;
       const keep = priorities[k] && !important;
       const previous = props[k];
       delete props[k];
-      props[k] = keep ? previous : value;
+      props[k] = keep ? previous : calculated ? source : value;
       if (!keep) {
         if (important) priorities[k] = true;
         else delete priorities[k];
@@ -1816,40 +2461,119 @@ function _parseCssInto(props, text, priorities) {
 function _splitCssDeclarations(value) {
   const text = String(value || "");
   const declarations = [];
-  let start = 0, quote = "", escaped = false, comment = false;
-  let parens = 0, brackets = 0, braces = 0;
-  const push = (end) => {
-    const declaration = text.slice(start, end).trim();
+  let start = 0;
+  const suffix = _cssBlockEndings(text, i => {
+    const declaration = text.slice(start, i).trim();
     if (declaration) declarations.push(declaration);
-  };
-  for (let index = 0; index < text.length; index++) {
-    const ch = text[index], next = text[index + 1];
+    start = i + 1;
+  });
+  const last = (text.slice(start) + suffix).trim();
+  if (last) declarations.push(last);
+  return declarations;
+}
+function _cssBlockEndings(text, separator) {
+  const closes = [];
+  let quote = "", escaped = false, comment = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], next = text[i + 1];
     if (comment) {
-      if (ch === "*" && next === "/") { comment = false; index++; }
+      if (c === "*" && next === "/") { comment = false; i++; }
       continue;
     }
     if (escaped) { escaped = false; continue; }
-    if (ch === "\\") { escaped = true; continue; }
-    if (quote) { if (ch === quote) quote = ""; continue; }
-    if (ch === "/" && next === "*") { comment = true; index++; continue; }
-    if (ch === '"' || ch === "'") { quote = ch; continue; }
-    if (ch === "(") { parens++; continue; }
-    if (ch === ")") { parens = Math.max(0, parens - 1); continue; }
-    if (ch === "[") { brackets++; continue; }
-    if (ch === "]") { brackets = Math.max(0, brackets - 1); continue; }
-    if (ch === "{") { braces++; continue; }
-    if (ch === "}") { braces = Math.max(0, braces - 1); continue; }
-    if (ch === ";" && !parens && !brackets && !braces) {
-      push(index);
-      start = index + 1;
+    if (c === "\\") { escaped = true; continue; }
+    if (quote) { if (c === quote || c === "\n" || c === "\r" || c === "\f") quote = ""; continue; }
+    if (c === "/" && next === "*") { comment = true; i++; continue; }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "(") closes.push(")");
+    else if (c === "[") closes.push("]");
+    else if (c === "{") closes.push("}");
+    else if (c === closes[closes.length - 1]) closes.pop();
+    else if (c === ";" && !closes.length && separator) separator(i);
+  }
+  return (comment ? "*/" : escaped ? (quote ? "\n" : "\ufffd") + quote : quote) + closes.reverse().join("");
+}
+function _escapeCssIdentifier(value) {
+  const text = `${value}`;
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    if (c === 0) result += "\ufffd";
+    else if (c < 32 || c === 127 || (digit && (!i || (i === 1 && text[0] === "-"))))
+      result += "\\" + c.toString(16) + " ";
+    else if (c >= 128 || digit || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || text[i] === "_" || (text[i] === "-" && text.length > 1)) result += text[i];
+    else result += "\\" + text[i];
+  }
+  return result;
+}
+
+function _serializeCss(props, priorities, preserveSources = false) {
+  let e = Object.entries(props);
+  const shorthandPriorities = {};
+  const all = _styleProperties().longhands;
+  if (all && !preserveSources && Object.hasOwn(props, "all") && all.some(key => Object.hasOwn(props, key))) {
+    const expanded = _allExpansion(props, priorities);
+    e = expanded.map(([key, text]) => [key, text]);
+    for (const [key, , important] of expanded) if (important) shorthandPriorities[key] = true;
+  } else if (all && Object.hasOwn(props, all[0])) {
+    const value = _allValue(props, priorities);
+    if (value) {
+      const covered = new Set(all);
+      e = [["all", value], ...e.filter(([k]) => !covered.has(k))];
+      shorthandPriorities.all = priorities[all[0]];
     }
   }
-  push(text.length);
-  return declarations;
-}
-function _serializeCss(props, priorities) {
-  const e = Object.entries(props);
-  return e.length ? e.map(([k, v]) => `${k}: ${v}${priorities[k] ? " !important" : ""}`).join("; ") + ";" : "";
+  if (Object.hasOwn(props, _radiusCorners[0])) {
+    const shorthand = _radiusShorthand(props, priorities);
+    if (shorthand) {
+      let emitted = false;
+      e = e.flatMap(([k, v]) => {
+        if (!_radiusCorners.includes(k)) return [[k, v]];
+        if (emitted) return [];
+        emitted = true;
+        return [["border-radius", shorthand]];
+      });
+    }
+  }
+  if (props["animation-duration"] || props["grid-template-rows"] || props["grid-row-start"] || props["grid-column-start"] || props["align-content"] || props["align-items"] || props["align-self"] || props["contain-intrinsic-width"] || props["animation-range-start"] || props["container-name"] || e.some(([key]) => key.startsWith("corner-"))) {
+    for (const name of ["corner-shape", ...Object.keys(_cornerPairs), "grid", "grid-template", "grid-area", "grid-row", "grid-column", ...Object.keys(_layoutPairs), "animation", "animation-range", ...Object.keys(_decorationLonghands)]) {
+      const keys = _expandedLonghands[name];
+      if (!e.some(([k]) => k === keys[0])) continue;
+      if (Object.hasOwn(_cornerPairs, name) && !e.some(([k]) => k === keys[1])) continue;
+      const shorthand = _expandedShorthandValue(props, priorities, name);
+      if (!shorthand) continue;
+      shorthandPriorities[name] = priorities[keys[0]];
+      let emitted = false;
+      e = e.flatMap(([k, v]) => {
+        if (!keys.includes(k)) return [[k, v]];
+        if (emitted) return [];
+        emitted = true;
+        return [[name, shorthand]];
+      });
+    }
+  }
+  if (e.some(([key]) => key.startsWith("border-") && /-(?:width|style|color)$/.test(key))) {
+    const emitted = new Set();
+    const groups = new Map();
+    for (const name of ["border", ..._borderSides.map(s => "border-" + s), ..._borderParts.map(p => "border-" + p)]) {
+      if (_borderGroups[name].some(key => groups.has(key))) continue;
+      const value = _borderShorthand(props, priorities, name);
+      if (value) for (const key of _borderGroups[name]) groups.set(key, [name, value, !!priorities[key]]);
+    }
+    if (_borderImageKeys.every((key,i) => !groups.has(key) && props[key] === _borderImageDefaults[i] && !!priorities[key] === !!priorities[_borderImageKeys[0]])) {
+      for (const key of _borderImageKeys) groups.set(key, ["border-image", "none", !!priorities[key]]);
+    }
+    e = e.flatMap(entry => {
+      const group = groups.get(entry[0]);
+      if (!group) return [entry];
+      if (emitted.has(group[0])) return [];
+      emitted.add(group[0]);
+      return [group];
+    });
+  }
+  return e.length ? e.map(([k, v, important]) => `${k.startsWith("--") ? _escapeCssIdentifier(k) : k}: ${preserveSources ? v : _specifiedStyleText(k, v)}${(important || shorthandPriorities[k] || priorities[k] || (k === "border-radius" && priorities[_radiusCorners[0]])) ? " !important" : ""}`).join("; ") + ";" : "";
 }
 
 const _styleDefineProperty = Object.defineProperty;
@@ -1888,9 +2612,8 @@ class CSSStyleDeclaration {
   _push() {
     const o = this._owner;
     if (o) {
-      const text = _serializeCss(this._props, this._priorities);
-      if (text) o.setAttribute("style", text);
-      else o.removeAttribute("style");
+      const text = _serializeCss(this._props, this._priorities, true);
+      o.setAttribute("style", text);
     } else if (this._onChange) {
       this._onChange();
     }
@@ -1903,20 +2626,98 @@ class CSSStyleDeclaration {
   // MutationObserver that re-applies the same style re-triggered itself
   // forever (a page pinning body `top: 0` spun at 100% CPU).
   setProperty(name, value, priority = "") {
+    if (value === undefined) value = "undefined";
     this._pull();
-    const k = _stylePropertyKey(String(name));
+    const property = _stylePropertyKey(String(name));
+    const k = property === "-webkit-border-radius" ? "border-radius" : property;
+    if (k === "--") return;
+    if (this[_keyframeBlock] && !_keyframeAllows(k, false)) return;
+    if ((k === "animation-range-start" || k === "animation-range-end") &&
+        __obscuraCore.ops.op_animation_range && value != null && value !== "") {
+      value = _rangeList(k, String(value));
+      if (value == null) return;
+    }
+    const removing = value === "" || value == null;
+    if (k === "all" && _styleProperties().longhands) {
+      if (removing) {
+        if (!Object.hasOwn(this._props, "all") && !_styleProperties().longhands.some(key => Object.hasOwn(this._props, key))) return;
+        delete this._props.all; delete this._priorities.all;
+        for (const key of _styleProperties().longhands) { delete this._props[key]; delete this._priorities[key]; }
+      } else {
+        let text = String(value).trim();
+        if (_cssWideImageKeyword.test(text)) text = text.toLowerCase();
+        priority = priority == null ? "" : String(priority).toLowerCase();
+        if ((priority !== "" && priority !== "important") || !(_cssWideImageKeyword.test(text) || /var\(/i.test(text))) return;
+        if (this._props.all === text && !!this._priorities.all === (priority === "important")) return;
+        _writeAll(this._props, this._priorities, text, priority === "important", false);
+      }
+      this._push();
+      return;
+    }
+    if (removing && Object.hasOwn(this._props, "all") && _styleProperties().longhands.includes(k) && !Object.hasOwn(this._props, k)) return;
+    if (removing && _imageFamily(k)) _expandImageForRemoval(this._props, this._priorities, k);
     const old = this._props[k];
-    if (value === "" || value == null) {
-      if (old === undefined) return;
+    if (removing) {
+      if (_isExpandedShorthand(k)) {
+        if (!Object.hasOwn(this._props, k) && !_expandedLonghands[k].some(key => Object.hasOwn(this._props, key))) return;
+        delete this._props[k]; delete this._priorities[k];
+        for (const key of _expandedLonghands[k]) { delete this._props[key]; delete this._priorities[key]; }
+        this._push();
+        return;
+      }
+      if (Object.hasOwn(_imageLonghands, k) && _imageLonghands[k].some(s => Object.hasOwn(this._props, k + "-" + s))) {
+        _resetImageComponents(this._props, this._priorities, k, false, false);
+      } else if (Object.hasOwn(_borderGroups, k) && _borderGroups[k].some(key => Object.hasOwn(this._props, key))) {
+        for (const key of _borderGroups[k]) { delete this._props[key]; delete this._priorities[key]; }
+      } else if (k === "border-radius" && _radiusCorners.some(key => Object.hasOwn(this._props, key))) {
+        for (const key of _radiusCorners) { delete this._props[key]; delete this._priorities[key]; }
+      } else if (old === undefined) return;
       delete this._props[k];
       delete this._priorities[k];
     } else {
       value = String(value);
+      if (/[("'\[{/\\]/.test(value)) value += _cssBlockEndings(value);
+      const source = value;
+      if ((value.includes("(") || value.trimStart().startsWith("-")) && __obscuraCore.ops.op_specified_declaration_value) {
+        value = __obscuraCore.ops.op_specified_declaration_value(k, value);
+        if (value == null) return;
+      }
+      const calculated = value !== source;
+      value = _specifiedValue(k, value);
+      if (value == null) return;
+      if (_textPaintValues.has(k) && __obscuraCore.ops.op_specified_text_paint_value) {
+        value = __obscuraCore.ops.op_specified_text_paint_value(k, value);
+        if (value == null) return;
+      }
+      if (k === "scroll-behavior" && !/^(auto|smooth|initial|inherit|unset|revert|revert-layer)$/i.test(value.trim()) && !value.includes("var(")) return;
+      if ((k.startsWith("animation-") || k.startsWith("view-transition-")) && !_validAnimationDeclaration(k, value)) return;
       priority = priority == null ? "" : String(priority).toLowerCase();
       if (priority !== "" && priority !== "important") return;
-      if (value.includes("!") && _cssPriority(value)[1]) return;
+      if (value.includes("!") && !_cssDeclarationValueSyntax(value)) return;
+      if (value === "undefined" && !k.startsWith("--") && !CSS.supports(k, value)) return;
+      value = _specifiedImageValue(property, value);
+      if (!value) return;
+      if (_retainsColorSource(k, source)) value = source;
       const important = priority === "important";
-      if (old === value && !!this._priorities[k] === important) return;
+      if (_isExpandedShorthand(k)) {
+        if (_expandedShorthandValue(this._props, this._priorities, k) === value && !!this._priorities[_expandedLonghands[k][0]] === important) return;
+        if (_setExpandedShorthand(this._props, this._priorities, k, value, important, false)) this._push();
+        return;
+      }
+      if (Object.hasOwn(_borderGroups, k) && __obscuraCore.ops.op_image_shorthand_components) {
+        if (_borderShorthand(this._props, this._priorities, k) === value && !!this._priorities[_borderGroups[k][0]] === important) return;
+        if (_writeBorder(this._props, this._priorities, k, value, important, false)) this._push();
+        return;
+      }
+      if (calculated) value = source;
+      if (old === value && !!this._priorities[k] === important && k !== "mask" && k !== "background") return;
+      _resetImageComponents(this._props, this._priorities, k, important, false);
+      if (k === "border-radius" && _radiusShorthand(this._props, this._priorities) === value && !!this._priorities[_radiusCorners[0]] === important) return;
+      if (k === "border-radius" && _writeRadius(this._props, this._priorities, value, important, false)) {
+        this._push();
+        return;
+      }
+      if (k === "font") { delete this._props["font-variant"]; delete this._priorities["font-variant"]; }
       this._props[k] = value;
       if (important) this._priorities[k] = true;
       else delete this._priorities[k];
@@ -1925,23 +2726,75 @@ class CSSStyleDeclaration {
   }
   removeProperty(name) {
     this._pull();
-    const k = _stylePropertyKey(String(name));
+    const property = _stylePropertyKey(String(name));
+    const k = property === "-webkit-border-radius" ? "border-radius" : property;
+    if (k === "all" || k === "border-radius" || _isExpandedShorthand(k) || Object.hasOwn(_borderGroups, k) || Object.hasOwn(_imageLonghands, k) || _imageFamily(k)) {
+      const old = this.getPropertyValue(k);
+      this.setProperty(k, "");
+      return old;
+    }
     const old = this._props[k];
     if (old === undefined) return "";
     delete this._props[k];
     delete this._priorities[k];
     this._push();
-    return old;
+    return _specifiedStyleText(k, old);
   }
-  getPropertyValue(name) { this._pull(); return this._props[_stylePropertyKey(String(name))] || ""; }
-  getPropertyPriority(name) { this._pull(); return this._priorities[_stylePropertyKey(String(name))] ? "important" : ""; }
+  getPropertyValue(name) {
+    this._pull();
+    const property = _stylePropertyKey(String(name));
+    const k = property === "-webkit-border-radius" ? "border-radius" : property;
+    if (k === "all" && _styleProperties().longhands) return _allValue(this._props, this._priorities);
+    if (_coveredByAll(k) && Object.hasOwn(this._props, "all") && !Object.hasOwn(this._props, k)) return this._props.all;
+    if (_isExpandedShorthand(k)) return _expandedShorthandValue(this._props, this._priorities, k);
+    if (k.startsWith('animation-') && __obscuraCore.ops.op_animation_component) {
+      if ((k === 'animation-name' || k === 'animation-timing-function') && this._props[k] && !/^(inherit|unset|initial|revert|revert-layer)$/i.test(this._props[k]))
+        return __obscuraCore.ops.op_animation_component(k,this._props[k],k) ?? this._props[k];
+    }
+    if (k === "font" && this._props.font && this._props["font-variant"]) {
+      const variant = this._props["font-variant"];
+      if (variant !== "normal" && variant !== "small-caps") return "";
+      const font = this._props.font.replace(/^(.*?)\bsmall-caps\s+/i, "$1");
+      return (variant === "small-caps" ? "small-caps " : "") + font;
+    }
+    if (Object.hasOwn(_borderGroups, k)) {
+      if (!this._props[k]) return _borderShorthand(this._props, this._priorities, k);
+      if (_borderGroups[k].some(key => Object.hasOwn(this._props, key))) return "";
+    }
+    if (k === "border-image" && !this._props[k] && _borderImageKeys.every((key,i) => this._props[key] === _borderImageDefaults[i])) return "none";
+    const value = this._props[k];
+    if (value && Object.hasOwn(_imageLonghands, k) && _cssWideImageKeyword.test(value)) {
+      for (const suffix of _imageLonghands[k]) {
+        const child = k + "-" + suffix;
+        if (this._props[child] && (this._props[child] !== value || !!this._priorities[child] !== !!this._priorities[k])) return "";
+      }
+    }
+    return value ? _specifiedStyleText(k, value) : (k === "border-radius" ? _radiusShorthand(this._props, this._priorities) : _imageComponent(this._props, k));
+  }
+  getPropertyPriority(name) {
+    this._pull();
+    let k = _stylePropertyKey(String(name));
+    if (k === "-webkit-border-radius") k = "border-radius";
+    if (k === "all" && _styleProperties().longhands) return _allValue(this._props, this._priorities) && (this._priorities.all || this._priorities[_styleProperties().longhands[0]]) ? "important" : "";
+    if (_coveredByAll(k) && Object.hasOwn(this._props, "all") && !Object.hasOwn(this._props, k)) return this._priorities.all ? "important" : "";
+    if (_isExpandedShorthand(k)) {
+      const important = this._priorities[k] || _expandedLonghands[k].every(key => this._priorities[key]);
+      return important ? "important" : "";
+    }
+    if (Object.hasOwn(_borderGroups, k) && _borderShorthand(this._props, this._priorities, k)) k = _borderGroups[k][0];
+    if (k === "border-radius" && _radiusShorthand(this._props, this._priorities)) k = _radiusCorners[0];
+    else if (!this._props[k]) k = _imageFamily(k);
+    else if (Object.hasOwn(_imageLonghands, k) && !this.getPropertyValue(k)) return "";
+    return this._priorities[k] ? "important" : "";
+  }
   get cssText() { this._pull(); return _serializeCss(this._props, this._priorities); }
   set cssText(v) {
-    _parseCssInto(this._props, v, this._priorities);
+    _parseCssInto(this._props, v, this._priorities, this[_keyframeBlock]);
     this._push();
   }
   get length() { this._pull(); return Object.keys(this._props).length; }
   item(i) { this._pull(); return Object.keys(this._props)[i] || ""; }
+  [Symbol.iterator]() { return Array.prototype.values.call(this); }
 }
 
 const _styleProxyHandler = {
@@ -1964,7 +2817,7 @@ const _styleProxyHandler = {
     if (p in Object.getPrototypeOf(t)) return true;
     t._pull();
     if (_stylePropertyKey(p) in t._props) return true;
-    if (_CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) return true;
+    if (_styleProperties().attributes.has(p) || _styleProperties().attributes.has(_cssKebabToCamel(p))) return true;
     return /^\d+$/.test(p) && +p < t.length;
   },
   ownKeys(t) {
@@ -1972,7 +2825,7 @@ const _styleProxyHandler = {
     const keys = [];
     const n = t.length;
     for (let i = 0; i < n; i++) keys.push(String(i));
-    const names = new Set(_CSS_PROPERTY_NAMES);
+    const names = new Set(_styleProperties().attributes);
     for (const k of Object.keys(t._props)) names.add(k.startsWith("--") ? k : _cssKebabToCamel(k));
     for (const name of names) keys.push(name);
     return keys;
@@ -1981,7 +2834,7 @@ const _styleProxyHandler = {
     if (typeof p !== "string") return Reflect.getOwnPropertyDescriptor(t, p);
     t._pull();
     if (/^\d+$/.test(p) && +p < t.length) return { value: t.item(+p), writable: false, enumerable: true, configurable: true };
-    if (_stylePropertyKey(p) in t._props || _CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) {
+    if (_stylePropertyKey(p) in t._props || _styleProperties().attributes.has(p) || _styleProperties().attributes.has(_cssKebabToCamel(p))) {
       return { value: t.getPropertyValue(p), writable: true, enumerable: true, configurable: true };
     }
     return undefined;
@@ -2021,6 +2874,8 @@ function _shallowCloneNode(node) {
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
 const _eventTargetListenerChanged = new WeakMap();
+const _eventPaths = new WeakMap();
+let _mayHaveShadowRoots = false;
 function _demoteAuthorEvent(event) {
   if (event && (event._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
@@ -2030,11 +2885,34 @@ function _demoteAuthorEvent(event) {
 function _eventCapture(options) {
   return typeof options === "boolean" ? options : !!(options && options.capture);
 }
+function _defaultPassive(target, type) {
+  if (type !== "touchstart" && type !== "touchmove" && type !== "wheel" && type !== "mousewheel") return false;
+  if (target === globalThis) return true;
+  if (target instanceof Document) return true;
+  if (!(target instanceof Element)) return false;
+  const doc = target.ownerDocument;
+  return !!doc && (target === doc.documentElement || target === doc.body);
+}
+function _invokeEventListener(entry, target, event) {
+  event._inPassiveListener = entry.passive;
+  try {
+    if (typeof entry.callback === "function") entry.callback.call(target, event);
+    else entry.callback.handleEvent.call(entry.callback, event);
+  } catch (error) {
+    const report = _documentRealmMember(entry.callback, 'reportException') || _reportBrowserException;
+    report(error);
+  } finally {
+    event._inPassiveListener = false;
+  }
+}
 function _eventTargetAdd(target, type, callback, options) {
   if (callback == null) return;
-  const isFunction = typeof callback === "function";
-  if (!isFunction && typeof callback.handleEvent !== "function") return;
+  if (typeof callback !== "function" && typeof callback !== "object") throw new TypeError("Invalid event listener");
   type = String(type);
+  if (/^transition(?:run|start|end|cancel)$/.test(type)) {
+    _transitionWatching = true;
+    _scheduleTransitionRefresh();
+  }
   if (type === 'animationstart' || type === 'animationend'
       || type === 'animationiteration' || type === 'animationcancel') {
     _watchCssAnimations();
@@ -2053,11 +2931,12 @@ function _eventTargetAdd(target, type, callback, options) {
     byType.set(type, listeners);
   }
   if (listeners.some((entry) => entry.callback === callback && entry.capture === capture)) return;
+  const passive = options && typeof options === "object" ? options.passive : undefined;
   const entry = {
     callback,
     capture,
     once: !!(options && typeof options === "object" && options.once),
-    passive: !!(options && typeof options === "object" && options.passive),
+    passive: passive === undefined ? _defaultPassive(target, type) : !!passive,
     signal,
     abortHandler: null,
   };
@@ -2100,23 +2979,27 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
   }
   if (authorDispatch) _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
   event._dispatching = true;
-  event._propagationStopped = false;
-  event._immediatePropagationStopped = false;
   event.target = target;
   event.currentTarget = target;
   event.eventPhase = 2;
+  _eventPaths.set(event, [target]);
+  const previousEvent = _currentWindowEvent;
+  _currentWindowEvent = event;
   try {
+    if (event._propagationStopped) return !event.defaultPrevented;
     // Other EventTargets register their IDL handlers in the listener list.
     const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
     if (typeof eventHandler === 'function') {
       try {
-        const result = eventHandler.call(target, event);
+        const onerror = event.type === 'error' && event instanceof ErrorEvent;
+        const result = onerror ? eventHandler.call(target, event.message, event.filename || '', event.lineno || 0, event.colno || 0, event.error)
+          : eventHandler.call(target, event);
         if (event.type === 'beforeunload' && _beforeUnloadValues.has(event)) {
           if (result != null) {
             event.preventDefault();
             if (event.returnValue === '') event.returnValue = result;
           }
-        } else if (result === false) event.preventDefault();
+        } else if (onerror ? result === true : result === false) event.preventDefault();
       } catch (error) {
         console.error(error);
       }
@@ -2126,20 +3009,18 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
       const current = _eventTargetListeners.get(target)?.get(String(event.type));
       if (!current || !current.includes(entry)) continue;
       if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
-      const callback = entry.callback;
-      try {
-        if (typeof callback === "function") callback.call(target, event);
-        else callback.handleEvent.call(callback, event);
-      } catch (error) {
-        console.error(error);
-      }
+      _invokeEventListener(entry, target, event);
       if (event._immediatePropagationStopped) break;
     }
     return !event.defaultPrevented;
   } finally {
+    _currentWindowEvent = previousEvent;
     event.currentTarget = null;
     event.eventPhase = 0;
     event._dispatching = false;
+    event._propagationStopped = false;
+    event._immediatePropagationStopped = false;
+    _eventPaths.delete(event);
   }
 }
 
@@ -2197,12 +3078,7 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
     const current = _eventTargetListeners.get(target)?.get(String(event.type));
     if (!current || !current.includes(entry)) continue;
     if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
-    try {
-      if (typeof entry.callback === "function") entry.callback.call(target, event);
-      else entry.callback.handleEvent.call(entry.callback, event);
-    } catch (error) {
-      console.error(error);
-    }
+    _invokeEventListener(entry, target, event);
     if (event._immediatePropagationStopped) break;
   }
 }
@@ -2212,7 +3088,7 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
 // and left eventPhase at NONE. Delegated framework handlers depend on capture
 // running before target/bubble listeners, so build the path once and dispatch
 // each phase explicitly.
-function _domEventDispatch(target, event, authorDispatch = false) {
+function _domEventDispatch(target, event, authorDispatch = false, activate = authorDispatch) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -2224,9 +3100,17 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   }
 
   if (authorDispatch) _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
+  if (!authorDispatch && (event.type === "keydown" || event.type === "pointerdown" || event.type === "mousedown") && event.isTrusted) _focusInputMode(event);
+  if (activate && event.type === "click" && event instanceof MouseEvent) {
+    const element = _clickActivationTarget(target, event);
+    if (element) return _dispatchActivation(element, target, event);
+  }
+  return _dispatchEventPath(target, event);
+}
+
+function _dispatchEventPath(target, event) {
+  if (_mayHaveShadowRoots && target.getRootNode) return _dispatchWithShadowPath(target, event);
   event._dispatching = true;
-  event._propagationStopped = false;
-  event._immediatePropagationStopped = false;
   event.target = target;
   const path = [];
   let ancestor = target.parentNode || null;
@@ -2246,7 +3130,8 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   }
 
   try {
-    for (let index = path.length - 1; index >= 0; index--) {
+    _eventPaths.set(event, [target, ...path]);
+    for (let index = path.length - 1; index >= 0 && !event._propagationStopped; index--) {
       _domEventInvoke(path[index], event, true, 1);
       if (event._propagationStopped) break;
     }
@@ -2269,6 +3154,9 @@ function _domEventDispatch(target, event, authorDispatch = false) {
     event.currentTarget = null;
     event.eventPhase = 0;
     event._dispatching = false;
+    event._propagationStopped = false;
+    event._immediatePropagationStopped = false;
+    _eventPaths.delete(event);
   }
 }
 
@@ -2286,6 +3174,8 @@ function _dispatchDomEvent(target, event, authorDispatch = false) {
 // constructor coordinate through the same construction-stack shape used by
 // browser custom-element implementations.
 const _customElementConstructionStack = [];
+const _directConstruction = Symbol();
+const _setInnerHTML = Symbol();
 
 let _scriptingEnabled = true;
 let _sandboxOpaqueOrigin = false;
@@ -2440,13 +3330,14 @@ function _runPostConnectionSteps(nodes) {
       state.index = i;
       state.cursor = null;
       const n = nodes[i];
+      if (_foreignDocumentCount && _nodeDocumentForInsertion(n) !== document) continue;
       __prepareInsertedSubtree(n);
-      if (n instanceof Element && n.tagName === 'LINK') _loadLinkedStylesheet(n);
     }
     for (const n of nodes) _connectCustomElements(n, true);
   } finally {
     _postConnection = outer;
   }
+  if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
 }
 function _iframeConnectionPending(iframe) {
   const state = _postConnection;
@@ -2464,45 +3355,54 @@ function _iframeConnectionPending(iframe) {
 // queried, so a page without definitions pays one Map size check per
 // insertion or removal. The reactions run once the DOM operation is done.
 let _customElementSelector = '';
+let _customElementNames = '';
 let _customElementSelectorSize = 0;
-function _definedCustomElementsIn(root, inclusive) {
-  const registry = globalThis.customElements?._registry;
-  if (!registry || registry.size === 0) return null;
-  const type = root.nodeType;
-  if (type !== 1 && type !== 11) return null;
-  if (_customElementSelectorSize !== registry.size) {
-    _customElementSelector = Array.from(registry.keys(), (name) => name.replace(/\./g, '\\.')).join(',');
-    _customElementSelectorSize = registry.size;
-  }
-  const found = [];
-  if (inclusive && type === 1 && registry.has(root.localName)) _pushCustomElementTree(root, found);
-  const ids = _domParse("query_selector_all_scoped", root._nid, _customElementSelector) || [];
-  for (const nid of ids) {
-    const el = _wrapEl(+nid);
-    if (el) _pushCustomElementTree(el, found);
-  }
-  return found;
+const _adoptedCustomTags = new Set();
+const _formAssociatedRefs = new Set();
+// Local names defined in any registry of this realm, and the registry each scoped-only constructor was defined in.
+const _definedCustomTags = new Set();
+const _scopedConstructorRegistries = new WeakMap();
+let _constructingRegistry = null;
+// https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry
+// A global registry is the registry of the document a node is in: adoption hands such a node to the new document's global registry (DOM "adopt"), while a scoped or null registry stays with the node.
+function _effectiveRegistry(registry) {
+  return registry && !registry._isScoped ? _documentCustomRegistry : registry;
 }
-// Shadow-including tree order: a custom element, then the defined elements of
-// its shadow tree, then its light descendants. Only custom element hosts are
-// visited, which is where components keep nested components.
-function _pushCustomElementTree(el, found) {
-  found.push(el);
-  const shadow = _shadowRootForHost(el, true);
-  if (shadow) {
-    const nested = _definedCustomElementsIn(shadow, false);
-    if (nested) for (const inner of nested) found.push(inner);
+function _customRegistryOf(el) {
+  if (el._customRegistry !== undefined) return _effectiveRegistry(el._customRegistry);
+  const root = _nodeCacheGet(el._nid) === el ? el.getRootNode() : null;
+  if (root && root.nodeType === 11 && root.host && root._customRegistry !== undefined) return _effectiveRegistry(root._customRegistry);
+  return _documentCustomRegistry;
+}
+function _definedCustomElementsIn(root, inclusive) {
+  const size = _definedCustomTags.size + _adoptedCustomTags.size;
+  if (!size) return null;
+  if (root.nodeType !== 1 && root.nodeType !== 11 && root.nodeType !== 9) return null;
+  if (_customElementSelectorSize !== size) {
+    const tags = new Set([..._adoptedCustomTags, ..._definedCustomTags]);
+    _customElementSelector = Array.from(tags, _customElementTypeSelector).join(',');
+    _customElementNames = JSON.stringify(Array.from(tags));
+    _customElementSelectorSize = size;
   }
+  const ids = _mayHaveShadowRoots
+    ? _domParse("shadow_including_elements", root._nid, _customElementNames)
+    : _domParse("query_selector_all_scoped", root._nid, _customElementSelector);
+  const elements = [];
+  if (inclusive && root.nodeType === 1 && (root.__customUpgraded || _customRegistryOf(root)?._definitionName(root))) elements.push(root);
+  for (const id of ids || []) {
+    const el = _wrapEl(id);
+    if (el?.__customUpgraded || (el && _customRegistryOf(el)?._definitionName(el))) elements.push(el);
+  }
+  return elements;
 }
 // Upgrades or connects the defined elements of a subtree that just became
 // connected, in tree order.
 function _connectCustomElements(root, inclusive) {
   const elements = _definedCustomElementsIn(root, inclusive);
-  if (!elements || elements.length === 0 || !root.isConnected) return;
-  const registry = globalThis.customElements;
+  if (!elements || elements.length === 0) return;
   for (const el of elements) {
-    if (!el.__customUpgraded) registry._upgradeElement(el, registry._registry.get(el.localName));
-    else _customElementCallback(el, 'connectedCallback');
+    if (!el.__customUpgraded) _customRegistryOf(el)?._upgradeCandidate(el);
+    else if (root.isConnected) _customElementCallback(el, 'connectedCallback');
   }
 }
 // Collected before a connected subtree leaves the tree, called after.
@@ -2516,7 +3416,7 @@ function _disconnectCustomElements(elements) {
 }
 function _customElementCallback(el, name, args) {
   if (!el.__customUpgraded || el.__customUpgradeFailed) return;
-  const callback = el[name];
+  const callback = el._customDefinition?.callbacks[name];
   if (typeof callback !== 'function') return;
   try { callback.apply(el, args || []); }
   catch (e) { globalThis.reportError?.(e); }
@@ -2525,7 +3425,7 @@ function _customElementCallback(el, name, args) {
 // element whose definition observes the attribute.
 function _customElementObserves(el, localName) {
   if (!el.__customUpgraded || el.__customUpgradeFailed) return false;
-  const observed = globalThis.customElements?._observedAttributes?.get(el.localName);
+  const observed = el._customDefinition?.observed;
   return !!observed && observed.has(localName);
 }
 
@@ -2536,11 +3436,11 @@ function __prepareInsertedSubtree(root) {
   if (!root || !root.isConnected) return;
   const scripts = [];
   const seen = new Set();
-  if (root.nodeType === 1 && (root.tagName === 'SCRIPT' || root.tagName === 'IFRAME')) {
+  if (root.nodeType === 1 && ['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'LINK'].includes(root.tagName)) {
     scripts.push(root);
     seen.add(root._nid);
   }
-  const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe,img[onload],img[onerror]") || [];
+  const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe,object,embed,link[rel],img[onload],img[onerror]") || [];
   for (const nid of ids) {
     const script = _wrapEl(+nid);
     if (script && !seen.has(script._nid)) {
@@ -2561,7 +3461,10 @@ function __prepareInsertedSubtree(root) {
         if (src && src !== 'about:blank') script._loadIframeSrc(src);
         else if (_ensureInitialFrameRealm(script)) script.dispatchEvent(new Event('load'));
       }
-    } else __prepareInsertedScript(script);
+    } else if (script.localName === 'object' || script.localName === 'embed') {
+      _refreshSvgDocument(script);
+    } else if (script.localName === 'link') _loadLinkedStylesheet(script);
+    else __prepareInsertedScript(script);
   }
 }
 
@@ -2595,12 +3498,10 @@ function _seedUnchangedConnection(node, connected) {
 // removal stamps the new root with the document it left.
 let _foreignDocumentCount = 0;
 function _nodeDocumentOf(node) {
-  if (_foreignDocumentCount === 0 || node.isConnected) return globalThis.document;
-  let root = node;
-  for (let parent = root.parentNode; parent; parent = parent.parentNode) root = parent;
-  if (root.nodeType === 9 && root._detached) return root;
-  if (root instanceof ShadowRoot && root.host) return _nodeDocumentOf(root.host);
-  return root._nodeDocument || globalThis.document;
+  if (!_foreignDocumentCount) return globalThis.document;
+  const root = _wrap(+_dom("node_root", node._nid, "composed"));
+  if (root?._detached && root.nodeType === 9) return root;
+  return root?._nodeDocument || globalThis.document;
 }
 function _stampNodeDocument(node, doc) {
   if (node && doc && doc !== globalThis.document) node._nodeDocument = doc;
@@ -2609,9 +3510,9 @@ function _stampNodeDocument(node, doc) {
 function _registerForeignDocument() { _foreignDocumentCount++; }
 // A Document without a browsing context, backed by its own native tree root.
 function _createDetachedDocument(contentType, xml) {
-  const nid = +_dom("create_document_fragment");
-  const DocumentClass = xml ? _nativeXMLDocument : Document;
-  const doc = new DocumentClass(nid);
+  const nid = +_dom("create_detached_document");
+  const DocumentClass = xml ? _nativeXMLDocument : _nativeHTMLDocument;
+  const doc = new DocumentClass(nid, _domImplementationToken);
   doc._detached = true;
   doc._contentType = contentType;
   _seedDetachedTreeState(doc);
@@ -2673,6 +3574,7 @@ function _isHostIncludingInclusiveAncestor(node, parent) {
   if (node === parent) return true;
   const type = node.nodeType;
   if (type !== 1 && type !== 9 && type !== 11) return false;
+  if (_nodeCacheGet(node._nid) !== node) return false;
   // The native walk goes up from parent and through shadow hosts; leaves
   // that host no shadow root answer without walking.
   return _dom("is_host_including_inclusive_ancestor", node._nid, parent._nid) === "true";
@@ -2706,7 +3608,7 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
   }
   const nodeType = node.nodeType;
   if ((nodeType !== 1 && nodeType !== 3 && nodeType !== 4 && nodeType !== 7
-      && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || node instanceof ShadowRoot) {
+      && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || (nodeType === 11 && node.host)) {
     throw _mutationError(
       method,
       `Nodes of type '${node.nodeName}' may not be inserted inside nodes of type '${parent.nodeName}'.`,
@@ -2829,13 +3731,11 @@ function _nodeDocumentForInsertion(node) {
   return _nodeDocumentOf(node);
 }
 
-// Previous and next sibling of a node as record values: node ids resolved
-// lazily by MutationRecord, captured in one native call.
 function _recordSiblings(node) {
   if (node._shadowParent) return [node.previousSibling, node.nextSibling];
   const pair = _dom("sibling_nids", node._nid) || "-1,-1";
   const comma = pair.indexOf(",");
-  return [+pair.slice(0, comma), +pair.slice(comma + 1)];
+  return [_wrap(+pair.slice(0, comma)), _wrap(+pair.slice(comma + 1))];
 }
 // Attribute records need the old value only when a registration asked for
 // it; removals still read it, since a removal of a missing attribute is none.
@@ -2851,6 +3751,47 @@ function _hasMutationObservers() {
   const observers = globalThis.__mutationObservers;
   return !!(observers && observers.length);
 }
+// "String replace all". Removal keeps the old cheap per-child steps; the
+// record rules are the spec's: one record, and none when nothing changed.
+function _stringReplaceAll(node, value, oldChildren = _domParse("child_nodes", node._nid) || []) {
+  const observed = _hasMutationObservers();
+  const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
+  const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(node) : null;
+  if (_iterators.size) _iteratorRemoving(node, true);
+  _rangeReplaceChildren(node);
+  for (const c of oldChildren) {
+    const child = _wrap(c);
+    if (child) _detachStyleSheetsInSubtree(child);
+    _dom("remove_child", c);
+    if (child) {
+      _seedDetachedTreeState(child);
+      _stampNodeDocument(child, doc);
+    }
+  }
+  let addedNodes = [];
+  if (value !== "") {
+    const text = _nodeDocumentForInsertion(node).createTextNode(value);
+    _dom("append_child", node._nid, text._nid);
+    _seedInsertedTreeState(text, node, node.isConnected);
+    addedNodes = [text];
+  }
+  if (observed && (addedNodes.length || removedNodes.length)) {
+    _queueTreeMutationRecord(node, addedNodes, removedNodes, null, null);
+  }
+}
+// Documents that have had an observer registration, never cleared (Chromium's Document::HasMutationObservers).
+const _documentsWithObservers = new WeakSet();
+function _noteObservedNodesAdopted(node, doc) {
+  if (!doc || _documentsWithObservers.has(doc) || !_hasMutationObservers()) return;
+  for (const observer of globalThis.__mutationObservers) {
+    for (const {target} of observer._targets) {
+      if (target === node || node.contains(target)) {
+        _documentsWithObservers.add(doc);
+        return;
+      }
+    }
+  }
+}
 
 // "Remove": `suppress` skips the record, as replace/replace-all queue their own.
 function _removeNode(parent, child, suppress, method = "removeChild") {
@@ -2860,29 +3801,43 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   if (child instanceof Element) _releaseLinkedStylesheetsIn(child);
   const leavingCustomElements = _connectedCustomElementsIn(child, true);
   const parentConnected = parent.isConnected;
+  const rangeIndex = _rangePointSets.size ? _rngNodeIndex(child) : -1;
+  if (_iterators.size) _iteratorRemoving(child);
   const removed = _dom("remove_child", child._nid) === "true";
   if (!removed) {
     throw _mutationError(method, "The node to be removed is not a child of this node.", "NotFoundError");
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedDetachedTreeState(child);
+  if (rangeIndex >= 0) _rangeRemove(child, parent, rangeIndex);
   if (_foreignDocumentCount) _stampNodeDocument(child, _nodeDocumentForInsertion(parent));
   _detachStyleSheetsInSubtree(child);
   _reconcileWindowNamedProperties(removedWindowNames);
   if (observed) _queueTreeMutationRecord(parent, [], [child], previousSibling, nextSibling);
   _disconnectCustomElements(leavingCustomElements);
+  if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
 }
 
 // Move one node under `parent` before `child` (append when null). A node
 // that still has a parent is removed from it first, which old-parent
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
+  if (_nodeCacheGet(node._nid) !== node) _adoptAcrossFrames(node, _nodeDocumentForInsertion(parent));
+  if (_foreignDocumentCount) _noteObservedNodesAdopted(node, _nodeDocumentForInsertion(parent));
+  const adoption = _sameRealmAdoptionReactions(node, parent);
   let leavingCustomElements = null;
+  let previousParent = null;
+  let previousIndex = -1;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
   } else {
     const oldParent = node.parentNode;
     if (oldParent) {
+      if (_iterators.size) _iteratorRemoving(node);
+      if (_rangePointSets.size) {
+        previousParent = oldParent;
+        previousIndex = _rngNodeIndex(node);
+      }
       if (queueOldParentRecord && _hasMutationObservers()) {
         const [previousSibling, nextSibling] = _recordSiblings(node);
         _queueTreeMutationRecord(oldParent, [], [node], previousSibling, nextSibling);
@@ -2901,14 +3856,21 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedInsertedTreeState(node, parent, parentConnected);
+  if (previousParent) _rangeRemove(node, previousParent, previousIndex);
+  if (child && _rangePointSets.has(parent)) {
+    const index = _rngNodeIndex(node);
+    _forRangePoints(parent, point => { if (point.offset > index) point.offset++; });
+  }
   if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
   _registerWindowNamedTree(node);
   _disconnectCustomElements(leavingCustomElements);
+  if (adoption) _deliverAdoptionReactions(adoption);
 }
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
 function _insertNode(parent, node, child, suppress, method) {
   const isFragment = node.nodeType === 11;
+  if (isFragment && _nodeCacheGet(node._nid) !== node) _adoptAcrossFrames(node, _nodeDocumentForInsertion(parent));
   let nodes;
   if (isFragment) {
     nodes = Array.from(node.childNodes);
@@ -2981,7 +3943,20 @@ function _attributePositionKey(node) {
   return _attributePositionOrder.get(node);
 }
 
-class Node {
+class EventTarget {
+  addEventListener(type, callback, options) {
+    _eventTargetAdd(this, type, callback, options);
+  }
+  removeEventListener(type, callback, options) {
+    _eventTargetRemove(this, type, callback, options);
+  }
+  dispatchEvent(event) {
+    return _eventTargetDispatch(this, event, true);
+  }
+}
+globalThis.EventTarget = EventTarget;
+
+class Node extends EventTarget {
   static ELEMENT_NODE = 1;
   static ATTRIBUTE_NODE = 2;
   static TEXT_NODE = 3;
@@ -3001,7 +3976,11 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
-  constructor(nid) { this._nid = nid; }
+  constructor(nid) { super(); this._localId = nid; }
+  get _nid() {
+    const binding = _localAddress(this);
+    return binding ? binding.id : this._localId;
+  }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -3027,31 +4006,13 @@ class Node {
       this.data = value;
       return;
     }
-    // "String replace all". Removal keeps the old cheap per-child steps; the
-    // record rules are the spec's: one record, and none when nothing changed.
     const oldChildren = _domParse("child_nodes", this._nid) || [];
-    const observed = _hasMutationObservers();
-    const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
-    const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(this) : null;
-    for (const c of oldChildren) {
-      const child = _wrap(c);
-      if (child) _detachStyleSheetsInSubtree(child);
-      _dom("remove_child", c);
-      if (child) {
-        _seedDetachedTreeState(child);
-        _stampNodeDocument(child, doc);
-      }
+    // As Chromium's Node::setTextContent: an equal lone text child stays unless the document has had an observer.
+    if (oldChildren.length === 1 && value !== "" && !_documentsWithObservers.has(_nodeDocumentOf(this))) {
+      const type = +_dom("node_type", oldChildren[0]);
+      if ((type === 3 || type === 4) && _domParse("text_content", oldChildren[0]) === value) return;
     }
-    let addedNodes = [];
-    if (value !== "") {
-      const text = _nodeDocumentForInsertion(this).createTextNode(value);
-      _dom("append_child", this._nid, text._nid);
-      _seedInsertedTreeState(text, this, this.isConnected);
-      addedNodes = [text];
-    }
-    if (observed && (addedNodes.length || removedNodes.length)) {
-      _queueTreeMutationRecord(this, addedNodes, removedNodes, null, null);
-    }
+    _stringReplaceAll(this, value, oldChildren);
   }
   get nodeValue() {
     const t = this.nodeType;
@@ -3124,7 +4085,12 @@ class Node {
   }
   contains(o) {
     if (o === this) return true;
-    return o ? _dom("contains", this._nid, o._nid) === "true" : false;
+    if (!o) return false;
+    if (_nodeCacheGet(this._nid) !== this || _nodeCacheGet(o._nid) !== o) {
+      for (let parent = o.parentNode; parent; parent = parent.parentNode) if (parent === this) return true;
+      return false;
+    }
+    return _dom("contains", this._nid, o._nid) === "true";
   }
   hasChildNodes() { return _dom("has_child_nodes", this._nid) === "true"; }
   cloneNode(deep) {
@@ -3141,7 +4107,12 @@ class Node {
       return clone;
     }
     if (t === 1) {
-      return _wrap(+_dom("clone_node", this._nid, deep ? "true" : "false"));
+      const clone = _wrap(+_dom("clone_node", this._nid, deep ? "true" : "false"));
+      if (_foreignDocumentCount) _stampNodeDocument(clone, this.ownerDocument);
+      const registry = _customRegistryOf(this);
+      if (registry?._isScoped) clone._customRegistry = registry;
+      if (_definedCustomTags.size) _documentCustomRegistry.upgrade(clone);
+      return clone;
     }
     // Clone structurally via real DOM nodes rather than round-tripping through a
     // throwaway <div>.innerHTML: the fragment parser discards elements that are
@@ -3197,7 +4168,13 @@ class Node {
       const order = own.compareDocumentPosition(target);
       return order & ~(ownAttr ? 16 : 0) & ~(otherAttr ? 8 : 0);
     }
-    if (this._nid === other._nid) return 0;
+    if (_nodeCacheGet(other._nid) !== other) {
+      const view = _adoptionAuthority(other);
+      if (view) {
+        const frame = view.frame();
+        return 33 | (_realmFrameId < frame ? 4 : 2);
+      }
+    }
     // Different roots: DISCONNECTED | IMPLEMENTATION_SPECIFIC plus a stable
     // (consistent across calls) PRECEDING/FOLLOWING bit, chosen by node-id order.
     if (+_dom("node_root", this._nid) !== +_dom("node_root", other._nid)) {
@@ -3217,9 +4194,10 @@ class Node {
     return root;
   }
   get isConnected() {
-    if (this._treeDetachedExact) return false;
+    if (this._treeDetachedExact) return this._detached === true && this.nodeType === 9;
     if (this._treeConnectedEpoch === _treeMutationEpoch) return this._treeConnected;
-    const connected = _dom("is_connected", this._nid) === "true";
+    const connected = _dom("is_connected", this._nid) === "true"
+      || (!!_foreignDocumentCount && _wrap(+_dom("node_root", this._nid, "composed"))?.nodeType === 9);
     this._treeConnected = connected;
     this._treeConnectedEpoch = _treeMutationEpoch;
     return connected;
@@ -3242,8 +4220,17 @@ class Node {
         let sibling = child.nextSibling;
         while (sibling && sibling.nodeType === 3) { following.push(sibling); sibling = sibling.nextSibling; }
         if (following.length) {
-          child.data = child.data + following.map(t => t.data).join("");
-          for (const t of following) this.removeChild(t);
+          let length = child.length;
+          child.appendData(following.map(t => t.data).join(""));
+          for (const t of following) {
+            _forRangePoints(t, point => point.move(child, length + point.offset));
+            if (_rangePointSets.has(this)) {
+              const index = _rngNodeIndex(t);
+              _forRangePoints(this, point => { if (point.offset === index) point.move(child, length); });
+            }
+            length += t.length;
+            this.removeChild(t);
+          }
         }
         child = sibling;
         continue;
@@ -3253,28 +4240,40 @@ class Node {
     }
   }
   isEqualNode(other) {
-    if (!other) return false;
-    if (this._nid === other._nid) return true;
-    if (this.nodeType !== other.nodeType) return false;
-    if (this.nodeName !== other.nodeName) return false;
-    if (this.nodeValue !== other.nodeValue) return false;
-    const a = this.attributes ? this.attributes : null;
-    const b = other.attributes ? other.attributes : null;
-    if ((a && a.length) || (b && b.length)) {
-      if (!a || !b || a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (other.getAttribute(a[i].name) !== a[i].value) return false;
+    if (other == null) return false;
+    _requireNodeArgument(other, "isEqualNode", 1);
+    const pending = [[this, other]];
+    while (pending.length) {
+      const [a, b] = pending.pop();
+      if (a === b) continue;
+      if (a.nodeType !== b.nodeType) return false;
+      switch (a.nodeType) {
+        case 1: {
+          if (a.namespaceURI !== b.namespaceURI || a.localName !== b.localName || a.prefix !== b.prefix) return false;
+          const attrs = a.attributes;
+          if (attrs.length !== b.attributes.length) return false;
+          for (const attr of attrs) {
+            if (b.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) return false;
+          }
+          break;
+        }
+        case 10:
+          if (a.name !== b.name || a.publicId !== b.publicId || a.systemId !== b.systemId) return false;
+          break;
+        case 7:
+          if (a.target !== b.target || a.data !== b.data) return false;
+          break;
+        case 3: case 4: case 8:
+          if (a.data !== b.data) return false;
+          break;
       }
-    }
-    const cA = this.childNodes || [];
-    const cB = other.childNodes || [];
-    if (cA.length !== cB.length) return false;
-    for (let i = 0; i < cA.length; i++) {
-      if (!cA[i].isEqualNode(cB[i])) return false;
+      const left = a.childNodes, right = b.childNodes;
+      if (left.length !== right.length) return false;
+      for (let i = left.length - 1; i >= 0; i--) pending.push([left[i], right[i]]);
     }
     return true;
   }
-  isSameNode(other) { return !!other && this._nid === other._nid; }
+  isSameNode(other) { return this === other; }
   addEventListener(type, callback, options) {
     _eventTargetAdd(this, type, callback, options);
   }
@@ -3282,19 +4281,30 @@ class Node {
     _eventTargetRemove(this, type, callback, options);
   }
   dispatchEvent(event) {
-    return _eventTargetDispatch(this, event, true);
+    return _dispatchDomEvent(this, event, true);
   }
 }
+function _replaceCharacterData(node, data, offset, count, value) {
+  if (offset > data.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
+  count = Math.min(count, data.length - offset);
+  _dom("set_text_content", node._nid, data.slice(0, offset) + value + data.slice(offset + count));
+  _forRangePoints(node, point => {
+    if (point.offset > offset + count) point.offset += value.length - count;
+    else if (point.offset > offset) point.offset = offset;
+  });
+  if (globalThis.__mutationObservers?.length) {
+    globalThis.__notifyMutation('characterData', node._nid, [], [], null, data);
+  }
+}
+
 class CharacterData extends Node {
   get data() {
     return _domParse("text_content", this._nid) ?? "";
   }
   set data(v) {
-    const oldValue = _domParse("text_content", this._nid) ?? "";
-    _dom("set_text_content", this._nid, v === null ? "" : String(v));
-    if (globalThis.__mutationObservers?.length) {
-      globalThis.__notifyMutation('characterData', this._nid, [], [], null, oldValue);
-    }
+    const value = v === null ? "" : String(v);
+    const data = _domParse("text_content", this._nid) ?? "";
+    _replaceCharacterData(this, data, 0, data.length, value);
   }
   get length() { return this.data.length; }
   substringData(offset, count) {
@@ -3307,34 +4317,42 @@ class CharacterData extends Node {
   }
   appendData(s) {
     if (arguments.length < 1) throw new TypeError("CharacterData.appendData requires 1 argument");
-    this.data = this.data + String(s);
+    const value = String(s);
+    const data = this.data;
+    _replaceCharacterData(this, data, data.length, 0, value);
   }
   insertData(offset, s) {
     if (arguments.length < 2) throw new TypeError("CharacterData.insertData requires 2 arguments");
-    const d = this.data;
     offset = offset >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset);
+    const value = String(s);
+    _replaceCharacterData(this, this.data, offset, 0, value);
   }
   deleteData(offset, count) {
     if (arguments.length < 2) throw new TypeError("CharacterData.deleteData requires 2 arguments");
-    const d = this.data;
     offset = offset >>> 0;
     count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + d.slice(offset + count);
+    _replaceCharacterData(this, this.data, offset, count, "");
   }
   replaceData(offset, count, s) {
     if (arguments.length < 3) throw new TypeError("CharacterData.replaceData requires 3 arguments");
-    const d = this.data;
     offset = offset >>> 0;
     count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset + count);
+    const value = String(s);
+    _replaceCharacterData(this, this.data, offset, count, value);
   }
 }
 
+const _characterDataToken = Symbol("character data wrapper");
+function _cacheDetachedCharacterData(node) {
+  _seedDetachedTreeState(node);
+  _cache.set(node._nid, node);
+}
+
 class Text extends CharacterData {
+  constructor(data = "", token) {
+    super(token === _characterDataToken ? data : +_dom("create_text_node", String(data)));
+    if (token !== _characterDataToken) _cacheDetachedCharacterData(this);
+  }
   get nodeName() { return "#text"; }
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
@@ -3342,23 +4360,32 @@ class Text extends CharacterData {
     const d = this.data;
     offset = offset >>> 0;
     if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    const tail = d.slice(offset);
-    this.data = d.slice(0, offset);
-    const newNid = +_dom("create_text_node", tail);
+    const newNode = this.ownerDocument.createTextNode(d.slice(offset));
     const parent = this.parentNode;
     if (parent) {
-      const ref = this.nextSibling;
-      parent.insertBefore(_wrap(newNid), ref);
+      parent.insertBefore(newNode, this.nextSibling);
+      _forRangePoints(this, point => {
+        if (point.offset > offset) point.move(newNode, point.offset - offset);
+      });
+      if (_rangePointSets.has(parent)) {
+        const index = _rngNodeIndex(newNode);
+        _forRangePoints(parent, point => { if (point.offset === index) point.offset++; });
+      }
     }
-    return _wrap(newNid);
+    _replaceCharacterData(this, d, offset, d.length - offset, "");
+    return newNode;
   }
-  cloneNode() { return document.createTextNode(this.data); }
+  cloneNode() { return this.ownerDocument.createTextNode(this.data); }
 }
 
 class Comment extends CharacterData {
+  constructor(data = "", token) {
+    super(token === _characterDataToken ? data : +_dom("create_comment_node", String(data)));
+    if (token !== _characterDataToken) _cacheDetachedCharacterData(this);
+  }
   get nodeName() { return "#comment"; }
   get nodeType() { return 8; }
-  cloneNode() { return document.createComment(this.data); }
+  cloneNode() { return this.ownerDocument.createComment(this.data); }
 }
 
 // DOMTokenList backs class/rel/sandbox/etc. attribute reflection. It parses the
@@ -3375,7 +4402,7 @@ class DOMTokenList {
     Object.defineProperty(this, "_supported", { value: supportedTokens || null, writable: true, enumerable: false });
     return new Proxy(this, {
       get(t, k, r) {
-        if (typeof k === "string" && /^\d+$/.test(k)) return t.item(+k);
+        if (typeof k === "string" && /^\d+$/.test(k)) return t.item(+k) ?? undefined;
         return Reflect.get(t, k, r);
       },
       has(t, k) {
@@ -3384,7 +4411,6 @@ class DOMTokenList {
       },
     });
   }
-  get [Symbol.toStringTag]() { return "DOMTokenList"; }
   _tokens() {
     const v = this._el.getAttribute(this._attr);
     if (!v) return [];
@@ -3395,7 +4421,9 @@ class DOMTokenList {
     }
     return out;
   }
+  // https://dom.spec.whatwg.org/#concept-dtl-update: an absent attribute stays absent while the set is empty.
   _write(tokens) {
+    if (!tokens.length && !this._el.hasAttribute(this._attr)) return;
     this._el.setAttribute(this._attr, tokens.join(" "));
   }
   get length() { return this._tokens().length; }
@@ -3472,18 +4500,22 @@ class DOMStringMap {
       throw new TypeError("Failed to construct 'DOMStringMap': Illegal constructor");
     }
   }
-  get [Symbol.toStringTag]() { return "DOMStringMap"; }
 }
 
 // CDATASection: a Text-derived node (nodeType 4) used only in XML documents.
 // Extends Text so data/length/textContent/childNodes reuse the working text
 // node machinery; only the type-identifying getters differ.
 class CDATASection extends Text {
+  constructor(nid) { super(nid, _characterDataToken); }
   get nodeName() { return "#cdata-section"; }
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new CDATASection(+_dom("create_text_node", this.data)); }
+  cloneNode() {
+    const clone = new CDATASection(+_dom("create_cdata_section", this.data));
+    _cacheDetachedCharacterData(clone);
+    return _stampNodeDocument(clone, this.ownerDocument);
+  }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -3496,7 +4528,7 @@ class ProcessingInstruction extends CharacterData {
   get nodeType() { return 7; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new ProcessingInstruction(+_dom("create_text_node", this.data), this._target); }
+  cloneNode() { return this.ownerDocument.createProcessingInstruction(this.target, this.data); }
 }
 
 // Document character encoding (WHATWG canonical name, e.g. "UTF-8", "EUC-JP").
@@ -3526,34 +4558,6 @@ function _docContentType() {
   }
   return __docContentType;
 }
-// WHATWG "special scheme" check (these get the special-query percent-encode set).
-function _isSpecialScheme(protocol) {
-  const s = (protocol || '').replace(/:$/, '').toLowerCase();
-  return s === 'http' || s === 'https' || s === 'ws' || s === 'wss' || s === 'ftp' || s === 'file';
-}
-// Apply the WHATWG URL "encoding override": in a legacy (non-UTF-8) document
-// the query of an <a>/<area> href is percent-encoded in the document charset,
-// not UTF-8. The url op already produced a UTF-8-encoded query; recover the
-// original characters (percent-decode + UTF-8) and re-encode them through the
-// document charset. Pure-ASCII queries round-trip unchanged.
-function _applyDocQueryEncoding(u) {
-  if (!u || !u.search || u.search.length < 2) return u;
-  let decoded;
-  try { decoded = decodeURIComponent(u.search.slice(1)); } catch (e) { return u; }
-  let reencoded;
-  try { reencoded = __obscuraCore.ops.op_url_encode_query(decoded, _docEncoding(), _isSpecialScheme(u.protocol)); }
-  catch (e) { return u; }
-  const newSearch = '?' + reencoded;
-  if (newSearch === u.search) return u;
-  const hashIdx = u.href.indexOf('#');
-  const frag = hashIdx >= 0 ? u.href.slice(hashIdx) : '';
-  const beforeHash = hashIdx >= 0 ? u.href.slice(0, hashIdx) : u.href;
-  const qIdx = beforeHash.indexOf('?');
-  u.href = (qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash) + newSearch + frag;
-  u.search = newSearch;
-  return u;
-}
-
 // The base for relative URLs. <base href> overrides the document URL, so an app in a sub-path
 // requests "chunk-A.js" under its current route and gets 404.
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
@@ -3576,9 +4580,7 @@ function _anchorBase() { return _documentBase() || "about:blank"; }
 function _elemHrefURL(el) {
   const raw = el.getAttribute('href');
   if (raw === null || raw === undefined) return null;
-  const u = _urlParseOp(raw, _anchorBase());
-  if (u && !_docIsUtf8()) return _applyDocQueryEncoding(u);
-  return u;
+  return _urlParseOp(raw, _anchorBase(), _docIsUtf8() ? undefined : _docEncoding());
 }
 function _setElemHrefPart(el, part, value) {
   const u = _elemHrefURL(el);
@@ -3602,18 +4604,24 @@ const _INPUT_STEP_SCALE = { date: 86400000, 'datetime-local': 1000, month: 1, nu
 const _INPUT_STEP_DEFAULT = { date: 1, 'datetime-local': 60, month: 1, number: 1, range: 1, time: 60, week: 1 };
 function _pad(n, w) { n = String(Math.abs(n | 0)); while (n.length < w) n = '0' + n; return n; }
 function _daysInMonth(y, m) { return [31, ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]; }
-function _isoWeek1Monday(y) { const jan4 = Date.UTC(y, 0, 4); const dow = (new Date(jan4).getUTCDay() + 6) % 7; return jan4 - dow * 86400000; }
+function _inputUtcTimestamp(year, month, day, hour = 0, minute = 0, second = 0, millisecond = 0) {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  return date.getTime();
+}
+function _isoWeek1Monday(y) { const jan4 = _inputUtcTimestamp(y, 0, 4); const dow = (new Date(jan4).getUTCDay() + 6) % 7; return jan4 - dow * 86400000; }
 // Parse an <input> value string to its numeric form per type; NaN if invalid.
 function _inputParseNumber(type, v) {
   v = String(v == null ? '' : v);
   let m;
   switch (type) {
     case 'number': case 'range': { if (v === '') return NaN; const n = Number(v); return isFinite(n) ? n : NaN; }
-    case 'date': if ((m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(v))) { const y = +m[1], mo = +m[2], d = +m[3]; if (mo >= 1 && mo <= 12 && d >= 1 && d <= _daysInMonth(y, mo)) return Date.UTC(y, mo - 1, d); } return NaN;
-    case 'month': if ((m = /^(\d{4,})-(\d{2})$/.exec(v))) { const y = +m[1], mo = +m[2]; if (mo >= 1 && mo <= 12) return (y - 1970) * 12 + (mo - 1); } return NaN;
-    case 'week': if ((m = /^(\d{4,})-W(\d{2})$/.exec(v))) { const y = +m[1], w = +m[2]; if (w >= 1 && w <= 53) return _isoWeek1Monday(y) + (w - 1) * 604800000; } return NaN;
+    case 'date': if ((m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(v))) { const y = +m[1], mo = +m[2], d = +m[3]; if (y > 0 && mo >= 1 && mo <= 12 && d >= 1 && d <= _daysInMonth(y, mo)) return _inputUtcTimestamp(y, mo - 1, d); } return NaN;
+    case 'month': if ((m = /^(\d{4,})-(\d{2})$/.exec(v))) { const y = +m[1], mo = +m[2]; if (y > 0 && mo >= 1 && mo <= 12) return (y - 1970) * 12 + (mo - 1); } return NaN;
+    case 'week': if ((m = /^(\d{4,})-W(\d{2})$/.exec(v))) { const y = +m[1], w = +m[2]; if (y > 0 && w >= 1 && w <= 53) { const start = _isoWeek1Monday(y) + (w - 1) * 604800000; if (w < 53 || start < _isoWeek1Monday(y + 1)) return start; } } return NaN;
     case 'time': if ((m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(v))) { const h = +m[1], mi = +m[2], s = m[3] ? +m[3] : 0, ms = m[4] ? +((m[4] + '00').slice(0, 3)) : 0; if (h <= 23 && mi <= 59 && s <= 59) return ((h * 60 + mi) * 60 + s) * 1000 + ms; } return NaN;
-    case 'datetime-local': if ((m = /^(\d{4,})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(v))) { const y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], s = m[6] ? +m[6] : 0, ms = m[7] ? +((m[7] + '00').slice(0, 3)) : 0; if (mo >= 1 && mo <= 12 && d >= 1 && d <= _daysInMonth(y, mo) && h <= 23 && mi <= 59 && s <= 59) return Date.UTC(y, mo - 1, d, h, mi, s, ms); } return NaN;
+    case 'datetime-local': if ((m = /^(\d{4,})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(v))) { const y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], s = m[6] ? +m[6] : 0, ms = m[7] ? +((m[7] + '00').slice(0, 3)) : 0; if (y > 0 && mo >= 1 && mo <= 12 && d >= 1 && d <= _daysInMonth(y, mo) && h <= 23 && mi <= 59 && s <= 59) return _inputUtcTimestamp(y, mo - 1, d, h, mi, s, ms); } return NaN;
   }
   return NaN;
 }
@@ -3628,6 +4636,131 @@ function _inputFormatNumber(type, n) {
     case 'datetime-local': { const dt = new Date(n); let str = _pad(dt.getUTCFullYear(), 4) + '-' + _pad(dt.getUTCMonth() + 1, 2) + '-' + _pad(dt.getUTCDate(), 2) + 'T' + _pad(dt.getUTCHours(), 2) + ':' + _pad(dt.getUTCMinutes(), 2); const s = dt.getUTCSeconds(), ms = dt.getUTCMilliseconds(); if (s || ms) { str += ':' + _pad(s, 2); if (ms) str += '.' + _pad(ms, 3); } return str; }
   }
   return String(n);
+}
+
+// https://html.spec.whatwg.org/multipage/input.html#attr-input-type
+const _INPUT_TYPE_STATES = new Set(['hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date',
+  'month', 'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox', 'radio', 'file',
+  'submit', 'image', 'reset', 'button']);
+function _inputTypeState(el) {
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  return _INPUT_TYPE_STATES.has(type) ? type : 'text';
+}
+function _inputValueMode(type) {
+  if (type === 'hidden' || type === 'submit' || type === 'image' || type === 'reset' || type === 'button') return 'default';
+  if (type === 'checkbox' || type === 'radio') return 'default/on';
+  return type === 'file' ? 'filename' : 'value';
+}
+// Types whose sanitization empties a string the user agent cannot convert, so a user edit of such a string leaves the control suffering from bad input.
+const _BAD_INPUT_TYPES = new Set(['number', 'date', 'month', 'week', 'time', 'datetime-local']);
+const _VALID_FLOAT = /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+const _ASCII_WHITESPACE_EDGES = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g;
+const _NEWLINES = /[\r\n]/g;
+function _rangeSanitizedValue(el, value) {
+  const min = Number.isFinite(_inputParseNumber('range', el.getAttribute('min'))) ? _inputParseNumber('range', el.getAttribute('min')) : 0;
+  let max = Number.isFinite(_inputParseNumber('range', el.getAttribute('max'))) ? _inputParseNumber('range', el.getAttribute('max')) : 100;
+  if (max < min) max = min;
+  let n = _VALID_FLOAT.test(value) ? +value : NaN;
+  if (!Number.isFinite(n)) n = min + (max - min) / 2;
+  n = Math.min(max, Math.max(min, n));
+  const stepText = el.getAttribute('step');
+  if (stepText !== null && stepText.toLowerCase() === 'any') return String(n);
+  const parsedStep = _inputParseNumber('range', stepText);
+  const step = parsedStep > 0 ? parsedStep : _INPUT_STEP_DEFAULT.range;
+  let base = _inputParseNumber('range', el.getAttribute('min'));
+  if (!Number.isFinite(base)) base = _inputParseNumber('range', el.getAttribute('value'));
+  if (!Number.isFinite(base)) base = 0;
+  // Ties go to the larger value; the result must stay inside [min, max] (HTML "step mismatch" rounding for range).
+  let count = Math.round((n - base) / step);
+  // Fifteen significant digits remove binary rounding noise from base + count * step.
+  const at = k => +(base + k * step).toPrecision(15);
+  if (at(count) > max) count = Math.floor((max - base) / step);
+  if (at(count) < min) count = Math.ceil((min - base) / step);
+  const result = at(count);
+  return String(result >= min && result <= max ? result : n);
+}
+// https://html.spec.whatwg.org/multipage/input.html#color-state-(type=color): a CSS color, made opaque and serialized as a lowercase sRGB hex color; anything else is black.
+function _colorWellValue(value) {
+  const parse = __obscuraCore.ops.op_canvas_color;
+  if (typeof parse !== 'function') return /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : '#000000';
+  const rgba = parse(value, '', false);
+  if (rgba.length !== 4) return '#000000';
+  return '#' + Array.from(rgba.slice(0, 3), channel => channel.toString(16).padStart(2, '0')).join('');
+}
+// https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
+function _sanitizeInputValue(el, type, value) {
+  switch (type) {
+    case 'text': case 'search': case 'tel': case 'password': return value.replace(_NEWLINES, '');
+    case 'url': return value.replace(_NEWLINES, '').replace(_ASCII_WHITESPACE_EDGES, '');
+    case 'email': {
+      const stripped = value.replace(_NEWLINES, '');
+      if (!el.hasAttribute('multiple')) return stripped.replace(_ASCII_WHITESPACE_EDGES, '');
+      return stripped.split(',').map(part => part.replace(_ASCII_WHITESPACE_EDGES, '')).join(',');
+    }
+    case 'number': return _VALID_FLOAT.test(value) && Number.isFinite(+value) ? value : '';
+    case 'range': return _rangeSanitizedValue(el, value);
+    case 'color': return _colorWellValue(value);
+    case 'date': case 'month': case 'week': case 'time':
+      return Number.isFinite(_inputParseNumber(type, value)) ? value : '';
+    case 'datetime-local': {
+      const n = _inputParseNumber(type, value);
+      return Number.isFinite(n) ? _inputFormatNumber(type, n).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') : '';
+    }
+  }
+  return value;
+}
+// https://html.spec.whatwg.org/multipage/input.html#input-type-change: read before the type attribute changes, applied after.
+function _inputTypeChange(el) {
+  if (el.localName !== 'input' || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return null;
+  const before = _inputTypeState(el);
+  const mode = _inputValueMode(before);
+  const value = mode === 'value' ? el.value : null;
+  return () => {
+    const after = _inputTypeState(el);
+    if (after === before) return;
+    const next = _inputValueMode(after);
+    if (mode === 'value' && value !== '' && (next === 'default' || next === 'default/on')) {
+      Element.prototype.setAttribute.call(el, 'value', value);
+    } else if (mode !== 'value' && next === 'value') {
+      el._userEdit = null;
+      delete _formValues[el._nid];
+      _formStateLoaded.add(el._nid);
+      _dom("reset_form_control", el._nid, "value");
+    } else if (mode !== 'filename' && next === 'filename') {
+      el._files = undefined;
+    }
+    if (next === 'value' && _formValues[el._nid] !== undefined) {
+      const sanitized = _sanitizeInputValue(el, after, _formValues[el._nid]);
+      _formValues[el._nid] = sanitized;
+      _dom("set_form_value", el._nid, sanitized);
+    }
+    if (_INPUT_NO_SELECTION_TYPES.has(before) && !_INPUT_NO_SELECTION_TYPES.has(after)) {
+      _ns_selectionStart.set(el, 0);
+      _ns_selectionEnd.set(el, 0);
+      _ns_selectionDir.set(el, 'none');
+    } else {
+      _clampTextSelection(el);
+    }
+  };
+}
+// A value changed other than through the value setter keeps the selection inside the new value.
+function _clampTextSelection(el) {
+  if (!_ns_selectionStart.has(el)) return;
+  const length = el.value.length;
+  for (const positions of [_ns_selectionStart, _ns_selectionEnd]) {
+    if (positions.get(el) > length) positions.set(el, length);
+  }
+}
+// Text typed or pasted into a single-line field has each line break replaced by a space before sanitization (Chrome's text field editing, measured with Input.insertText).
+function _singleLineUserText(type, value) {
+  return type === 'text' || type === 'search' || type === 'tel' || type === 'url' || type === 'email' || type === 'password'
+    ? value.replace(/\r\n|[\r\n]/g, ' ') : value;
+}
+// Set while a user-agent edit (typing, paste, autofill) writes a control's value, so the write counts as a user edit.
+let _userEditDepth = 0;
+function _recordValueChange(el, type, raw, sanitized) {
+  if (_userEditDepth) el._userEdit = {text: raw, badInput: raw !== '' && sanitized === '' && _BAD_INPUT_TYPES.has(type)};
+  else el._userEdit = null;
 }
 
 // WebIDL interface constants live on both the interface object and the interface
@@ -3646,12 +4779,20 @@ Object.assign(Node.prototype, {
 // charCode scan so the all-lowercase common case (href, class, id, data-*)
 // allocates nothing and never consults the namespace; only when an uppercase
 // ASCII letter is present do we check the element is HTML before folding.
+// https://dom.spec.whatwg.org/#valid-attribute-local-name
+function _isValidAttributeLocalName(name) {
+  return name.length > 0 && !/[\t\n\f\r \0\/=>]/.test(name);
+}
+// https://dom.spec.whatwg.org/#valid-namespace-prefix
+function _isValidNamespacePrefix(prefix) {
+  return prefix.length > 0 && !/[\t\n\f\r \0\/>]/.test(prefix);
+}
 function _htmlAttrName(el, n) {
   n = typeof n === "string" ? n : String(n);
   for (let i = 0; i < n.length; i++) {
     const c = n.charCodeAt(i);
     if (c >= 65 && c <= 90) {
-      return el.namespaceURI === "http://www.w3.org/1999/xhtml" ? n.toLowerCase() : n;
+      return el.namespaceURI === "http://www.w3.org/1999/xhtml" && !(el.ownerDocument instanceof _nativeXMLDocument) ? n.toLowerCase() : n;
     }
   }
   return n;
@@ -3724,6 +4865,85 @@ function _queueDetailsToggle(details, oldOpen) {
   }
 }
 
+const _clickingElements = new WeakSet();
+
+function _clickActivationTarget(target, event) {
+  for (let node = target; node; node = (_mayHaveShadowRoots && node.assignedSlot) || node.parentNode || (event.composed && node.host)) {
+    switch (node.tagName) {
+      case "INPUT": case "BUTTON": case "LABEL": case "SUMMARY": return node;
+      case "A": case "AREA": if (node.hasAttribute("href")) return node;
+    }
+    if (!event.bubbles) break;
+  }
+  return null;
+}
+
+function _dispatchActivation(element, target, event) {
+  const _tag = element.tagName;
+  const _type = (element.getAttribute('type') || '').toLowerCase();
+  const _checkable = _tag === 'INPUT' && (_type === 'checkbox' || _type === 'radio');
+  const _trusted = event.isTrusted;
+  let _oldChecked = false, _oldIndeterminate = false, _radioStates = null;
+  if (_checkable) {
+    _oldChecked = _inputChecked(element);
+    _oldIndeterminate = _inputIndeterminate(element);
+    if (_type === 'radio') {
+      const _name = element.getAttribute('name') || '';
+      if (_name) {
+        _radioStates = [];
+        const _all = element.getRootNode().querySelectorAll?.('input') || [];
+        for (let i = 0; i < _all.length; i++) {
+          const r = _all[i];
+          if (((r.getAttribute('type') || '').toLowerCase()) !== 'radio') continue;
+          if ((r.getAttribute('name') || '') !== _name || r.form !== element.form) continue;
+          if (r !== element && _inputChecked(r)) {
+            _radioStates.push(r);
+            _setInputChecked(r, false);
+          }
+        }
+      }
+      _setInputChecked(element, true);
+    } else {
+      _setInputChecked(element, !_oldChecked);
+      _setInputIndeterminate(element, false);
+    }
+  }
+  const cancelled = !_dispatchEventPath(target, event);
+  if (cancelled) {
+    if (_checkable) {
+      _setInputChecked(element, _oldChecked);
+      _setInputIndeterminate(element, _oldIndeterminate);
+      for (const radio of _radioStates || []) _setInputChecked(radio, true);
+    }
+    return false;
+  }
+  if (_checkable && element.isConnected && _inputChecked(element) !== _oldChecked) {
+    for (const _type of ['input', 'change']) {
+      const _e = new Event(_type, {bubbles:true, composed:_type === 'input'});
+      if (_trusted) globalThis.__obscura_markTrusted(_e);
+      try { _domEventDispatch(element, _e); } catch (e) {}
+    }
+    return true;
+  }
+  if (_isActuallyDisabled(element)) return true;
+  if (_tag === 'LABEL') {
+    const interactive = target.closest?.(_INTERACTIVE);
+    if (!interactive || !element.contains(interactive)) {
+      globalThis.__obscura_activateLabel(element, _labeledControl(element), _trusted);
+    }
+  } else if (_tag === 'SUMMARY') {
+    globalThis.__obscura_activateSummary(target.nodeType === 1 ? target : element);
+  } else if (_tag === 'A' || _tag === 'AREA') {
+    const href = element.getAttribute('href');
+    if (href && !href.startsWith('javascript:')) location.assign(href);
+  } else if (_type === 'reset') {
+    element.form?.reset();
+  } else if (_isSubmitButton(element)) {
+    element.form?.requestSubmit(element, _trusted ? _TRUSTED_ACTIVATION : undefined);
+  }
+  return true;
+}
+
 globalThis.__obscura_activateSummary = function(target) {
   const summary = target.tagName === 'SUMMARY' ? target : target.closest?.('summary');
   if (!summary || summary.parentElement?.tagName !== 'DETAILS') return false;
@@ -3737,39 +4957,10 @@ globalThis.__obscura_activateSummary = function(target) {
   return true;
 };
 
-// Only these elements can be actually disabled. A `disabled` attribute on
-// anything else, which component libraries do put on plain <div>s, has no
-// effect on event dispatch.
-const _DISABLEABLE = 'button,input,select,textarea,optgroup,option,fieldset';
-// Of those, only the listed form-associated ones inherit disabled from an
-// ancestor <fieldset>.
-const _FIELDSET_DISABLEABLE = 'button,input,select,textarea';
-
-// Disabled per the HTML spec: the element's own attribute, or any disabled
-// <fieldset> ancestor. Walking every ancestor rather than the nearest one
-// matters because the exemption is narrow: only the descendants of a disabled
-// fieldset's *first <legend> child* escape, so a control can sit in an inner
-// fieldset's legend and still be disabled by an outer fieldset. Checking the
-// first legend child, not the first legend descendant, keeps a legend wrapped
-// in a div from granting the exemption.
 function _isActuallyDisabled(el) {
-  if (!el || !el.matches || !el.matches(_DISABLEABLE)) return false;
-  if (el.disabled || (el.hasAttribute && el.hasAttribute('disabled'))) return true;
-  if (!el.matches(_FIELDSET_DISABLEABLE)) return false;
-  let child = el;
-  let parent = el.parentElement;
-  while (parent) {
-    if (parent.tagName === 'FIELDSET' && parent.hasAttribute('disabled')) {
-      let firstLegend = null;
-      for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.tagName === 'LEGEND') { firstLegend = c; break; }
-      }
-      if (child !== firstLegend) return true;
-    }
-    child = parent;
-    parent = parent.parentElement;
-  }
-  return false;
+  if (!el?._nid) return false;
+  if (_nodeCacheGet(el._nid) === el) return _dom("control_disabled", el._nid) === "true";
+  return el.matches?.(":disabled") === true;
 }
 
 globalThis.__obscura_activateLabel = function(label, control, trusted) {
@@ -3796,6 +4987,7 @@ for (const _name of ['__obscura_activateLabel', '__obscura_activateSummary', '__
   Object.defineProperty(globalThis, _name, { writable: false, configurable: false });
 }
 
+const _formsFiringSubmissionEvents = new WeakSet();
 function _isSubmitButton(el) {
   if (!el || typeof el.localName !== "string") return false;
   const type = ((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
@@ -3885,7 +5077,7 @@ function _isLabelable(el) {
     case "input":
       return (((el.getAttribute && el.getAttribute("type")) || "").toLowerCase()) !== "hidden";
     default:
-      return false;
+      return _isFormAssociatedCustomElement(el);
   }
 }
 
@@ -3898,7 +5090,7 @@ function _fragmentContextPayload(context, html) {
     qualified = context || 'body';
   } else if (context && context.nodeType === 1) {
     namespace = context.namespaceURI || '';
-    qualified = context.nodeName || context.localName || 'body';
+    qualified = context.prefix ? context.prefix + ':' + context.localName : context.localName;
   }
   return namespace + "\0" + qualified + "\0" + String(html == null ? '' : html);
 }
@@ -3907,17 +5099,10 @@ function _fragmentContextPayload(context, html) {
 // as html5ever's fragment context. This preserves table/select parsing rules,
 // comments, text-node order, and foreign-content namespaces without a wrap map.
 function _parseHTMLFragment(html, context) {
-  html = String(html == null ? '' : html);
-  const ns = context && context.nodeType === 1 ? context.namespaceURI : null;
-  const tag = context && context.nodeType === 1 ? context.localName : 'body';
-  const tmp = ns && ns !== 'http://www.w3.org/1999/xhtml'
-    ? document.createElementNS(ns, tag)
-    : document.createElement(tag);
-  tmp.innerHTML = html;
-  const out = [];
-  let child;
-  while ((child = tmp.firstChild)) out.push(tmp.removeChild(child));
-  return out;
+  const fragment = _nodeDocumentForInsertion(context).createDocumentFragment();
+  const htmlRoot = context.namespaceURI === "http://www.w3.org/1999/xhtml" && context.localName === "html";
+  _dom("set_inner_html_context", fragment._nid, _fragmentContextPayload(htmlRoot ? "body" : context, html));
+  return fragment;
 }
 
 class NamedNodeMap {
@@ -3953,10 +5138,10 @@ class NamedNodeMap {
     });
   }
   _names() {
-    return _domParse("attribute_names", this._element._nid) || [];
+    return (_localAddress(this._element)?.view || _adoptionView).attributeNames(this._element);
   }
   _attr(name) {
-    const info = _domParse("attribute_metadata", this._element._nid, name);
+    const info = (_localAddress(this._element)?.view || _adoptionView).attributeInfo(this._element, name);
     if (!info) return null;
     const attr = new Attr(info.name, info.value, info.namespaceURI, info.prefix);
     attr.ownerElement = this._element;
@@ -3999,151 +5184,558 @@ class NamedNodeMap {
 }
 globalThis.NamedNodeMap = NamedNodeMap;
 
-let _waapiNextId = 1;
 const _waapiAnimations = new Set();
+const _animationRealm = {
+  get frame() { return _realmFrameId; },
+  animations: _waapiAnimations,
+  element: node => _wrapEl(node),
+  watchProgress(client, watch) {
+    const wasEmpty = !_progressClients.size;
+    if (watch) _progressClients.add(client);
+    else _progressClients.delete(client);
+    if (wasEmpty && _progressClients.size) {
+      document.addEventListener('scroll', _scheduleAnimationUpdate, true);
+      globalThis.addEventListener('resize', _scheduleAnimationUpdate);
+    } else if (!wasEmpty && !_progressClients.size) {
+      document.removeEventListener('scroll', _scheduleAnimationUpdate, true);
+      globalThis.removeEventListener('resize', _scheduleAnimationUpdate);
+    }
+  },
+  invalidate() { _domMutationEpoch++; },
+  scheduleUpdate: _scheduleAnimationUpdate,
+  time: _documentTime,
+  setDeadline: _setFinishDeadline,
+  queueEvent: _queueAnimationEvent,
+  forTarget: _animationsForTarget,
+};
+
+function _animationTargetRealm(target) {
+  if (target == null) return _animationRealm;
+  if (typeof target !== 'object' && typeof target !== 'function') return null;
+  const binding = _localAddress(target);
+  if (binding) return binding.view.documentMember('animationTargetRealm').call(target);
+  if (target instanceof Element && _nodeCacheGet(target._nid) === target) return _animationRealm;
+  const member = _documentRealmMember(target, 'animationTargetRealm');
+  return member ? Reflect.apply(member, target, []) : null;
+}
+
+
+function _keyframeComposite(value) {
+  if (!['replace','add','accumulate','auto'].includes(value)) throw new TypeError('Invalid composite');
+}
+
+const _keyframeAttributes = new Map();
+
+function _keyframeCssProperty(name) {
+  if (name.startsWith('--')) return name;
+  return name === 'cssFloat' ? 'float' : name === 'cssOffset' ? 'offset' : _cssCamelToKebab(name);
+}
+
+function _keyframeAttributeName(property) {
+  return property === 'float' ? 'cssFloat' : property === 'offset' ? 'cssOffset' : _cssKebabToCamel(property);
+}
+
+function _keyframeAttribute(name) {
+  if (name.startsWith('--')) return name.length > 2 ? name : null;
+  if (name !== 'cssOffset' && !_styleProperties().attributes.has(name)) return null;
+  if (_keyframeAttributes.has(name)) return _keyframeAttributes.get(name);
+  const property = _keyframeCssProperty(name);
+  const canonical = name === _keyframeAttributeName(property) && !property.startsWith('-')
+    && !property.startsWith('webkit-') && __obscuraCore.ops.op_keyframe_property(property);
+  const attribute = canonical ? _keyframeAttributeName(canonical) : null;
+  _keyframeAttributes.set(name, attribute);
+  return attribute;
+}
 
 function _normalizeWaapiKeyframes(input) {
+  if (input == null) return [];
+  if (typeof input !== 'object') throw new TypeError('Expected keyframes');
+  const properties = object => Object.keys(object).sort().map(name => [name, _keyframeAttribute(name)])
+    .filter(([, attribute]) => attribute != null);
+  const list = value => Array.isArray(value) ? value : [value];
   let frames;
-  if (Array.isArray(input)) {
-    frames = input.map(frame => ({ ...(frame || {}) }));
-  } else if (input && typeof input === 'object') {
-    const properties = Object.keys(input).filter(name => name !== 'offset' && name !== 'easing' && name !== 'composite');
-    const count = Math.max(1, ...properties.map(name => Array.isArray(input[name]) ? input[name].length : 1));
-    frames = Array.from({ length: count }, (_, index) => {
-      const frame = {};
-      for (const name of properties) {
-        const values = Array.isArray(input[name]) ? input[name] : [input[name]];
-        frame[name] = values[Math.min(index, values.length - 1)];
-      }
-      if (Array.isArray(input.offset)) frame.offset = input.offset[Math.min(index, input.offset.length - 1)];
+  if (typeof input[Symbol.iterator] === 'function') {
+    frames = Array.from(input, entry => {
+      if (entry != null && typeof entry !== 'object') throw new TypeError('Expected a keyframe');
+      entry ||= {};
+      const {composite = 'auto', easing = 'linear', offset = null} = entry;
+      const frame = {composite: String(composite), easing: String(easing), offset};
+      for (const [key, name] of properties(entry)) frame[name] = String(entry[key]);
       return frame;
     });
   } else {
-    throw new TypeError('Keyframes must be an object or an array');
+    const merged = new Map();
+    for (const [key, name] of properties(input)) {
+      const values = list(input[key]);
+      values.forEach((value, index) => {
+        const offset = values.length === 1 ? 1 : index / (values.length - 1);
+        if (!merged.has(offset)) merged.set(offset, {});
+        merged.get(offset)[name] = String(value);
+      });
+    }
+    const offsets = list(input.offset ?? []);
+    const easings = list(input.easing ?? []);
+    const composites = list(input.composite === undefined ? [] : input.composite).map(String);
+    for (const composite of composites) _keyframeComposite(composite);
+    frames = Array.from(merged.keys()).sort((a,b) => a-b).map((offset, i) => ({
+      ...merged.get(offset), offset: offsets[i] ?? null, computedOffset: offset,
+      easing: easings[i % easings.length] ?? 'linear', composite: composites[i % composites.length] ?? 'auto',
+    }));
+    for (const easing of easings) _normalizeWaapiTiming({ easing });
   }
-  if (frames.length === 0) return [];
-  let previous = -Infinity;
-  for (let i = 0; i < frames.length; i++) {
-    if (frames[i].offset != null) {
-      const offset = Number(frames[i].offset);
-      if (!Number.isFinite(offset) || offset < 0 || offset > 1 || offset < previous) {
-        throw new TypeError('Invalid keyframe offset');
-      }
-      frames[i].offset = offset;
-      previous = offset;
+  let previous = 0;
+  for (const frame of frames) {
+    if (frame.offset !== null) {
+      frame.offset = typeof frame.offset === 'string' && frame.offset.includes('(')
+        ? __obscuraCore.ops.op_keyframe_number?.(frame.offset) : Number(frame.offset);
+      if (!(frame.offset >= previous && frame.offset <= 1)) throw new TypeError('Invalid keyframe offset');
+      previous = frame.offset;
+    }
+    for (const name of Object.keys(frame)) {
+      if (['offset','computedOffset','easing','composite'].includes(name)) continue;
+      const prop = _keyframeCssProperty(name);
+      if (__obscuraCore.ops.op_css_supports && __obscuraCore.ops.op_css_supports(prop,'initial') &&
+          !__obscuraCore.ops.op_css_supports(prop,frame[name])) delete frame[name];
+    }
+    frame.easing = _normalizeWaapiTiming({ easing: frame.easing }).easing;
+    _keyframeComposite(frame.composite);
+  }
+  if (frames.length && (frames[0].computedOffset === undefined || frames.some(f => f.offset !== null))) {
+    for (const frame of frames) frame.computedOffset = frame.offset;
+    if (frames.length > 1) frames[0].computedOffset ??= 0;
+    frames[frames.length - 1].computedOffset ??= 1;
+    let anchor = 0;
+    for (let i = 1; i < frames.length; i++) {
+      if (frames[i].computedOffset === null) continue;
+      const start = frames[anchor].computedOffset, span = frames[i].computedOffset - start;
+      for (let j = anchor + 1; j < i; j++) frames[j].computedOffset = start + span * (j-anchor)/(i-anchor);
+      anchor = i;
     }
   }
-  if (frames[0].offset == null) frames[0].offset = 0;
-  if (frames[frames.length - 1].offset == null) frames[frames.length - 1].offset = 1;
-  let anchor = 0;
-  while (anchor < frames.length - 1) {
-    let next = anchor + 1;
-    while (next < frames.length && frames[next].offset == null) next++;
-    const from = frames[anchor].offset;
-    const to = frames[next].offset;
-    for (let i = anchor + 1; i < next; i++) {
-      frames[i].offset = from + (to - from) * ((i - anchor) / (next - anchor));
-    }
-    anchor = next;
-  }
-  return frames.map(frame => {
-    const normalized = { offset: frame.offset };
-    if (frame.opacity != null) {
-      const value = Number(frame.opacity);
-      if (Number.isFinite(value)) normalized.opacity = Math.max(0, Math.min(1, value));
-    }
-    if (frame.transform != null) normalized.transform = String(frame.transform);
-    return normalized;
-  }).filter(frame => frame.opacity != null || frame.transform != null);
+  return frames;
 }
 
 function _normalizeWaapiTiming(options) {
   if (typeof options === 'number') options = { duration: options };
   options = options || {};
-  const duration = options.duration === 'auto' || options.duration == null ? 0 : Number(options.duration);
+  if (typeof options.duration === 'string' && options.duration !== 'auto') throw new TypeError('Invalid duration');
+  const duration = options.duration === 'auto' || options.duration === undefined ? 'auto' : Number(options.duration);
+  const endDelay = Number(options.endDelay ?? 0);
+  const iterationStart = Number(options.iterationStart ?? 0);
   const delay = options.delay == null ? 0 : Number(options.delay);
   const iterations = options.iterations == null ? 1 : Number(options.iterations);
-  if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)
+  if ((duration !== 'auto' && !(duration >= 0)) || !Number.isFinite(delay) || !Number.isFinite(endDelay)
+      || !Number.isFinite(iterationStart) || iterationStart < 0
       || (!Number.isFinite(iterations) && iterations !== Infinity) || iterations < 0) {
     throw new TypeError('Invalid animation timing');
   }
-  const easing = options.easing == null ? 'linear' : String(options.easing).trim();
-  const namedBezier = {
-    'ease': [0.25, 0.1, 0.25, 1],
-    'ease-in': [0.42, 0, 1, 1],
-    'ease-out': [0, 0, 0.58, 1],
-    'ease-in-out': [0.42, 0, 0.58, 1],
-  };
-  let easingBezier = easing === 'linear' ? null : namedBezier[easing];
-  let linearEasing = null;
-  if (easing.startsWith('linear(') && easing.endsWith(')')) {
-    const values = easing.slice(7, -1).split(',').map(value => Number(value.trim()));
-    if (values.length >= 2 && values.every(Number.isFinite)) linearEasing = values;
-  }
-  if (easingBezier === undefined) {
-    const match = /^cubic-bezier\(\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*\)$/.exec(easing);
-    if (match) {
-      easingBezier = match.slice(1).map(Number);
-      if (!easingBezier.every(Number.isFinite) || easingBezier[0] < 0 || easingBezier[0] > 1
-          || easingBezier[2] < 0 || easingBezier[2] > 1) easingBezier = undefined;
-    }
-  }
-  if (linearEasing) easingBezier = null;
-  // steps() and linear() with explicit stop positions remain explicit
-  // unsupported surfaces rather than being silently approximated.
-  if (easingBezier === undefined) throw new TypeError('Unsupported animation easing: ' + easing);
-  const fill = ['none', 'forwards', 'backwards', 'both'].includes(options.fill) ? options.fill : 'none';
-  const direction = ['normal', 'reverse', 'alternate', 'alternate-reverse'].includes(options.direction)
-    ? options.direction : 'normal';
-  return { duration, delay, iterations, fill, direction, easing, easingBezier, linearEasing };
+  const easing = options.easing == null ? 'linear' : __obscuraCore.ops.op_animation_easing(String(options.easing));
+  if (easing == null) throw new TypeError('Invalid animation easing');
+  const fill = options.fill ?? 'auto', direction = options.direction ?? 'normal';
+  if (!['auto','none','forwards','backwards','both'].includes(fill)
+      || !['normal','reverse','alternate','alternate-reverse'].includes(direction)) throw new TypeError('Invalid animation timing');
+  return { duration, delay, endDelay, iterationStart, iterations, fill, direction, easing };
 }
 
-class KeyframeEffect {
+function _animationTimeInMilliseconds(value) {
+  if (globalThis.CSSNumericValue && value instanceof CSSNumericValue) {
+    try { return value.to('ms').value; } catch (_) { return value.to('number').value; }
+  }
+  return Number(value);
+}
+
+function _animationDuration(timing) {
+  return timing.duration === 'auto' ? 0 : timing.duration;
+}
+function _animationRangeText(value, end) {
+  const key = end ? 'animation-range-end' : 'animation-range-start';
+  let text = value;
+  if (value !== null && typeof value === 'object') {
+    const name = String(value.rangeName ?? 'none');
+    if (name !== 'none' && !_rangeNames.has(name)) throw new TypeError('Invalid animation range name');
+    const offset = value.offset;
+    text = (name === 'none' ? '' : name + ' ') + (offset === undefined ? (end ? '100%' : '0%')
+      : _typedAnimationRangeOffset(offset));
+  }
+  text = String(text);
+  if (text.includes(',') || !__obscuraCore.ops.op_animation_range?.(key, text, key))
+    throw new TypeError('Invalid animation range');
+  return text;
+}
+function _activeDuration(timing) {
+  const duration = _animationDuration(timing);
+  return duration && timing.iterations ? duration * timing.iterations : 0;
+}
+function _effectEnd(timing) {
+  return Math.max(0, timing.delay + _activeDuration(timing) + timing.endDelay);
+}
+
+function _effectPhase(local, start, end, rate, alignedStart = false, alignedEnd = false) {
+  if (local === null) return 'idle';
+  if (local < start || rate < 0 && local === start && !alignedStart) return 'before';
+  if (local > end || rate >= 0 && local === end && !alignedEnd) return 'after';
+  return 'active';
+}
+
+class AnimationEffect {
+  getTiming() {
+    const {duration, delay, endDelay, iterationStart, iterations, fill, direction, easing} = this._timing;
+    return {duration, delay, endDelay, iterationStart, iterations, fill, direction, easing};
+  }
+  updateTiming(options = {}) {
+    this._timing = _normalizeWaapiTiming({...this.getTiming(), ...options});
+    if (this._cssName) {
+      this._timingOverrides ||= new Set();
+      for (const key of Object.keys(options)) if (options[key] !== undefined) this._timingOverrides.add(key);
+    }
+    this._animation?._effectChanged();
+  }
+  getComputedTiming() {
+    const specified = this.getTiming();
+    const animation = this._animation;
+    const t = animation ? animation._normalizedTiming(specified) : specified;
+    const duration = _animationDuration(t), activeDuration = _activeDuration(t), endTime = _effectEnd(t);
+    const localTime = animation?._localTime ?? null;
+    const fill = t.fill === 'auto' ? 'none' : t.fill;
+    const start = Math.max(0, Math.min(t.delay, endTime));
+    const end = Math.max(0, Math.min(t.delay + activeDuration, endTime));
+    const backwards = this._animation?.playbackRate < 0;
+    const phase = _effectPhase(localTime, start, end, backwards ? -1 : 1, t.alignedStart, t.alignedEnd);
+    const before = phase === 'before', after = phase === 'after';
+    let progress = null, currentIteration = null, reverse = false;
+    if (localTime !== null && (!before || fill === 'backwards' || fill === 'both')
+        && (!after || fill === 'forwards' || fill === 'both')) {
+      const active = Math.max(0, Math.min(activeDuration, localTime - t.delay));
+      const overall = t.iterationStart + (duration ? active / duration : before ? 0 : t.iterations);
+      currentIteration = Math.floor(overall);
+      progress = (overall === Infinity ? t.iterationStart : overall) % 1;
+      if (!before && active === activeDuration && progress === 0 && t.iterations !== 0) {
+        progress = 1;
+        currentIteration--;
+      }
+      if (after && t.iterations === Infinity) currentIteration = Infinity;
+      reverse = t.direction === 'reverse' || (t.direction.startsWith('alternate')
+          && (currentIteration % 2 === 1) !== (t.direction === 'alternate-reverse'));
+      if (reverse) progress = 1 - progress;
+    }
+    if (progress !== null && t.easing !== 'linear' && __obscuraCore.ops.op_sample_animation_easing)
+      progress = __obscuraCore.ops.op_sample_animation_easing(t.easing, progress, reverse ? after : before);
+    if (animation?._progressTimeline) return {...specified, duration:CSS.percent(duration), fill,
+      activeDuration:CSS.percent(activeDuration), endTime:CSS.percent(endTime), localTime:animation._exposeTime(localTime), progress, currentIteration};
+    return {...t, duration, fill, activeDuration, endTime, localTime, progress, currentIteration};
+  }
+}
+
+function _animationPseudo(value) {
+  if (value == null) return null;
+  const text = String(value).replace(/[A-Z]/g, letter => letter.toLowerCase());
+  const parsed = __obscuraCore.ops.op_css_pseudo_name?.(text);
+  if (parsed) return parsed;
+  const pseudo = text.replace(/^:(before|after|first-line|first-letter)$/, '::$1');
+  if (!/^::(?:before|after|marker|first-line|first-letter|placeholder|backdrop|selection|file-selector-button|(?:part|highlight)\([\w-]+\))$/.test(pseudo)) {
+    throw new DOMException('Invalid pseudo-element', 'SyntaxError');
+  }
+  return pseudo;
+}
+
+function _cssKeyframes(declarationsByOffset, easing) {
+  const frames = new Map();
+  for (const [offset, text] of declarationsByOffset) {
+    let frame = frames.get(offset);
+    if (!frame) frames.set(offset, frame = {offset, computedOffset:offset, easing, composite:'auto'});
+    const declarations = Object.create(null);
+    _parseCssInto(declarations, text, {});
+    for (const [property,value] of Object.entries(declarations)) {
+      if (property === 'animation-timing-function') frame.easing = value;
+      else if (property === 'animation-composition') frame.composite = value;
+      else {
+        const name = _keyframeAttribute(property.startsWith('--') ? property : _keyframeAttributeName(property));
+        if (name != null) frame[name] = value;
+      }
+    }
+  }
+  return Array.from(frames.values());
+}
+
+class KeyframeEffect extends AnimationEffect {
   constructor(target, keyframes, options) {
-    if (!(target instanceof Element)) throw new TypeError('KeyframeEffect target must be an Element');
+    super();
+    if (arguments.length === 1 && target instanceof KeyframeEffect) {
+      const source = target;
+      this._target = source.target;
+      this._pseudo = source.pseudoElement;
+      this.composite = source.composite;
+      this.iterationComposite = source.iterationComposite;
+      this._keyframes = source.getKeyframes();
+      this._timing = {...source._timing};
+      return;
+    }
+    if (arguments.length < 2) throw new TypeError('KeyframeEffect requires target and keyframes');
     this.target = target;
+    this.pseudoElement = options?.pseudoElement;
+    const {composite = 'replace', iterationComposite = 'replace'} = options ?? {};
+    this.composite = String(composite);
+    this.iterationComposite = String(iterationComposite);
     this._keyframes = _normalizeWaapiKeyframes(keyframes);
     this._timing = _normalizeWaapiTiming(options);
   }
-  getKeyframes() { return this._keyframes.map(frame => ({ ...frame, computedOffset: frame.offset, easing: 'linear', composite: 'auto' })); }
-  getTiming() {
-    const timing = this._timing;
-    return {
-      delay: timing.delay, endDelay: 0, fill: timing.fill,
-      iterationStart: 0, iterations: timing.iterations,
-      duration: timing.duration, direction: timing.direction, easing: timing.easing,
-    };
+  get iterationComposite() { return this._iterationComposite; }
+  set iterationComposite(value) {
+    if (value !== 'replace' && value !== 'accumulate') throw new TypeError('Invalid iteration composite mode');
+    this._iterationComposite = value;
+    this._animation?._effectChanged();
   }
-  getComputedTiming() {
-    const animation = this._animation;
-    const local = animation ? animation.currentTime : 0;
-    const activeDuration = this._timing.duration * this._timing.iterations;
-    const endTime = this._timing.delay + activeDuration;
-    const progress = activeDuration > 0 ? Math.max(0, Math.min(1, (local - this._timing.delay) / activeDuration)) : null;
-    return {
-      ...this.getTiming(), activeDuration, endTime, localTime: local,
-      progress, currentIteration: progress == null ? null : Math.min(this._timing.iterations, 1),
-    };
+  get composite() { return this._composite; }
+  set composite(value) {
+    if (!['add', 'accumulate', 'replace'].includes(value)) throw new TypeError('Invalid composite mode');
+    this._composite = value;
+    this._animation?._effectChanged();
   }
+  get target() { return this._target; }
+  set target(value) {
+    if (value != null && !_animationTargetRealm(value)) throw new TypeError('Expected an Element');
+    if (this._target === value) return;
+    this._target = value ?? null;
+    this._animation?._effectChanged();
+  }
+  get pseudoElement() { return this._pseudo; }
+  set pseudoElement(value) { this._pseudo = _animationPseudo(value); this._animation?._effectChanged(); }
+  getKeyframes() {
+    if (this._cssName === undefined) return this._keyframes.map(frame => {
+      const result = {...frame};
+      for (const name of Object.keys(frame)) {
+        if (['offset','computedOffset','easing','composite'].includes(name) || name.startsWith('--')) continue;
+        const css = new CSSStyleDeclaration();
+        const property = _keyframeCssProperty(name);
+        css.setProperty(property, frame[name]);
+        result[name] = css.getPropertyValue(property);
+      }
+      return result;
+    });
+    const timing = getComputedStyle(this.target, this.pseudoElement).animationTimingFunction || 'ease';
+    const easings = _cssSplitTopLevel(timing, ',') || [timing];
+    const easing = easings[this._cssSlot % easings.length].trim();
+    return _cssKeyframes(JSON.parse(__obscuraCore.ops.op_css_keyframe_declarations(_realmFrameId, this._cssName)), easing);
+  }
+  setKeyframes(value) { this._keyframes = _normalizeWaapiKeyframes(value); this._cssName = undefined; this._animation?._effectChanged(); }
 }
 
+function _typedAnimationRangeOffset(value) {
+  if (globalThis.CSSNumericValue && value instanceof CSSNumericValue) {
+    if (value instanceof CSSUnitValue && !['px','percent'].includes(value.unit))
+      throw new TypeError('Expected a px or percentage offset');
+    return String(value);
+  }
+  const member = value && typeof value === 'object' && _documentRealmMember(value, 'typedAnimationRangeOffset');
+  if (member) return Reflect.apply(member, value, []);
+  throw new TypeError('Expected a CSS numeric offset');
+}
+
+const _rangeNames = new Set(["cover","contain","entry","exit","entry-crossing","exit-crossing"]);
 class Animation {
   constructor(effect = null, timeline = globalThis.document?.timeline || null) {
     this.id = '';
-    this.effect = effect;
-    this.timeline = timeline;
-    this.onfinish = null;
-    this.oncancel = null;
-    this._nativeId = _waapiNextId++;
+    this._timeline = timeline;
+    this._autoAlign = typeof timeline?._metrics === 'function';
+
+    this._nativeId = __obscuraCore.ops.op_animation_sequence();
+    this._realm = _animationRealm;
     this._registered = false;
     this._playState = 'idle';
-    this._holdTime = 0;
+    this._holdTime = null;
+    this._playbackRate = 1;
+    this._pendingRate = null;
     this._startTime = null;
-    this._finishTimer = null;
+    this._readyPending = false;
+    this._replaceState = 'active';
     this.ready = Promise.resolve(this);
     this._resetFinishedPromise();
-    if (effect) effect._animation = this;
+    this._effect = null;
+    this.effect = effect;
   }
+  get effect() { return this._effect; }
+  set effect(value) {
+    if (value != null && !(value instanceof AnimationEffect)) throw new TypeError('Invalid effect');
+    if (this._effect === value) return;
+    if (this._effect) this._effect._animation = null;
+    if (value?._animation) value._animation.effect = null;
+    this._effect = value ?? null;
+    if (value) value._animation = this;
+    this._effectChanged();
+  }
+  get _progressTimeline() { return typeof this.timeline?._metrics === 'function' ? this.timeline : null; }
+  get _timelineTime() {
+    const time = this.timeline?.currentTime;
+    return this._progressTimeline ? time?.value ?? null : time ?? null;
+  }
+  _exposeTime(value) { return value != null && this._progressTimeline ? CSS.percent(value) : value; }
+  _readTime(value) {
+    if (!this._progressTimeline) return _animationTimeInMilliseconds(value);
+    if (!(value instanceof CSSNumericValue)) throw new TypeError('Expected a percentage');
+    return value.to('percent').value;
+  }
+  _rangeMetrics() { return this._progressTimeline?._metrics(this._rangeStart, this._rangeEnd); }
+  _normalizedTiming(timing) {
+    if (!this._progressTimeline) return timing;
+    const range = this._rangeMetrics();
+    const length = range ? Math.max(0, range.end - range.start) : 100;
+    const [duration, delay, endDelay] = __obscuraCore.ops.op_progress_effect_timing(length,
+      _animationDuration(timing), timing.duration === 'auto', timing.delay, timing.endDelay, timing.iterations);
+    const align = this._autoAlign && Math.abs(this._effectiveRate) === 1 && range?.aligned;
+    return {...timing, duration, delay, endDelay, alignedStart:align && delay <= 0 && align[0],
+      alignedEnd:align && endDelay <= 0 && align[1]};
+  }
+  get _endTime() { return this.effect ? _effectEnd(this._normalizedTiming(this.effect._timing)) : 0; }
+  get timeline() { return this._timeline; }
+  set timeline(value) {
+    if (value === this._timeline) return;
+    const local = this._localTime;
+    const previousProgress = this._progressTimeline;
+    this._timeline = value;
+    this._autoAlign = !!this._progressTimeline;
+    if (previousProgress || this._progressTimeline) this._effectChanged();
+    if (this._resolvedStart !== null) {
+      this._holdTime = null;
+      if (this._playState === 'finished') {
+        this._playState = 'running';
+        this._resetFinishedPromise();
+      }
+    } else {
+      this._holdTime = local;
+    }
+    if (this._readyPending && value) this._scheduleReady();
+    if (this._registered && this._localTime !== null) this._native('currentTime', this._localTime);
+    this._scheduleFinish();
+  }
+  _setRange(value, end) {
+    const text = _animationRangeText(value, end);
+    if (end) this._rangeEnd = text;
+    else this._rangeStart = text;
+    if (this._progressTimeline && this._registered) this._effectChanged();
+  }
+  _getRange(text, end) {
+    if (!text || text === 'normal') return 'normal';
+    const words = text.trim().split(/\s+/);
+    const rangeName = _rangeNames.has(words[0].toLowerCase()) ? words.shift().toLowerCase() : 'none';
+    const offset = words.join(' ') || (end ? '100%' : '0%');
+    return {rangeName, offset:globalThis.CSSNumericValue?.parse?.(offset) ?? offset};
+  }
+  get rangeStart() { return this._getRange(this._rangeStart, false); }
+  set rangeStart(value) { this._setRange(value, false); }
+  get rangeEnd() { return this._getRange(this._rangeEnd, true); }
+  set rangeEnd(value) { this._setRange(value, true); }
+  get replaceState() { return this._replaceState; }
+  commitStyles() {
+    const effect = this.effect, target = effect?.target;
+    if (!target || effect.pseudoElement || !['http://www.w3.org/1999/xhtml','http://www.w3.org/2000/svg','http://www.w3.org/1998/Math/MathML'].includes(target.namespaceURI))
+      throw new DOMException('The target cannot have an inline style', 'NoModificationAllowedError');
+    if (!target.isConnected) throw new DOMException('The target is disconnected', 'InvalidStateError');
+    for (let e = target; e; e = e.parentElement || e.getRootNode()?.host) {
+      if (getComputedStyle(e).display === 'none') throw new DOMException('The target is not rendered', 'InvalidStateError');
+    }
+    const data = __obscuraCore.ops.op_waapi_commit_values?.(this._realm.frame, this._nativeId, this._localTime ?? NaN);
+    if (data) {
+      for (const [name, value] of JSON.parse(data)) target.style.setProperty(name, value);
+      return;
+    }
+    const style = getComputedStyle(target);
+    const names = new Set(effect.getKeyframes().flatMap(frame => Object.keys(frame).filter(name =>
+      !['offset','computedOffset','easing','composite'].includes(name))));
+    const values = Array.from(names, name => {
+      const prop = _keyframeCssProperty(name);
+      return [prop, style.getPropertyValue(prop)];
+    });
+    for (const [prop, value] of values) if (value) target.style.setProperty(prop, value);
+  }
+  persist() {
+    const removed = this._replaceState === 'removed';
+    this._replaceState = 'persisted';
+    if (removed) this._effectChanged();
+  }
+  get pending() { return this._readyPending; }
+  _queueReady(task) {
+    this._pendingTask = task;
+    if (!this._readyPending) {
+      this._readyPending = true;
+      this.ready = new Promise((resolve, reject) => {
+        this._settleReady = error => {
+          _pendingReadyAnimations.delete(this);
+          this._pendingTask = null;
+          this._readyPending = false;
+          this._settleReady = null;
+          if (error) reject(error); else resolve(this);
+        };
+      });
+      this.ready.catch(() => {});
+    }
+    if (this.timeline) this._scheduleReady();
+  }
+  _scheduleReady() {
+    if (this._progressTimeline) {
+      this._watchProgress();
+      this._progressRealm.scheduleUpdate();
+      return;
+    }
+    if (_frameClock !== null || _documentTime() === _lastAnimationFrameTime) {
+      const settle = this._settleReady;
+      queueMicrotask(() => {
+        if (this._settleReady === settle && this._timelineTime != null) this._runPendingTask();
+      });
+    } else {
+      _pendingReadyAnimations.add(this);
+      _scheduleAnimationFrame();
+    }
+  }
+  _watchProgress() {
+    const realm = this._progressTimeline?._progressRealm;
+    if (this._progressRealm !== realm) this._progressRealm?.watchProgress(this, false);
+    this._progressRealm = realm;
+    realm?.watchProgress(this, this.pending || this._playState === 'running');
+  }
+  _sampleTimeline() {
+    if (this._timelineTime !== null) this._runPendingTask();
+    if (this._playState !== 'running' || !this.effect) return;
+    if (this._atEnd()) {
+      if (!this._clockFinished) {
+        this._clockFinished = true;
+        this._resolveFinished(this);
+        this._playbackEvent('finish');
+      }
+    } else if (this._clockFinished) {
+      this._clockFinished = false;
+      this._resetFinishedPromise();
+    }
+  }
+  _runPendingTask() {
+    if (!this._pendingTask) return;
+    const local = this._localTime;
+    const pause = this._pendingTask === 'pause';
+    const auto = this._autoAlign && this._progressTimeline;
+    const reanchor = auto || this._pendingRate !== null || this._resolvedStart === null;
+    this._applyPendingRate();
+    if (pause) {
+      this._holdTime = local;
+      this._startTime = null;
+      this._native('pause');
+      this._native('currentTime', local);
+    } else if (reanchor && (auto || local !== null)) {
+      this._holdTime = auto ? null : local;
+      const range = this._autoAlign && this._rangeMetrics();
+      this._startTime = range ? (this._playbackRate < 0 ? range.end : range.start) :
+        this._timelineTime - (this._playbackRate ? local / this._playbackRate : 0);
+      this._native('play');
+      if (!auto) this._native('currentTime', local);
+    }
+    this._settleReady();
+    this._scheduleFinish();
+  }
+  _applyPendingRate() {
+    if (this._pendingRate === null) return;
+    this._playbackRate = this._pendingRate;
+    this._pendingRate = null;
+    this._native('playbackRate', this._playbackRate);
+  }
+  get _effectiveRate() { return this._pendingRate ?? this._playbackRate; }
   _resetFinishedPromise() {
     this.finished = new Promise((resolve, reject) => {
       this._resolveFinished = resolve;
@@ -4154,143 +5746,915 @@ class Animation {
   }
   _native(action, value = 0) {
     try {
-      const changed = !!__obscuraCore.ops.op_waapi_control?.(this._nativeId, action, Number(value) || 0);
-      if (changed) _domMutationEpoch++;
+      const changed = !!__obscuraCore.ops.op_waapi_control?.(this._realm.frame, this._nativeId, action, Number(value) || 0);
+      if (changed) this._realm.invalidate();
       return changed;
     }
     catch (_) { return false; }
   }
   _register() {
-    if (this._registered || !this.effect) return this._registered;
-    const input = {
-      id: this._nativeId,
-      node: this.effect.target._nid,
-      keyframes: this.effect._keyframes,
-      ...this.effect._timing,
-      // JSON has no Infinity literal and would silently turn it into null.
-      // Preserve the Web Animations unrestricted-double value explicitly.
-      iterations: this.effect._timing.iterations === Infinity
-        ? 0
-        : this.effect._timing.iterations,
-      iterationsInfinite: this.effect._timing.iterations === Infinity,
-    };
-    try { this._registered = !!__obscuraCore.ops.op_waapi_create?.(JSON.stringify(input)); }
-    catch (_) { this._registered = false; }
+    if (!this.effect || this._replaceState === 'removed') return false;
+    if (this._nativeId === null) this._nativeId = __obscuraCore.ops.op_animation_sequence();
+    const realm = _animationTargetRealm(this.effect.target) || _animationRealm;
+    if (realm !== this._realm) {
+      this._realm.animations.delete(this);
+      this._realm = realm;
+    }
+    this._realm.animations.add(this);
+    if (this._registered || !this.effect.target || !this.effect._keyframes.length)
+      return this._registered;
+    const timing = this.effect._timing;
+    const generalTrack = !!this.effect._defaultKeyframeEasing || this.effect.iterationComposite === 'accumulate' || this.effect.composite !== 'replace' || this.effect._keyframes.some(f =>
+      f.easing !== 'linear' || (f.composite !== 'auto' && f.composite !== 'replace'));
+    const typedTransform = generalTrack || this.effect._keyframes.some(frame => frame.transform !== undefined &&
+      (_cssWideImageKeyword.test(frame.transform.trim()) || /var\(/i.test(frame.transform)));
+    const typedOpacity = generalTrack || this.effect._keyframes.some(frame =>
+      frame.opacity !== undefined && !Number.isFinite(Number(frame.opacity)));
+    const keyframes = this.effect._keyframes.map(frame => {
+      const properties = {};
+      for (const [name, value] of Object.entries(frame)) {
+        if (!['offset','computedOffset','easing','composite','transform','opacity'].includes(name))
+          properties[_keyframeCssProperty(name)] = value;
+      }
+      const opacity = frame.opacity === undefined ? null : Number(frame.opacity);
+      if (frame.opacity !== undefined && typedOpacity) properties.opacity = frame.opacity;
+      if (typedTransform && frame.transform !== undefined) properties.transform = frame.transform;
+      return {offset: frame.computedOffset, easing:frame.easing, composite:frame.composite === 'auto' ? this.effect.composite : frame.composite, opacity:properties.opacity === undefined ? opacity : null,
+        transform:properties.transform === undefined ? frame.transform : undefined, properties};
+    });
+    const scroll = this._progressTimeline?._source(this._rangeStart, this._rangeEnd);
+    if (scroll) Object.assign(scroll, {autoAlign:this._autoAlign, autoDuration:timing.duration === 'auto'});
+    const input = {scroll, id: this._nativeId, node: this.effect.target._nid, pseudo:this.effect.pseudoElement, keyframes, ...timing,
+      defaultKeyframeEasing:this.effect._defaultKeyframeEasing,
+      duration: _animationDuration(timing), iterations: Number.isFinite(timing.iterations) ? timing.iterations : 0,
+      iterationsInfinite: timing.iterations === Infinity, accumulateIterations:this.effect.iterationComposite === 'accumulate'};
+    this._registered = !!__obscuraCore.ops.op_waapi_create?.(this._realm.frame, JSON.stringify(input));
     if (this._registered) {
-      _waapiAnimations.add(this);
-      _domMutationEpoch++;
+      if (this._playbackRate !== 1) this._native('playbackRate', this._playbackRate);
+      this._realm.invalidate();
     }
     return this._registered;
   }
+  _effectChanged() {
+    if (this._registered) this._native('cancel');
+    this._registered = false;
+    if (this._playState === 'idle') return;
+    const local = this._localTime;
+    if (this._playState === 'running' && this.effect && this._atEnd()) this._seekFinishTime = local;
+    if (this._playState === 'finished' && this.effect && !this._atEnd() && this._startTime !== null) {
+      this._playState = 'running';
+      this._resetFinishedPromise();
+    }
+    this._register();
+    if (this._playState === 'paused' || this._playState === 'finished') this._native('pause');
+    if (local !== null) this._native('currentTime', local);
+    this._scheduleFinish();
+  }
   _scheduleFinish() {
-    if (this._finishTimer != null) clearTimeout(this._finishTimer);
-    if (this._playState !== 'running' || !this.effect) return;
-    const timing = this.effect._timing;
-    if (timing.iterations === Infinity) {
-      this._finishTimer = null;
+    const realm = this.timeline?._animationRealm || this._realm;
+    this._watchProgress();
+    if (this._progressTimeline) {
+      this._wakeRealm?.setDeadline(this, null);
       return;
     }
-    const end = Math.max(0, timing.delay + timing.duration * timing.iterations);
-    const remaining = Math.max(0, end - this.currentTime);
-    this._finishTimer = setTimeout(() => this.finish(), remaining);
+    if (this._wakeRealm && this._wakeRealm !== realm) this._wakeRealm.setDeadline(this, null);
+    this._wakeRealm = realm;
+    const time = this._localTime;
+    if (this._playState !== 'running' || this.pending || time === null || !this._playbackRate || _frameClock !== null) {
+      realm.setDeadline(this, null);
+      return;
+    }
+    const end = this._endTime;
+    const remaining = ((this._playbackRate > 0 ? end : 0) - time) / this._playbackRate;
+    if (remaining <= 0) {
+      realm.setDeadline(this, null);
+      if (this._finishNotificationPending) return;
+      this._finishNotificationPending = true;
+      queueMicrotask(() => {
+        this._finishNotificationPending = false;
+        if (this._playState === 'running' && !this.pending && this._atEnd()) this._finish(this._seekFinishTime);
+      });
+    } else {
+      realm.setDeadline(this, Number.isFinite(remaining) ? realm.time() + remaining : null);
+    }
   }
-  get playState() { return this._playState; }
-  get currentTime() {
-    if (this._playState === 'running' && this._startTime != null) return Math.max(0, performance.now() - this._startTime);
+  _atEnd() {
+    const time = this._localTime;
+    return time !== null && (this._effectiveRate > 0 ? time >= (this._endTime)
+      : this._effectiveRate < 0 && time <= 0);
+  }
+  get playState() {
+    return this._playState === 'running' && this._atEnd() ? 'finished' : this._playState;
+  }
+  get playbackRate() { return this._playbackRate; }
+  set playbackRate(value) {
+    value = Number(value);
+    if (!Number.isFinite(value)) throw new TypeError('Invalid playback rate');
+    const local = this._localTime;
+    this._pendingRate = value;
+    this._applyPendingRate();
+    if (local !== null) {
+      if (this._playState === 'running' && value) this._native('play');
+      this._setLocalTime(local);
+    }
+  }
+  updatePlaybackRate(value) {
+    value = Number(value);
+    if (!Number.isFinite(value)) throw new TypeError('Invalid playback rate');
+    const state = this.playState;
+    const local = this._localTime;
+    this._pendingRate = value;
+    if (this.pending) return;
+    if (state === 'running' && local !== null) {
+      this._preserveStart = this._startTime !== null;
+      this._queueReady('play');
+    } else if (state === 'finished' && this._timelineTime != null) {
+      const now = this._timelineTime;
+      const unconstrained = this._startTime === null ? local : (now - this._resolvedStart) * this._playbackRate;
+      this._startTime = value ? now - unconstrained / value : now;
+      this._applyPendingRate();
+      this._playState = 'running';
+      this._holdTime = local;
+      if (!this._atEnd()) {
+        this._seekFinishTime = null;
+        this._resetFinishedPromise();
+        this._register();
+        this._native('play');
+        this._native('currentTime', this._localTime);
+        this._scheduleFinish();
+      } else {
+        this._playState = 'finished';
+      }
+    } else {
+      this._applyPendingRate();
+    }
+  }
+  get currentTime() { return this._exposeTime(this._localTime); }
+  get _localTime() {
+    if ((this._playState === 'running' || this._pendingTask === 'pause' && this._holdTime === null)
+        && this._resolvedStart != null && this._playbackRate) {
+      const now = this._timelineTime;
+      return now == null ? null : (now - this._resolvedStart) * this._playbackRate;
+    }
     return this._holdTime;
   }
   set currentTime(value) {
-    const time = Math.max(0, Number(value) || 0);
+    if (value === null) {
+      if (this._localTime !== null) throw new TypeError('Cannot unset resolved current time');
+      return;
+    }
+    const time = this._readTime(value);
+    this._setLocalTime(time);
+  }
+  _setLocalTime(time) {
+    if (!Number.isFinite(time)) throw new TypeError('Invalid current time');
+    this._setManualAnchor();
+    if (this._pendingTask === 'pause') {
+      this._applyPendingRate();
+      this._startTime = null;
+      this._native('pause');
+      this._settleReady();
+    }
+    if (this._playState === 'finished' && this.effect && (this._playbackRate > 0 && time < this._endTime
+        || this._playbackRate < 0 && time > 0)) {
+      this._playState = this._startTime === null ? 'paused' : 'running';
+      this._resetFinishedPromise();
+      this._register();
+      if (this._playState === 'running') this._native('play');
+    }
+    const end = this._endTime;
+    this._seekFinishTime = (this._playbackRate > 0 && time >= end || this._playbackRate < 0 && time <= 0) ? time : null;
     this._holdTime = time;
-    if (this._playState === 'running') this._startTime = performance.now() - time;
+    if (this._playState === 'idle') { this._playState = 'paused'; this._register(); this._native('pause'); }
+    if (this._playState === 'running' && this.timeline && this._playbackRate) {
+      const now = this._timelineTime;
+      this._startTime = now === null ? null : now - time / this._playbackRate;
+    }
     this._native('currentTime', time);
     this._scheduleFinish();
   }
-  get startTime() { return this._startTime; }
+  _setManualAnchor() {
+    if (this._autoAlign) {
+      this._autoAlign = false;
+      this._native('anchor');
+    }
+  }
+  get startTime() { return this._exposeTime(this._resolvedStart); }
+  get _resolvedStart() {
+    if (this._autoAlign && this._playState === 'running') {
+      const reverse = this._effectiveRate < 0;
+      const range = this._rangeMetrics();
+      return (reverse ? range?.end : range?.start) ?? this._startTime ?? (reverse ? 100 : 0);
+    }
+    return this._pendingTask === 'play' && !this._preserveStart ? null : this._startTime;
+  }
   set startTime(value) {
-    if (value == null) { this._startTime = null; return; }
-    const start = Number(value);
-    if (!Number.isFinite(start)) throw new TypeError('Invalid startTime');
-    this._startTime = start;
-    this._holdTime = Math.max(0, performance.now() - start);
-    this._native('currentTime', this._holdTime);
+    if (value !== null) {
+      value = this._readTime(value);
+      if (!Number.isFinite(value)) throw new TypeError('Invalid startTime');
+    }
+    const local = this._localTime;
+    this._setManualAnchor();
+    this._applyPendingRate();
+    this._settleReady?.();
+    if (value === null) {
+      this._holdTime = local;
+      this._startTime = null;
+      this._playState = local === null ? 'idle' : 'paused';
+      this._native('pause');
+    } else {
+      this._register();
+      this._startTime = value;
+      this._playState = 'running';
+      this._native('play');
+      this._native('currentTime', this._localTime);
+    }
     this._scheduleFinish();
   }
-  play() {
-    if (!this.effect) return;
-    if (this._playState === 'finished' || this._playState === 'idle') {
-      this._holdTime = 0;
-      if (this._playState === 'finished') this._resetFinishedPromise();
+  play() { this._play(true); }
+  _play(autoRewind) {
+    const previous = this._localTime;
+    const rate = this._effectiveRate;
+    const end = this._endTime;
+    let local = previous;
+    const finite = !!this._progressTimeline;
+    if (!finite && (rate >= 0 && local === null || autoRewind && rate > 0 && (local < 0 || local >= end))) local = 0;
+    if (!finite && rate < 0 && (local === null || autoRewind && (local <= 0 || local > end))) {
+      if (!Number.isFinite(end)) throw new DOMException('Unbounded animation', 'InvalidStateError');
+      local = end;
     }
+    if (local === previous && this._playState === 'running' && this._pendingRate === null && !(finite && autoRewind)) return;
+    if (finite && autoRewind) {
+      this._autoAlign = true;
+      this._native('align');
+    }
+    this._preserveStart = local === previous && this._resolvedStart !== null;
+    if (this._playState === 'finished') this._resetFinishedPromise();
     this._register();
-    this._startTime = performance.now() - this._holdTime;
+    this._holdTime = local;
+    this._seekFinishTime = null;
+    if (!this._preserveStart) this._startTime = null;
     this._playState = 'running';
     this._native('play');
-    this.ready = Promise.resolve(this);
+    if (local !== null && !this._autoAlign) this._native('currentTime', local);
+    this._queueReady('play');
     this._scheduleFinish();
   }
   pause() {
-    if (this._playState === 'idle') this._register();
-    this._holdTime = this.currentTime;
+    if (this._playState === 'paused') return;
+    const local = this._localTime;
+    const advances = this.playState === 'running' && this._resolvedStart !== null && this.playbackRate !== 0;
+    const end = this._endTime;
+    if (local === null && this.playbackRate < 0 && !Number.isFinite(end))
+      throw new DOMException('Unbounded animation', 'InvalidStateError');
+    const start = this._resolvedStart;
+    this._holdTime = advances ? null : local ?? (this.playbackRate < 0 ? end : 0);
+    this._queueReady('pause');
+    this._startTime = start;
     this._playState = 'paused';
-    this._native('currentTime', this._holdTime);
-    this._native('pause');
-    if (this._finishTimer != null) clearTimeout(this._finishTimer);
-  }
-  finish() {
-    if (!this.effect) return;
     this._register();
-    const timing = this.effect._timing;
-    this._holdTime = Math.max(0, timing.delay + timing.duration * timing.iterations);
+    if (!advances) {
+      this._native('pause');
+      this._native('currentTime', this._holdTime);
+    }
+    this._scheduleFinish();
+  }
+  finish() { this._finish(null, true); }
+  _finish(hold, explicit = false) {
+    const end = this._endTime;
+    if (!this._effectiveRate || (this._effectiveRate > 0 && !Number.isFinite(end)))
+      throw new DOMException('No finite finish time', 'InvalidStateError');
+    this._applyPendingRate();
+    if (this._playState === 'finished' && this._holdTime === (hold ?? (this._playbackRate > 0 ? end : 0))) return;
+    this._register();
+    this._holdTime = hold ?? (this._playbackRate > 0 ? end : 0);
+    if (this.timeline && (explicit || this._resolvedStart === null))
+      this._startTime = this._timelineTime - this._holdTime / this._playbackRate;
     this._playState = 'finished';
-    this._native('finish');
-    if (this._finishTimer != null) clearTimeout(this._finishTimer);
+    if (explicit || !this._instance && !this._owner || this._detached) {
+      this._native('finish');
+      this._native('currentTime', this._holdTime);
+    }
+    this._scheduleFinish();
+    this._settleReady?.();
     this._resolveFinished(this);
-    const event = new Event('finish');
-    this.dispatchEvent(event);
-    if (typeof this.onfinish === 'function') { try { this.onfinish.call(this, event); } catch (e) { console.error(e); } }
+    this._playbackEvent('finish');
+    if (_frameClock === null && this.effect?.getComputedTiming().progress === null) this._realm.animations.delete(this);
+    else if (_frameClock === null && this._realm.animations.size > 1) this._realm.scheduleUpdate();
+  }
+  _playbackEvent(type) {
+    const timelineTime = this._timelineTime ?? null;
+    const event = new AnimationPlaybackEvent(type, {currentTime:this.currentTime, timelineTime:this.timeline?.currentTime ?? null});
+    const scheduled = type === 'finish' ? _animationScheduledTime(this, this._endTime) :
+      this.timeline?._animationRealm && timelineTime != null ? timelineTime + this.timeline.originTime : null;
+    const timingRealm = this.timeline?._animationRealm || this._realm;
+    timingRealm.queueEvent(this, scheduled, () => {
+      _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, event);
+      _eventTargetDispatch(this, event);
+    });
   }
   cancel() {
-    if (this._finishTimer != null) clearTimeout(this._finishTimer);
+    if (this._playState === 'idle') return;
+    this._wakeRealm?.setDeadline(this, null);
+    this._applyPendingRate();
     this._native('cancel');
     this._registered = false;
     this._playState = 'idle';
-    this._holdTime = 0;
+    this._holdTime = null;
     this._startTime = null;
-    _waapiAnimations.delete(this);
+    if (this._readyPending) {
+      this._settleReady(new DOMException('The animation was canceled', 'AbortError'));
+      this.ready = Promise.resolve(this);
+    }
+    this._realm.animations.delete(this);
+    this._progressRealm?.watchProgress(this, false);
+    this._clockFinished = false;
     this._rejectFinished(new DOMException('The animation was canceled', 'AbortError'));
-    const event = new Event('cancel');
-    this.dispatchEvent(event);
-    if (typeof this.oncancel === 'function') { try { this.oncancel.call(this, event); } catch (e) { console.error(e); } }
+    this._playbackEvent('cancel');
     this._resetFinishedPromise();
   }
-  reverse() { throw new DOMException('reverse() is not implemented for this animation', 'NotSupportedError'); }
+  reverse() {
+    if (this._timelineTime == null) throw new DOMException('Inactive timeline', 'InvalidStateError');
+    const previous = this._pendingRate;
+    this._pendingRate = -this._effectiveRate || 0;
+    try { this.play(); } catch (error) { this._pendingRate = previous; throw error; }
+  }
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
   dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
 }
 
-class DocumentTimeline {
-  constructor(options = {}) {
-    this.originTime = Number(options.originTime) || 0;
-  }
-  get currentTime() { return performance.now() - this.originTime; }
+const _animationHandlers = new WeakMap();
+for (const type of ['finish','cancel','remove']) {
+  const key = 'on' + type;
+  Object.defineProperty(Animation.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _animationHandlers.get(this)?.[type]?.callback ?? null; },
+    set [key](value) {
+      let handlers = _animationHandlers.get(this);
+      if (!handlers) _animationHandlers.set(this, handlers = Object.create(null));
+      const slot = handlers[type];
+      if (typeof value !== 'function') {
+        if (slot) this.removeEventListener(type, slot.listener);
+        delete handlers[type];
+      } else if (slot) slot.callback = value;
+      else {
+        const entry = handlers[type] = {callback:value, listener:event => entry.callback.call(this,event)};
+        this.addEventListener(type, entry.listener);
+      }
+    },
+  }, key));
 }
 
-function _animationsForTarget(target) {
-  return Array.from(_waapiAnimations).filter(animation => {
-    if (animation.effect?.target !== target || animation.playState === 'idle') return false;
-    return animation.playState !== 'finished' || animation.effect._timing.fill === 'forwards' || animation.effect._timing.fill === 'both';
+class CSSAnimation extends Animation {
+  constructor(instance, index, timing, local, paused) {
+    super(new KeyframeEffect(instance.target, null, {...timing, pseudoElement:instance.pseudo}), document.timeline);
+    this._instance = instance;
+    this.effect._cssName = instance.name;
+    this.effect._cssSlot = instance.slot;
+    this._index = index;
+    this._holdTime = local;
+    this._startTime = paused ? null : this.timeline.currentTime - local;
+    this._playState = paused ? 'paused' : 'running';
+  }
+  _syncStyleTiming(instance) {
+    const timing = this.effect?._timing;
+    if (!timing) return;
+    const overrides = this.effect._timingOverrides;
+    for (const key of ['duration','delay','direction','fill','iterations']) {
+      if (!overrides?.has(key)) timing[key] = key === 'iterations' ? instance.count ?? Infinity : instance[key];
+    }
+    if (this._playState === 'finished' && !this._atEnd() && this.startTime !== null) {
+      this._playState = 'running';
+      this._resetFinishedPromise();
+    }
+  }
+  get animationName() { return this._instance.name; }
+  get playState() {
+    if (this._instance?.animation === this && !this._detached && _cssAnimationRefreshPending) _refreshCssAnimations(true);
+    return super.playState;
+  }
+  _detachFromStyle() {
+    if (this._detached) return;
+    const frames = this.effect.getKeyframes();
+    this._detached = true;
+    this.cancel();
+    this._nativeId = null;
+    this.effect.setKeyframes(frames);
+  }
+  _register() { return this._detached ? super._register() : true; }
+  _native(action, value = 0) {
+    if (this._detached) return super._native(action, value);
+    const changed = __obscuraCore.ops.op_css_animation_control(_realmFrameId,
+      this._instance.target._nid, this._index, action, value);
+    if (changed) { _domMutationEpoch++; _scheduleCssAnimationRefresh(); }
+    return changed;
+  }
+}
+
+class CSSTransition extends Animation {
+  constructor(target, name, sequence, local, duration, delay, pseudo, generation) {
+    super(new KeyframeEffect(target, null, {duration, delay, fill:'backwards', pseudoElement:pseudo}), document.timeline);
+    this._originPseudo = pseudo;
+    this._owner = target;
+    this._generation = generation;
+    this._property = name;
+    this._sequence = sequence;
+    this._startTime = this.timeline.currentTime - local;
+    this._playState = 'running';
+  }
+  _captureKeyframes() {
+    if (this._capturedKeyframes) return;
+    this._capturedKeyframes = true;
+    const endpoints = __obscuraCore.ops.op_css_transition_keyframes(
+      _realmFrameId, this._owner._nid, this._originPseudo || '', this._sequence);
+    if (!endpoints) return;
+    const [key, from, to, easing] = endpoints;
+    const attribute = _keyframeAttributeName(key);
+    this.effect._timing.easing = easing;
+    this.effect._keyframes = [{offset:0, computedOffset:0, easing:'linear', composite:'auto', [attribute]:from},
+                              {offset:1, computedOffset:1, easing:'linear', composite:'auto', [attribute]:to}];
+  }
+  get transitionProperty() { return this._property; }
+  cancel() {
+    if (this._playState !== 'idle') this._canceledLocal = this.currentTime;
+    super.cancel();
+  }
+  get playState() {
+    if (!this._detached && _transitionRefreshPending) _refreshTransitions(true);
+    return super.playState;
+  }
+  _register() { return this._detached ? super._register() : true; }
+  _native(action, value = 0) {
+    if (this._detached) return super._native(action, value);
+    const changed = __obscuraCore.ops.op_css_animation_control(_realmFrameId, this._owner._nid,
+      this._sequence, 'transition:' + (this._originPseudo ? this._originPseudo.slice(2) + ':' : '') + action, value);
+    if (changed) { _domMutationEpoch++; _scheduleTransitionRefresh(); }
+    return changed;
+  }
+}
+
+function _scheduleTransitionRefresh() {
+  if (_transitionRefreshPending) return;
+  _transitionRefreshPending = true;
+  if (_frameClock === null) {
+    _scheduleRenderingOpportunity();
+    return;
+  }
+  const generation = _cssAnimationGeneration;
+  queueMicrotask(() => {
+    if (generation !== _cssAnimationGeneration) return;
+    _transitionRefreshPending = false;
+    _refreshTransitions();
   });
 }
+
+function _transitionEvent(animation, type, elapsed) {
+  const target = animation._owner;
+  const event = new TransitionEvent(type, {bubbles:true, animation, propertyName:animation.transitionProperty, elapsedTime:elapsed/1000, pseudoElement:animation._originPseudo || ''});
+  _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, event);
+  const local = type === 'transitioncancel' ? animation._canceledLocal : (animation.effect?._timing.delay || 0) + elapsed;
+  const scheduled = _animationScheduledTime(animation, local);
+  _queueAnimationEvent(animation, scheduled, () => _domEventDispatch(target, event));
+}
+
+function _animationIntervalEvents(previous, phase, start, end, emit) {
+  if (phase === previous || phase === 'idle' || phase === 'pending') return;
+  if (previous === 'after') emit('start', end);
+  else if (previous !== 'active' && phase !== 'before') emit('start', start);
+  if (phase === 'after') emit('end', end);
+  else if (phase === 'before' && (previous === 'active' || previous === 'after')) emit('end', start);
+}
+
+function _refreshTransitions(query = false) {
+  if (!__obscuraCore.ops.op_css_transition_snapshot) return;
+  const rows = JSON.parse(__obscuraCore.ops.op_css_transition_snapshot(_realmFrameId));
+  const live = new Set();
+  let wait = Infinity;
+  for (const [node, sequence, name, local, duration, delay, pseudo, generation] of rows) {
+    const key = node + ':' + (pseudo || '') + ':' + sequence;
+    live.add(key);
+    let animation = _cssTransitions.get(key);
+    if (!animation) {
+      animation = new CSSTransition(_wrapEl(node), name, sequence, local, duration, delay, pseudo, generation);
+      _cssTransitions.set(key, animation);
+      if (query) _scheduleTransitionRefresh();
+    }
+    if (query) continue;
+    const previous = animation._phase || 'idle';
+    const timing = animation.effect?._timing;
+    const activeDuration = timing ? _activeDuration(timing) : 0;
+    const endTime = timing ? _effectEnd(timing) : 0;
+    const start = timing ? Math.min(activeDuration, Math.max(0, -timing.delay)) : 0;
+    const end = timing ? Math.max(0, Math.min(activeDuration, endTime - timing.delay)) : 0;
+    const before = Math.min(Math.max(0, timing?.delay || 0), endTime);
+    const rate = animation.playbackRate;
+    const phase = animation.pending && (previous === 'idle' || previous === 'pending') ? 'pending'
+      : _effectPhase(local, before, endTime, rate);
+    if (previous === 'idle') _transitionEvent(animation, 'transitionrun', start);
+    _animationIntervalEvents(previous, phase, start, end, (type, elapsed) =>
+      _transitionEvent(animation, 'transition' + type, elapsed));
+    animation._phase = phase;
+    if (animation._playState === 'running') {
+      const boundary = rate > 0 ? (phase === 'before' ? before : phase === 'active' ? endTime : null)
+        : rate < 0 ? (phase === 'after' ? endTime : phase === 'active' ? before : null) : null;
+      if (boundary !== null) wait = Math.min(wait, (boundary - local) / rate);
+      if (animation._atEnd() && _frameClock === null) animation._finish(animation._seekFinishTime);
+    }
+  }
+  for (const [key, animation] of _cssTransitions) {
+    if (live.has(key)) continue;
+    const elapsed = animation._canceledLocal ?? animation.currentTime ?? 0;
+    const timing = animation.effect?._timing;
+    if (animation._phase && animation._phase !== 'after' && animation._phase !== 'idle') {
+      _transitionEvent(animation, 'transitioncancel', timing ? Math.min(_activeDuration(timing), Math.max(0, elapsed - timing.delay)) : 0);
+    }
+    _cssTransitions.delete(key);
+    animation._detached = true;
+    if (animation._playState !== 'idle') animation.cancel();
+    animation._nativeId = null;
+  }
+  if (query) return;
+  if (_transitionTimer !== undefined) { _cancelScheduled(_transitionTimer); _transitionTimer = undefined; }
+  if (_frameClock === null && Number.isFinite(wait))
+    _transitionTimer = _scheduleAfter(Math.max(0, wait), _scheduleTransitionRefresh);
+}
+
+function _animationScheduledTime(animation, local) {
+  const rate = animation.playbackRate;
+  if (animation.timeline?._animationRealm == null || animation.startTime === null || local === null || !rate) return null;
+  return animation.timeline.originTime + animation.startTime + local / rate;
+}
+
+function _scheduleAnimationUpdate() {
+  _animationUpdatePending = true;
+  if (_frameClock === null) _scheduleRenderingOpportunity();
+  else if (!_clockEventDeliveryPending) {
+    _clockEventDeliveryPending = true;
+    queueMicrotask(() => {
+      _clockEventDeliveryPending = false;
+      _updateAnimationEvents();
+    });
+  }
+}
+
+function _queueAnimationEvent(animation, scheduled, deliver) {
+  _pendingAnimationEvents.push({animation, scheduled, deliver});
+  _scheduleAnimationUpdate();
+}
+
+function _updateAnimationEvents() {
+  _animationUpdatePending = false;
+  for (const client of _progressClients) client._sampleTimeline();
+  if (_waapiAnimations.size || _finishDeadlines.size) _finishDueAnimations();
+  __obscuraCore.runMicrotasks();
+  if (!_pendingAnimationEvents.length) return;
+  const batch = _pendingAnimationEvents.splice(0);
+  batch.sort((a,b) => {
+    if (a.scheduled !== b.scheduled) {
+      if (a.scheduled === null) return -1;
+      if (b.scheduled === null) return 1;
+      return a.scheduled - b.scheduled;
+    }
+    return _compareAnimations(a.animation, b.animation);
+  });
+  for (const event of batch) {
+    event.deliver();
+    __obscuraCore.runMicrotasks();
+  }
+}
+
+const _finishDeadlines = new Map();
+let _finishWake = null;
+let _finishWakeTime = Infinity;
+
+function _armFinishWake(deadline) {
+  if (deadline === _finishWakeTime) return;
+  if (_finishWake !== null) _cancelScheduled(_finishWake);
+  _finishWakeTime = deadline;
+  _finishWake = Number.isFinite(deadline) ? _scheduleAfter(Math.min(2147483647, Math.max(0, deadline - _documentTime())), () => {
+    _finishWake = null;
+    _finishWakeTime = Infinity;
+    _scheduleAnimationUpdate();
+  }) : null;
+}
+
+function _setFinishDeadline(animation, deadline) {
+  if (deadline === null) {
+    _finishDeadlines.delete(animation);
+    if (!_finishDeadlines.size) _armFinishWake(Infinity);
+  } else {
+    _finishDeadlines.set(animation, deadline);
+    if (deadline < _finishWakeTime) _armFinishWake(deadline);
+  }
+}
+
+function _finishDueAnimations() {
+  if (_frameClock !== null) return;
+  const now = _documentTime();
+  let next = Infinity;
+  const due = [];
+  for (const [animation, deadline] of _finishDeadlines) {
+    if (deadline <= now) due.push(animation);
+    else next = Math.min(next, deadline);
+  }
+  for (const animation of due.sort(_compareAnimations)) {
+    _finishDeadlines.delete(animation);
+    if (animation._playState === 'running' && !animation.pending && animation._atEnd())
+      animation._finish(animation._seekFinishTime);
+    else animation._scheduleFinish();
+  }
+  if (next < _finishWakeTime) _armFinishWake(next);
+  if (_waapiAnimations.size > 1) _removeReplacedAnimations();
+}
+
+function _replacementProperties(name, target) {
+  const key = _keyframeCssProperty(name);
+  const group = /^(margin|padding|inset|scroll-margin|scroll-padding)(?:-(inline|block)(?:-(start|end))?)?$/.exec(key);
+  if (!group) return [key];
+  const [, family, axis, edge] = group;
+  let sides = ['top', 'right', 'bottom', 'left'];
+  if (axis) {
+    const style = getComputedStyle(target);
+    const vertical = /^(vertical|sideways)-/.test(style.writingMode);
+    if (axis === 'inline') {
+      sides = vertical ? ['top', 'bottom'] : ['left', 'right'];
+      if ((style.direction === 'rtl') !== (style.writingMode === 'sideways-lr')) sides.reverse();
+    } else {
+      sides = vertical ? ['left', 'right'] : ['top', 'bottom'];
+      if (vertical && style.writingMode.endsWith('-rl')) sides.reverse();
+    }
+    if (edge) sides = [sides[edge === 'end' ? 1 : 0]];
+  }
+  return sides.map(side => family === 'inset' ? side : family + '-' + side);
+}
+
+function _removeReplacedAnimations() {
+  if (_frameClock !== null) return;
+  const covered = new Map();
+  const removed = [];
+  for (const a of Array.from(_waapiAnimations).sort((a,b) => _compareAnimations(b,a))) {
+    const e = a.effect;
+    if (!e?.target?.isConnected || a._playState !== 'finished' || !a.timeline?._animationRealm ||
+        e.getComputedTiming().progress === null) continue;
+    let pseudos = covered.get(e.target);
+    if (!pseudos) covered.set(e.target, pseudos = new Map());
+    let properties = pseudos.get(e.pseudoElement);
+    if (!properties) pseudos.set(e.pseudoElement, properties = new Set());
+    const owned = new Set(e._keyframes.flatMap(f => Object.keys(f).filter(p =>
+      !['offset','computedOffset','easing','composite'].includes(p)).flatMap(p => _replacementProperties(p, e.target))));
+    if (a.replaceState === 'active' && owned.size && Array.from(owned).every(p => properties.has(p))) {
+      a._replaceState = 'removed';
+      a._native('cancel');
+      a._registered = false;
+      _waapiAnimations.delete(a);
+      removed.push(a);
+    } else {
+      for (const name of owned) properties.add(name);
+    }
+  }
+  for (const a of removed.reverse()) a._playbackEvent('remove');
+}
+
+function _compareAnimationText(a, b) {
+  if (a === b) return 0;
+  const ai = a[Symbol.iterator](), bi = b[Symbol.iterator]();
+  for (;;) {
+    const ac = ai.next(), bc = bi.next();
+    if (ac.done || bc.done) return Number(bc.done) - Number(ac.done);
+    const difference = ac.value.codePointAt(0) - bc.value.codePointAt(0);
+    if (difference) return difference;
+  }
+}
+
+function _compareAnimationOwners(a, ap, b, bp) {
+  if (a !== b) {
+    const position = a.compareDocumentPosition(b);
+    if (!(position & Node.DOCUMENT_POSITION_DISCONNECTED)) {
+      return position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    }
+  }
+  if (ap === bp) return 0;
+  const rank = name => !name ? 0 : name === '::marker' ? 1 : name === '::before' ? 2 : name === '::after' ? 4 : 3;
+  return rank(ap) - rank(bp) || _compareAnimationText(ap || '', bp || '');
+}
+
+function _animationClassOrder(animation) {
+  if (animation._sequence !== undefined) return 0;
+  return animation._instance && !animation._detached ? 1 : 2;
+}
+
+function _compareAnimations(a, b) {
+  const ak = _animationClassOrder(a), bk = _animationClassOrder(b);
+  if (ak !== bk) return ak - bk;
+  if (ak !== 2) {
+    const ax = !a._detached && (a._owner || a._instance?.target);
+    const bx = !b._detached && (b._owner || b._instance?.target);
+    if (!!ax !== !!bx) return ax ? -1 : 1;
+    if (ax && bx) {
+      const order = _compareAnimationOwners(ax, a._originPseudo || a._instance?.pseudo,
+                                            bx, b._originPseudo || b._instance?.pseudo);
+      if (order) return order;
+      if (ak === 0) return a._generation - b._generation || _compareAnimationText(a.transitionProperty, b.transitionProperty);
+      if (!!a._canceledPosition !== !!b._canceledPosition) return a._canceledPosition ? -1 : 1;
+      if (a._instance.slot !== b._instance.slot) return a._instance.slot - b._instance.slot;
+    }
+  }
+  return a._nativeId - b._nativeId;
+}
+
+function _listedAnimations() {
+  for (const transition of _activeViewTransitions) transition._refresh();
+  _watchCssAnimations();
+  if (_realmFrameId && __obscuraCore.ops.op_sync_animation_viewport?.(_realmFrameId)) {
+    _domMutationEpoch++;
+    _scheduleCssAnimationRefresh(true);
+  }
+  if (_cssAnimationRefreshPending || _cssAnimationHasRules) _refreshCssAnimations(true);
+  _refreshTransitions(true);
+  const result = Array.from(_cssTransitions.values());
+  for (const transition of result) transition._captureKeyframes();
+  for (const instance of _cssAnimationInstances?.values() || []) {
+    if (instance.animation) result.push(instance.animation);
+  }
+  return result.concat(Array.from(_waapiAnimations)).sort(_compareAnimations);
+}
+
+function _documentTime() {
+  return _frameClock ?? __obscuraCore.ops.op_document_timeline_time?.(_realmFrameId) ?? performance.now();
+}
+const _animationTimelineToken = Symbol();
+class AnimationTimeline {
+  constructor(token) {
+    if (token !== _animationTimelineToken) throw new TypeError('Illegal constructor');
+  }
+  get duration() { return null; }
+}
+class DocumentTimeline extends AnimationTimeline {
+  constructor(options = {}) {
+    super(_animationTimelineToken);
+    this._animationRealm = _animationRealm;
+    this.originTime = Number(options?.originTime ?? 0);
+    if (!Number.isFinite(this.originTime)) throw new TypeError('Invalid timeline origin');
+  }
+  get currentTime() { return _documentTime() - this.originTime; }
+}
+
+function _relevantAnimation(animation) {
+  const effect = animation.effect;
+  if (!effect?.target || animation._localTime === null) return false;
+  const timing = effect.getComputedTiming();
+  return timing.progress !== null || (animation.playbackRate > 0 && animation._localTime < (animation._progressTimeline ? timing.endTime.value : timing.endTime))
+    || (animation.playbackRate < 0 && animation._localTime > 0);
+}
+
+function _animationsForTarget(target, options = {}) {
+  const realm = _animationTargetRealm(target);
+  if (realm && realm !== _animationRealm) return realm.forTarget(target, options);
+  const pseudo = _animationPseudo(options?.pseudoElement);
+  const subtree = !!options?.subtree;
+  return _listedAnimations().filter(animation => {
+    const effect = animation.effect;
+    if (!_relevantAnimation(animation)) return false;
+    if (effect.target !== target && (!subtree || !target.contains(effect.target))) return false;
+    return subtree && !pseudo || effect.pseudoElement === pseudo;
+  });
+}
+
+function _renderedTextFragment(doc, text) {
+  const fragment = doc.createDocumentFragment();
+  const lines = text.split(/\r\n|[\r\n]/);
+  for (let i = 0; i < lines.length; ++i) {
+    if (i) fragment.appendChild(doc.createElementNS('http://www.w3.org/1999/xhtml', 'br'));
+    if (lines[i]) fragment.appendChild(doc.createTextNode(lines[i]));
+  }
+  return fragment;
+}
+
+function _mergeAdjacentText(node) {
+  const next = node?.nextSibling;
+  if (node?.nodeType === 3 && next?.nodeType === 3) {
+    node.appendData(next.data);
+    next.remove();
+  }
+}
+
+// A required line feed or tab, kept apart from text data that happens to equal "\n" or "\t".
+const _innerTextLineFeed = Object.freeze({ text: '\n' });
+const _innerTextTab = Object.freeze({ text: '\t' });
 
 const _innerTextBlockDisplays = new Set([
   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
 ]);
 
+const _innerTextRowGroups = new Set(['table-row-group', 'table-header-group', 'table-footer-group']);
+const _innerTextProperTableChildren = new Set([
+  'table-row', 'table-row-group', 'table-header-group', 'table-footer-group',
+  'table-column', 'table-column-group', 'table-caption',
+]);
+
+// The boxes that follow `node` among its parent's box children, in order: element children with
+// `display: contents` contribute their own children, `display: none` contributes nothing, and
+// whitespace-only text, which table box fix-up drops (CSS 2.1 section 17.2.1), is skipped.
+function* _innerTextBoxesAfter(node) {
+  for (let sibling = node.nextSibling; sibling; sibling = sibling.nextSibling) yield* _innerTextBoxes(sibling);
+  const parent = node.parentNode;
+  if (parent?.nodeType === 1 && getComputedStyle(parent).display === 'contents') yield* _innerTextBoxesAfter(parent);
+}
+
+// Boxes before `node` among its parent's box children, nearest first.
+function* _innerTextBoxesBefore(node) {
+  for (let sibling = node.previousSibling; sibling; sibling = sibling.previousSibling) {
+    yield* [..._innerTextBoxes(sibling)].reverse();
+  }
+  const parent = node.parentNode;
+  if (parent?.nodeType === 1 && getComputedStyle(parent).display === 'contents') yield* _innerTextBoxesBefore(parent);
+}
+
+const _innerTextTabularParents = new Set(['table', 'inline-table', 'table-row-group', 'table-header-group',
+  'table-footer-group', 'table-row']);
+
+// Whitespace-only text that table box fix-up removes (CSS 2.1 section 17.2.1): in a table, row group
+// or row, when each neighbouring box is a caption or an internal table box; elsewhere, between two
+// internal table boxes. It renders nothing, so innerText collects nothing for it.
+function _innerTextDroppedSpace(text) {
+  if (/[^ \t\n\f\r]/.test(text.data ?? '')) return false;
+  const tableBox = display => display !== 'text' && display.startsWith('table-');
+  const before = _innerTextBoxesBefore(text).next().value;
+  const after = _innerTextBoxesAfter(text).next().value;
+  if (_innerTextTabularParents.has(_innerTextBoxParentDisplay(text))) {
+    return (before === undefined || tableBox(before)) && (after === undefined || tableBox(after));
+  }
+  return before !== undefined && after !== undefined && tableBox(before) && tableBox(after);
+}
+
+function* _innerTextBoxes(node) {
+  if (node.nodeType === 3) {
+    if (/[^ \t\n\f\r]/.test(node.data ?? '')) yield 'text';
+    return;
+  }
+  if (node.nodeType !== 1) return;
+  const display = getComputedStyle(node).display;
+  if (display === 'none') return;
+  if (display !== 'contents') { yield display; return; }
+  for (const child of node.childNodes) yield* _innerTextBoxes(child);
+}
+
+function _innerTextBoxParentDisplay(node) {
+  let parent = node.parentNode;
+  while (parent?.nodeType === 1) {
+    const display = getComputedStyle(parent).display;
+    if (display !== 'contents') return display;
+    parent = parent.parentNode;
+  }
+  return 'block';
+}
+
+// HTML innerText: a cell is followed by a tab unless it is the last cell box of its table-row box.
+// Rows enclose cells as CSS 2.1 section 17.2.1 builds them: in a table-row every following box joins
+// the row as a cell; in a table or row group the row runs to the next proper table child; elsewhere
+// an anonymous row holds a run of consecutive cells.
+function _innerTextLastCell(cell) {
+  const parent = _innerTextBoxParentDisplay(cell);
+  for (const display of _innerTextBoxesAfter(cell)) {
+    if (parent === 'table-row') return false;
+    if (parent === 'table' || parent === 'inline-table' || _innerTextRowGroups.has(parent)) {
+      return _innerTextProperTableChildren.has(display);
+    }
+    return display !== 'table-cell';
+  }
+  return true;
+}
+
+// A row is followed by a line feed unless it is the last row box of its table box. Any box after it in
+// a row group starts or is another row; in a table every box but a caption or column does; outside a
+// table an anonymous table holds the run of consecutive table boxes.
+function _innerTextLastRow(row) {
+  const parent = _innerTextBoxParentDisplay(row);
+  const laterRow = (display, inTable) => display === 'table-row' || display === 'table-cell'
+    || _innerTextRowGroups.has(display) || (inTable && !_innerTextProperTableChildren.has(display));
+  if (_innerTextRowGroups.has(parent)) {
+    for (const display of _innerTextBoxesAfter(row)) return false;
+    let group = row.parentNode;
+    while (group && getComputedStyle(group).display === 'contents') group = group.parentNode;
+    const table = _innerTextBoxParentDisplay(group);
+    const inTable = table === 'table' || table === 'inline-table';
+    for (const display of _innerTextBoxesAfter(group)) {
+      if (laterRow(display, inTable)) return false;
+      if (!inTable && !_innerTextProperTableChildren.has(display)) return true;
+    }
+    return true;
+  }
+  const inTable = parent === 'table' || parent === 'inline-table';
+  for (const display of _innerTextBoxesAfter(row)) {
+    if (laterRow(display, inTable)) return false;
+    if (!inTable && !_innerTextProperTableChildren.has(display)) return true;
+  }
+  return true;
+}
+
 function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   if (node.nodeType === 3) {
-    if (inheritedVisibility === 'visible') items.push(node.data ?? '');
+    if (inheritedVisibility === 'visible' && !_innerTextDroppedSpace(node)) items.push(node.data ?? '');
     return;
   }
   if (node.nodeType !== 1) return;
@@ -4300,7 +6664,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   if (display === 'none') return;
   const visibility = style.visibility || inheritedVisibility;
   if (visibility === 'visible' && node.tagName === 'BR') {
-    items.push('\n');
+    items.push(_innerTextLineFeed);
     return;
   }
   const breaks = visibility === 'visible'
@@ -4311,8 +6675,8 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
     _collectInnerText(child, items, visibility);
   }
   if (visibility !== 'visible') return;
-  if (display === 'table-cell') items.push('\t');
-  if (display === 'table-row') items.push('\n');
+  if (display === 'table-cell' && !_innerTextLastCell(node)) items.push(_innerTextTab);
+  if (display === 'table-row' && !_innerTextLastRow(node)) items.push(_innerTextLineFeed);
   if (breaks) items.push(breaks);
 }
 
@@ -4328,8 +6692,8 @@ function _renderedInnerText(element) {
       pendingBreaks = Math.max(pendingBreaks, item);
       continue;
     }
-    const text = item === '\n' || item === '\t'
-      ? item
+    const text = item === _innerTextLineFeed || item === _innerTextTab
+      ? item.text
       : String(item).replace(/[\t\n\f\r ]+/g, ' ');
     if (!text || (pendingBreaks && text === ' ')) continue;
     if (pendingBreaks && result) result += '\n'.repeat(pendingBreaks);
@@ -4355,12 +6719,31 @@ function _elementStyle(element) {
   return style;
 }
 
+const _reflectedTargets = new WeakMap();
 class Element extends Node {
   constructor(nid) {
     const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
     const matchesUpgrade = entry && new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
     super(upgrading ? upgrading._nid : nid);
+    if (!matchesUpgrade && typeof nid !== "number") {
+      const registry = [_constructingRegistry, _documentCustomRegistry].find(candidate => candidate?._byCtor.has(new.target))
+        || _scopedConstructorRegistries.get(new.target);
+      const name = registry?._byCtor.get(new.target);
+      if (name) {
+        const local = registry._extends.get(name) || name;
+        const base = local === "select" ? HTMLSelectElement : _elementClassForKnownName("http://www.w3.org/1999/xhtml", local);
+        if (!base.prototype.isPrototypeOf(new.target.prototype)) throw new TypeError("Invalid custom element constructor");
+        const el = Document.prototype.createElement.call(document, local, {is:local === name ? undefined : name}, _directConstruction);
+        el._customRegistry = registry;
+        el.__customUpgraded = true;
+        el._customName = name;
+        el._customDefinition = registry._definitions.get(name);
+        _noteFormAssociated(el);
+        Object.setPrototypeOf(el, new.target.prototype);
+        return el;
+      }
+    }
     if (matchesUpgrade && entry.constructed) {
       throw new TypeError("Custom element is already being constructed");
     }
@@ -4386,7 +6769,7 @@ class Element extends Node {
     // nodeName/tagName repeatedly while hydrating; crossing the native bridge
     // for every comparison adds thousands of calls on modern component trees.
     if (this._tagName !== undefined) return this._tagName;
-    this._tagName = _domParse("tag_name", this._nid) || "";
+    this._tagName = _domParse("tag_name", this._nid, this.ownerDocument instanceof _nativeXMLDocument ? "xml" : "") || "";
     return this._tagName;
   }
   get nodeName() { return this.tagName; }
@@ -4410,7 +6793,7 @@ class Element extends Node {
     // SVG elements reflect class as an SVGAnimatedString (.baseVal/.animVal),
     // not a plain string. Anti-fraud sensors read el.className.animVal.
     if (this.namespaceURI === "http://www.w3.org/2000/svg") {
-      if (!this._svgClassName) this._svgClassName = new SVGAnimatedString(this, "class");
+      if (!this._svgClassName) this._svgClassName = new SVGAnimatedString(_svgStringKey, this, "class");
       return this._svgClassName;
     }
     return this.getAttribute("class") || "";
@@ -4428,18 +6811,17 @@ class Element extends Node {
     // instead of an SVGAnimatedString. An element's namespace never changes,
     // so cache it like _lname.
     if (this._nsCache !== undefined) return this._nsCache;
-    let ns = _domParse("namespace_uri", this._nid) || "";
-    // Nodes with no element name recorded fall back to the previous heuristic.
-    if (!ns) ns = this.localName === "svg" ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml";
-    this._nsCache = ns;
-    return ns;
+    this._nsCache = _domParse("namespace_uri", this._nid) || null;
+    return this._nsCache;
   }
   // `inner_html` resolves a <template> to its contents document on the Rust
   // side (issue #463), so this needs no template special case.
   get innerHTML() { return _domParse("inner_html", this._nid) ?? ""; }
-  set innerHTML(v) {
+  set innerHTML(v) { Element.prototype[_setInnerHTML].call(this, v, false); }
+  [_setInnerHTML](v, declarative) {
+    if (declarative) _mayHaveShadowRoots = true;
     if (this.localName === 'template') {
-      this.content.innerHTML = v;
+      DocumentFragment.prototype[_setInnerHTML].call(this.content, v, declarative);
       return;
     }
     // Capture the children that are about to be replaced so we can deliver
@@ -4460,8 +6842,10 @@ class Element extends Node {
     if (globalThis.__mutationObservers?.length) {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
-    const html = String(v ?? "");
-    _dom("set_inner_html", this._nid, html);
+    const html = v === null ? "" : String(v);
+    if (_iterators.size) _iteratorRemoving(this, true);
+    _rangeReplaceChildren(this);
+    _dom("set_inner_html", this._nid, html, false, declarative);
     // HTML fragment parsing can introduce IDs without calling the JS
     // setAttribute path. Register those elements for Window named access
     // before script can synchronously read `window.someId`.
@@ -4472,17 +6856,59 @@ class Element extends Node {
       newChildren = _domParse("child_nodes", this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
-    _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
+    _disconnectCustomElements(leavingCustomElements);
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
   }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
+  set outerHTML(value) {
+    const html = value === null ? "" : String(value);
+    const parent = this.parentNode;
+    if (!parent) return;
+    if (parent.nodeType === 9) throw new DOMException("Cannot replace the document element", "NoModificationAllowedError");
+    parent.replaceChild(_parseHTMLFragment(html, parent), this);
+  }
+  get translate() {
+    for (let ancestor = this; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
+      const mode = ancestor.getAttribute('translate')?.toLowerCase();
+      if (mode === 'no') return false;
+      if (mode === '' || mode === 'yes') return true;
+    }
+    return true;
+  }
+  set translate(value) { this.setAttribute('translate', value ? 'yes' : 'no'); }
   get innerText() {
     if (!this.isConnected
         || typeof __obscuraCore.ops.op_computed_style !== 'function'
         || getComputedStyle(this).display === 'none') return this.textContent;
     return _renderedInnerText(this);
   }
-  set innerText(v) { this.textContent = v; }
+  set innerText(value) {
+    if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+      Object.defineProperty(this, 'innerText', {value, writable: true, enumerable: true, configurable: true});
+      return;
+    }
+    const text = value === null ? '' : `${value}`;
+    if (!/[\r\n]/.test(text)) _stringReplaceAll(this, text);
+    else this.replaceChildren(_renderedTextFragment(this.ownerDocument, text));
+  }
+  get outerText() { return this.innerText; }
+  set outerText(value) {
+    if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+      Object.defineProperty(this, 'outerText', {value, writable: true, enumerable: true, configurable: true});
+      return;
+    }
+    const text = value === null ? '' : `${value}`;
+    const parent = this.parentNode;
+    if (!parent) throw new DOMException('The element has no parent', 'NoModificationAllowedError');
+    const next = this.nextSibling, previous = this.previousSibling;
+    const fragment = _renderedTextFragment(this.ownerDocument, text);
+    if (!fragment.firstChild) fragment.appendChild(this.ownerDocument.createTextNode(''));
+    parent.replaceChild(fragment, this);
+    _mergeAdjacentText(next?.previousSibling);
+    _mergeAdjacentText(previous);
+  }
   get children() {
     const ids = _domParse("element_children", this._nid) || [];
     return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
@@ -4532,6 +6958,7 @@ class Element extends Node {
     if (!this._classList) this._classList = new DOMTokenList(this, "class");
     return this._classList;
   }
+  set classList(value) { this.classList.value = value; }
   get relList() {
     const ns = this.namespaceURI, ln = this.localName;
     const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
@@ -4585,6 +7012,7 @@ class Element extends Node {
   }
   setAttribute(n, v) {
     n = _htmlAttrName(this, n);
+    if (!_isValidAttributeLocalName(n)) throw new DOMException(`Failed to execute 'setAttribute' on 'Element': '${n}' is not a valid attribute name.`, 'InvalidCharacterError');
     const detailsWasOpen = this.localName === 'details' && n === 'open'
       ? this.hasAttribute('open')
       : null;
@@ -4595,7 +7023,9 @@ class Element extends Node {
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
     const value = String(v);
+    const typeChange = n === 'type' ? _inputTypeChange(this) : null;
     _dom("set_attribute", this._nid, n + "\0" + value);
+    _reflectedTargets.get(this)?.delete(n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (n === "src" && this.localName === "iframe" && !this.hasAttribute('srcdoc')) {
       if (value && value !== "about:blank") this._loadIframeSrc(value);
@@ -4604,6 +7034,8 @@ class Element extends Node {
     if (this._nullNamespaceAttrs instanceof Map) {
       this._nullNamespaceAttrs.set(n, value);
     }
+    if (((this.localName === 'object' && (n === 'data' || n === 'type')) ||
+        (this.localName === 'embed' && (n === 'src' || n === 'type')))) _refreshSvgDocument(this);
     if (n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (n === "id" || (n === "name" && _windowNameEligibleElement(this))) {
       if (this.getRootNode() === globalThis.document) {
@@ -4616,6 +7048,8 @@ class Element extends Node {
     if (n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
     _eventHandlerAttributeChanged(this, n);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
+    if (typeChange) typeChange();
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
     if (_hasMutationObservers()) _queueAttributeMutationRecord(this, n, null, observedOldValue);
     if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, value, null]);
     if (this.localName === "source"
@@ -4628,19 +7062,22 @@ class Element extends Node {
         image._imageSourceChanged();
       }
     }
+    if (this.localName === "link") _linkedAttributeChanged(this, n);
   }
   setAttributeNS(ns, n, v) {
     ns = ns == null || ns === '' ? '' : String(ns);
     n = String(n);
     const value = String(v);
-    _ns_validateQualifiedName(ns, n);
+    n = _ns_validateQualifiedName(ns, n);
     const localName = n.includes(":") ? n.slice(n.indexOf(":") + 1) : n;
     const detailsWasOpen = this.localName === 'details' && ns === '' && localName === 'open'
       ? this.hasAttribute('open')
       : null;
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttributeNS(ns, localName) : null;
     const customOldValue = _customElementObserves(this, localName) ? this.getAttributeNS(ns, localName) : undefined;
+    const typeChange = ns === '' && localName === 'type' ? _inputTypeChange(this) : null;
     _dom("set_attribute_ns", this._nid, ns + "\0" + n + "\0" + value);
+    if (!ns) _reflectedTargets.get(this)?.delete(localName);
     if (ns === '') _eventHandlerAttributeChanged(this, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (_hasMutationObservers()) _queueAttributeMutationRecord(this, localName, ns || null, observedOldValue);
@@ -4648,9 +7085,14 @@ class Element extends Node {
     // while changing its qualified name. Fall back to native reads afterwards
     // instead of maintaining a second, subtly different key space here.
     this._nullNamespaceAttrs = null;
+    if (typeChange) typeChange();
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
+    if (ns === '' && ((this.localName === 'object' && (n === 'data' || n === 'type')) ||
+        (this.localName === 'embed' && (n === 'src' || n === 'type')))) _refreshSvgDocument(this);
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
     if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [localName, customOldValue, value, ns || null]);
+    if (!ns && this.localName === "link") _linkedAttributeChanged(this, localName);
   }
   removeAttribute(n) {
     n = _htmlAttrName(this, n);
@@ -4665,12 +7107,19 @@ class Element extends Node {
     const observedOldValue = _hasMutationObservers() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : null;
     const handlerWasPresent = n.startsWith('on') && this.hasAttribute(n);
+    const typeChange = n === 'type' ? _inputTypeChange(this) : null;
     _dom("remove_attribute", this._nid, n);
+    if (n === "open" && this.localName === "dialog") _setTopLayer(this, true, false);
+    _reflectedTargets.get(this)?.delete(n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, null, observedOldValue);
     if (this._nullNamespaceAttrs instanceof Map) {
       this._nullNamespaceAttrs.delete(n);
     }
+    if (typeChange) typeChange();
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
+    if (((this.localName === 'object' && (n === 'data' || n === 'type')) ||
+        (this.localName === 'embed' && (n === 'src' || n === 'type')))) _refreshSvgDocument(this);
     if (n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrc(this.getAttribute('src') || 'about:blank');
     if (previousWindowName
         && (n === "id" || (n === "name" && _windowNameEligibleElement(this)))) {
@@ -4690,6 +7139,7 @@ class Element extends Node {
       }
     }
     if (customOldValue !== null) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, null, null]);
+    if (this.localName === "link") _linkedAttributeChanged(this, n);
   }
   removeAttributeNS(ns, n) {
     ns = String(ns == null ? "" : ns);
@@ -4701,16 +7151,25 @@ class Element extends Node {
     const observedOldValue = _hasMutationObservers() ? this.getAttributeNS(ns, n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttributeNS(ns, n) : null;
     const handlerWasPresent = ns === '' && n.startsWith('on') && this.getAttributeNS(ns, n) !== null;
+    const typeChange = ns === '' && n === 'type' ? _inputTypeChange(this) : null;
     _dom("remove_attribute_ns", this._nid, ns + "\0" + n);
+    if (!ns && n === "open" && this.localName === "dialog") _setTopLayer(this, true, false);
+    if (!ns) _reflectedTargets.get(this)?.delete(n);
     if (handlerWasPresent) _eventHandlerAttributeChanged(this, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, ns || null, observedOldValue);
     this._nullNamespaceAttrs = null;
+    if (typeChange) typeChange();
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
+    if (ns === '' && ((this.localName === 'object' && (n === 'data' || n === 'type')) ||
+        (this.localName === 'embed' && (n === 'src' || n === 'type')))) _refreshSvgDocument(this);
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrc(this.getAttribute('src') || 'about:blank');
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute("");
     if (customOldValue !== null) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, null, ns || null]);
+    if (!ns && this.localName === "link") _linkedAttributeChanged(this, n);
   }
   hasAttribute(n) { return this.getAttribute(n) !== null; }
+  hasAttributeNS(ns,n) { return this.getAttributeNS(ns,n) !== null; }
   hasAttributes() { return this.attributes.length > 0; }
   getAttributeNames() { return _domParse("attribute_names", this._nid) || []; }
   get attributes() {
@@ -4718,12 +7177,16 @@ class Element extends Node {
     return this._attributes;
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns == null ? "" : ns) + "\0" + String(n)); }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) {
+    s = _selectorsArgument(arguments, 'querySelector');
+    return _wrapEl(+_selectorResult("query_selector_scoped", this._nid, s));
+  }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
+    s = _selectorsArgument(arguments, 'querySelectorAll');
+    const ids = JSON.parse(_selectorResult("query_selector_all_scoped", this._nid, s)) ?? [];
     return _relevantNodeList(this, _nodeList(ids.map(_wrapEl).filter(Boolean)));
   }
-  getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
+  getElementsByTagName(name) { return _tagCollection(this, null, String(name)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
   matches(s) {
     if (arguments.length === 0) {
@@ -4731,24 +7194,7 @@ class Element extends Node {
       throw new ((view && view.TypeError) || TypeError)(
         "Failed to execute 'matches' on 'Element': 1 argument required, but only 0 present.");
     }
-    // :popover-open is a JS-observable popover state, not understood by the
-    // native selector engine. Handle it here (and strip it from compound
-    // selectors so the rest can still be matched natively).
-    if (typeof s === "string" && s.indexOf(":popover-open") !== -1) {
-      if (this._popoverState !== "showing") return false;
-      const rest = s.replace(/:popover-open/g, "").trim();
-      if (rest === "") return true;
-      return this.matches(rest);
-    }
-    // :modal is a JS-observable dialog state (a dialog opened via showModal()),
-    // not understood by the native selector engine; handle it like :popover-open.
-    if (typeof s === "string" && s.indexOf(":modal") !== -1) {
-      if (this._dialogModal !== true) return false;
-      const rest = s.replace(/:modal/g, "").trim();
-      if (rest === "") return true;
-      return this.matches(rest);
-    }
-    return _dom("matches_selector", this._nid, String(s)) === "true";
+    return _selectorResult("matches_selector", this._nid, String(s)) === "true";
   }
   closest(s) {
     let el = this;
@@ -4764,35 +7210,29 @@ class Element extends Node {
     // against the parent's context, child insertions against this element, so
     // table/select fragments keep the right parsing context (_parseHTMLFragment).
     const pos = String(position).toLowerCase();
-    const parent = this.parentNode;
-    const context = (pos === 'beforebegin' || pos === 'afterend') ? parent : this;
+    html = String(html);
+    let parent = this;
+    let reference;
     switch (pos) {
-      case 'beforebegin':
-        if (parent) for (const n of _parseHTMLFragment(html, context)) parent.insertBefore(n, this);
+      case "beforebegin":
+      case "afterend":
+        parent = this.parentNode;
+        if (!parent || parent.nodeType === 9) {
+          throw new DOMException("Adjacent markup needs an element or fragment parent", "NoModificationAllowedError");
+        }
+        reference = pos === "beforebegin" ? this : this.nextSibling;
         break;
-      case 'afterbegin': {
-        const first = this.firstChild;
-        for (const n of _parseHTMLFragment(html, context)) this.insertBefore(n, first);
-        break;
-      }
-      case 'beforeend':
-        for (const n of _parseHTMLFragment(html, context)) this.appendChild(n);
-        break;
-      case 'afterend':
-        if (parent) { const next = this.nextSibling; for (const n of _parseHTMLFragment(html, context)) parent.insertBefore(n, next); }
-        break;
-      default:
-        throw new DOMException(
-          "Failed to execute 'insertAdjacentHTML' on 'Element': The value provided ('" + position + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
-          "SyntaxError"
-        );
+      case "afterbegin": reference = this.firstChild; break;
+      case "beforeend": reference = null; break;
+      default: throw new DOMException("Invalid adjacent insertion position", "SyntaxError");
     }
+    parent.insertBefore(_parseHTMLFragment(html, parent), reference);
   }
   // Like insertAdjacentHTML but inserts a Text node instead of parsing markup,
   // so the content stays literal.
   insertAdjacentText(position, text) {
     const parent = this.parentNode;
-    const node = document.createTextNode(String(text));
+    const node = this.ownerDocument.createTextNode(String(text));
     switch (String(position).toLowerCase()) {
       case 'beforebegin':
         if (parent) parent.insertBefore(node, this);
@@ -4806,6 +7246,7 @@ class Element extends Node {
       case 'afterend':
         if (parent) parent.insertBefore(node, this.nextSibling);
         break;
+      default: throw new DOMException("Invalid adjacent insertion position", "SyntaxError");
     }
   }
   // Returns the inserted element, or null for beforebegin/afterend when this
@@ -4827,8 +7268,8 @@ class Element extends Node {
         if (!parent) return null;
         parent.insertBefore(element, this.nextSibling);
         return element;
+      default: throw new DOMException("Invalid adjacent insertion position", "SyntaxError");
     }
-    return null;
   }
   addEventListener(type, handler, opts) {
     _eventTargetAdd(this, type, handler, opts);
@@ -4865,109 +7306,30 @@ class Element extends Node {
       const activate = _documentRealmMember(this, 'activateElement');
       if (activate) return activate.call(this, _trusted);
     }
-    // Pre-click activation steps (HTML spec): a checkbox/radio flips BEFORE the
-    // click event dispatches, so listeners observe the new state, and the change
-    // is reverted if the event is cancelled. This mirrors the CDP mouse path in
-    // obscura-cdp/src/domains/input.rs, which already implements it; without it
-    // el.click() dispatched an event but never toggled the control.
-    const _tag = this.tagName;
-    const _type = ((this.getAttribute && this.getAttribute('type')) || '').toLowerCase();
-    const _checkable = _tag === 'INPUT' && (_type === 'checkbox' || _type === 'radio')
-      && !_isActuallyDisabled(this);
-    // A disabled form control has no activation behaviour and dispatches no
-    // click event at all.
-    if (_isActuallyDisabled(this) && _tag !== 'LABEL') {
-      return;
-    }
-    let _oldChecked = false, _oldIndeterminate = false, _radioStates = null;
-    if (_checkable) {
-      _oldChecked = _inputChecked(this);
-      _oldIndeterminate = _inputIndeterminate(this);
-      if (_type === 'radio') {
-        const _name = this.getAttribute('name') || '';
-        if (_name) {
-          _radioStates = [];
-          const _all = (this.ownerDocument || globalThis.document).querySelectorAll('input');
-          for (let i = 0; i < _all.length; i++) {
-            const r = _all[i];
-            if (((r.getAttribute('type') || '').toLowerCase()) !== 'radio') continue;
-            if ((r.getAttribute('name') || '') !== _name || r.form !== this.form) continue;
-            _radioStates.push([r, _inputChecked(r)]);
-            if (r !== this) _setInputChecked(r, false);
-          }
-        }
-        _setInputChecked(this, true);
-      } else {
-        // Legacy-pre-activation behaviour (HTML spec): a checkbox toggles its
-        // checkedness *and* drops indeterminateness. Clearing it here, not on
-        // `change`, is what lets the cancelled-activation path put the old
-        // flag back instead of leaving it stuck off.
-        _setInputChecked(this, !_oldChecked);
-        _setInputIndeterminate(this, false);
-      }
-    }
-    const _clickEvent = new MouseEvent("click", {bubbles: true, cancelable: true, composed: true});
-    if (_trusted) globalThis.__obscura_markTrusted(_clickEvent);
-    const cancelled = !_domEventDispatch(this, _clickEvent);
-    if (cancelled) {
-      if (_radioStates) { for (let i = 0; i < _radioStates.length; i++) _setInputChecked(_radioStates[i][0], _radioStates[i][1]); }
-      else if (_checkable) { _setInputChecked(this, _oldChecked); _setInputIndeterminate(this, _oldIndeterminate); }
-      return;
-    }
-    if (_checkable && _inputChecked(this) !== _oldChecked) {
-      for (const _type of ['input', 'change']) {
-        const _e = new Event(_type, {bubbles: true});
-        if (_trusted) globalThis.__obscura_markTrusted(_e);
-        try { _domEventDispatch(this, _e); } catch (e) {}
-      }
-      return;
-    }
-    // Label activation behaviour (HTML spec): activating a label runs a
-    // synthetic click on its labeled control. The re-entrancy guard stops a
-    // control nested inside its own label from bouncing the click back.
-    const _label = _tag === 'LABEL'
-      ? this
-      : (this.closest && !this.matches(_INTERACTIVE) ? this.closest('label') : null);
-    if (_label && !(this.closest && this.closest(_INTERACTIVE) &&
-        _label.contains(this.closest(_INTERACTIVE)))) {
-      const control = _labeledControl(_label);
-      if (control && control !== this && globalThis.__obscura_activateLabel(_label, control)) {
-        return;
-      }
-    }
-    if (globalThis.__obscura_activateSummary(this)) return;
-    if (!cancelled) {
-      const link = this.tagName === 'A' ? this : (this.closest ? this.closest('a[href]') : null);
-      if (link) {
-        const href = link.getAttribute('href');
-        if (href && !href.startsWith('javascript:')) {
-          location.assign(href);
-          return;
-        }
-      }
-      // Same predicate requestSubmit validates against, so an internal click
-      // can never hand it a submitter it would reject. Also matches the CDP
-      // click path in input.rs, which already treats <input type=image> as a
-      // submit button.
-      if (_isSubmitButton(this)) {
-        const form = this.form;
-        // A real submit-button click fires the cancelable submit event, so use
-        // requestSubmit() (not the plain submit() method, which now bypasses it).
-        if (form && typeof form.requestSubmit === 'function') {
-          form.requestSubmit(this, _trusted ? _TRUSTED_ACTIVATION : undefined);
-        } else if (form && typeof form.submit === 'function') {
-          form.submit(this);
-        }
-      }
-    }
+    if (_isActuallyDisabled(this) || _clickingElements.has(this)) return;
+    const event = new MouseEvent("click", {bubbles:true, cancelable:true, composed:true});
+    if (_trusted) globalThis.__obscura_markTrusted(event);
+    _clickingElements.add(this);
+    try { _domEventDispatch(this, event, false, true); }
+    finally { _clickingElements.delete(this); }
   }
   focus() {
+    const shadow = _shadowRootForHost(this, true);
+    if (shadow && shadow.delegatesFocus) {
+      const delegate = _focusDelegate(shadow);
+      if (delegate) delegate.focus();
+      return;
+    }
     const previous = globalThis.__obscura_focused || null;
     if (previous === this) return;
     if (previous) {
       _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
       _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
     }
+    _autofocusDone = true;
+    _focusIndicator = _keyboardFocus || (!_pointerFocusing && previous && _focusIndicator) || _supportsKeyboardInput(this);
+    _pointerFocusing = false;
+    _dom("set_focused", this._nid, _focusIndicator ? "visible" : "hidden");
     globalThis.__obscura_focused = this;
     globalThis.__obscura_click_target = this;
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
@@ -4976,6 +7338,7 @@ class Element extends Node {
   blur() {
     if (globalThis.__obscura_focused !== this) return;
     globalThis.__obscura_focused = null;
+    _dom("set_focused", "");
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
   }
@@ -5022,9 +7385,11 @@ class Element extends Node {
   // throw) when the current state does not match expectedToBeShowing.
   _checkPopoverValidity(expectedToBeShowing) {
     if (this.popover === null) throw new DOMException("Not supported on elements that don't have a valid value for the popover attribute", "NotSupportedError");
-    const showing = this._popoverState === "showing";
+    const showing = __obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false);
     if ((expectedToBeShowing && !showing) || (!expectedToBeShowing && showing)) return false;
     if (!this.isConnected) throw new DOMException("Invalid on popover elements which aren't connected", "InvalidStateError");
+    if (__obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, true))
+      throw new DOMException("A modal dialog cannot show as a popover.", "InvalidStateError");
     return true;
   }
   showPopover() {
@@ -5033,49 +7398,45 @@ class Element extends Node {
     if (!this.dispatchEvent(beforeEvent)) return;
     // The beforetoggle handler may have changed our type or shown us; re-check.
     if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
-    this._popoverState = "showing";
+    _setTopLayer(this, false, true);
     const target = this;
     setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
   }
   hidePopover() {
     if (!this._checkPopoverValidity(/*expectedToBeShowing*/true)) return;
     this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-    this._popoverState = "hidden";
+    _setTopLayer(this, false, false);
     const target = this;
     setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
   }
   togglePopover(force) {
     let options = force;
     if (options && typeof options === "object") force = options.force;
-    const showing = this._popoverState === "showing";
+    const showing = __obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false);
     if (showing && (force === undefined || force === null || force === false)) {
       this.hidePopover();
     } else if (force === undefined || force === null || force === true) {
       this.showPopover();
     }
-    return this._popoverState === "showing";
+    return __obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false);
   }
   // Called from setAttribute/removeAttribute/IDL setter when the popover
   // attribute may have changed. If the effective type changed while showing,
   // hide the popover (firing the hide events) per the HTML spec.
   _popoverTypeMaybeChanged(prevType) {
     const newType = this.popover;
-    if (this._popoverState === "showing" && prevType !== newType) {
+    if (__obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false) && prevType !== newType) {
       // Hide directly. Do not call hidePopover(): it re-validates against the
       // popover attribute, which may now be removed (No Popover), and would
       // throw NotSupportedError. This mirrors the spec hide with throw=false.
       this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-      this._popoverState = "hidden";
+      _setTopLayer(this, false, false);
       const target = this;
       setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
     }
   }
-  // HTMLDialogElement members (live on Element.prototype like popover/input;
-  // meaningful only when localName === 'dialog'). Modal top-layer/focus/render
-  // is layout (out of scope); the open state, returnValue, and beforetoggle/
-  // toggle/close/cancel events are JS-observable and implemented here.
   get open() { return this.hasAttribute('open'); }
-  set open(v) { if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); } else if (this.hasAttribute('open')) { this.removeAttribute('open'); this._dialogModal = false; } }
+  set open(v) { if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); } else if (this.hasAttribute('open')) { this.removeAttribute('open'); } }
   get returnValue() { return this._returnValue != null ? this._returnValue : ''; }
   set returnValue(v) { this._returnValue = String(v); }
   get oncancel() { return _eventHandlerGet.call(this, 'oncancel', 'element'); }
@@ -5085,26 +7446,30 @@ class Element extends Node {
   get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
   set closedBy(v) { this.setAttribute('closedby', String(v)); }
   show() {
-    if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
+    if (this.hasAttribute('open')) { if (__obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, true)) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
     const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
     if (!this.dispatchEvent(before)) return;
     if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); this._dialogModal = false;
+    this.setAttribute('open', '');
     const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
   }
   showModal() {
-    if (this.hasAttribute('open')) throw new DOMException("The dialog is already open.", "InvalidStateError");
-    if (!this.isConnected) throw new DOMException("The dialog is not connected to a document.", "InvalidStateError");
+    if (this.hasAttribute('open')) {
+      if (__obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, true)) return;
+      throw new DOMException("The dialog is already open.", "InvalidStateError");
+    }
+    if (!this.isConnected || __obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false))
+      throw new DOMException("Cannot open this dialog modally.", "InvalidStateError");
     const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
     if (!this.dispatchEvent(before)) return;
-    if (this.hasAttribute('open')) return;
-    this.setAttribute('open', ''); this._dialogModal = true;
+    if (this.hasAttribute('open') || !this.isConnected || __obscuraCore.ops.op_top_layer_state(_realmFrameId, this._nid, false)) return;
+    this.setAttribute('open', ''); _setTopLayer(this, true, true);
     const self = this; setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
   }
   _dialogClose(result, fireClose) {
     if (!this.hasAttribute('open')) return;
     this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
-    this.removeAttribute('open'); this._dialogModal = false;
+    this.removeAttribute('open');
     if (result !== undefined) this._returnValue = String(result);
     const self = this;
     setTimeout(() => { try { self.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
@@ -5122,9 +7487,10 @@ class Element extends Node {
     this._dialogClose(result, true);
   }
   attachInternals() {
-    const reg = (typeof customElements !== 'undefined' && customElements._registry) ? customElements._registry : null;
-    if (!reg || !reg.get(this.localName)) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", "NotSupportedError");
-    if (this.getAttribute('is')) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to a customized built-in element.", "NotSupportedError");
+    const definition = this._customDefinition;
+    if (!definition || definition.disabled?.has("internals") || this._customName !== this.localName) {
+      throw new DOMException("Element internals are unavailable for this element", "NotSupportedError");
+    }
     if (this._internalsAttached) throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", "NotSupportedError");
     this._internalsAttached = true;
     return new ElementInternals(this);
@@ -5143,25 +7509,24 @@ class Element extends Node {
       if (opts.length) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
       return '';
     }
+    const type = tag === 'input' ? (this.getAttribute('type') || '').toLowerCase() : '';
+    if (type === 'file') {
+      return this._files?.length ? 'C:\\fakepath\\' + this._files[0].name : '';
+    }
+    if (tag === 'input') {
+      const state = _inputTypeState(this);
+      const mode = _inputValueMode(state);
+      if (mode === 'default') return this.getAttribute('value') ?? '';
+      if (mode === 'default/on') return this.getAttribute('value') ?? 'on';
+      if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
+      return _sanitizeInputValue(this, state, _formValues[this._nid] ?? this.getAttribute('value') ?? '');
+    }
     if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
     if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
     if (tag === 'textarea') return this.textContent;
     if (tag === 'option') {
       const attr = this.getAttribute('value');
       return attr !== null ? attr : this.textContent;
-    }
-    if (tag === 'input') {
-      const itype = (this.getAttribute('type') || '').toLowerCase();
-      if (itype === 'checkbox' || itype === 'radio') {
-        // A checkbox/radio with no value attribute defaults to "on" in a real
-        // browser, not the empty string.
-        const attr = this.getAttribute('value');
-        return attr !== null ? attr : 'on';
-      }
-      if (itype === 'file') {
-        // Chrome exposes a file input's value as C:\fakepath\<first filename>.
-        return (this._files && this._files.length) ? ('C:\\fakepath\\' + this._files[0].name) : '';
-      }
     }
     return this.getAttribute("value") || "";
   }
@@ -5196,8 +7561,21 @@ class Element extends Node {
       }
       return;
     }
-    const value = String(v);
-    const type = tag === 'input' ? (this.getAttribute('type') || 'text').toLowerCase() : '';
+    let value = v === null && (tag === 'input' || tag === 'textarea') ? '' : String(v);
+    const type = tag === 'input' ? _inputTypeState(this) : '';
+    const mode = tag === 'input' ? _inputValueMode(type) : 'value';
+    if (mode === 'filename') {
+      if (value) throw new DOMException('Cannot assign a file path', 'InvalidStateError');
+      this._files = _emptyFileList();
+      return;
+    }
+    if (mode !== 'value') {
+      Element.prototype.setAttribute.call(this, 'value', value);
+      return;
+    }
+    const raw = value;
+    if (tag === 'input') value = _sanitizeInputValue(this, type, _userEditDepth ? _singleLineUserText(type, value) : value);
+    if (tag === 'input' || tag === 'textarea') _recordValueChange(this, type, raw, value);
     const supportsSelection = tag === 'textarea' ||
       (tag === 'input' && !_INPUT_NO_SELECTION_TYPES.has(type));
     let changed = false;
@@ -5259,7 +7637,7 @@ class Element extends Node {
     if (!_INPUT_DATE_TYPES[t]) return null;
     const n = _inputParseNumber(t, this.value);
     if (isNaN(n)) return null;
-    if (t === 'month') { const y = 1970 + Math.floor(n / 12); const mo = ((n % 12) + 12) % 12; return new Date(Date.UTC(y, mo, 1)); }
+    if (t === 'month') { const y = 1970 + Math.floor(n / 12); const mo = ((n % 12) + 12) % 12; return new Date(_inputUtcTimestamp(y, mo, 1)); }
     return new Date(n);
   }
   set valueAsDate(d) {
@@ -5326,27 +7704,7 @@ class Element extends Node {
       else this.removeAttribute('selected');
     }
   }
-  get text() {
-    if (['option', 'script', 'title', 'a'].includes(this.localName)) {
-      return this.textContent;
-    }
-    return undefined;
-  }
-  set text(v) {
-    if (['option', 'script', 'title', 'a'].includes(this.localName)) {
-      this.textContent = String(v);
-      return;
-    }
-    // Most elements have no platform `text` reflector. Preserve ordinary
-    // expando semantics for them even though all HTML element interfaces
-    // currently share this prototype.
-    Object.defineProperty(this, 'text', {
-      value: v,
-      writable: true,
-      enumerable: true,
-      configurable: true
-    });
-  }
+
   get label() {
     if (this.localName === 'option') {
       const label = this.getAttribute('label');
@@ -5379,8 +7737,6 @@ class Element extends Node {
     return this.getAttribute("type") || (this.localName === "input" ? "text" : "");
   }
   set type(v) { this.setAttribute("type", v); }
-  get name() { return this.getAttribute("name") || ""; }
-  set name(v) { this.setAttribute("name", v); }
   get placeholder() { return this.getAttribute("placeholder") || ""; }
   set placeholder(v) { this.setAttribute("placeholder", v); }
   get accept() { return this.getAttribute("accept") || ""; }
@@ -5398,7 +7754,7 @@ class Element extends Node {
         (ln === 'a' || ln === 'image' || ln === 'use' || ln === 'script' ||
          ln === 'pattern' || ln === 'filter' || ln === 'textPath' || ln === 'mpath' ||
          ln === 'linearGradient' || ln === 'radialGradient' || ln === 'feImage' || ln === 'tref')) {
-      if (!this._svgHref) this._svgHref = new SVGAnimatedString(this, "href", "xlink:href");
+      if (!this._svgHref) this._svgHref = new SVGAnimatedString(_svgStringKey, this, "href", "xlink:href");
       return this._svgHref;
     }
     if (ln === 'a' || ln === 'area') {
@@ -5430,8 +7786,6 @@ class Element extends Node {
   set hreflang(v) { this.setAttribute("hreflang", v); }
   get rel() { return this.getAttribute("rel") || ""; }
   set rel(v) { this.setAttribute("rel", v); }
-  get target() { return this.getAttribute("target") || ""; }
-  set target(v) { this.setAttribute("target", v); }
   get download() { return this.getAttribute("download") || ""; }
   set download(v) { this.setAttribute("download", v); }
   get ping() { return this.getAttribute("ping") || ""; }
@@ -5476,7 +7830,7 @@ class Element extends Node {
   }
   _loadIframeSrc(url, submission) {
     _connectFrameContext(this);
-    if (!submission && this.hasAttribute('srcdoc')) { this._loadIframeSrcdoc(); return; }
+    if (!submission && this.localName === "iframe" && this.hasAttribute('srcdoc')) { this._loadIframeSrcdoc(); return; }
     if (url === 'about:blank' || !url) { this._resetIframeFrame(); if (submission) _ensureInitialFrameRealm(this); return; }
     let fullUrl = url;
     if (!url.includes('://')) {
@@ -5498,10 +7852,13 @@ class Element extends Node {
       fullUrl, method, headers, body, pageOrigin,
       'no-cors', submission ? 'include' : 'same-origin', 'Document'
     ).then(raw => {
-      if (el._iframeRequest !== request) return;
+      if (el._iframeRequest !== request || !el.isConnected) return;
       const response = JSON.parse(raw);
       if (!response.blocked && response.status > 0 && response.status < 400) {
         const html = response.body || '';
+        const responseHeaders = new Headers(response.headers);
+        const svg = responseHeaders.get('content-type')?.split(';',1)[0].trim().toLowerCase() === 'image/svg+xml';
+        if (el.localName !== 'iframe' && (!svg || !el.isConnected)) return;
         const loadedUrl = response.url || fullUrl;
         el._iframeLoadedUrl = loadedUrl;
         el._iframeOpaque = _sandboxOpaqueOrigin;
@@ -5510,10 +7867,10 @@ class Element extends Node {
         const box = el.getBoundingClientRect();
         if (el._frameId) globalThis.__obscura_forgetFrame(el._frameId);
         el._frameId = __obscuraCore.ops.op_frame_document_ready(
-          loadedUrl, html, response.headers?.['last-modified'] || '',
-          Math.round(box.width) || 300, Math.round(box.height) || 150, el._nid);
+          loadedUrl, html, responseHeaders.get('last-modified') || '',
+          Math.round(box.width) || 300, Math.round(box.height) || 150, el._nid, svg);
         if (el._frameId) globalThis.__obscura_frameElements[el._frameId] = el;
-        el._iframeDoc = el._iframeOpaque ? null : new _IframeDocument(html, loadedUrl, el);
+        el._iframeDoc = el._iframeOpaque || svg ? null : new _IframeDocument(html, loadedUrl, el);
         if (el._iframeOpaque) {
           const contextId = _connectFrameContext(el);
           el._iframeWin = contextId < 0 ? null : _remoteContextWindow(contextId);
@@ -5540,7 +7897,7 @@ class Element extends Node {
       // directly bypasses listeners registered via addEventListener.
       el.dispatchEvent(new Event('load'));
     }).catch(() => {
-      if (el._iframeRequest !== request) return;
+      if (el._iframeRequest !== request || !el.isConnected) return;
       el._iframeLoadedUrl = fullUrl;
       el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
       el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
@@ -5572,7 +7929,9 @@ class Element extends Node {
     });
   }
   get contentDocument() {
+    if (this.localName === 'object') return _embeddedSvgDocument(this);
     if (this.localName !== 'iframe') return undefined;
+    if (_foreignDocumentCount && _nodeDocumentOf(this) !== document) return null;
     if (_postConnection && _iframeConnectionPending(this)) return null;
     if (_ensureInitialFrameRealm(this) === false) return null;
     if (this._iframeOpaque) return null;
@@ -5596,7 +7955,12 @@ class Element extends Node {
     return this._iframeDoc;
   }
   get contentWindow() {
+    if (this.localName === 'object') {
+      if (!this.isConnected || !this._frameId) return null;
+      return this._iframeOpaque ? _remoteWindow(this._frameId) : _frameWindowFor(this._frameId);
+    }
     if (this.localName !== 'iframe') return undefined;
+    if (_foreignDocumentCount && _nodeDocumentOf(this) !== document) return null;
     if (_postConnection && _iframeConnectionPending(this)) return null;
     if (_ensureInitialFrameRealm(this) === false) {
       const contextId = _connectFrameContext(this);
@@ -5728,10 +8092,16 @@ class Element extends Node {
         );
       }
     }
-    const event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
-    if (arguments[1] === _TRUSTED_ACTIVATION) globalThis.__obscura_markTrusted(event);
-    const cancelled = !_dispatchDomEvent(this, event);
-    if (cancelled) return;
+    if (_formsFiringSubmissionEvents.has(this)) return;
+    _formsFiringSubmissionEvents.add(this);
+    try {
+      if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
+      const event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
+      if (arguments[1] === _TRUSTED_ACTIVATION) globalThis.__obscura_markTrusted(event);
+      if (!_dispatchDomEvent(this, event)) return;
+    } finally {
+      _formsFiringSubmissionEvents.delete(this);
+    }
     this._navigateSubmit(submitter);
   }
   _navigateSubmit(submitter) {
@@ -5867,16 +8237,22 @@ class Element extends Node {
     return metrics ? metrics.offsetHeight : this.getBoundingClientRect().height;
   }
   get offsetParent() {
+    if (typeof __obscuraCore.ops.op_layout_offset_parent === 'function') {
+      const id = __obscuraCore.ops.op_layout_offset_parent(this._nid, _realmFrameId, true);
+      return id < 0 ? null : _wrapEl(id);
+    }
     if (!this.isConnected || this._renderBoxGeometry() === null) return null;
     // CSSOM View: null for the root element and the body element. Returning
     // document.body here made body.offsetParent === body, so the common
     // `while (el) { x += el.offsetLeft; el = el.offsetParent; }` never ended.
-    if (this === document.documentElement || this === document.body) return null;
-    const ownStyle = globalThis.getComputedStyle(this);
-    if (ownStyle.position === 'fixed') return null;
-
+    if (this === document.documentElement || this.tagName === 'BODY') return null;
+    const fixed = globalThis.getComputedStyle(this).position === 'fixed';
     for (let ancestor = this.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor.tagName === 'HTML') break;
+      if (ancestor.localName === 'foreignObject' && ancestor.namespaceURI === 'http://www.w3.org/2000/svg') return ancestor;
+      if (fixed) {
+        if (ancestor.tagName === 'BODY') return null;
+        continue;
+      }
       const style = globalThis.getComputedStyle(ancestor);
       if (style.display === 'none') return null;
       if (ancestor.tagName === 'BODY' || style.position !== 'static'
@@ -5884,26 +8260,37 @@ class Element extends Node {
         return ancestor;
       }
     }
-    return document.body || null;
+    return fixed ? null : document.body || null;
   }
-  get offsetTop() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
-    const rect = this.getBoundingClientRect();
+  _offsetPosition(horizontal) {
+    if (!this.isConnected || this.tagName === "BODY") return 0;
+    const key = horizontal ? "layoutX" : "layoutY";
+    const rect = this._renderBoxMetrics();
+    const op = __obscuraCore.ops.op_layout_offset_parent;
+    if (rect && key in rect && typeof op === 'function') {
+      const trees = new Set();
+      for (let root = this.getRootNode(); root; root = root.host?.getRootNode()) trees.add(root);
+      let node = this, total = 0;
+      do {
+        const id = op(node._nid, _realmFrameId, false);
+        const next = id < 0 ? null : _wrapEl(id);
+        const box = node._renderBoxMetrics();
+        const origin = next && next !== this.ownerDocument.body ? next._renderBoxMetrics() : null;
+        total += (box?.[key] || 0) - (origin?.[key] || 0) - (origin ? (horizontal ? next.clientLeft : next.clientTop) : 0);
+        node = next;
+      } while (node && !trees.has(node.getRootNode()));
+      return Math.round(total);
+    }
     const parent = this.offsetParent;
-    const value = parent
-      ? rect.top - parent.getBoundingClientRect().top - parent.clientTop
-      : rect.top + (globalThis.scrollY || 0);
-    return Math.round(value);
+    if (rect && key in rect) {
+      const origin = parent && parent !== this.ownerDocument.body ? parent._renderBoxMetrics() : null;
+      return Math.round(rect[key] - (origin?.[key] || 0) - (origin ? (horizontal ? parent.clientLeft : parent.clientTop) : 0));
+    }
+    const axis = horizontal ? "left" : "top";
+    return Math.round(this.getBoundingClientRect()[axis] - (parent?.getBoundingClientRect()[axis] || 0));
   }
-  get offsetLeft() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
-    const rect = this.getBoundingClientRect();
-    const parent = this.offsetParent;
-    const value = parent
-      ? rect.left - parent.getBoundingClientRect().left - parent.clientLeft
-      : rect.left + (globalThis.scrollX || 0);
-    return Math.round(value);
-  }
+  get offsetTop() { return this._offsetPosition(false); }
+  get offsetLeft() { return this._offsetPosition(true); }
   get clientTop() {
     if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
     return Math.round(Math.max(0, parseFloat(globalThis.getComputedStyle(this).borderTopWidth) || 0));
@@ -5943,6 +8330,7 @@ class Element extends Node {
             && Number.isFinite(metrics.offsetWidth)
             && Number.isFinite(metrics.offsetHeight)) {
           return {
+            layoutX: metrics.layoutX, layoutY: metrics.layoutY,
             clientWidth: Math.round(Math.max(0, metrics.clientWidth)),
             clientHeight: Math.round(Math.max(0, metrics.clientHeight)),
             offsetWidth: Math.round(Math.max(0, metrics.offsetWidth)),
@@ -5997,11 +8385,7 @@ class Element extends Node {
   _rectFromRenderGeometry(geometry) {
     const x = geometry.x, y = geometry.y;
     const width = geometry.width, height = geometry.height;
-    const rect = {
-      x, y, width, height,
-      top: y, right: x + width, bottom: y + height, left: x,
-      toJSON() { return this; },
-    };
+    const rect = new DOMRect(x, y, width, height);
     Object.defineProperty(rect, "__obscuraViewportFixed", {
       value: !!geometry.viewportFixed,
       enumerable: false,
@@ -6039,8 +8423,8 @@ class Element extends Node {
     return 20;
   }
   _isViewportRoot() {
-    const t = this.tagName;
-    return t === 'HTML' || t === 'BODY';
+    const doc=this.ownerDocument;
+    return !!doc && (this===doc.documentElement || (this===doc.body && doc.compatMode==="BackCompat" && doc.scrollingElement === this));
   }
   _renderScrollMetrics() {
     if (typeof __obscuraCore.ops.op_layout_metrics !== 'function') return null;
@@ -6104,9 +8488,9 @@ class Element extends Node {
   }
   set scrollTop(v) {
     v = +v;
-    const nv = Number.isFinite(v) && v > 0 ? v : 0;
+    const nv = Number.isFinite(v) ? v : 0;
     const old = this.scrollTop;
-    let actual = nv;
+    let actual = Math.max(0, nv);
     if (this._isViewportRoot()) {
       const offset = this._renderScrollOffset();
       const updated = offset && this._setRenderScroll(offset.x, nv);
@@ -6140,9 +8524,9 @@ class Element extends Node {
   }
   set scrollLeft(v) {
     v = +v;
-    const nv = Number.isFinite(v) && v > 0 ? v : 0;
+    const nv = Number.isFinite(v) ? v : 0;
     const old = this.scrollLeft;
-    let actual = nv;
+    let actual = Math.max(0, nv);
     if (this._isViewportRoot()) {
       const offset = this._renderScrollOffset();
       const updated = offset && this._setRenderScroll(nv, offset.y);
@@ -6307,18 +8691,31 @@ class Element extends Node {
     // Use the renderer's retained scroll ranges, not overflow guesses. A
     // clipped/non-scrolling box has zero range even when descendants overflow.
     const viewportFixed = this.getBoundingClientRect().__obscuraViewportFixed;
+    const style = getComputedStyle(this);
+    const margins = ['top', 'right', 'bottom', 'left'].map(side =>
+      parseFloat(style.getPropertyValue('scroll-margin-' + side)) || 0);
+    const targetArea = () => {
+      const rect = this.getBoundingClientRect();
+      return {left: rect.left - margins[3], top: rect.top - margins[0],
+        right: rect.right + margins[1], bottom: rect.bottom + margins[2],
+        width: rect.width + margins[1] + margins[3], height: rect.height + margins[0] + margins[2]};
+    };
     for (let ancestor = this.parentElement;
          typeof __obscuraCore.ops.op_element_scroll_metrics === 'function' && ancestor && !ancestor._isViewportRoot();
          ancestor = ancestor.parentElement) {
       const metrics = ancestor._renderElementScrollMetrics();
-      if (metrics && (metrics.maxX > 0 || metrics.maxY > 0)) {
-        const rect = this.getBoundingClientRect();
+      if (metrics && (metrics.maxX || metrics.maxY)) {
+        const mode = getComputedStyle(ancestor).writingMode;
+        const vertical = mode && mode !== 'horizontal-tb';
+        const physical = (alignment, reverse) => !reverse ? alignment :
+          alignment === 'start' ? 'end' : alignment === 'end' ? 'start' : alignment;
+        const rect = targetArea();
         const port = ancestor.getBoundingClientRect();
         const x = port.left + ancestor.clientLeft;
         const y = port.top + ancestor.clientTop;
         ancestor.scrollTo({
-          left: align(inline, rect.left - x, rect.right - x, rect.width, metrics.clientWidth, metrics.x),
-          top: align(block, rect.top - y, rect.bottom - y, rect.height, metrics.clientHeight, metrics.y),
+          left: align(physical(vertical ? block : inline, metrics.maxX < 0), rect.left - x, rect.right - x, rect.width, metrics.clientWidth, metrics.x),
+          top: align(physical(vertical ? inline : block, metrics.maxY < 0), rect.top - y, rect.bottom - y, rect.height, metrics.clientHeight, metrics.y),
           behavior,
         });
       }
@@ -6326,8 +8723,8 @@ class Element extends Node {
       // outside its fixed containing block cannot bring the target into view.
       if (viewportFixed && globalThis.getComputedStyle(ancestor).position === 'fixed') break;
     }
-    const rect = this.getBoundingClientRect();
-    if (rect.__obscuraViewportFixed) return;
+    if (viewportFixed) return;
+    const rect = targetArea();
     const currentX = globalThis.scrollX || 0;
     const currentY = globalThis.scrollY || 0;
     const vw = globalThis.innerWidth || 1280;
@@ -6340,7 +8737,8 @@ class Element extends Node {
   // The setters fire a scroll event of their own, so suppress the per-axis ones
   // here and emit a single event for the whole movement, the way a real browser
   // coalesces one scroll per scroll operation rather than one per axis.
-  scrollTo(x, y) {
+  async scrollTo(x, y) {
+    _validateScrollOptions(x, arguments.length);
     let left, top;
     if (x !== null && typeof x === 'object') { left = x.left; top = x.top; }
     else { left = x; top = y; }
@@ -6386,12 +8784,13 @@ class Element extends Node {
     this._scrollSuppress = false;
     if (this.scrollLeft !== oldLeft || this.scrollTop !== oldTop) this._fireScroll();
   }
-  scroll(x, y) { this.scrollTo(x, y); }
-  scrollBy(x, y) {
+  scroll(...args) { return this.scrollTo(...args); }
+  async scrollBy(x, y) {
+    _validateScrollOptions(x, arguments.length);
     let dl, dt;
     if (x !== null && typeof x === 'object') { dl = x.left; dt = x.top; }
     else { dl = x; dt = y; }
-    this.scrollTo({
+    return this.scrollTo({
       left: (this.scrollLeft || 0) + (+dl || 0),
       top: (this.scrollTop || 0) + (+dt || 0),
     });
@@ -6406,12 +8805,57 @@ class Element extends Node {
     }, 0);
   }
   animate(keyframes, options) {
-    const animation = new Animation(new KeyframeEffect(this, keyframes, options), document.timeline);
+    const start = options?.rangeStart, end = options?.rangeEnd;
+    const animation = new Animation(new KeyframeEffect(this, keyframes, options), options?.timeline === undefined ? this.ownerDocument.timeline : options.timeline);
+    if (start !== undefined) animation.rangeStart = start;
+    if (end !== undefined) animation.rangeEnd = end;
+    animation.id = String(options?.id ?? '');
     animation.play();
     return animation;
   }
-  getAnimations() { return _animationsForTarget(this); }
+  getAnimations(options) { return _animationsForTarget(this, options); }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  moveBefore(node, child) {
+    if (arguments.length < 2) throw new TypeError("moveBefore requires two arguments");
+    _requireNodeArgument(node, "moveBefore", 1);
+    if (child == null) child = null;
+    else _requireNodeArgument(child, "moveBefore", 2);
+    if (this.getRootNode({composed:true}) !== node.getRootNode({composed:true})) {
+      throw _mutationError("moveBefore", "The nodes have different roots.", "HierarchyRequestError", this);
+    }
+    _ensureInsertionValidity(this, node, child, "moveBefore", false);
+    if (node.nodeType !== 1 && !_rngIsCharacterData(node)) {
+      throw _mutationError("moveBefore", "Only elements and character data can be moved.", "HierarchyRequestError", this);
+    }
+    if (node === child) child = node.nextSibling;
+    const oldParent = node.parentNode;
+    const observed = _hasMutationObservers();
+    const siblings = observed ? _recordSiblings(node) : null;
+    const connected = this.isConnected;
+    const reactions = connected ? _definedCustomElementsIn(node, true) : null;
+    if (_rangePointSets.size) _rangeRemove(node, oldParent, _rngNodeIndex(node));
+    if (_iterators.size) _iteratorRemoving(node);
+    const moved = child === null
+      ? _dom("append_child", this._nid, node._nid, true)
+      : _dom("insert_before", node._nid, child._nid, true);
+    if (moved !== "true") throw _mutationError("moveBefore", "Invalid move.", "HierarchyRequestError", this);
+    _seedInsertedTreeState(node, this, connected);
+    if (child && _rangePointSets.has(this)) {
+      const index = _rngNodeIndex(node);
+      _forRangePoints(this, point => { if (point.offset > index) point.offset++; });
+    }
+    if (observed) {
+      _queueTreeMutationRecord(oldParent, [], [node], siblings[0], siblings[1]);
+      _queueTreeMutationRecord(this, [node], [], node.previousSibling, child);
+    }
+    if (reactions) for (const element of reactions) {
+      if (element._customDefinition?.callbacks.connectedMoveCallback) _customElementCallback(element, "connectedMoveCallback");
+      else {
+        _customElementCallback(element, "disconnectedCallback");
+        _customElementCallback(element, "connectedCallback");
+      }
+    }
+  }
   append(...nodes) {
     _preInsertConverted(this, nodes, this, () => null, "append");
   }
@@ -6442,11 +8886,27 @@ function _convertNodes(nodes) {
 
 // ---- Reflected IDL attributes (WHATWG) ---------------------------------------
 class HTMLOListElement extends Element {
-  get [Symbol.toStringTag]() { return "HTMLOListElement"; }
 }
 class HTMLLIElement extends Element {
-  get [Symbol.toStringTag]() { return "HTMLLIElement"; }
 }
+// ARIAMixin: aria-* content attributes reflected as nullable DOMString IDL
+// properties (ariaAtomic <-> aria-atomic, ...).
+const _ariaAttributes = {
+  ariaAtomic: "aria-atomic", ariaAutoComplete: "aria-autocomplete", ariaBrailleLabel: "aria-braillelabel",
+  ariaBrailleRoleDescription: "aria-brailleroledescription", ariaBusy: "aria-busy", ariaChecked: "aria-checked",
+  ariaColCount: "aria-colcount", ariaColIndex: "aria-colindex", ariaColIndexText: "aria-colindextext",
+  ariaColSpan: "aria-colspan", ariaCurrent: "aria-current", ariaDescription: "aria-description",
+  ariaDisabled: "aria-disabled", ariaExpanded: "aria-expanded", ariaHasPopup: "aria-haspopup",
+  ariaHidden: "aria-hidden", ariaInvalid: "aria-invalid", ariaKeyShortcuts: "aria-keyshortcuts",
+  ariaLabel: "aria-label", ariaLevel: "aria-level", ariaLive: "aria-live", ariaModal: "aria-modal",
+  ariaMultiLine: "aria-multiline", ariaMultiSelectable: "aria-multiselectable", ariaOrientation: "aria-orientation",
+  ariaPlaceholder: "aria-placeholder", ariaPosInSet: "aria-posinset", ariaPressed: "aria-pressed",
+  ariaReadOnly: "aria-readonly", ariaRelevant: "aria-relevant", ariaRequired: "aria-required",
+  ariaRoleDescription: "aria-roledescription", ariaRowCount: "aria-rowcount", ariaRowIndex: "aria-rowindex",
+  ariaRowIndexText: "aria-rowindextext", ariaRowSpan: "aria-rowspan", ariaSelected: "aria-selected",
+  ariaSetSize: "aria-setsize", ariaSort: "aria-sort", ariaValueMax: "aria-valuemax",
+  ariaValueMin: "aria-valuemin", ariaValueNow: "aria-valuenow", ariaValueText: "aria-valuetext",
+};
 // Installed ONCE on shared prototypes as getter/setter pairs. This is
 // data-driven so there is no per-element defineProperty: element creation and
 // the querySelector/mutation hot paths are unaffected (each access is a normal
@@ -6464,16 +8924,11 @@ class HTMLLIElement extends Element {
     const m = /^[ \t\n\f\r]*([+-]?[0-9]+)/.exec(String(s));
     if (!m) return null;
     const n = parseInt(m[1], 10);
-    return Number.isFinite(n) ? n : null;
+    return Number.isFinite(n) ? n || 0 : null;
   };
   // IDL `long` conversion (ToInt32): finite, truncated, wrapped to 32-bit signed.
   const toLong = (v) => {
-    let n = +v;
-    if (!Number.isFinite(n)) n = 0;
-    n = Math.trunc(n) % 4294967296;
-    if (n >= 2147483648) n -= 4294967296;
-    else if (n < -2147483648) n += 4294967296;
-    return n;
+    return v | 0;
   };
   // DOMString reflect: get -> attribute or ""; set -> setAttribute(String(v)).
   const reflectStr = (name, attr) => def(name,
@@ -6524,25 +8979,7 @@ class HTMLLIElement extends Element {
     return (ln === "button" || ln === "input" || ln === "select" || ln === "textarea" || ln === "iframe") ? 0 : -1;
   });
 
-  // ARIAMixin: aria-* content attributes reflected as nullable DOMString IDL
-  // properties (ariaAtomic <-> aria-atomic, ...).
-  const ARIA = {
-    ariaAtomic: "aria-atomic", ariaAutoComplete: "aria-autocomplete", ariaBrailleLabel: "aria-braillelabel",
-    ariaBrailleRoleDescription: "aria-brailleroledescription", ariaBusy: "aria-busy", ariaChecked: "aria-checked",
-    ariaColCount: "aria-colcount", ariaColIndex: "aria-colindex", ariaColIndexText: "aria-colindextext",
-    ariaColSpan: "aria-colspan", ariaCurrent: "aria-current", ariaDescription: "aria-description",
-    ariaDisabled: "aria-disabled", ariaExpanded: "aria-expanded", ariaHasPopup: "aria-haspopup",
-    ariaHidden: "aria-hidden", ariaInvalid: "aria-invalid", ariaKeyShortcuts: "aria-keyshortcuts",
-    ariaLabel: "aria-label", ariaLevel: "aria-level", ariaLive: "aria-live", ariaModal: "aria-modal",
-    ariaMultiLine: "aria-multiline", ariaMultiSelectable: "aria-multiselectable", ariaOrientation: "aria-orientation",
-    ariaPlaceholder: "aria-placeholder", ariaPosInSet: "aria-posinset", ariaPressed: "aria-pressed",
-    ariaReadOnly: "aria-readonly", ariaRelevant: "aria-relevant", ariaRequired: "aria-required",
-    ariaRoleDescription: "aria-roledescription", ariaRowCount: "aria-rowcount", ariaRowIndex: "aria-rowindex",
-    ariaRowIndexText: "aria-rowindextext", ariaRowSpan: "aria-rowspan", ariaSelected: "aria-selected",
-    ariaSetSize: "aria-setsize", ariaSort: "aria-sort", ariaValueMax: "aria-valuemax",
-    ariaValueMin: "aria-valuemin", ariaValueNow: "aria-valuenow", ariaValueText: "aria-valuetext",
-  };
-  for (const prop in ARIA) reflectNullable(prop, ARIA[prop]);
+  for (const prop in _ariaAttributes) reflectNullable(prop, _ariaAttributes[prop]);
 
   P = HTMLOListElement.prototype;
   reflectBool("reversed", "reversed");
@@ -6696,12 +9133,13 @@ class DOMImplementation {
     return doc;
   }
   createDocument(namespace, qualifiedName, doctype) {
+    if (arguments.length < 2) throw new TypeError("createDocument requires a namespace and qualified name");
     const ns = namespace == null ? null : String(namespace);
     const contentType = ns === "http://www.w3.org/1999/xhtml"
       ? "application/xhtml+xml"
       : (ns === "http://www.w3.org/2000/svg" ? "image/svg+xml" : "application/xml");
     const doc = _createDetachedDocument(contentType, true);
-    const name = qualifiedName == null ? "" : String(qualifiedName);
+    const name = qualifiedName === null ? "" : String(qualifiedName);
     const element = name === "" ? null : doc.createElementNS(ns, name);
     if (doctype != null) doc.appendChild(doctype);
     if (element) doc.appendChild(element);
@@ -6716,20 +9154,17 @@ class DOMImplementation {
     if (name === "" || /[\t\n\f\r >]/.test(name)) {
       throw new DOMException("The qualified name '" + name + "' contains an invalid character", "InvalidCharacterError");
     }
-    const dt = new DocumentType(
-      +_dom("create_doctype", name, publicId === undefined ? "" : String(publicId)),
-      name,
-      publicId === undefined ? "" : String(publicId),
-      systemId === undefined ? "" : String(systemId)
-    );
+    const pub = publicId === undefined ? "" : String(publicId);
+    const sys = systemId === undefined ? "" : String(systemId);
+    const dt = new DocumentType(+_dom("create_doctype", name, JSON.stringify([pub, sys])), name, pub, sys);
     _seedDetachedTreeState(dt);
     _cache.set(dt._nid, dt);
     return _stampNodeDocument(dt, this.#doc);
   }
   hasFeature() { return true; }
-  get [Symbol.toStringTag]() { return "DOMImplementation"; }
 }
 
+const _documentURLs = new WeakMap();
 const _documentInstances = new WeakMap();
 const _documentRootState = Function.prototype.call.bind(WeakMap.prototype.get);
 const _setDocumentRootState = Function.prototype.call.bind(WeakMap.prototype.set);
@@ -6741,20 +9176,286 @@ function _documentPart(receiver, name, command) {
   if (root === undefined) throw new TypeError('Illegal invocation');
   return _wrapEl(+_dom(command, root.nid, root.element ? 'element' : ''));
 }
+const _validElementLocalName = /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\uFFFF][A-Za-z0-9.:_\u0080-\uFFFF-]*)$/;
+function _createNamespaceElement(doc, namespace, qualified, localName, qualifiedName) {
+  const nid = +_dom("create_element_ns", namespace + "\0" + qualified, qualifiedName ? "" : "local");
+  const C = _elementClassForKnownName(namespace, localName);
+  const el = new C(nid, _htmlInterfaceToken);
+  el._tagName = namespace === "http://www.w3.org/1999/xhtml" && !_isXMLDocument(doc)
+    ? qualified.replace(/[a-z]/g, c => c.toUpperCase()) : qualified;
+  el._lname = localName;
+  el._ns = namespace;
+  el._nullNamespaceAttrs = new Map();
+  _seedDetachedTreeState(el);
+  _cache.set(nid, el);
+  return _stampNodeDocument(el, doc);
+}
+
+const _traversalToken = Symbol("traversal");
+class _Traversal {
+  #root;
+  #mask;
+  #filter;
+  #active = false;
+  constructor(token, root, mask, filter) {
+    if (token !== _traversalToken) throw new TypeError("Illegal constructor");
+    this.#root = root;
+    this.#mask = mask >>> 0;
+    if (filter != null && typeof filter !== "object" && typeof filter !== "function") {
+      throw new TypeError("NodeFilter must be an object");
+    }
+    this.#filter = filter;
+  }
+  get root() { return this.#root; }
+  get whatToShow() { return this.#mask; }
+  get filter() { return this.#filter; }
+  _filter(node) {
+    if (this.#active) throw new DOMException("Recursive node filter", "InvalidStateError");
+    if (!((this.#mask >>> (node.nodeType - 1)) & 1)) return 3;
+    if (!this.#filter) return 1;
+    this.#active = true;
+    try {
+      const callback = this.#filter;
+      const value = typeof callback === "function" ? callback(node) : callback.acceptNode(node);
+      return value & 0xffff;
+    } finally {
+      this.#active = false;
+    }
+  }
+}
+function _traversalStep(step, root, node) {
+  if (_nodeCacheGet(node._nid) === node && _nodeCacheGet(root._nid) === root) {
+    return _wrap(+_dom(step, root._nid, node._nid));
+  }
+  return _adoptionAuthority(node)?.step(step, root, node) || null;
+}
+globalThis.TreeWalker = class TreeWalker extends _Traversal {
+  #current;
+  constructor(token, root, mask, filter) {
+    super(token, root, mask, filter);
+    this.#current = root;
+  }
+  get currentNode() { return this.#current; }
+  set currentNode(node) {
+    _requireNodeArgument(node, "currentNode", 1, "TreeWalker");
+    this.#current = node;
+  }
+  _accept(node) { return this._filter(node) === 1; }
+  nextNode() {
+    let node = _traversalStep("next_in_subtree", this.root, this.currentNode);
+    while (node) {
+      const verdict = this._filter(node);
+      if (verdict === 1) { this.currentNode = node; return node; }
+      // FILTER_REJECT skips the node AND its subtree; FILTER_SKIP (and any
+      // other non-accept value) skips only the node.
+      const step = verdict === 2 ? "next_after_subtree" : "next_in_subtree";
+      node = _traversalStep(step, this.root, node);
+    }
+    return null;
+  }
+  // DOM 6.1 "previousNode", implemented as specified (issue #462). The old
+  // version looked at exactly one candidate (the previous sibling's
+  // deepest last child) and returned null the moment it was filtered out,
+  // so a backward walk died mid-tree the way nextNode used to before #432.
+  //
+  // Unlike nextNode this stays in JS rather than using a DOM traversal op:
+  // the descent into last children has to stop on FILTER_REJECT, so the
+  // filter is consulted at every step anyway and there is no run of
+  // crossings for a native helper to collapse.
+  previousNode() {
+    let node = this.currentNode;
+    while (node !== this.root) {
+      let sibling = node.previousSibling;
+      while (sibling) {
+        node = sibling;
+        let verdict = this._filter(node);
+        // Descend to the deepest last descendant, but never into a rejected
+        // subtree: that is what makes REJECT prune backwards as well.
+        while (verdict !== 2 && node.lastChild) {
+          node = node.lastChild;
+          verdict = this._filter(node);
+        }
+        if (verdict === 1) { this.currentNode = node; return node; }
+        sibling = node.previousSibling;
+      }
+      const parent = node.parentNode;
+      // Reaching root (or a detached node) ends the walk: root is never
+      // returned by a backward traversal.
+      if (!parent || node === this.root) return null;
+      node = parent;
+      if (node === this.root) return null;
+      if (this._filter(node) === 1) { this.currentNode = node; return node; }
+    }
+    return null;
+  }
+  // DOM 6.1 "traverse children" (issue #469). The movers used to step
+  // straight to the next sibling when a node was not accepted, so a
+  // FILTER_SKIP node hid its children instead of exposing them. `edge` and
+  // `step` pick the direction: first/next for forward, last/previous for
+  // backward.
+  _traverseChildren(edge, step) {
+    let node = this.currentNode[edge];
+    while (node) {
+      const verdict = this._filter(node);
+      if (verdict === 1) { this.currentNode = node; return node; }
+      // Only SKIP leaves the children eligible; REJECT prunes the subtree.
+      if (verdict === 3) {
+        const child = node[edge];
+        if (child) { node = child; continue; }
+      }
+      // Subtree exhausted: step sideways, climbing out without passing
+      // root or the node the walk started from.
+      while (node) {
+        const sibling = node[step];
+        if (sibling) { node = sibling; break; }
+        const parent = node.parentNode;
+        if (!parent || parent === this.root || parent === this.currentNode) return null;
+        node = parent;
+      }
+    }
+    return null;
+  }
+  // DOM 6.1 "traverse siblings" (issue #469).
+  _traverseSiblings(edge, step) {
+    let node = this.currentNode;
+    if (node === this.root) return null;
+    for (;;) {
+      let sibling = node[step];
+      while (sibling) {
+        node = sibling;
+        const verdict = this._filter(node);
+        if (verdict === 1) { this.currentNode = node; return node; }
+        // Descend into a skipped sibling's subtree; a rejected one is
+        // off-limits, and a childless one has nothing to descend into.
+        sibling = node[edge];
+        if (verdict === 2 || !sibling) sibling = node[step];
+      }
+      node = node.parentNode;
+      if (!node || node === this.root) return null;
+      // An accepted parent is where the walk would go next, so there is no
+      // sibling to return.
+      if (this._filter(node) === 1) return null;
+    }
+  }
+  firstChild() { return this._traverseChildren('firstChild', 'nextSibling'); }
+  lastChild() { return this._traverseChildren('lastChild', 'previousSibling'); }
+  nextSibling() { return this._traverseSiblings('firstChild', 'nextSibling'); }
+  previousSibling() { return this._traverseSiblings('lastChild', 'previousSibling'); }
+  // DOM 6.1 "parentNode" (issue #475). The old version looked only at the
+  // immediate parent, so it couldn't climb past a skipped ancestor; it also
+  // excluded `root` as a result yet stepped to root's own parent when
+  // currentNode was root, returning a node OUTSIDE the walker's subtree.
+  // The loop's `node !== this.root` guard is what keeps the walk inside
+  // root while still allowing root itself to be returned.
+  parentNode() {
+    let node = this.currentNode;
+    while (node && node !== this.root) {
+      node = node.parentNode;
+      if (node && this._accept(node)) { this.currentNode = node; return node; }
+    }
+    return null;
+  }
+};
+
+const _iterators = new Set();
+const _iteratorFinalizer = new FinalizationRegistry(handle => handle.registry.delete(handle.ref));
+const _iteratorState = new WeakMap();
+function _iteratorRemoving(node, allChildren = false) {
+  for (const ref of _iterators) {
+    const state = ref.deref();
+    if (!state) { _iterators.delete(ref); continue; }
+    if ((!allChildren || node !== state.root) && _rngIsInclusiveAncestor(node, state.root)) continue;
+    for (const pointer of [state.reference, state.candidate]) {
+      if (!pointer || !_rngIsInclusiveAncestor(node, pointer.node)) continue;
+      if (allChildren) {
+        if (pointer.node === node) continue;
+        if (pointer.before) {
+          const next = _wrap(+_dom("next_after_subtree", state.root._nid, node._nid));
+          if (next) { pointer.node = next; continue; }
+        }
+        pointer.node = node;
+      } else {
+        if (pointer.before) {
+          const next = _wrap(+_dom("next_after_subtree", state.root._nid, node._nid));
+          if (next) { pointer.node = next; continue; }
+        }
+        pointer.node = _wrap(+_dom("prev_in_subtree", state.root._nid, node._nid));
+      }
+      pointer.before = false;
+    }
+  }
+}
+globalThis.NodeIterator = class NodeIterator extends _Traversal {
+  constructor(token, root, mask, filter) {
+    super(token, root, mask, filter);
+    const state = {root, reference:{node:root, before:true}, candidate:null};
+    _iteratorState.set(this, state);
+    const ref = new WeakRef(state);
+    const registry = _nodeCacheGet(root._nid) === root ? _iterators : _adoptionAuthority(root)?.iterators || _iterators;
+    state.handle = {ref, registry};
+    registry.add(ref);
+    _iteratorFinalizer.register(state, state.handle);
+  }
+  get referenceNode() { return _iteratorState.get(this).reference.node; }
+  get pointerBeforeReferenceNode() { return _iteratorState.get(this).reference.before; }
+  _traverse(forward) {
+    const state = _iteratorState.get(this);
+    const pointer = {...state.reference};
+    const previous = state.candidate;
+    state.candidate = pointer;
+    try {
+      for (;;) {
+        if (forward !== pointer.before) {
+          const step = forward ? "next_in_subtree" : "prev_in_subtree";
+          const next = _traversalStep(step, state.root, pointer.node);
+          if (!next) return null;
+          pointer.node = next;
+        }
+        pointer.before = !forward;
+        const node = pointer.node;
+        if (this._filter(node) === 1) {
+          state.reference = pointer;
+          return node;
+        }
+      }
+    } finally {
+      state.candidate = previous;
+    }
+  }
+  nextNode() { return this._traverse(true); }
+  previousNode() { return this._traverse(false); }
+  detach() {}
+};
+
 class Document extends Node {
-  constructor(nid) {
-    super(nid);
-    _setDocumentRootState(_documentInstances, this, { nid:typeof nid === 'number' ? nid : -1, element:false });
+  get textContent() { return null; }
+  set textContent(value) {}
+  constructor(nid, token) {
+    const detached = token !== _domImplementationToken;
+    super(detached ? +_dom("create_detached_document") : nid);
+    _setDocumentRootState(_documentInstances, this, { nid:this._nid, element:false });
+    if (detached) {
+      this._detached = true;
+      this._contentType = "application/xml";
+      _seedDetachedTreeState(this);
+      _cache.set(this._nid, this);
+      _registerForeignDocument();
+    }
   }
   get timeline() {
+    const member = _documentRealmMember(this, 'timeline');
+    if (member) return Reflect.apply(member, this, []);
     if (!this._timeline) {
       this._timeline = new DocumentTimeline();
     }
     return this._timeline;
   }
   getAnimations() {
-    return Array.from(_waapiAnimations).filter(animation => animation.playState !== 'idle'
-      && (animation.playState !== 'finished' || animation.effect?._timing.fill === 'forwards' || animation.effect?._timing.fill === 'both'));
+    if (this.nodeType === 9) {
+      const member = _documentRealmMember(this, 'getAnimations');
+      if (member) return Reflect.apply(member, this, []);
+    }
+    return _listedAnimations().filter(animation => _relevantAnimation(animation) && animation.effect.target.getRootNode() === this);
   }
   get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); }
   get children() {
@@ -6805,9 +9506,12 @@ class Document extends Node {
     title.textContent = value;
   }
   get URL() {
-    if (this._detached) return this._documentURL || "about:blank";
+    if (this._detached) return this._documentURL ?? "about:blank";
     const get = _documentRealmMember(this, 'URL');
-    return get ? Reflect.apply(get, this, []) : (_domParse("document_url") ?? "");
+    if (get) return Reflect.apply(get, this, []);
+    const url = _domParse("document_url");
+    if (url && _realmFrameId) _documentURLs.set(this, url);
+    return url || _documentURLs.get(this) || "";
   }
   get documentURI() { return this.URL; }
   get domain() {
@@ -6874,9 +9578,6 @@ class Document extends Node {
     if (get) return Reflect.apply(get, this, []);
     // An explicit type set by DOMParser/createDocument wins.
     if (this._contentType) return this._contentType;
-    // `new Document()` (the WHATWG constructor, no backing node id) creates an
-    // XML document, so createCDATASection/etc. must not throw. Live documents
-    // wrapped from the tree carry a real nid and fall through to URL-derived.
     if (this._nid === undefined || this._nid === null) return "application/xml";
     // The main resource's own MIME type wins over the URL: a text/plain or
     // text/markdown response must not report text/html just because its URL
@@ -6921,28 +9622,67 @@ class Document extends Node {
     return _wrapEl(+_dom("get_element_by_id", needle));
   }
   querySelector(s) {
+    s = _selectorsArgument(arguments, 'querySelector');
     const method = _documentRealmMember(this, 'querySelector');
     if (method) return Reflect.apply(method, this, [s]);
-    if (this._detached) return _wrapEl(+_dom("query_selector_scoped", this._nid, s));
-    return _wrapEl(+_dom("query_selector", s));
+    if (this._detached) return _wrapEl(+_selectorResult("query_selector_scoped", this._nid, s));
+    return _wrapEl(+_selectorResult("query_selector", s));
   }
   querySelectorAll(s) {
+    s = _selectorsArgument(arguments, 'querySelectorAll');
     const method = _documentRealmMember(this, 'querySelectorAll');
     if (method) return Reflect.apply(method, this, [s]);
-    const ids = (this._detached
-      ? _domParse("query_selector_all_scoped", this._nid, s)
-      : _domParse("query_selector_all", s)) || [];
+    const ids = JSON.parse(this._detached
+      ? _selectorResult("query_selector_all_scoped", this._nid, s)
+      : _selectorResult("query_selector_all", s)) ?? [];
     return _nodeList(ids.map(_wrapEl).filter(Boolean));
   }
-  getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
+  getElementsByTagName(name) { return _tagCollection(this, null, String(name)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
   getElementsByName(name) { return this.querySelectorAll('[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]'); }
   evaluate(expression, contextNode, namespaceResolver, type, result) {
     return _makeXPathResult(type, _xpathFindNodes(expression, contextNode || this));
   }
   createElement(t) {
-    const localName = String(t).toLowerCase();
-    const nid = +_dom("create_element", localName);
+    const options = arguments[1];
+    const value = options && typeof options === "object" ? options.is : undefined;
+    const is = value === undefined ? null : String(value);
+    const scoped = options && typeof options === "object" ? options.customElementRegistry : undefined;
+    if (scoped !== undefined) {
+      if (scoped !== null && !(scoped instanceof CustomElementRegistry)) throw new TypeError("Failed to execute 'createElement' on 'Document': member customElementRegistry is not of type 'CustomElementRegistry'.");
+      if (is !== null) throw new DOMException("Failed to execute 'createElement' on 'Document': 'is' and 'customElementRegistry' cannot both be given.", "NotSupportedError");
+      if (scoped && !scoped._isScoped && scoped !== _documentCustomRegistry) throw new DOMException("Failed to execute 'createElement' on 'Document': the registry is not scoped.", "NotSupportedError");
+    }
+    const name = String(t);
+    if (!_validElementLocalName.test(name)) throw new DOMException("Invalid element name", "InvalidCharacterError");
+    if (this instanceof _nativeXMLDocument || _isXMLDocument(this)) {
+      const ns = this.contentType === "application/xhtml+xml" ? "http://www.w3.org/1999/xhtml" : "";
+      return _createNamespaceElement(this, ns, name, name, false);
+    }
+    const localName = name.replace(/[A-Z]/g, c => c.toLowerCase());
+    const registry = scoped !== undefined ? scoped : _documentCustomRegistry;
+    let failed = false;
+    if (arguments[2] !== _directConstruction && !this._detached && registry?._registry.has(localName) && !registry._extends.has(localName)) {
+      try {
+        const outer = _constructingRegistry;
+        _constructingRegistry = registry;
+        let element;
+        try { element = Reflect.construct(registry._registry.get(localName), []); }
+        finally { _constructingRegistry = outer; }
+        if (!_isDomNode(element) || element.nodeType !== 1 || element.namespaceURI !== "http://www.w3.org/1999/xhtml") {
+          throw new TypeError("Custom element constructor must return an HTMLElement");
+        }
+        if (element.attributes.length || element.firstChild || element.parentNode || element.ownerDocument !== this || element.localName !== localName) {
+          throw new DOMException("Invalid custom element construction result", "NotSupportedError");
+        }
+        return element;
+      } catch (error) {
+        _reportBrowserException(error);
+        failed = true;
+      }
+    }
+    const nid = +_dom("create_element", localName, is);
+    if (is === "") _dom("set_custom_element_is", nid, is);
     const C = _elementClassForKnownName(
       "http://www.w3.org/1999/xhtml",
       localName,
@@ -6962,47 +9702,39 @@ class Document extends Node {
       el._templateContent = this.createDocumentFragment();
       el._templateContent._fragmentContext = 'template';
     }
-    const definition = globalThis.customElements?._registry?.get(localName);
-    if (el && definition) globalThis.customElements._upgradeElement(el, definition);
+    if (is !== null) el._customIs = is;
+    if (arguments[2] !== _directConstruction) el._customRegistry = registry;
+    if (failed) el.__customUpgradeFailed = el.__customUpgraded = true;
+    else if (!this._detached && arguments[2] !== _directConstruction && registry?._registry.size) {
+      registry._upgradeCandidate(el);
+    }
     return el;
   }
   createElementNS(ns, t) {
     const namespace = ns == null ? null : String(ns);
     const qualified = String(t);
-    _ns_validateQualifiedName(namespace == null ? "" : namespace, qualified);
-    if (namespace === "http://www.w3.org/1999/xhtml" && qualified === qualified.toLowerCase() && !qualified.includes(':')) {
-      const el = this.createElement(qualified);
-      if (el) el._ns = namespace;
-      return el;
+    const colon = qualified.indexOf(":");
+    const prefix = colon === -1 ? null : qualified.slice(0, colon);
+    const localName = colon === -1 ? qualified : qualified.slice(colon + 1);
+    if ((prefix !== null && (!prefix || /[\0\t\n\f\r />]/.test(prefix))) || !_validElementLocalName.test(localName)) {
+      throw new DOMException("Invalid element name", "InvalidCharacterError");
     }
-    const nid = +_dom(
-      "create_element_ns",
-      (namespace == null ? "" : namespace) + "\0" + qualified,
-    );
-    const effectiveNamespace = namespace == null ? "" : namespace;
-    const localName = qualified.includes(":")
-      ? qualified.slice(qualified.indexOf(":") + 1)
-      : qualified;
-    const C = _elementClassForKnownName(effectiveNamespace, localName);
-    const el = new C(nid, _htmlInterfaceToken);
-    el._tagName = effectiveNamespace === "http://www.w3.org/1999/xhtml" ? qualified.toUpperCase() : qualified;
-    el._lname = localName;
-    el._ns = effectiveNamespace;
-    el._nullNamespaceAttrs = new Map();
-    _seedDetachedTreeState(el);
-    _cache.set(nid, el);
-    return _stampNodeDocument(el, this);
+    _validateNamespace(namespace, qualified, prefix);
+    if (namespace === "http://www.w3.org/1999/xhtml" && !prefix && !/[A-Z]/.test(localName) && !_isXMLDocument(this)) {
+      return this.createElement(localName, arguments[2]);
+    }
+    return _createNamespaceElement(this, namespace || "", qualified, localName, true);
   }
   createTextNode(t) {
     const nid = +_dom("create_text_node", String(t));
-    const n = new Text(nid);
+    const n = new Text(nid, _characterDataToken);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
     return _stampNodeDocument(n, this);
   }
   createComment(t) {
-    const nid = +_dom("create_comment_node", String(t ?? ""));
-    const n = new Comment(nid);
+    const nid = +_dom("create_comment_node", String(t));
+    const n = new Comment(nid, _characterDataToken);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
     return _stampNodeDocument(n, this);
@@ -7017,7 +9749,7 @@ class Document extends Node {
     if (str.indexOf("]]>") !== -1) {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
-    const nid = +_dom("create_text_node", str);
+    const nid = +_dom("create_cdata_section", str);
     const n = new CDATASection(nid);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
@@ -7097,213 +9829,29 @@ class Document extends Node {
   dispatchEvent(event) {
     return _domEventDispatch(this, event, true);
   }
-  createTreeWalker(root, whatToShow, filter) {
-    // whatToShow is unsigned long; default SHOW_ALL only when the arg is omitted.
-    // An explicit 0 (show nothing) must stay 0, not become SHOW_ALL.
-    whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
-    const walker = {
-      root: root,
-      currentNode: root,
-      whatToShow: whatToShow,
-      filter: filter || null,
-      // Three-valued per NodeFilter: 1 ACCEPT, 2 REJECT, 3 SKIP. REJECT and
-      // SKIP both mean "don't return this node", but only REJECT prunes its
-      // descendants, so nextNode() needs to tell them apart (issue #461).
-      // A node filtered out by whatToShow is a SKIP: the spec never consults
-      // the filter for it, and its descendants stay eligible.
-      _filter(node) {
-        const nodeType = node.nodeType;
-        if (!((whatToShow >> (nodeType - 1)) & 1)) return 3;
-        if (this.filter) {
-          if (typeof this.filter === 'function') return this.filter(node);
-          if (this.filter.acceptNode) return this.filter.acceptNode(node);
-        }
-        return 1;
-      },
-      _accept(node) { return this._filter(node) === 1; },
-      nextNode() {
-        let node = _wrap(+_dom("next_in_subtree", this.root._nid, this.currentNode._nid));
-        while (node) {
-          const verdict = this._filter(node);
-          if (verdict === 1) { this.currentNode = node; return node; }
-          // FILTER_REJECT skips the node AND its subtree; FILTER_SKIP (and any
-          // other non-accept value) skips only the node.
-          const step = verdict === 2 ? "next_after_subtree" : "next_in_subtree";
-          node = _wrap(+_dom(step, this.root._nid, node._nid));
-        }
-        return null;
-      },
-      // DOM 6.1 "previousNode", implemented as specified (issue #462). The old
-      // version looked at exactly one candidate (the previous sibling's
-      // deepest last child) and returned null the moment it was filtered out,
-      // so a backward walk died mid-tree the way nextNode used to before #432.
-      //
-      // Unlike nextNode this stays in JS rather than using a DOM traversal op:
-      // the descent into last children has to stop on FILTER_REJECT, so the
-      // filter is consulted at every step anyway and there is no run of
-      // crossings for a native helper to collapse.
-      previousNode() {
-        let node = this.currentNode;
-        while (node !== this.root) {
-          let sibling = node.previousSibling;
-          while (sibling) {
-            node = sibling;
-            let verdict = this._filter(node);
-            // Descend to the deepest last descendant, but never into a rejected
-            // subtree: that is what makes REJECT prune backwards as well.
-            while (verdict !== 2 && node.lastChild) {
-              node = node.lastChild;
-              verdict = this._filter(node);
-            }
-            if (verdict === 1) { this.currentNode = node; return node; }
-            sibling = node.previousSibling;
-          }
-          const parent = node.parentNode;
-          // Reaching root (or a detached node) ends the walk: root is never
-          // returned by a backward traversal.
-          if (!parent || node === this.root) return null;
-          node = parent;
-          if (node === this.root) return null;
-          if (this._filter(node) === 1) { this.currentNode = node; return node; }
-        }
-        return null;
-      },
-      // DOM 6.1 "traverse children" (issue #469). The movers used to step
-      // straight to the next sibling when a node was not accepted, so a
-      // FILTER_SKIP node hid its children instead of exposing them. `edge` and
-      // `step` pick the direction: first/next for forward, last/previous for
-      // backward.
-      _traverseChildren(edge, step) {
-        let node = this.currentNode[edge];
-        while (node) {
-          const verdict = this._filter(node);
-          if (verdict === 1) { this.currentNode = node; return node; }
-          // Only SKIP leaves the children eligible; REJECT prunes the subtree.
-          if (verdict === 3) {
-            const child = node[edge];
-            if (child) { node = child; continue; }
-          }
-          // Subtree exhausted: step sideways, climbing out without passing
-          // root or the node the walk started from.
-          while (node) {
-            const sibling = node[step];
-            if (sibling) { node = sibling; break; }
-            const parent = node.parentNode;
-            if (!parent || parent === this.root || parent === this.currentNode) return null;
-            node = parent;
-          }
-        }
-        return null;
-      },
-      // DOM 6.1 "traverse siblings" (issue #469).
-      _traverseSiblings(edge, step) {
-        let node = this.currentNode;
-        if (node === this.root) return null;
-        for (;;) {
-          let sibling = node[step];
-          while (sibling) {
-            node = sibling;
-            const verdict = this._filter(node);
-            if (verdict === 1) { this.currentNode = node; return node; }
-            // Descend into a skipped sibling's subtree; a rejected one is
-            // off-limits, and a childless one has nothing to descend into.
-            sibling = node[edge];
-            if (verdict === 2 || !sibling) sibling = node[step];
-          }
-          node = node.parentNode;
-          if (!node || node === this.root) return null;
-          // An accepted parent is where the walk would go next, so there is no
-          // sibling to return.
-          if (this._filter(node) === 1) return null;
-        }
-      },
-      firstChild() { return this._traverseChildren('firstChild', 'nextSibling'); },
-      lastChild() { return this._traverseChildren('lastChild', 'previousSibling'); },
-      nextSibling() { return this._traverseSiblings('firstChild', 'nextSibling'); },
-      previousSibling() { return this._traverseSiblings('lastChild', 'previousSibling'); },
-      // DOM 6.1 "parentNode" (issue #475). The old version looked only at the
-      // immediate parent, so it couldn't climb past a skipped ancestor; it also
-      // excluded `root` as a result yet stepped to root's own parent when
-      // currentNode was root, returning a node OUTSIDE the walker's subtree.
-      // The loop's `node !== this.root` guard is what keeps the walk inside
-      // root while still allowing root itself to be returned.
-      parentNode() {
-        let node = this.currentNode;
-        while (node && node !== this.root) {
-          node = node.parentNode;
-          if (node && this._accept(node)) { this.currentNode = node; return node; }
-        }
-        return null;
-      },
-    };
-    return walker;
+  createTreeWalker(root, whatToShow = 0xffffffff, filter = null) {
+    _requireNodeArgument(root, "createTreeWalker", 1, "Document");
+    return new TreeWalker(_traversalToken, root, whatToShow, filter);
   }
-  // A real NodeIterator (DOM 6.2), not a TreeWalker in disguise (issue #467).
-  // The two differ in more than naming: an iterator's pointer starts *before*
-  // its root, so the first nextNode() returns the root itself, and it exposes
-  // referenceNode/pointerBeforeReferenceNode/detach rather than a TreeWalker's
-  // currentNode and child/sibling movers.
-  createNodeIterator(root, whatToShow, filter) {
-    // whatToShow is unsigned long; default SHOW_ALL only when the arg is
-    // omitted. An explicit 0 (show nothing) must stay 0, not become SHOW_ALL.
-    whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
-    return {
-      root: root,
-      referenceNode: root,
-      pointerBeforeReferenceNode: true,
-      whatToShow: whatToShow,
-      filter: filter || null,
-      // NodeIterator prunes nothing: FILTER_REJECT behaves as FILTER_SKIP, so
-      // unlike the TreeWalker only "accepted or not" matters here.
-      _accept(node) {
-        if (!((whatToShow >> (node.nodeType - 1)) & 1)) return false;
-        if (this.filter) {
-          if (typeof this.filter === 'function') return this.filter(node) === 1;
-          if (this.filter.acceptNode) return this.filter.acceptNode(node) === 1;
-        }
-        return true;
-      },
-      // DOM 6.2 "traverse". The pointer sits either before or after
-      // referenceNode, which is why reversing direction re-yields the current
-      // node instead of stepping over it.
-      _traverse(forward) {
-        let node = this.referenceNode;
-        let before = this.pointerBeforeReferenceNode;
-        for (;;) {
-          if (forward === before) {
-            // Consume the pointer's side without moving: it flips to the other
-            // side of the node it already references.
-            before = !before;
-          } else {
-            const step = forward ? "next_in_subtree" : "prev_in_subtree";
-            const next = _wrap(+_dom(step, this.root._nid, node._nid));
-            // A failed traversal leaves referenceNode and the pointer
-            // untouched, so the iterator can be resumed in either direction.
-            if (!next) return null;
-            node = next;
-          }
-          if (this._accept(node)) break;
-        }
-        this.referenceNode = node;
-        this.pointerBeforeReferenceNode = before;
-        return node;
-      },
-      nextNode() { return this._traverse(true); },
-      previousNode() { return this._traverse(false); },
-      // Legacy no-op since DOM4, but older library code still calls it and
-      // used to hit "detach is not a function".
-      detach() {},
-    };
+  createNodeIterator(root, whatToShow = 0xffffffff, filter = null) {
+    _requireNodeArgument(root, "createNodeIterator", 1, "Document");
+    return new NodeIterator(_traversalToken, root, whatToShow, filter);
   }
   getSelection() { return this.defaultView ? _selectionFor(this) : null; }
   get activeElement() {
     if (this._detached) return this.body;
-    return globalThis.__obscura_focused || this.body;
+    return _activeElementIn(this) || this.body;
   }
-  // The element that scrolls the viewport, and where the page offset lives
-  // (issue #468). Standards mode, so documentElement; quirks mode would be
-  // body, but we never parse in quirks mode.
-  get scrollingElement() { return this.documentElement; }
+  get scrollingElement() {
+    if (this.compatMode !== "BackCompat") return this.documentElement;
+    const body = this.body;
+    if (!body) return null;
+    const style = getComputedStyle(body);
+    if (style.display === 'none' || style.display === 'contents') return body;
+    const parent = getComputedStyle(body.parentElement);
+    const scrollable = axis => (parent[axis] || 'visible') !== 'visible' && !['visible','clip'].includes(style[axis] || 'visible');
+    return scrollable('overflowX') || scrollable('overflowY') ? null : body;
+  }
   get implementation() {
     if (!this._implementation) {
       this._implementation = new DOMImplementation(_domImplementationToken, this);
@@ -7454,6 +10002,8 @@ function _insertWrittenNodes(doc, placements) {
 // Preserve the receiver realm's implementations even if a membrane remaps the
 // document's public prototype. The ordinary own-document path makes no op call.
 function _documentRealmMember(receiver, name) {
+  const binding = _localAddress(receiver);
+  if (binding) return binding.view === _adoptionView ? undefined : binding.view.documentMember(name);
   return receiver === _document ? undefined
     : __obscuraCore.ops.op_document_realm_member(receiver, name, _realmFrameId);
 }
@@ -7473,21 +10023,31 @@ class DocumentFragment extends Node {
   get nodeType() { return 11; }
   get nodeName() { return "#document-fragment"; }
   get innerHTML() { return _domParse("inner_html", this._nid) ?? ""; }
-  set innerHTML(v) {
+  set innerHTML(v) { DocumentFragment.prototype[_setInnerHTML].call(this, v, false); }
+  [_setInnerHTML](v, declarative) {
+    if (declarative) _mayHaveShadowRoots = true;
     const html = String(v ?? "");
     const leavingCustomElements = _connectedCustomElementsIn(this, false);
-    if (this._fragmentContext) {
-      _dom("set_inner_html_context", this._nid, _fragmentContextPayload(this._fragmentContext, html));
+    if (_iterators.size) _iteratorRemoving(this, true);
+    _rangeReplaceChildren(this);
+    const context = this._fragmentContext || this.host;
+    if (context) {
+      _dom("set_inner_html_context", this._nid, _fragmentContextPayload(context, html), false, declarative);
     } else {
       _dom("set_inner_html", this._nid, html);
     }
     _connectInsertedResources(this, html);
-    _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
+    _disconnectCustomElements(leavingCustomElements);
+    if (_formAssociatedRefs.size) _refreshFormAssociatedElements();
   }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) {
+    s = _selectorsArgument(arguments, 'querySelector');
+    return _wrapEl(+_selectorResult("query_selector_scoped", this._nid, s));
+  }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
+    s = _selectorsArgument(arguments, 'querySelectorAll');
+    const ids = JSON.parse(_selectorResult("query_selector_all_scoped", this._nid, s)) ?? [];
     return _relevantNodeList(this, _nodeList(ids.map(_wrapEl).filter(Boolean)));
   }
   get children() {
@@ -7517,6 +10077,8 @@ class DocumentFragment extends Node {
 }
 
 class DocumentType extends Node {
+  get textContent() { return null; }
+  set textContent(value) {}
   constructor(nid, name, publicId, systemId) {
     super(nid);
     this._name = name;
@@ -7532,7 +10094,7 @@ class DocumentType extends Node {
   set nodeValue(v) {}
   cloneNode() {
     const clone = new DocumentType(
-      +_dom("create_doctype", this._name, this._publicId), this._name, this._publicId, this._systemId,
+      +_dom("create_doctype", this._name, JSON.stringify([this._publicId, this._systemId])), this._name, this._publicId, this._systemId,
     );
     _seedDetachedTreeState(clone);
     _cache.set(clone._nid, clone);
@@ -7599,10 +10161,48 @@ class TextTrack extends Node {
     return this._cues;
   }
 }
-class TextTrackList extends Array {
-  item(index) { return this[index] || null; }
+class TextTrackList {
+  constructor(media) {
+    Object.defineProperty(this, '_media', {value: media});
+    const index = key => typeof key === 'string' && String(key >>> 0) === key && +key < 4294967295;
+    return new Proxy(this, {
+      get(target, key, receiver) {
+        return index(key) ? target.item(+key) ?? undefined : Reflect.get(target, key, receiver);
+      },
+      has(target, key) {
+        return index(key) ? +key < target.length : Reflect.has(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        if (!index(key)) return Reflect.getOwnPropertyDescriptor(target, key);
+        const value = target.item(+key);
+        if (value) return {value, writable: false, enumerable: true, configurable: true};
+      },
+      ownKeys(target) {
+        return Array.from(target, (_, i) => String(i)).concat(Reflect.ownKeys(target));
+      },
+      set(target, key, value, receiver) {
+        return !index(key) && Reflect.set(target, key, value, receiver);
+      },
+      defineProperty(target, key, descriptor) {
+        return !index(key) && Reflect.defineProperty(target, key, descriptor);
+      },
+      deleteProperty(target, key) {
+        return index(key) ? +key >= target.length : Reflect.deleteProperty(target, key);
+      },
+    });
+  }
+  *_tracks() {
+    for (const child of this._media.children) {
+      if (child instanceof HTMLTrackElement) yield child.track;
+    }
+    yield* this._media._addedTracks || [];
+  }
+  [Symbol.iterator]() { return this._tracks(); }
+  get length() { return Array.from(this).length; }
+  item(index) { return Array.from(this)[index] || null; }
   getTrackById(id) {
-    return this.find((track) => track && track.id === String(id)) || null;
+    for (const track of this) if (track.id === String(id)) return track;
+    return null;
   }
 }
 function _vttTime(value) {
@@ -7648,7 +10248,15 @@ function _imageEncodingError() {
 // layout/paint. The render-only native op owns responsive candidate selection,
 // fetching, and metadata sniffing; bootstrap owns only the observable request
 // state and event timing.
+const _imageBeforeSourceUpdate = new WeakMap();
+const _pageTransportImages = new WeakSet();
 class HTMLImageElement extends Element {
+  get x() { return this._imagePosition("left", "scrollX"); }
+  get y() { return this._imagePosition("top", "scrollY"); }
+  _imagePosition(edge, scroll) {
+    const rect = this.getClientRects()[0];
+    return rect ? Math.trunc(rect[edge] + (this.ownerDocument.defaultView?.[scroll] || 0)) : 0;
+  }
   constructor(nid) {
     super(nid);
     this._imageRequest = 0;
@@ -7673,18 +10281,11 @@ class HTMLImageElement extends Element {
     }
   }
 
-  get src() {
-    const raw = this.getAttribute("src");
-    if (!raw) return "";
-    try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
-    catch (_error) { return raw; }
-  }
-  set src(value) { this.setAttribute("src", value); }
-
   get currentSrc() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageCurrentSrc;
+    return _imageBeforeSourceUpdate.get(this)?.src
+      ?? (this._imageComplete || !_pageTransportImages.has(this) ? this._imageCurrentSrc : "");
   }
   get complete() {
     this._refreshImageFromCache();
@@ -7694,12 +10295,12 @@ class HTMLImageElement extends Element {
   get naturalWidth() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageNaturalWidth;
+    return _imageBeforeSourceUpdate.get(this)?.width ?? this._imageNaturalWidth;
   }
   get naturalHeight() {
     this._refreshImageFromCache();
     this._queueImageRequest();
-    return this._imageNaturalHeight;
+    return _imageBeforeSourceUpdate.get(this)?.height ?? this._imageNaturalHeight;
   }
   get onload() { return _eventHandlerGet.call(this, 'onload', 'element'); }
   set onload(value) {
@@ -7718,30 +10319,16 @@ class HTMLImageElement extends Element {
 
   get width() {
     const value = Number.parseInt(this.getAttribute("width") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalWidth;
+    return Number.isFinite(value) && value >= 0 ? value
+      : (_imageBeforeSourceUpdate.get(this)?.width ?? this._imageNaturalWidth);
   }
-  set width(value) { this.setAttribute("width", Math.max(0, Number(value) || 0)); }
+
   get height() {
     const value = Number.parseInt(this.getAttribute("height") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalHeight;
+    return Number.isFinite(value) && value >= 0 ? value
+      : (_imageBeforeSourceUpdate.get(this)?.height ?? this._imageNaturalHeight);
   }
-  set height(value) { this.setAttribute("height", Math.max(0, Number(value) || 0)); }
 
-  get srcset() { return this.getAttribute("srcset") || ""; }
-  set srcset(value) { this.setAttribute("srcset", value); }
-  get sizes() { return this.getAttribute("sizes") || ""; }
-  set sizes(value) { this.setAttribute("sizes", value); }
-  get loading() { return this.getAttribute("loading") || "eager"; }
-  set loading(value) { this.setAttribute("loading", value); }
-  get decoding() { return this.getAttribute("decoding") || "auto"; }
-  set decoding(value) { this.setAttribute("decoding", value); }
-  get fetchPriority() { return this.getAttribute("fetchpriority") || "auto"; }
-  set fetchPriority(value) { this.setAttribute("fetchpriority", value); }
-  get crossOrigin() { return this.getAttribute("crossorigin"); }
-  set crossOrigin(value) {
-    if (value === null) this.removeAttribute("crossorigin");
-    else this.setAttribute("crossorigin", value);
-  }
 
   setAttribute(name, value) {
     const normalized = String(name).toLowerCase();
@@ -7781,43 +10368,70 @@ class HTMLImageElement extends Element {
     // preserves the historical non-blocking Image lifecycle so preloaders do
     // not hang while rendering is disabled.
     const hasMetadataLoader = typeof __obscuraCore.ops.op_load_image_metadata === "function";
+    // The previous result remains visible through the source setter's task.
+    // The renderer can still display its pixels after the DOM starts reporting
+    // the pending request at the microtask checkpoint.
+    if (_pageTransportImages.has(this) && this._imageComplete && this._imageCurrentSrc
+        && !_imageBeforeSourceUpdate.has(this)) {
+      _imageBeforeSourceUpdate.set(this, {
+        src: this._imageCurrentSrc,
+        width: this._imageNaturalWidth,
+        height: this._imageNaturalHeight,
+      });
+      queueMicrotask(() => _imageBeforeSourceUpdate.delete(this));
+    }
     this._adoptImageCandidate(hasMetadataLoader ? "" : this.src);
     this._imageCompletionDeferred = true;
     this._refreshImageFromCache(true, true);
     if (!this._imageComplete) this._queueImageRequest();
   }
 
+  _setImageDimensions(width, height) {
+    if (width === this._imageNaturalWidth && height === this._imageNaturalHeight) return;
+    this._imageNaturalWidth = width;
+    this._imageNaturalHeight = height;
+    _domMutationEpoch++;
+  }
+
   _adoptImageCandidate(currentSrc) {
+    _finishQueuedImage(this);
     this._rejectImageDecodes();
     this._imageRequest++;
-    this._imageQueued = false;
-    this._imageNaturalWidth = 0;
-    this._imageNaturalHeight = 0;
+    this._setImageDimensions(0, 0);
     this._imageDecoded = false;
     this._imageCurrentSrc = currentSrc ? String(currentSrc) : "";
     this._imageComplete = !this._imageCurrentSrc;
   }
 
-  _queueImageRequest(reportCachedCompletion = false) {
-    if (this._imageQueued || (this._imageComplete && !reportCachedCompletion)) return;
+  _queueImageRequest(reportCachedCompletion = false, retry = false) {
+    if (this._imageComplete && !reportCachedCompletion && !this._imageQueued) return;
+    if (_checkedParserImages && globalThis.__documentReadyState__ === "interactive"
+        && this.isConnected && this.loading.toLowerCase() !== "lazy") _loadDelayingImages.add(this);
+    if (this._imageQueued) return;
     this._imageQueued = true;
+    _pendingImages.add(this);
+    if (_pendingImages.size === 1) _setImageQueueActive(true);
     const request = this._imageRequest;
-    setTimeout(() => {
+    const run = () => {
       if (request === this._imageRequest && (!this._imageComplete || reportCachedCompletion)) {
         this._runImageRequest(request);
       } else if (request === this._imageRequest) {
-        this._imageQueued = false;
+        _finishQueuedImage(this);
       }
-    }, 1);
+    };
+    // Standalone embedders can install a synchronous resource loader. Keep
+    // that callback on its task so lifecycle reads remain cache-only.
+    if (retry || !_pageTransportImages.has(this)) setTimeout(run, 1);
+    else queueMicrotask(run);
   }
 
   _runImageRequest(request) {
     const finish = (metadata) => {
       if (request !== this._imageRequest) return;
-      this._imageQueued = false;
-      if (metadata && metadata.state === "stale") {
+      _finishQueuedImage(this);
+      if (metadata && (metadata.state === "stale" || metadata.state === "pending")) {
         this._refreshImageFromCache(true);
-        this._queueImageRequest();
+        this._queueImageRequest(false, true);
         return;
       }
       this._applyImageMetadata(metadata, request, true);
@@ -7851,6 +10465,8 @@ class HTMLImageElement extends Element {
       if (typeof op !== "function") return;
       const metadata = JSON.parse(op(this._nid >>> 0, !sourceChanged, _realmFrameId));
       if (!metadata) return;
+      if (metadata.pageTransport) _pageTransportImages.add(this);
+      else _pageTransportImages.delete(this);
       const selected = metadata.currentSrc ? String(metadata.currentSrc) : "";
       if (selected !== this._imageCurrentSrc) {
         this._adoptImageCandidate(selected);
@@ -7870,8 +10486,7 @@ class HTMLImageElement extends Element {
       if ((deferCompletion || this._imageCompletionDeferred) && selected) {
         this._imageComplete = false;
         this._imageDecoded = false;
-        this._imageNaturalWidth = 0;
-        this._imageNaturalHeight = 0;
+        this._setImageDimensions(0, 0);
         return;
       }
       this._applyImageMetadata(metadata, this._imageRequest, false);
@@ -7901,19 +10516,18 @@ class HTMLImageElement extends Element {
     const height = Number(metadata && metadata.height);
     const loaded = !!(metadata && metadata.ok)
       && (typeof __obscuraCore.ops.op_image_metadata !== "function"
-        || (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0));
+        || (Number.isFinite(width) && width >= 0 && Number.isFinite(height) && height >= 0));
     if (loaded) {
       this._imageDecoded = true;
-      this._imageNaturalWidth = Number.isFinite(width) && width > 0 ? Math.round(width) : 0;
-      this._imageNaturalHeight = Number.isFinite(height) && height > 0 ? Math.round(height) : 0;
+      this._setImageDimensions(Number.isFinite(width) && width > 0 ? Math.round(width) : 0,
+        Number.isFinite(height) && height > 0 ? Math.round(height) : 0);
       this._resolveImageDecodes(request);
       if (dispatchEvent) {
         try { this.dispatchEvent(new Event("load")); } catch (_error) {}
       }
     } else {
       this._imageDecoded = false;
-      this._imageNaturalWidth = 0;
-      this._imageNaturalHeight = 0;
+      this._setImageDimensions(0, 0);
       this._rejectImageDecodes(request);
       if (dispatchEvent) {
         try { this.dispatchEvent(new Event("error")); } catch (_error) {}
@@ -7978,6 +10592,11 @@ class HTMLMediaElement extends Element {
   static HAVE_CURRENT_DATA = 2;
   static HAVE_FUTURE_DATA = 3;
   static HAVE_ENOUGH_DATA = 4;
+  // https://html.spec.whatwg.org/multipage/media.html#dom-media-muted: the muted attribute sets the state only when the element is created.
+  constructor(...args) {
+    super(...args);
+    this._muted ??= Element.prototype.hasAttribute.call(this, 'muted');
+  }
   canPlayType(_type) { return ''; }
   load() {}
   play() {
@@ -7987,43 +10606,62 @@ class HTMLMediaElement extends Element {
     ));
   }
   pause() {}
-  get NETWORK_EMPTY() { return HTMLMediaElement.NETWORK_EMPTY; }
-  get NETWORK_IDLE() { return HTMLMediaElement.NETWORK_IDLE; }
-  get NETWORK_LOADING() { return HTMLMediaElement.NETWORK_LOADING; }
-  get NETWORK_NO_SOURCE() { return HTMLMediaElement.NETWORK_NO_SOURCE; }
-  get HAVE_NOTHING() { return HTMLMediaElement.HAVE_NOTHING; }
-  get HAVE_METADATA() { return HTMLMediaElement.HAVE_METADATA; }
-  get HAVE_CURRENT_DATA() { return HTMLMediaElement.HAVE_CURRENT_DATA; }
-  get HAVE_FUTURE_DATA() { return HTMLMediaElement.HAVE_FUTURE_DATA; }
-  get HAVE_ENOUGH_DATA() { return HTMLMediaElement.HAVE_ENOUGH_DATA; }
   get paused() { return true; }
   get ended() { return false; }
   get networkState() { return HTMLMediaElement.NETWORK_EMPTY; }
   get readyState() { return HTMLMediaElement.HAVE_NOTHING; }
   get error() { return null; }
   get seeking() { return false; }
-  get currentTime() { return 0; }
-  set currentTime(v) {}
-  get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
-  get src() {
-    const raw = this.getAttribute("src");
-    if (!raw) return "";
-    try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
-    catch (_error) { return raw; }
+  get currentTime() { return this._defaultPlaybackPosition ?? 0; }
+  set currentTime(value) {
+    value = +value;
+    if (!Number.isFinite(value)) throw new TypeError('Expected a finite playback position');
+    this._defaultPlaybackPosition = value;
   }
-  set src(v) { this.setAttribute('src', v); }
+  get playbackRate() { return this._playbackRate ?? 1; }
+  set playbackRate(value) { this._setRate('_playbackRate', value); }
+  get defaultPlaybackRate() { return this._defaultPlaybackRate ?? 1; }
+  set defaultPlaybackRate(value) { this._setRate('_defaultPlaybackRate', value); }
+  _setRate(field, value) {
+    value = +value;
+    if (!Number.isFinite(value)) throw new TypeError('Expected a finite playback rate');
+    if (value !== 0 && (value < 0.0625 || value > 16)) {
+      throw new DOMException('Unsupported playback rate', 'NotSupportedError');
+    }
+    if ((this[field] ?? 1) === value) return;
+    this[field] = value;
+    setTimeout(() => this.dispatchEvent(new Event('ratechange')), 0);
+  }
+  get duration() { return NaN; }
+  get volume() { return this._volume ?? 1; }
+  set volume(value) {
+    value = +value;
+    if (!Number.isFinite(value)) throw new TypeError('Expected a finite volume');
+    if (value < 0 || value > 1) throw new DOMException('Volume is outside [0, 1]', 'IndexSizeError');
+    if (this.volume === value) return;
+    this._volume = value;
+    setTimeout(() => this.dispatchEvent(new Event('volumechange')), 0);
+  }
+  get muted() { return this._muted; }
+  set muted(value) {
+    const changed = this.muted !== !!value;
+    this._muted = !!value;
+    if (changed) setTimeout(() => this.dispatchEvent(new Event('volumechange')), 0);
+  }
   get currentSrc() { return ""; }
   get textTracks() {
-    return TextTrackList.from(
-      Array.from(this.querySelectorAll("track")).map((element) => element.track)
-    );
+    if (!this._textTracks) this._textTracks = new TextTrackList(this);
+    return this._textTracks;
   }
   addTextTrack(kind, label = "", language = "") {
-    return new TextTrack(null, String(kind), String(label), String(language));
+    kind = `${kind}`;
+    if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) {
+      throw new TypeError('Unknown text track kind');
+    }
+    const track = new TextTrack(null, kind, `${label}`, `${language}`);
+    track.mode = 'hidden';
+    (this._addedTracks ??= []).push(track);
+    return track;
   }
 }
 _markNative(HTMLMediaElement.prototype.canPlayType);
@@ -8031,13 +10669,6 @@ _markNative(HTMLMediaElement.prototype.play);
 _markNative(HTMLMediaElement.prototype.load);
 _markNative(HTMLMediaElement.prototype.pause);
 class HTMLVideoElement extends HTMLMediaElement {
-  get poster() {
-    const raw = this.getAttribute("poster");
-    if (!raw) return "";
-    try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
-    catch (_error) { return raw; }
-  }
-  set poster(value) { this.setAttribute("poster", value); }
   get videoWidth() { return 0; }
   get videoHeight() { return 0; }
 }
@@ -8047,16 +10678,6 @@ class HTMLTrackElement extends Element {
   static LOADING = 1;
   static LOADED = 2;
   static ERROR = 3;
-  get kind() { return this.getAttribute("kind") || "subtitles"; }
-  set kind(value) { this.setAttribute("kind", value); }
-  get src() { return this.getAttribute("src") || ""; }
-  set src(value) { this.setAttribute("src", value); }
-  get srclang() { return this.getAttribute("srclang") || ""; }
-  set srclang(value) { this.setAttribute("srclang", value); }
-  get label() { return this.getAttribute("label") || ""; }
-  set label(value) { this.setAttribute("label", value); }
-  get default() { return this.hasAttribute("default"); }
-  set default(value) { value ? this.setAttribute("default", "") : this.removeAttribute("default"); }
   get readyState() { return HTMLTrackElement.LOADED; }
   get track() {
     if (!this._textTrack) {
@@ -8164,11 +10785,13 @@ const _wrap = (function _wrap(nid) {
   const t = +_dom("node_type", nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
-  else if (t === 3) n = new Text(nid);
-  else if (t === 8) n = new Comment(nid);
-  else if (t === 9) n = new Document(nid);
+  else if (t === 3) n = new Text(nid, _characterDataToken);
+  else if (t === 4) n = new CDATASection(nid);
+  else if (t === 7) n = new ProcessingInstruction(nid, _domParse("pi_target", nid));
+  else if (t === 8) n = new Comment(nid, _characterDataToken);
+  else if (t === 9) n = new Document(nid, _domImplementationToken);
   else if (t === 10) {
-    n = new DocumentType(nid, _domParse("doctype_name", nid) ?? "", _domParse("doctype_public_id", nid) ?? "", "");
+    n = new DocumentType(nid, _domParse("doctype_name", nid) ?? "", _domParse("doctype_public_id", nid) ?? "", _domParse("doctype_system_id", nid) ?? "");
   }
   else n = new Node(nid);
   _cache.set(nid, n);
@@ -8373,6 +10996,7 @@ function _eventHandlerSet(name, kind, value) {
   if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(this)) {
     return _eventHandlerSet.call(globalThis, name, 'window', value);
   }
+  if (typeof value === 'function' && name.startsWith('ontransition')) { _transitionWatching = true; _scheduleTransitionRefresh(); }
   if (typeof value === 'function' && name.startsWith('onanimation')) _watchCssAnimations();
   return values[name] = value !== null && (typeof value === 'object' || typeof value === 'function') ? value : null;
 }
@@ -8582,16 +11206,13 @@ globalThis.MimeTypeArray = MimeTypeArray;
 
 class NetworkInformation {
   constructor() { this._listeners = Object.create(null); }
+  // Chrome desktop's answers without a network quality measurement.
   get downlink() { return 10; }
-  get downlinkMax() { return Infinity; }
   get effectiveType() { return '4g'; }
-  get rtt() { return 50; }
+  get rtt() { return 0; }
   get saveData() { return false; }
-  get type() { return 'wifi'; }
   get onchange() { return this._onchange || null; }
   set onchange(v) { this._onchange = typeof v === "function" ? v : null; }
-  get ontypechange() { return this._ontypechange || null; }
-  set ontypechange(v) { this._ontypechange = typeof v === "function" ? v : null; }
   addEventListener(type, listener) {
     if (typeof listener !== "function") return;
     (this._listeners[type] || (this._listeners[type] = [])).push(listener);
@@ -8618,58 +11239,100 @@ globalThis.NetworkInformation = NetworkInformation;
 
 globalThis.ContentIndex = class ContentIndex {};
 
-function _chromeMajor() {
-  var m = (globalThis.__obscura_ua || '').match(/Chrome\/(\d+)/);
-  return m ? (m[1] | 0) : 145;
+// Read lazily: a value read at snapshot time would describe the build machine.
+var _identityCache = null;
+function _identity() {
+  if (!_identityCache) _identityCache = JSON.parse(__obscuraCore.ops.op_identity());
+  return _identityCache;
 }
-// Chromium derives the sec-ch-ua GREASE brand, version, and brand order
-// deterministically from the Chrome major version
-// (components/embedder_support/user_agent_utils.cc). Replicating it keeps
-// sec-ch-ua and userAgentData exact for every profile version rather than
-// hardcoding one static token.
-var _GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
-var _GREASE_VER = ['8', '99', '24'];
-var _BRAND_PERMS = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
-function _uaBrands() {
-  var seed = _chromeMajor();
-  var grease = {
-    brand: 'Not' + _GREASE_CHARS[seed % 11] + 'A' + _GREASE_CHARS[(seed + 1) % 11] + 'Brand',
-    version: _GREASE_VER[seed % 3],
-  };
-  var ordered = [
-    grease,
-    {brand: 'Chromium', version: String(seed)},
-    {brand: 'Google Chrome', version: String(seed)},
-  ];
-  var p = _BRAND_PERMS[seed % 6];
-  return [ordered[p[0]], ordered[p[1]], ordered[p[2]]];
+// Chrome 152's PermissionName enum (permission_descriptor.idl).
+var _PERMISSION_NAMES = ['geolocation', 'notifications', 'push', 'midi', 'camera', 'microphone',
+  'background-fetch', 'background-sync', 'persistent-storage', 'ambient-light-sensor', 'accelerometer',
+  'gyroscope', 'magnetometer', 'screen-wake-lock', 'nfc', 'display-capture', 'clipboard-read',
+  'clipboard-write', 'payment-handler', 'idle-detection', 'periodic-background-sync', 'system-wake-lock',
+  'storage-access', 'window-management', 'local-fonts', 'top-level-storage-access',
+  'captured-surface-control', 'speaker-selection', 'keyboard-lock', 'pointer-lock', 'fullscreen',
+  'web-app-installation', 'local-network-access', 'local-network', 'loopback-network',
+  'geolocation-approximate'];
+// A fresh Chrome 152 profile's default states where they are not "prompt" (measured).
+var _PERMISSION_DEFAULTS = {'background-fetch': 'granted', 'background-sync': 'granted', 'accelerometer': 'granted',
+  'gyroscope': 'granted', 'magnetometer': 'granted', 'screen-wake-lock': 'granted', 'clipboard-write': 'granted',
+  'payment-handler': 'granted', 'storage-access': 'granted', 'pointer-lock': 'granted',
+  'periodic-background-sync': 'denied', 'fullscreen': 'denied'};
+// Chrome 152's descriptor checks (permission_utils.cc) with its default features.
+function _permissionRefusal(name, params) {
+  switch (name) {
+    case 'ambient-light-sensor': return 'GenericSensorExtraClasses flag is not enabled.';
+    case 'nfc': return 'Web NFC is not enabled.';
+    case 'system-wake-lock': return 'System Wake Lock is not enabled.';
+    case 'speaker-selection': return 'The Speaker Selection API is not enabled.';
+    case 'web-app-installation': return 'The Web App Install API is not enabled.';
+    case 'geolocation-approximate': return 'Permission API support for approximate geolocation is not enabled.';
+    case 'fullscreen': return params.allowWithoutGesture ? null : 'Fullscreen Permission only supports allowWithoutGesture:true.';
+    case 'top-level-storage-access': {
+      try { new URL(String(params.requestedOrigin)); return null; } catch (e) { return 'The requested origin is invalid.'; }
+    }
+  }
+  return null;
+}
+// 150 m: Location.DEFAULT_ACCURACY of DevTools' location override (EmulationModel.ts).
+function _geolocationAnswer(success, error) {
+  var lat = globalThis.__obscura_geo_lat, lon = globalThis.__obscura_geo_lon;
+  setTimeout(function() {
+    if (typeof lat === 'number' && typeof lon === 'number') {
+      if (typeof success === 'function') success({ coords: { latitude: lat, longitude: lon, accuracy: 150,
+        altitude: null, altitudeAccuracy: null, heading: null, speed: null }, timestamp: Date.now() });
+    } else if (typeof error === 'function') {
+      error({ code: 1, message: 'User denied Geolocation', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+    }
+  }, 0);
+}
+// A protocol override without userAgentMetadata reports none, as in Chrome.
+function _uaMetadata() {
+  var o = globalThis.__obscura_ua_override;
+  if (!o) {
+    var id = _identity();
+    return {brands: id.brands, fullVersionList: id.fullVersionList, platform: id.uaPlatform,
+      platformVersion: id.uaPlatformVersion, architecture: id.architecture, bitness: id.bitness,
+      model: '', mobile: false, wow64: false, formFactors: ['Desktop'], uaFullVersion: id.uaFullVersion};
+  }
+  var m = o.metadata || {};
+  return {brands: m.brands || [], fullVersionList: m.fullVersionList || [], platform: m.platform || '',
+    platformVersion: m.platformVersion || '', architecture: m.architecture || '', bitness: m.bitness || '',
+    model: m.model || '', mobile: !!m.mobile, wow64: !!m.wow64,
+    formFactors: m.formFactors || (o.metadata ? [m.mobile ? 'Mobile' : 'Desktop'] : []),
+    uaFullVersion: m.fullVersion || (o.metadata ? _identity().uaFullVersion : '')};
+}
+function _copyBrands(list) {
+  return list.map(function(b) { return {brand: b.brand, version: b.version}; });
 }
 
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
 globalThis.navigator = {
-  onLine: true, cookieEnabled: true,
+  onLine: false, cookieEnabled: true,
   maxTouchPoints: 0,
   vendor: "Google Inc.", product: "Gecko", productSub: "20030107",
   doNotTrack: null,
   connection: new NetworkInformation(),
-  pdfViewerEnabled: true,
+  pdfViewerEnabled: false,
   userAgentData: {
-    mobile: false,
-    get brands() { return _uaBrands(); },
-    get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
+    get mobile() { return _uaMetadata().mobile; },
+    get brands() { return _copyBrands(_uaMetadata().brands); },
+    get platform() { return _uaMetadata().platform; },
     getHighEntropyValues(hints) {
-      var brands = _uaBrands();
+      var m = _uaMetadata();
       var highEntropy = {
-        architecture: "x86",
-        bitness: "64",
-        fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        model: "",
-        platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
-        uaFullVersion: _chromeMajor() + ".0.0.0",
-        wow64: false,
+        architecture: m.architecture,
+        bitness: m.bitness,
+        formFactors: m.formFactors.slice(),
+        fullVersionList: _copyBrands(m.fullVersionList),
+        model: m.model,
+        platformVersion: m.platformVersion,
+        uaFullVersion: m.uaFullVersion,
+        wow64: m.wow64,
       };
-      var result = {brands: brands, mobile: false, platform: this.platform};
+      var result = {brands: this.brands, mobile: m.mobile, platform: this.platform};
       for (var hint of hints) {
         if (Object.prototype.hasOwnProperty.call(highEntropy, hint)) result[hint] = highEntropy[hint];
       }
@@ -8679,14 +11342,7 @@ globalThis.navigator = {
   },
   serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
-    enumerateDevices() {
-      return Promise.resolve([
-        {deviceId:"default",kind:"audioinput",label:"",groupId:"default"},
-        {deviceId:"comms",kind:"audioinput",label:"",groupId:"comms"},
-        {deviceId:"default",kind:"audiooutput",label:"",groupId:"default"},
-        {deviceId:"",kind:"videoinput",label:"",groupId:""},
-      ]);
-    },
+    enumerateDevices() { return Promise.resolve([]); },
     getUserMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
     getDisplayMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
     addEventListener(){}, removeEventListener(){},
@@ -8694,49 +11350,28 @@ globalThis.navigator = {
   clipboard: { writeText(){return Promise.resolve();}, readText(){return Promise.resolve("");} },
   permissions: { query(params){
     var n = params && params.name;
-    // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
-    // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
+    var prefix = "Failed to execute 'query' on 'Permissions': ";
+    if (_PERMISSION_NAMES.indexOf(n) < 0) {
+      return Promise.reject(new TypeError(prefix + "Failed to read the 'name' property from 'PermissionDescriptor': The provided value '" + String(n) + "' is not a valid enum value of type PermissionName."));
+    }
+    if (n === 'push' && !params.userVisibleOnly) {
+      return Promise.reject(new DOMException(prefix + "Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
+    }
+    var refusal = _permissionRefusal(n, params);
+    if (refusal) return Promise.reject(new TypeError(prefix + refusal));
+    return Promise.resolve({name: n, state: _PERMISSION_DEFAULTS[n] || 'prompt', onchange: null});
   } },
-  getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
+  getBattery() { return Promise.resolve({ charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1, addEventListener(){} }); },
   getGamepads() { return []; },
   sendBeacon() { return true; },
   javaEnabled() { return false; },
   geolocation: {
-    getCurrentPosition(success, error) {
-      const coords = {
-        latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(500) - 0.5) * 0.1,
-        longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(501) - 0.5) * 0.1,
-        accuracy: 10 + _fpRand(502) * 40,
-        altitude: null,
-        altitudeAccuracy: null,
-        heading: null,
-        speed: null,
-      };
-      const pos = { coords, timestamp: Date.now() };
-      if (typeof success === 'function') success(pos);
-    },
-    watchPosition(success, error) {
-      if (typeof success === 'function') {
-        const coords = {
-          latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(503) - 0.5) * 0.1,
-          longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(504) - 0.5) * 0.1,
-          accuracy: 10 + _fpRand(505) * 40,
-          altitude: null,
-          altitudeAccuracy: null,
-          heading: null,
-          speed: null,
-        };
-        success({ coords, timestamp: Date.now() });
-      }
-      return 0;
-    },
+    getCurrentPosition(success, error) { _geolocationAnswer(success, error); },
+    watchPosition(success, error) { _geolocationAnswer(success, error); return 0; },
     clearWatch() {},
   },
   storage: {
-    estimate() { return Promise.resolve({ quota: 5000000000, usage: Math.floor(_fpRand(640) * 100000000) }); },
+    estimate() { return Promise.resolve({ quota: 5000000000, usage: 0 }); },
     persist() { return Promise.resolve(false); },
     persisted() { return Promise.resolve(false); },
   },
@@ -8756,59 +11391,59 @@ globalThis.navigator = {
   }
 
   defGetter('webdriver', function() { return false; });
-  defGetter('userAgent', function() {
-    return globalThis.__obscura_ua ||
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
-  });
+  defGetter('userAgent', function() { return globalThis.__obscura_ua || _identity().userAgent; });
   defGetter('appVersion', function() {
-    return (globalThis.__obscura_ua ||
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").replace('Mozilla/', '');
+    var ua = globalThis.__obscura_ua || _identity().userAgent;
+    return ua.startsWith('Mozilla/') ? ua.slice(8) : ua;
   });
+  defGetter('appName', function() { return 'Netscape'; });
+  defGetter('appCodeName', function() { return 'Mozilla'; });
+  defGetter('vendorSub', function() { return ''; });
   defGetter('platform', function() {
-    return globalThis.__obscura_platform || "Win32";
+    var o = globalThis.__obscura_ua_override;
+    return o && o.platform ? o.platform : _identity().platform;
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
+  // An override is the comma-separated language list.
+  defGetter('language', function() {
+    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',')[0] : _identity().languages[0];
+  });
   defGetter('languages', function() {
-    const language = globalThis.__obscura_language || "en-US";
-    const base = language.split('-')[0];
-    return base !== language ? [language, base] : [language];
+    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',') : _identity().languages.slice();
   });
 
-  // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
-  var _plugins = new PluginArray([
-    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", []),
-  ]);
-  // Chrome exposes the PDF MIME types on each plugin, with each type pointing
-  // back to the plugin that supplied it. A plugin lookup creates a fresh
-  // MimeType wrapper; the navigator-wide array below keeps its own objects.
-  for (const plugin of _plugins) {
-    for (const [index, type] of ['application/pdf', 'text/pdf'].entries()) {
-      const get = () => new MimeType(type, 'Portable Document Format', 'pdf', plugin);
-      Object.defineProperty(plugin, index, { get, enumerable: true, configurable: true });
-      Object.defineProperty(plugin, type, { get, enumerable: false, configurable: true });
+  // The HTML Standard's fixed PDF lists when a viewer is reported, else empty.
+  var _pluginLists = null;
+  function pluginLists() {
+    if (_pluginLists) return _pluginLists;
+    var names = _identity().pdfViewer ? ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+      'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'] : [];
+    var plugins = new PluginArray(names.map(function(name) {
+      return new Plugin(name, 'internal-pdf-viewer', 'Portable Document Format', []);
+    }));
+    for (const plugin of plugins) {
+      for (const [index, type] of ['application/pdf', 'text/pdf'].entries()) {
+        const get = () => new MimeType(type, 'Portable Document Format', 'pdf', plugin);
+        Object.defineProperty(plugin, index, { get, enumerable: true, configurable: true });
+        Object.defineProperty(plugin, type, { get, enumerable: false, configurable: true });
+      }
+      plugin.length = 2;
+      Object.defineProperty(plugins, plugin.name, { value: plugin, configurable: true });
     }
-    plugin.length = 2;
-    Object.defineProperty(_plugins, plugin.name, { value: plugin, configurable: true });
+    var mimeTypes = new MimeTypeArray(names.length ? [
+      new MimeType('application/pdf', 'Portable Document Format', 'pdf', plugins[0]),
+      new MimeType('text/pdf', 'Portable Document Format', 'pdf', plugins[0]),
+    ] : []);
+    for (const mime of mimeTypes) {
+      Object.defineProperty(mimeTypes, mime.type, { value: mime, configurable: true });
+    }
+    _pluginLists = { plugins: plugins, mimeTypes: mimeTypes };
+    return _pluginLists;
   }
-  var _mimeTypes = new MimeTypeArray([
-    new MimeType("application/pdf", "Portable Document Format", "pdf", _plugins[0]),
-    new MimeType("text/pdf", "Portable Document Format", "pdf", _plugins[0]),
-  ]);
-  for (const mime of _mimeTypes) {
-    Object.defineProperty(_mimeTypes, mime.type, { value: mime, configurable: true });
-  }
-  defGetter('plugins', function() { return _plugins; });
-  defGetter('mimeTypes', function() { return _mimeTypes; });
+  defGetter('plugins', function() { return pluginLists().plugins; });
+  defGetter('mimeTypes', function() { return pluginLists().mimeTypes; });
 
-  // Values set per-page by __obscura_init (avoids own data props on navigator).
-  defGetter('hardwareConcurrency', function() { return globalThis.__obscura_hw || 8; });
-  defGetter('deviceMemory', function() { return globalThis.__obscura_mem || 8; });
+  defGetter('hardwareConcurrency', function() { return _identity().hardwareConcurrency; });
+  defGetter('deviceMemory', function() { return _identity().deviceMemory; });
 
   _navProto.share = _markNative(function share(data) {
     return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
@@ -8818,41 +11453,47 @@ globalThis.navigator = {
   Object.setPrototypeOf(globalThis.navigator, _navProto);
 })();
 
-globalThis.chrome = {
-  app: {
-    isInstalled: false,
-    runningState: _markNative(function runningState() {
-      if (arguments.length) throw new TypeError('Error in invocation of app.runningState(): ');
-      return 'cannot_run';
-    }),
-    InstallState: { DISABLED: "disabled", INSTALLED: "installed", NOT_INSTALLED: "not_installed" },
-    RunningState: { CANNOT_RUN: "cannot_run", READY_TO_RUN: "ready_to_run", RUNNING: "running" },
-  },
-  runtime: { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformNaclArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {}, connect() { throw new Error("Could not establish connection. Receiving end does not exist."); }, sendMessage() { throw new Error("Could not establish connection. Receiving end does not exist."); } },
-  csi() {
-    const t = Date.now();
-    return { onloadT: t, startE: t - Math.floor(100 + _fpRand(610) * 200), pageT: 0, tran: 5, flashVersion: "" };
-  },
-  loadTimes() {
-    const t = Date.now() / 1000;
-    const request = t - 0.5 - _fpRand(611) * 0.5;
-    const startLoad = request + 0.05 + _fpRand(612) * 0.02;
-    const commit = request + 0.3 + _fpRand(613) * 0.4;
-    const finishDoc = commit + 0.1 + _fpRand(614) * 0.2;
-    const finish = finishDoc + 0.05 + _fpRand(615) * 0.1;
-    const firstPaint = commit + 0.03 + _fpRand(616) * 0.1;
-    const navTypes = ["BackForward","Reload","Link","Other"];
+// Chrome 152's window.chrome on an ordinary page; values from this document's own timing.
+globalThis.chrome = (function() {
+  var timing = function(name) { return +_dom('performance_timing', name) || 0; };
+  var protocol = function() { return JSON.parse(_dom('document_protocol')); };
+  var loadTimes = function() {
+    var p = protocol();
+    var info = p ? p.connection_info : 'unknown';
     return {
-      requestTime: request, startLoadTime: startLoad * 1000, commitLoadTime: commit * 1000,
-      finishDocumentLoadTime: finishDoc * 1000, finishLoadTime: finish * 1000,
-      firstPaintTime: firstPaint * 1000, firstPaintAfterLoadTime: 0,
-      navigationType: navTypes[Math.floor(_fpRand(617) * 4)],
-      wasFetchedViaSpdy: false, wasNpnNegotiated: false,
-      npnNegotiatedProtocol: "http/1.1",
-      wasAlternateProtocolAvailable: false, connectionInfo: "http/1.1",
+      requestTime: timing('navigationStart') / 1000, startLoadTime: timing('navigationStart') / 1000,
+      commitLoadTime: timing('responseEnd') / 1000, finishDocumentLoadTime: timing('domContentLoadedEventEnd') / 1000,
+      finishLoadTime: timing('loadEventEnd') / 1000, firstPaintTime: 0, firstPaintAfterLoadTime: 0,
+      navigationType: 'Other', wasFetchedViaSpdy: info === 'h2' || info === 'h3',
+      wasNpnNegotiated: !!(p && p.alpn_negotiated), npnNegotiatedProtocol: p && p.alpn_negotiated ? info : 'unknown',
+      wasAlternateProtocolAvailable: false, connectionInfo: info,
     };
-  },
-};
+  };
+  var csi = function() {
+    var start = timing('navigationStart');
+    return { startE: start, onloadT: timing('domContentLoadedEventEnd'), pageT: performance.timeOrigin + performance.now() - start, tran: 15 };
+  };
+  Object.defineProperty(loadTimes, 'name', { value: '' });
+  Object.defineProperty(csi, 'name', { value: '' });
+  _markNative(loadTimes);
+  _markNative(csi);
+  var invocationError = function(signature) { return new TypeError('Error in invocation of app.' + signature + ': '); };
+  var app = {
+    isInstalled: false,
+    getDetails() { if (arguments.length) throw invocationError('getDetails()'); return null; },
+    getIsInstalled() { if (arguments.length) throw invocationError('getIsInstalled()'); return false; },
+    installState() {
+      var callback = arguments[0];
+      if (callback !== undefined && typeof callback !== 'function') throw invocationError('installState(optional function callback)');
+      if (callback) setTimeout(function() { callback('not_installed'); }, 0);
+    },
+    runningState() { if (arguments.length) throw invocationError('runningState()'); return 'cannot_run'; },
+    InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+    RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+  };
+  ['getDetails', 'getIsInstalled', 'installState', 'runningState'].forEach(function(name) { _markNative(app[name]); });
+  return { loadTimes: loadTimes, csi: csi, app: app };
+})();
 
 globalThis.Notification = class Notification {
   static permission = "default";
@@ -8882,14 +11523,14 @@ class Screen {
 });
 globalThis.Screen = Screen;
 globalThis.screen = new Screen(1920, 1080);
-function _applyScreenSize(w, h, emulated) {
+function _applyScreenSize(w, h) {
   if (globalThis.screen instanceof Screen) {
     globalThis.screen._w = w;
     globalThis.screen._h = h;
     globalThis.screen._availW = w;
-    globalThis.screen._availH = emulated ? h : h - 40;
+    globalThis.screen._availH = h;
   } else {
-    globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
+    globalThis.screen = new Screen(w, h, w, h);
   }
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
@@ -8897,15 +11538,14 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
     globalThis.__obscura_screen_w = w;
     globalThis.__obscura_screen_h = h;
-    _applyScreenSize(w, h, !!emulated);
+    _applyScreenSize(w, h);
     return;
   }
   // Keep the snapshot's writable, hidden slots when clearing an override.
   // Deleting them makes page initialization recreate read-only properties.
   globalThis.__obscura_screen_w = undefined;
   globalThis.__obscura_screen_h = undefined;
-  const fallback = _fp('screen');
-  _applyScreenSize(fallback[0], fallback[1], !!emulated);
+  _applyScreenSize(globalThis.outerWidth, globalThis.outerHeight);
 };
 globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
 globalThis.devicePixelRatio = 1;
@@ -9008,7 +11648,8 @@ function _installWasmStreamingFallback() {
   instantiateStreaming.__obscuraFallback = true;
   compileStreaming.__obscuraFallback = true;
   WebAssembly.instantiateStreaming = instantiateStreaming;
-  WebAssembly.compileStreaming = compileStreaming;
+  WebAssembly.compileStreaming = compileStreaming;  _markNative(instantiateStreaming);
+  _markNative(compileStreaming);
 }
 _installWasmStreamingFallback();
 
@@ -9169,7 +11810,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   const parsed = JSON.parse(raw);
   if (parsed.blocked) {
     cleanup();
-    if (parsed.interceptFailed) throw new TypeError('Failed to fetch');
+    if (parsed.interceptFailed || url.startsWith('file:')) throw new TypeError('Failed to fetch');
     const err = new TypeError('net::ERR_FAILED');
     err.name = 'AbortError';
     err.__aborted = true;
@@ -9277,7 +11918,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this.status = 0;
     this.statusText = "";
     this.responseText = "";
-    this.responseXML = null;
+    this._responseDocument = undefined;
     this.responseURL = "";
     this.responseType = "";
     this.response = null;
@@ -9300,8 +11941,25 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this.onloadend = null;
   }
 
+  get responseXML() {
+    if (this.responseType !== '' && this.responseType !== 'document') throw new DOMException("Invalid response type", "InvalidStateError");
+    if (this.readyState !== 4) return null;
+    return this._documentResponse();
+  }
+
+  _documentResponse() {
+    if (this._responseDocument !== undefined) return this._responseDocument;
+    const mime = String(this._overrideMime || this.getResponseHeader('content-type') || 'text/xml').split(';', 1)[0].trim().toLowerCase();
+    const xml = mime === 'text/xml' || mime === 'application/xml' || mime.endsWith('+xml');
+    this._responseDocument = xml || (mime === 'text/html' && this.responseType === 'document')
+      ? _parseMarkupDocument(this.responseText, mime, xml, this.responseURL, false) : null;
+    return this._responseDocument;
+  }
+
   open(method, url, async_) {
     this._method = method;
+    this._responseDocument = undefined;
+    this._overrideMime = undefined;
     this._url = url;
     this._headers = {};
     this._responseHeaders = {};
@@ -9397,7 +12055,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
           xhr.response = new Blob([buffer]);
           break;
         case 'document':
-          xhr.response = text; // simplified
+          xhr.response = xhr._documentResponse();
           break;
         default:
           xhr.response = text;
@@ -9497,9 +12155,9 @@ _markNative(XMLHttpRequest.prototype.getAllResponseHeaders);
 // constructor caches it so getters are plain field reads (no per-access op) and
 // the hot paths (navigation, fetch, _resolveUrl) stay cheap. Returns null when
 // the input is not a valid URL.
-function _urlParseOp(url, base) {
+function _urlParseOp(url, base, encoding) {
   try {
-    const s = __obscuraCore.ops.op_url_parse(String(url), (base === undefined || base === null) ? "" : String(base));
+    const s = __obscuraCore.ops.op_url_parse(String(url), base == null ? "" : String(base), encoding);
     const c = JSON.parse(s);
     return (c && c.ok) ? c : null;
   } catch (e) { return null; }
@@ -10359,6 +13017,13 @@ function _evaluateMediaFeature(raw) {
   const dimension = _evaluateMediaDimension(feature);
   if (dimension !== null) return dimension;
 
+  const ratio = feature.match(/^(?:(min|max)-)?aspect-ratio\s*:\s*([\d.]+)(?:\s*\/\s*([\d.]+))?$/);
+  if (ratio) {
+    const actual = _mediaViewportDimension("width") * Number(ratio[3] ?? 1);
+    const expected = _mediaViewportDimension("height") * Number(ratio[2]);
+    return _compareMediaValues(actual, ratio[1] === "min" ? ">=" : ratio[1] === "max" ? "<=" : "=", expected);
+  }
+
   let match = feature.match(/^orientation\s*:\s*(portrait|landscape)$/);
   if (match) {
     const width = _mediaViewportDimension('width');
@@ -10380,7 +13045,7 @@ function _evaluateMediaFeature(raw) {
   if (feature === 'color') return true;
   match = feature.match(/^color\s*:\s*(\d+)$/);
   if (match) return Number(match[1]) === 8;
-  return false;
+  return null;
 }
 
 function _evaluateOneMediaQuery(raw) {
@@ -10413,19 +13078,37 @@ function _evaluateOneMediaQuery(raw) {
   if (query) {
     const conditions = _splitMediaAnd(query);
     if (!conditions.length || conditions.some(condition => !condition.trim())) return false;
-    matches = matches && conditions.every(_evaluateMediaFeature);
+    if (matches) {
+      let unknown = false;
+      for (const condition of conditions) {
+        const result = _evaluateMediaFeature(condition);
+        if (result === false) { matches = false; break; }
+        if (result === null) unknown = true;
+      }
+      if (unknown && matches) return false;
+    }
   }
   return negate ? !matches : matches;
 }
 
 function _evaluateMediaQueryList(query) {
+  if (!String(query).trim()) return true;
   const list = _splitMediaQueryList(String(query));
   return !!list && list.some(_evaluateOneMediaQuery);
 }
 
+function _mediaListItems(raw) {
+  const serialize = __obscuraCore.ops.op_serialize_media_queries;
+  if (serialize) return serialize(raw);
+  if (!raw) return [];
+  const list = _splitMediaQueryList(raw);
+  return list ? list.map(item => {
+    const query = item.trim().replace(/^all\s+and\s+/i, "");
+    return /^(?:[a-z][\w-]*\b|\()/i.test(query) ? query : "not all";
+  }) : ["not all"];
+}
 globalThis.matchMedia = _markNative(function matchMedia(q) {
-  const media = q == null ? '' : String(q);
-  return new MediaQueryList(_mediaQueryToken, media);
+  return new MediaQueryList(_mediaQueryToken, _mediaListItems(String(q ?? "").trim()).join(", "));
 });
 const _mediaQueryToken = {};
 const _mediaQueries = new Set();
@@ -10433,12 +13116,14 @@ const _mediaQueries = new Set();
 // code does not retain the object returned from matchMedia().
 const _activeMediaQueries = new Set();
 const _mediaQueryState = new WeakMap();
+let _mediaGeneration = 0;
 globalThis.__obscura_update_media_preferences = () => {
   _prefersDark = !!_domParse("prefers_dark");
   _prefersReducedMotion = !!_domParse("prefers_reduced_motion");
   globalThis.__obscura_recompute_media_queries();
 };
-globalThis.__obscura_recompute_media_queries = () => {
+globalThis.__obscura_recompute_media_queries = (renderingUpdate = false) => {
+  _mediaGeneration++;
   // Media/viewport changes also invalidate live computed-style snapshots.
   // Keep the epoch in this private scope, not in host-injected page script.
   _domMutationEpoch++;
@@ -10451,9 +13136,8 @@ globalThis.__obscura_recompute_media_queries = () => {
     if (matches === state.matches) continue;
     state.matches = matches;
     // Capture the value at this rendering change, not at eventual delivery.
-    setTimeout(() => query.dispatchEvent(new MediaQueryListEvent('change', {
-      matches, media: query.media,
-    })), 0);
+    const notify = () => query.dispatchEvent(new MediaQueryListEvent('change', { matches, media: query.media }));
+    if (renderingUpdate) notify(); else setTimeout(notify, 0);
   }
 };
 // getComputedStyle() returns a fresh declaration object, but those objects all
@@ -10462,7 +13146,13 @@ globalThis.__obscura_recompute_media_queries = () => {
 // getComputedStyle() repeatedly on the same few roots; rebuilding and parsing
 // several hundred properties for every wrapper dominated real-page startup.
 const _computedStyleSnapshotCache = new WeakMap();
-globalThis.getComputedStyle = (el, pseudo = '') => {
+const _typedComputedSnapshotCache = new WeakMap();
+const _computedDimensionAxis = new Map([
+  ['width', 'width'], ['inline-size', 'width'], ['client-width', 'width'], ['offset-width', 'width'],
+  ['height', 'height'], ['block-size', 'height'], ['client-height', 'height'], ['offset-height', 'height'],
+]);
+globalThis.getComputedStyle = (el, pseudo = '') => _computedStyle(el, pseudo, false);
+function _computedStyle(el, pseudo, typed) {
   if (!el) el = document.body || {};
   // Resolve foreign elements in their document's realm, including its live
   // mutation epoch. Node ids and style caches are document-local.
@@ -10471,24 +13161,28 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
       && view.getComputedStyle !== globalThis.getComputedStyle) {
     return view.getComputedStyle(el, pseudo);
   }
-  pseudo = String(pseudo || '').toLowerCase();
+  pseudo = String(pseudo || '');
+  if (!pseudo.startsWith(':')) pseudo = '';
+  const parser = __obscuraCore.ops.op_css_pseudo_name;
+  const name = parser && pseudo ? parser(pseudo) : pseudo;
+  const unsupportedPseudo = name == null || (!parser && pseudo && !_knownComputedPseudo.test(pseudo));
+  pseudo = name || '';
   const style = el?.style || el?._style || new CSSStyleDeclaration();
   // Render builds expose one immutable snapshot from the retained final
   // cascade/layout. The native snapshot is shared per element and epoch while
   // each call still returns a distinct, live CSSStyleDeclaration proxy.
   const cacheable = (typeof el === 'object' && el !== null) || typeof el === 'function';
-  let snapshot = !pseudo && cacheable ? _computedStyleSnapshotCache.get(el) : null;
+  const cache = typed ? _typedComputedSnapshotCache : _computedStyleSnapshotCache;
+  let snapshot = !pseudo && cacheable ? cache.get(el) : null;
   if (!snapshot) {
     snapshot = { rendered: null, epoch: -1, viewportWidth: -1, viewportHeight: -1, names: [], complete: false };
-    if (!pseudo && cacheable) _computedStyleSnapshotCache.set(el, snapshot);
+    if (!pseudo && cacheable) cache.set(el, snapshot);
   }
   const refreshRendered = (property = '') => {
     const viewportWidth = globalThis.innerWidth, viewportHeight = globalThis.innerHeight;
-    const hasRunningAnimation = typeof _animationsForTarget === 'function'
-      && _animationsForTarget(el).some(animation => animation.playState === 'running');
-    if (snapshot.epoch === _domMutationEpoch && !hasRunningAnimation
+    if (snapshot.epoch === _domMutationEpoch && !snapshot.animated
         && snapshot.viewportWidth === viewportWidth && snapshot.viewportHeight === viewportHeight
-        && (snapshot.complete || (property && snapshot.rendered
+        && ((snapshot.complete && !property.startsWith('animation-')) || (property && snapshot.rendered
             && Object.prototype.hasOwnProperty.call(snapshot.rendered, property)))) return;
     snapshot.epoch = _domMutationEpoch;
     snapshot.viewportWidth = viewportWidth;
@@ -10497,11 +13191,25 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     snapshot.complete = true;
     if (typeof __obscuraCore.ops.op_computed_style === 'function' && el?._nid != null) {
       try {
-        const raw = __obscuraCore.ops.op_computed_style(String(el._nid | 0), pseudo, property, _realmFrameId);
-        if (raw) [snapshot.complete, snapshot.rendered] = JSON.parse(raw);
+        const raw = __obscuraCore.ops.op_computed_style(String(el._nid | 0), pseudo, property, _realmFrameId, typed);
+        if (raw) [snapshot.complete, snapshot.rendered, snapshot.animated] = JSON.parse(raw);
       } catch (e) {}
     }
-    snapshot.names = snapshot.rendered ? Object.keys(snapshot.rendered) : [];
+    snapshot.names = null;
+  };
+  const flowAliases = values => _styleProperties().flow[values["writing-mode"] || "horizontal-tb"]?.[values.direction === "rtl" ? 1 : 0];
+  const enumeratedNames = () => {
+    refreshRendered();
+    if (snapshot.names === null) {
+      const values = snapshot.rendered;
+      const aliases = values && flowAliases(values);
+      snapshot.names = values ? _styleProperties().enumerated.filter(name =>
+        Object.hasOwn(values, name) || Object.hasOwn(defaultsKebab, name) || name.startsWith("animation-")
+        || (aliases?.has(name) && Object.hasOwn(values, aliases.get(name)))
+        || (_styleProperties().surrogates.has(name) && Object.hasOwn(values, _styleProperties().surrogates.get(name)))) : [];
+      if (values) snapshot.names.push(...Object.keys(values).filter(name => name.startsWith("--")).sort());
+    }
+    return snapshot.names;
   };
   // React virtualization libraries (react-window, tanstack-virtual,
   // react-virtuoso) all compute container dimensions via getComputedStyle.
@@ -10510,19 +13218,11 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   // width/height from the synthesized bounding rect makes those libraries
   // actually render content.
   const dimensionFor = (name) => {
+    const axis = _computedDimensionAxis.get(name);
+    if (!axis) return null;
     try {
       const r = el.getBoundingClientRect && el.getBoundingClientRect();
-      if (!r) return null;
-      switch (name) {
-        case 'width': case 'inline-size':
-          return r.width != null ? `${r.width}px` : null;
-        case 'height': case 'block-size':
-          return r.height != null ? `${r.height}px` : null;
-        case 'client-width': case 'offset-width':
-          return r.width != null ? `${r.width}px` : null;
-        case 'client-height': case 'offset-height':
-          return r.height != null ? `${r.height}px` : null;
-      }
+      return r && r[axis] != null ? `${r[axis]}px` : null;
     } catch (e) {}
     return null;
   };
@@ -10531,7 +13231,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     display: 'block', visibility: 'visible', opacity: '1',
     position: 'static', overflow: 'visible',
     top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
-    transform: 'none', 'transform-origin': '0px 0px',
+    transform: 'none', 'transform-origin': '0px 0px', filter: 'none', 'backdrop-filter': 'none',
     transition: 'none', animation: 'none',
     float: 'none', clear: 'none',
     margin: '0px', padding: '0px',
@@ -10539,7 +13239,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
     'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
     'letter-spacing': 'normal',
-    'font-family': 'Times',
+    'font-family': '"Times New Roman"',
     color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
     'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
     'border-top-width': '0px', 'border-right-width': '0px',
@@ -10556,7 +13256,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
 
   const lookup = (rawProp) => {
     if (typeof rawProp !== 'string') return '';
-    let kebab = rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
+    let kebab = rawProp.startsWith('--') ? rawProp : rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
     // CSSOM camelCase vendor properties omit the punctuation from their JS
     // spelling (`webkitLineClamp`) but computed-property names retain it
     // (`-webkit-line-clamp`). Normalize the prefix once for every WebKit
@@ -10566,9 +13266,31 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     // early ECMAScript). Naive camelCase splitting yields `css-float`, which
     // matches no property, so the getter returned ''.
     if (kebab === 'css-float') kebab = 'float';
+    kebab = _styleProperties().surrogates.get(kebab) ?? _canonicalPropertyName(kebab);
+    if (kebab === '-webkit-border-radius') kebab = 'border-radius';
+    if (!pseudo && kebab === 'view-transition-scope' && _viewTransitions.has(el)) {
+      return 'all';
+    }
     refreshRendered(kebab);
-    if (snapshot.rendered && Object.prototype.hasOwnProperty.call(snapshot.rendered, kebab))
-      return snapshot.rendered[kebab];
+    if (snapshot.rendered) {
+      if (Object.hasOwn(snapshot.rendered, kebab)) return snapshot.rendered[kebab];
+      if (snapshot.complete && kebab.startsWith('--')) return '';
+      if (pseudo.startsWith('::view-transition') && _styleProperties().shorthands.has(kebab)) {
+        const declaration = new CSSStyleDeclaration();
+        declaration._props = snapshot.rendered;
+        const shorthand = declaration.getPropertyValue(kebab);
+        if (shorthand) return shorthand;
+      }
+      if (kebab === 'container' && Object.hasOwn(snapshot.rendered, 'container-name') && Object.hasOwn(snapshot.rendered, 'container-type'))
+        return _expandedShorthandValue(snapshot.rendered, {}, kebab);
+      if ((kebab.startsWith("scroll-margin") || kebab.startsWith("scroll-padding")) && Object.hasOwn(_layoutPairs, kebab)) {
+        const aliases = flowAliases(snapshot.rendered);
+        const sides = _layoutPairs[kebab].map(side => snapshot.rendered[aliases?.get(side) ?? side]);
+        if (sides.every(Boolean)) return _specifiedValue(kebab, sides.join(" ")) || "";
+      }
+      const physical = flowAliases(snapshot.rendered)?.get(kebab);
+      if (physical && Object.hasOwn(snapshot.rendered, physical)) return snapshot.rendered[physical];
+    }
     // Non-render builds and properties outside the renderer snapshot retain
     // the lightweight inline CSSOM behavior.
     const inlineVal = target.getPropertyValue ? target.getPropertyValue(rawProp) : '';
@@ -10589,22 +13311,32 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   const target = style;
   // An element outside any document has no computed style: every property
   // reads "" and length is 0. Checked per read, as the declaration is live.
-  const detachedLookup = (name) => (_computedStyleHasNoDocument(el) ? '' : lookup(name));
-  return new Proxy(style, {
+  const detachedLookup = (name) => (_computedStyleHasNoDocument(el) || unsupportedPseudo ? '' : lookup(name));
+  const readOnly = () => { throw new DOMException("Computed style is read-only", "NoModificationAllowedError"); };
+  const indexed = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+  const names = () => unsupportedPseudo || _computedStyleHasNoDocument(el) ? [] : enumeratedNames();
+  return new Proxy(Object.create(CSSStyleDeclaration.prototype), {
+    has(obj, prop) { return indexed(prop) ? Number(prop) < names().length : Reflect.has(obj, prop) || prop in target; },
+    ownKeys(obj) { return names().map((_, i) => String(i)).concat(Reflect.ownKeys(obj)); },
+    getOwnPropertyDescriptor(obj, prop) {
+      if (indexed(prop) && Number(prop) < names().length)
+        return {value: names()[Number(prop)], writable: false, enumerable: true, configurable: true};
+      return Reflect.getOwnPropertyDescriptor(obj, prop);
+    },
+    set(_, prop, value, receiver) {
+      if (indexed(prop) || prop === 'cssText' || (typeof prop === 'string' && (_styleProperties().attributes.has(prop)
+          || _styleProperties().attributes.has(_cssKebabToCamel(_stylePropertyKey(prop)))))) readOnly();
+      return Reflect.defineProperty(receiver, prop, { value, writable: true, enumerable: true, configurable: true });
+    },
     get(_, prop) {
+      if (prop === Symbol.iterator) return CSSStyleDeclaration.prototype[Symbol.iterator];
+      if (indexed(prop)) return names()[Number(prop)];
+      if (prop === 'setProperty' || prop === 'removeProperty') return readOnly;
       if (prop === Symbol.toPrimitive || prop === Symbol.toStringTag) return undefined;
       if (prop === 'getPropertyValue') return (name) => detachedLookup(name);
       if (prop === 'getPropertyPriority') return () => '';
-      if (prop === 'item') return (i) => {
-        if (_computedStyleHasNoDocument(el)) return '';
-        refreshRendered();
-        return snapshot.names[i | 0] || '';
-      };
-      if (prop === 'length') {
-        if (_computedStyleHasNoDocument(el)) return 0;
-        refreshRendered();
-        return snapshot.names.length;
-      }
+      if (prop === 'item') return i => names()[i >>> 0] || '';
+      if (prop === 'length') return names().length;
       if (prop === 'cssText') return '';
       if (prop === 'parentRule') return null;
       // CSSStyleDeclaration's `has` trap intentionally reports every known
@@ -10612,11 +13344,12 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
       // returned the empty inline declaration for e.g. computed.display and
       // prevented every computed/default fallback below from running.
       if (typeof prop === 'string'
-          && (_CSS_PROP_SET.has(prop)
-              || _CSS_PROP_SET.has(_cssKebabToCamel(prop))
+          && (_styleProperties().attributes.has(prop)
+              || _styleProperties().attributes.has(_cssKebabToCamel(prop))
               || prop.includes('-'))) {
         return detachedLookup(prop);
       }
+      if (Object.hasOwn(_, prop)) return _[prop];
       if (prop in target) return target[prop];
       if (typeof prop === 'string') return detachedLookup(prop);
       return undefined;
@@ -10674,45 +13407,117 @@ class CSSRule {
   get parentStyleSheet() { return this._parentStyleSheet || this._parentRule?.parentStyleSheet || null; }
   get parentRule() { return this._parentRule; }
 }
-for (const name of [
-  "STYLE_RULE", "CHARSET_RULE", "IMPORT_RULE", "MEDIA_RULE", "FONT_FACE_RULE",
-  "PAGE_RULE", "KEYFRAMES_RULE", "KEYFRAME_RULE", "NAMESPACE_RULE",
-  "COUNTER_STYLE_RULE", "SUPPORTS_RULE",
-]) {
-  Object.defineProperty(CSSRule.prototype, name, { value: CSSRule[name] });
+
+class FontFaceDescriptors extends CSSStyleDeclaration {
+  setProperty(name, value, priority = "") {
+    name = _stylePropertyKey(String(name));
+    if (name === "font-width") name = "font-stretch";
+    if (!/^(?:font-(?:family|weight|stretch|style|display|feature-settings|variation-settings|language-override|named-instance)|src|unicode-range|ascent-override|descent-override|line-gap-override|size-adjust)$/.test(name)) return;
+    let text = String(value ?? "").trim();
+    if (priority) return;
+    const parse = __obscuraCore.ops.op_specified_text_paint_value;
+    if (name === "src" && text && parse) {
+      text = parse("src", text);
+      if (!text) return;
+    }
+    if (name === "font-stretch" && text) {
+      const values = text.toLowerCase().split(/\s+/);
+      if (!(values.length === 1 && values[0] === "auto") &&
+          !(values.length <= 2 && values.every(v => _fontWidths.has(v) ||
+            /^(?:\d+\.?\d*|\.\d+)%$/.test(v)))) return;
+    }
+    if (this._props[name] === text) return;
+    if (text) this._props[name] = text;
+    else delete this._props[name];
+    this._push();
+  }
+  getPropertyValue(name) {
+    return super.getPropertyValue(_stylePropertyKey(String(name)) === "font-width" ? "font-stretch" : name);
+  }
+  removeProperty(name) {
+    return super.removeProperty(_stylePropertyKey(String(name)) === "font-width" ? "font-stretch" : name);
+  }
+  get cssText() { return super.cssText; }
+  set cssText(value) {
+    const change = this._onChange;
+    this._onChange = null;
+    try {
+      this._props = {};
+      this._priorities = {};
+      for (const entry of _splitCssDeclarations(value)) {
+        const i = entry.indexOf(":");
+        if (i > 0) this.setProperty(entry.slice(0, i).trim(), entry.slice(i + 1));
+      }
+    } finally {
+      this._onChange = change;
+    }
+    if (change) change();
+  }
 }
 
-class CSSStyleRule extends CSSRule {
-  constructor(selectorText, declarations) {
-    super("", CSSRule.STYLE_RULE);
-    this._selectorText = String(selectorText || "").trim();
-    const declaration = new CSSStyleDeclaration(null, () => this._changed());
-    _parseCssInto(declaration._props, declarations, declaration._priorities);
-    declaration._loaded = true;
-    this._style = _styleProxy(declaration);
+const _fontWidths = new Map([["ultra-condensed",50], ["extra-condensed",62.5], ["condensed",75],
+  ["semi-condensed",87.5], ["normal",100], ["semi-expanded",112.5], ["expanded",125],
+  ["extra-expanded",150], ["ultra-expanded",200]]);
+
+const _featureKinds = ["annotation", "ornaments", "stylistic", "swash", "styleset", "character-variant"];
+class CSSFontFeatureValuesMap {
+  constructor(rule) { this._rule = rule; this._values = new Map(); }
+  get size() { return this._values.size; }
+  get(key) { const v = this._values.get(String(key)); return v && [...v]; }
+  has(key) { return this._values.has(String(key)); }
+  set(key, value) {
+    const values = typeof value === "object" && value !== null ? Array.from(value, Number) : [Number(value)];
+    this._values.set(String(key), values.map(v => v >>> 0));
+    _groupingRuleChanged(this._rule);
+    return this;
   }
-  get selectorText() { return this._selectorText; }
-  set selectorText(value) {
-    const selector = String(value || "").trim();
-    if (!selector || /[{}]/.test(selector)) return;
-    this._selectorText = selector;
-    this._changed();
+  delete(key) {
+    const deleted = this._values.delete(String(key));
+    if (deleted) _groupingRuleChanged(this._rule);
+    return deleted;
+  }
+  clear() { this._values.clear(); _groupingRuleChanged(this._rule); }
+  *entries() { for (const [k, v] of this._values) yield [k, [...v]]; }
+  keys() { return this._values.keys(); }
+  *values() { for (const v of this._values.values()) yield [...v]; }
+  [Symbol.iterator]() { return this.entries(); }
+  forEach(fn, receiver) { for (const [k,v] of this) fn.call(receiver, v, k, this); }
+}
+class CSSFontFeatureValuesRule extends CSSRule {
+  constructor(family, body) {
+    super("", 14);
+    this._family = family.trim();
+    for (const kind of _featureKinds) {
+      const map = new CSSFontFeatureValuesMap(this);
+      Object.defineProperty(this, kind === "character-variant" ? "characterVariant" : kind, {value: map});
+    }
+    for (const [kind, key, values] of __obscuraCore.ops.op_font_feature_values(body)) {
+      this[kind.replace("-v", "V")]._values.set(key, values);
+    }
+  }
+  get fontFamily() { return this._family; }
+  set fontFamily(value) { this._family = String(value); _groupingRuleChanged(this); }
+  get cssText() {
+    const blocks = _featureKinds.flatMap(kind => {
+      const entries = [...this[kind.replace("-v", "V")]].map(([key, values]) => __obscuraCore.ops.op_font_feature_name(key) + ": " + values.join(" ") + ";");
+      return entries.length ? ["@" + kind + " { " + entries.join(" ") + " }"] : [];
+    });
+    return "@font-feature-values " + this.fontFamily + " { " + blocks.join(" ") + " }";
+  }
+}
+class CSSFontFaceRule extends CSSRule {
+  constructor(block) {
+    super("", CSSRule.FONT_FACE_RULE);
+    const descriptors = new FontFaceDescriptors(null, () => this.parentStyleSheet?._ruleChanged());
+    descriptors.cssText = block;
+    this._style = _styleProxy(descriptors);
   }
   get style() { return this._style; }
-  get cssText() {
-    const declarations = this._style.cssText;
-    return `${this._selectorText} {${declarations ? " " + declarations : ""} }`;
-  }
-  set cssText(_value) {}
-  _changed() {
-    const sheet = this.parentStyleSheet;
-    if (sheet) sheet._ruleChanged();
-  }
+  get cssText() { return `@font-face { ${this.style.cssText} }`; }
 }
 
 // Split only the stylesheet's top-level rules. The renderer remains the CSS
-// parser of record; this scanner exists to expose the live CSSOM rule list and
-// deliberately preserves unfamiliar at-rules as opaque CSSRule objects.
+// parser of record; this scanner exists to expose the live CSSOM rule list.
 function _splitTopLevelCssRules(value) {
   const css = String(value || "");
   const rules = [];
@@ -10732,6 +13537,7 @@ function _splitTopLevelCssRules(value) {
   let valid = skipTrivia();
   while (valid && position < css.length) {
     const start = position;
+    const custom = css.startsWith("--", position) && /^--(?:[\w-]|\\.|[^\x00-\x7f])+\s*:/.test(css.slice(position));
     let quote = "", comment = false, escaped = false;
     let parens = 0, braces = 0, complete = false;
     for (; position < css.length; position++) {
@@ -10752,10 +13558,15 @@ function _splitTopLevelCssRules(value) {
       if (ch === "}") {
         if (!braces) break;
         braces--;
-        if (!braces) { position++; complete = true; break; }
+        if (!braces && !custom) { position++; complete = true; break; }
         continue;
       }
       if (ch === ";" && !braces) { position++; complete = true; break; }
+    }
+    if (!complete && position === css.length && braces) {
+      const tail = css.slice(start);
+      rules.push(tail + _cssBlockEndings(tail));
+      break;
     }
     if (!complete || quote || comment || braces || parens) {
       valid = false;
@@ -10768,14 +13579,80 @@ function _splitTopLevelCssRules(value) {
   return { rules, valid: valid && position >= css.length };
 }
 
-function _cssRuleFromText(text) {
+let _cssRuleDepth = 0;
+function _cssRuleFromText(text, nested = false) {
+  if (_cssRuleDepth >= 128) return null;
+  _cssRuleDepth++;
+  try { return _parseStylesheetRule(text, nested); }
+  finally { _cssRuleDepth--; }
+}
+
+function _parseStylesheetRule(text, nested) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return null;
-  if (trimmed[0] === "@") return _cssConditionRuleFromText(trimmed) || new CSSRule(trimmed, 0);
-  const open = trimmed.indexOf("{");
-  if (open <= 0 || !trimmed.endsWith("}")) return null;
-  const selector = trimmed.slice(0, open).trim();
-  if (!selector) return null;
+  if (trimmed[0] === "@") {
+    const name = /^@([-\w\\\u0080-\uFFFF]+)/.exec(trimmed)?.[1].toLowerCase();
+    const features = /^@font-feature-values\s+([^{}]+)\s*\{([\s\S]*)\}$/i.exec(trimmed);
+    if (features) return new CSSFontFeatureValuesRule(features[1], features[2]);
+    const face = /^@font-face\s*\{([\s\S]*)\}$/i.exec(trimmed);
+    if (face) return new CSSFontFaceRule(face[1]);
+    if ((name === "keyframes" || name === "-webkit-keyframes") && __obscuraCore.ops.op_keyframe_name) {
+      const keyframeName = __obscuraCore.ops.op_keyframe_name(trimmed.slice(name.length + 1));
+      if (keyframeName == null) return null;
+      const opening = trimmed.match(/^(?:[^{}"'\\]|\\.|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\{/s);
+      if (!opening) return null;
+      return new CSSKeyframesRule(keyframeName, trimmed.slice(opening[0].length,-1));
+    }
+    if (name === "counter-style" && __obscuraCore.ops.op_counter_style_rule) {
+      const open = trimmed.search(/(?<!\\)\{/);
+      if (open < 0 || !trimmed.endsWith("}")) return null;
+      const rule = __obscuraCore.ops.op_counter_style_rule(trimmed.slice(name.length + 1, open), trimmed.slice(open + 1,-1));
+      return rule ? new CSSCounterStyleRule(rule) : null;
+    }
+    if (name === "property" && __obscuraCore.ops.op_css_property_rule) {
+      const open = trimmed.indexOf("{");
+      if (open < 0 || !trimmed.endsWith("}")) return null;
+      const descriptors = __obscuraCore.ops.op_css_property_rule(trimmed.slice(name.length + 1, open),
+        trimmed.slice(open + 1, -1));
+      return descriptors ? new CSSPropertyRule(descriptors) : null;
+    }
+    if (name === "view-transition") return _viewTransitionRule(trimmed.slice(name.length + 1));
+    if (name === "scope" && __obscuraCore.ops.op_css_scope_bounds) {
+      const open = trimmed.indexOf("{");
+      if (open < 0 || !trimmed.endsWith("}")) return null;
+      const bounds = __obscuraCore.ops.op_css_scope_bounds(trimmed.slice(name.length + 1, open));
+      return bounds && _cssGroupingChildren(new CSSScopeRule(bounds), trimmed.slice(open + 1, -1), nested);
+    }
+    if (name === "layer" && __obscuraCore.ops.op_layer_names) {
+      const header = name.length + 1;
+      if (trimmed.endsWith(";")) {
+        const names = __obscuraCore.ops.op_layer_names(trimmed.slice(header, -1));
+        return names?.length ? new CSSLayerStatementRule(names) : null;
+      }
+      const open = trimmed.indexOf("{");
+      if (open < 0 || !trimmed.endsWith("}")) return null;
+      const layerName = trimmed.slice(header, open).trim();
+      const names = layerName ? __obscuraCore.ops.op_layer_names(layerName) : [""];
+      if (names?.length !== 1) return null;
+      return _cssGroupingChildren(new CSSLayerBlockRule(names[0]), trimmed.slice(open + 1, -1), nested);
+    }
+    if (name === "media" || name === "supports" || name === "container" || name === "starting-style")
+      return _cssConditionRuleFromText(trimmed, nested, name);
+    if (trimmed.endsWith(";")) {
+      if (name === "import") return new CSSRule(trimmed, CSSRule.IMPORT_RULE);
+      if (name === "namespace") return new CSSRule(trimmed, CSSRule.NAMESPACE_RULE);
+    } else if (trimmed.endsWith("}")) {
+      if (name === "page") return new CSSRule(trimmed, CSSRule.PAGE_RULE);
+      if (name === "font-palette-values" || name === "position-try" || name === "function")
+        return new CSSRule(trimmed, 0);
+    }
+    return null;
+  }
+  const prelude = /^(?:[^{}"'\\/]|\\.|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[\s\S]*?\*\/|\/(?!\*))*\{/s.exec(trimmed);
+  if (!prelude || !trimmed.endsWith("}")) return null;
+  const open = prelude[0].length - 1;
+  const selector = __obscuraCore.ops.op_stylesheet_selector_text(trimmed.slice(0, open).trim(), nested === "style", nested === "scope");
+  if (selector == null) return null;
   return new CSSStyleRule(selector, trimmed.slice(open + 1, -1));
 }
 
@@ -10817,20 +13694,103 @@ class CSSRuleList {
 
 const _cssStyleSheetPrivate = new WeakMap();
 
+function _declarationText(style, preserveSources) {
+  return preserveSources ? _serializeCss(style._props, style._priorities, true) : style.cssText;
+}
+function _ruleSourceText(rule) {
+  return rule[_cssRuleSerializer] ? rule[_cssRuleSerializer](true) : rule.cssText;
+}
+function _cssGroupingBody(rules, declarations = "", preserveSources = false) {
+  let text = declarations ? "\n  " + declarations : "";
+  for (const rule of rules) {
+    const child = preserveSources ? _ruleSourceText(rule) : rule.cssText;
+    if (child) text += "\n  " + child;
+  }
+  return text + "\n}";
+}
+
+class CSSKeyframeRule extends CSSRule {
+  constructor(key, text) {
+    super('', CSSRule.KEYFRAME_RULE);
+    this._key = key;
+    const declaration = new CSSStyleDeclaration(null, () => _groupingRuleChanged(this));
+    declaration[_keyframeBlock] = true;
+    _parseCssInto(declaration._props, text, declaration._priorities, true);
+    this._style = _styleProxy(declaration);
+  }
+  get keyText() { return this._key; }
+  set keyText(value) {
+    const parsed = __obscuraCore.ops.op_keyframe_selector(String(value));
+    if (parsed == null) throw new DOMException('Invalid keyframe selector','SyntaxError');
+    this._key = parsed;
+    _groupingRuleChanged(this);
+  }
+  get style() { return this._style; }
+  [_cssRuleSerializer](preserveSources) { const text = _declarationText(this.style, preserveSources); return this.keyText + ' { ' + (text ? text + ' ' : '') + '}'; }
+}
+
+class CSSKeyframesRule extends CSSRule {
+  constructor(name, body) {
+    super('', CSSRule.KEYFRAMES_RULE);
+    this._name = name;
+    this._rules = [];
+    this._cssRules = new CSSRuleList(this);
+    for (const part of _splitTopLevelCssRules(body).rules) this.appendRule(part);
+  }
+  _refreshFromOwner() {}
+  get name() { return this._name; }
+  set name(value) { this._name = String(value); _groupingRuleChanged(this); }
+  get cssRules() { return this._cssRules; }
+  appendRule(text) {
+    text = String(text).trim();
+    const parsed = _splitTopLevelCssRules(text);
+    const open = text.indexOf('{');
+    if (!parsed.valid || parsed.rules.length !== 1 || open < 0 || !text.endsWith('}')) return;
+    const key = __obscuraCore.ops.op_keyframe_selector(text.slice(0,open));
+    if (key == null) return;
+    const child = new CSSKeyframeRule(key,text.slice(open+1,-1));
+    child._parentRule = this;
+    this._rules.push(child);
+    _groupingRuleChanged(this);
+  }
+  findRule(key) {
+    const parsed = __obscuraCore.ops.op_keyframe_selector(String(key));
+    return this._rules.findLast(r => r.keyText === parsed) ?? null;
+  }
+  deleteRule(key) {
+    const child = this.findRule(key);
+    if (!child) return;
+    child._parentRule = null;
+    this._rules.splice(this._rules.indexOf(child),1);
+    _groupingRuleChanged(this);
+  }
+  [_cssRuleSerializer](preserveSources) {
+    const quoted = /^(none|initial|unset|inherit|revert|revert-layer|revert-rule|default)$/i.test(this.name);
+    const name = quoted ? JSON.stringify(this.name) : CSS.escape(this.name);
+    return '@keyframes ' + name + ' { ' + _cssGroupingBody(this._rules, "", preserveSources);
+  }
+}
+
 class CSSGroupingRule extends CSSRule {
   constructor(cssText = "", type = 0) {
     super(cssText, type);
     this._rules = [];
-    this._cssRules = new CSSRuleList(this);
+    this._cssRules = null;
   }
   _refreshFromOwner() {}
-  get cssRules() { return this._cssRules; }
+  get cssRules() { return this._cssRules ??= new CSSRuleList(this); }
   insertRule(rule, index = 0) {
     const idx = Number(index) >>> 0;
     if (idx > this._rules.length) throw new DOMException("Rule index is out of range", "IndexSizeError");
-    const parsed = _splitTopLevelCssRules(String(rule));
-    if (!parsed.valid || parsed.rules.length !== 1) throw new DOMException("The rule could not be parsed", "SyntaxError");
-    const child = _cssRuleFromText(parsed.rules[0]);
+    const text = String(rule);
+    const mode = _nestingContext(this);
+    const parsed = _splitTopLevelCssRules(text);
+    let child = parsed.valid && parsed.rules.length === 1 ? _cssRuleFromText(parsed.rules[0], mode) : null;
+    if (!child && mode) {
+      const declarations = new CSSNestedDeclarations(text);
+      if (_declaresSupportedProperty(declarations.style)) child = declarations;
+    }
+    if (child && !_allowedGroupChild(child, mode)) throw new DOMException("Rule is not allowed in this group", "HierarchyRequestError");
     if (!child) throw new DOMException("The rule could not be parsed", "SyntaxError");
     child._parentRule = this;
     this._rules.splice(idx, 0, child);
@@ -10854,54 +13814,263 @@ function _groupingRuleChanged(rule) {
   if (!sheet) return;
   const index = sheet._rules.indexOf(top);
   if (index < 0) sheet._ruleChanged();
-  else sheet._ruleChanged({ index, deleteCount: 1, rules: [top.cssText] });
+  else sheet._ruleChanged({ index, deleteCount: 1, rules: [_ruleSourceText(top)] });
 }
 
-// @media and @supports expose their nested rules; other at-rules stay opaque.
+class CSSCounterStyleRule extends CSSRule {
+  constructor(fields) {
+    super("", CSSRule.COUNTER_STYLE_RULE);
+    this._escapedName = fields[0];
+    this._name = fields[1];
+    this._descriptors = new Map(fields[2]);
+  }
+  get name() { return this._name; }
+  set name(value) {
+    const fields = __obscuraCore.ops.op_counter_style_rule(String(value),"");
+    if (!fields) return;
+    [this._escapedName,this._name] = fields;
+    _groupingRuleChanged(this);
+  }
+  [_cssRuleSerializer]() {
+    const body = Array.from(this._descriptors, ([key,value]) => key + ": " + value + ";").join(" ");
+    return "@counter-style " + this._escapedName + " { " + body + " }";
+  }
+}
+for (const key of ["system","symbols","additive-symbols","negative","prefix","suffix","range","pad","fallback","speak-as"]) {
+  const name = key.replace(/-([a-z])/g, (_,c) => c.toUpperCase());
+  Object.defineProperty(CSSCounterStyleRule.prototype,name,Object.getOwnPropertyDescriptor({
+    get [name]() { return this._descriptors.get(key) || ""; },
+    set [name](value) {
+      const css = __obscuraCore.ops.op_counter_style_descriptor(key,String(value));
+      if (css == null) return;
+      this._descriptors.set(key,css);
+      _groupingRuleChanged(this);
+    },
+  },name));
+}
+
+function _ruleDeclaration(owner, text) {
+  const declaration = new CSSStyleDeclaration(null, () => _groupingRuleChanged(owner));
+  _parseCssInto(declaration._props, text, declaration._priorities);
+  declaration._loaded = true;
+  return _styleProxy(declaration);
+}
+
+class CSSNestedDeclarations extends CSSRule {
+  constructor(text) {
+    super("");
+    this._style = _ruleDeclaration(this, text);
+  }
+  get style() { return this._style; }
+  set style(text) { this._style.cssText = text; }
+  [_cssRuleSerializer](preserveSources) { return _declarationText(this._style, preserveSources); }
+}
+
+class CSSStyleRule extends CSSGroupingRule {
+  constructor(selector, declarations) {
+    super("", CSSRule.STYLE_RULE);
+    this._selectorText = selector;
+    const leading = declarations.includes("{") ? _nestedRuleBody(this, declarations) : declarations;
+    this._style = _ruleDeclaration(this, leading);
+  }
+  get cssText() { return this[_cssRuleSerializer](); }
+  set cssText(_value) {}
+  get selectorText() { return this._selectorText; }
+  set selectorText(value) {
+    const mode = _nestingContext(this.parentRule);
+    const selector = __obscuraCore.ops.op_stylesheet_selector_text(String(value), mode === "style", mode === "scope");
+    if (selector == null) return;
+    this._selectorText = selector;
+    _groupingRuleChanged(this);
+  }
+  get style() { return this._style; }
+  set style(text) { this._style.cssText = text; }
+  [_cssRuleSerializer](preserveSources) {
+    const declarations = _declarationText(this._style, preserveSources);
+    if (!this._rules.length) return this.selectorText + " {" + (declarations ? " " + declarations : "") + " }";
+    return this.selectorText + " {" + _cssGroupingBody(this._rules, declarations, preserveSources);
+  }
+}
+
+function _nestingContext(rule) {
+  for (; rule; rule = rule.parentRule) {
+    if (rule instanceof CSSStyleRule) return "style";
+    if (rule instanceof CSSScopeRule) return "scope";
+  }
+  return null;
+}
+
+function _allowedGroupChild(child, mode) {
+  if (child.type === CSSRule.IMPORT_RULE || child.type === CSSRule.NAMESPACE_RULE || child.type === CSSRule.CHARSET_RULE) return false;
+  return mode !== "style" || child instanceof CSSStyleRule || child instanceof CSSConditionRule
+    || child instanceof CSSStartingStyleRule || child instanceof CSSScopeRule || child instanceof CSSLayerBlockRule
+    || child instanceof CSSNestedDeclarations;
+}
+
+function _nestedRuleBody(owner, body, mode = "style") {
+  let leading = "", declarations = [], foundRule = !(owner instanceof CSSStyleRule);
+  const append = child => {
+    child._parentRule = owner;
+    owner._rules.push(child);
+  };
+  const flush = () => {
+    if (declarations.length) {
+      const text = declarations.join(" ");
+      if (!foundRule) leading = text;
+      else {
+        const child = new CSSNestedDeclarations(text);
+        if (_declaresSupportedProperty(child.style)) append(child);
+      }
+      declarations = [];
+    }
+  };
+  for (const part of _splitTopLevelCssRules(body + ";").rules) {
+    if (part === ";") continue;
+    if (part.endsWith(";") && part[0] !== "@") { declarations.push(part); continue; }
+    const child = _cssRuleFromText(part, mode);
+    if (!child || !_allowedGroupChild(child, mode)) continue;
+    flush();
+    append(child);
+    foundRule = true;
+  }
+  flush();
+  return leading;
+}
+
+class CSSPropertyRule extends CSSRule {
+  #fields;
+  constructor(fields) { super(fields[4]); this.#fields = fields; }
+  get name() { return this.#fields[0]; }
+  get syntax() { return this.#fields[1]; }
+  get inherits() { return this.#fields[2]; }
+  get initialValue() { return this.#fields[3] ?? null; }
+}
+class CSSLayerBlockRule extends CSSGroupingRule {
+  #name;
+  constructor(name) { super(); this.#name = name; }
+  get name() { return this.#name; }
+  [_cssRuleSerializer](preserveSources) {
+    return "@layer" + (this.name ? " " + this.name : "") + " {" + _cssGroupingBody(this._rules, "", preserveSources);
+  }
+}
+class CSSLayerStatementRule extends CSSRule {
+  #names;
+  constructor(names) { super(); this.#names = Object.freeze(names); }
+  get nameList() { return this.#names; }
+  [_cssRuleSerializer]() { return "@layer " + this.nameList.join(", ") + ";"; }
+}
+class CSSScopeRule extends CSSGroupingRule {
+  #bounds;
+  constructor(bounds) { super("", 0); this.#bounds = bounds; }
+  get start() { return this.#bounds[0]; }
+  get end() { return this.#bounds[1]; }
+  [_cssRuleSerializer](preserveSources) {
+    const start = this.start === null ? "" : " (" + this.start + ")";
+    const end = this.end === null ? "" : " to (" + this.end + ")";
+    return "@scope" + start + end + " {" + _cssGroupingBody(this._rules, "", preserveSources);
+  }
+}
 class CSSConditionRule extends CSSGroupingRule {
   constructor() {
     super("", arguments[1]);
     this._conditionText = arguments[0];
   }
   get conditionText() { return this._conditionText; }
-  [_cssRuleSerializer]() {
-    const keyword = this._type === CSSRule.MEDIA_RULE ? "@media" : "@supports";
-    const body = this._rules.map(rule => "\n  " + rule.cssText).join("");
-    return `${keyword} ${this._conditionText} {${body}\n}`;
+  [_cssRuleSerializer](preserveSources) {
+    const keyword = this instanceof CSSContainerRule ? "@container" : this._type === CSSRule.MEDIA_RULE ? "@media" : "@supports";
+    return `${keyword} ${this._conditionText} {` + _cssGroupingBody(this._rules, "", preserveSources);
   }
 }
+const _mediaListAccess = new WeakMap();
+class MediaList {
+  constructor(token, read, write) {
+    if (token !== _mediaQueryToken) throw new TypeError("Illegal constructor");
+    _mediaListAccess.set(this, { read, write });
+  }
+  get mediaText() { return _mediaListItems(String(_mediaListAccess.get(this).read() || "").trim()).join(", "); }
+  set mediaText(value) {
+    _mediaListAccess.get(this).write(_mediaListItems(String(value ?? "").trim()).join(", "));
+  }
+  get length() { return _mediaListItems(String(_mediaListAccess.get(this).read() || "").trim()).length; }
+  item(index) {
+    if (arguments.length < 1) throw new TypeError("MediaList.item requires 1 argument");
+    return _mediaListItems(String(_mediaListAccess.get(this).read() || "").trim())[index >>> 0] ?? null;
+  }
+  appendMedium(medium) {
+    if (arguments.length < 1) throw new TypeError("MediaList.appendMedium requires 1 argument");
+    const parsed = _mediaListItems(String(medium).trim());
+    if (parsed.length !== 1 || parsed[0] === "not all" && String(medium).trim().toLowerCase() !== "not all") return;
+    const items = _mediaListItems(String(_mediaListAccess.get(this).read() || "").trim());
+    if (items.includes(parsed[0])) return;
+    _mediaListAccess.get(this).write([...items, parsed[0]].join(", "));
+  }
+  deleteMedium(medium) {
+    if (arguments.length < 1) throw new TypeError("MediaList.deleteMedium requires 1 argument");
+    const [target] = _mediaListItems(String(medium).trim());
+    const items = _mediaListItems(String(_mediaListAccess.get(this).read() || "").trim());
+    if (!items.includes(target)) throw new DOMException("The medium was not found", "NotFoundError");
+    _mediaListAccess.get(this).write(items.filter(item => item !== target).join(", "));
+  }
+  toString() { return this.mediaText; }
+}
+globalThis.MediaList = MediaList;
+
 class CSSMediaRule extends CSSConditionRule {
   get media() {
-    const text = this._conditionText;
-    const items = text ? text.split(",").map(item => item.trim()).filter(Boolean) : [];
-    return {
-      mediaText: text,
-      length: items.length,
-      item(index) { return items[index >>> 0] ?? null; },
-      toString() { return text; },
-    };
+    return new MediaList(_mediaQueryToken, () => this._conditionText, text => { this._conditionText = text; });
+  }
+}
+class CSSStartingStyleRule extends CSSGroupingRule {
+  [_cssRuleSerializer](preserveSources) {
+    return "@starting-style {" + _cssGroupingBody(this._rules, "", preserveSources);
   }
 }
 class CSSSupportsRule extends CSSConditionRule {}
-for (const RuleClass of [CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule]) {
+class CSSContainerRule extends CSSConditionRule {
+  #conditions;
+  constructor(parts) {
+    super(parts.map(([name, query]) => [name, query].filter(Boolean).join(" ")).join(", "), 0);
+    this.#conditions = Object.freeze(parts.map(([name, query]) => Object.freeze({name, query})));
+  }
+  get conditions() { return this.#conditions; }
+  get containerName() { return this.conditions.length === 1 ? this.conditions[0].name : ""; }
+  get containerQuery() { return this.conditions.length === 1 ? this.conditions[0].query : ""; }
+}
+for (const RuleClass of [CSSRule, CSSStyleRule, CSSNestedDeclarations, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSPropertyRule, CSSCounterStyleRule, CSSStartingStyleRule]) {
   Object.defineProperty(RuleClass.prototype, Symbol.toStringTag, { value: RuleClass.name, configurable: true });
 }
 
-function _cssConditionRuleFromText(text) {
-  const match = /^@(media|supports)\b/i.exec(text);
-  if (!match) return null;
+function _cssConditionRuleFromText(text, nested, name) {
   const open = text.indexOf("{");
   if (open < 0 || !text.endsWith("}")) return null;
-  const prelude = text.slice(match[0].length, open).trim().replace(/\s+/g, " ");
-  const parsed = _splitTopLevelCssRules(text.slice(open + 1, -1));
+  const source = text.slice(name.length + 1, open).trim();
+  const prelude = source.replace(/\s+/g, " ");
+  let rule;
+  switch (name) {
+    case "media": rule = new CSSMediaRule(_mediaListItems(source).join(", "), CSSRule.MEDIA_RULE); break;
+    case "supports": rule = new CSSSupportsRule(prelude, CSSRule.SUPPORTS_RULE); break;
+    case "starting-style":
+      if (prelude) return null;
+      rule = new CSSStartingStyleRule();
+      break;
+    case "container": {
+      const parts = __obscuraCore.ops.op_container_rule_conditions?.(source);
+      if (!parts?.length) return null;
+      rule = new CSSContainerRule(parts);
+      break;
+    }
+  }
+  return _cssGroupingChildren(rule, text.slice(open + 1, -1), nested);
+}
+
+function _cssGroupingChildren(rule, text, nested = false) {
+  const mode = rule instanceof CSSScopeRule ? "scope" : nested;
+  if (mode) { _nestedRuleBody(rule, text, mode); return rule; }
+  const parsed = _splitTopLevelCssRules(text);
   if (!parsed.valid) return null;
-  const isMedia = match[1].toLowerCase() === "media";
-  const rule = isMedia
-    ? new CSSMediaRule(prelude, CSSRule.MEDIA_RULE)
-    : new CSSSupportsRule(prelude, CSSRule.SUPPORTS_RULE);
   for (const childText of parsed.rules) {
     const child = _cssRuleFromText(childText);
-    if (!child) return null;
+    if (!child || !_allowedGroupChild(child, null)) continue;
     child._parentRule = rule;
     rule._rules.push(child);
   }
@@ -10915,8 +14084,11 @@ class StyleSheet {
 }
 
 class CSSStyleSheet extends StyleSheet {
-  constructor(_options) {
+  constructor(options) {
     super();
+    const media = options?.media;
+    if (media !== undefined) this._mediaText = typeof media === "string" ? media : String(media?.mediaText ?? media);
+    if (options?.disabled) this._disabled = true;
     this.ownerRule = null;
     this._ownerNode = null;
     this._sourceNode = null;
@@ -10939,7 +14111,12 @@ class CSSStyleSheet extends StyleSheet {
   get ownerNode() { return this._ownerNode; }
   get parentStyleSheet() { return null; }
   get href() { return _cssStyleSheetPrivate.get(this)?.href || null; }
-  get title() { return this._ownerNode?.getAttribute?.("title") || ""; }
+  get title() { return this._ownerNode?.getAttribute?.("title") || null; }
+  get media() {
+    return new MediaList(_mediaQueryToken,
+      () => this._mediaText ?? this._ownerNode?.getAttribute?.("media") ?? "",
+      text => { this._mediaText = text; });
+  }
   get cssRules() {
     this._refreshFromOwner();
     this._assertOriginClean();
@@ -11012,7 +14189,7 @@ class CSSStyleSheet extends StyleSheet {
         __obscuraCore.ops.op_cssom_stylesheet_has(this._ownerNode._nid, _realmFrameId))) return;
     state.cssom = false;
     const parsed = _splitTopLevelCssRules(text);
-    const rules = parsed.rules.map(_cssRuleFromText).filter(Boolean);
+    const rules = parsed.rules.map(text => _cssRuleFromText(text)).filter(Boolean);
     this._setRules(rules);
     state.sourceText = text;
     this._sourceText = text;
@@ -11022,7 +14199,7 @@ class CSSStyleSheet extends StyleSheet {
     this._rules.splice(0, this._rules.length, ...rules);
     for (const rule of this._rules) rule._parentStyleSheet = this;
   }
-  _serializeText() { return this._rules.map(rule => rule.cssText).join("\n"); }
+  _serializeText() { return this._rules.map(_ruleSourceText).join("\n"); }
   _ruleChanged(change) {
     // A rule change restyles like a DOM mutation: computed-style snapshots
     // taken before it must not be reused.
@@ -11047,7 +14224,7 @@ class CSSStyleSheet extends StyleSheet {
       state.cssom = __obscuraCore.ops.op_cssom_stylesheet_update(
         this._ownerNode._nid, reset ? 0 : change.index,
         reset ? 0 : change.deleteCount,
-        reset ? this._rules.map(rule => rule.cssText) : change.rules,
+        reset ? this._rules.map(_ruleSourceText) : change.rules,
         reset, _realmFrameId,
       );
     }
@@ -11070,7 +14247,7 @@ class CSSStyleSheet extends StyleSheet {
     if (!cssRule) throw new DOMException("The rule could not be parsed", "SyntaxError");
     cssRule._parentStyleSheet = this;
     this._rules.splice(idx, 0, cssRule);
-    this._ruleChanged({index: idx, deleteCount: 0, rules: [cssRule.cssText]});
+    this._ruleChanged({index: idx, deleteCount: 0, rules: [_ruleSourceText(cssRule)]});
     return idx;
   }
   deleteRule(index) {
@@ -11092,7 +14269,7 @@ class CSSStyleSheet extends StyleSheet {
   replaceSync(text) {
     this._assertOriginClean();
     const parsed = _splitTopLevelCssRules(String(text));
-    this._setRules(parsed.rules.map(_cssRuleFromText).filter(Boolean));
+    this._setRules(parsed.rules.map(text => _cssRuleFromText(text)).filter(Boolean));
     this._ruleChanged();
   }
 }
@@ -11162,12 +14339,18 @@ function _detachLinkedStyleSheet(link) {
 // removal of an ancestor bypassed it, so the native map kept every sheet an
 // SPA ever swapped out (and a recycled node id could inherit stale CSS).
 function _releaseLinkedStylesheet(link) {
+  _linkedRequests.delete(link);
   if (!_linkedStylesheetNodes.has(link)) return;
   _linkedStylesheetNodes.delete(link);
   try {
     __obscuraCore.ops.op_external_stylesheet_remove(link._nid, globalThis.__obscura_frameId || 0);
   } catch (e) {}
   _detachLinkedStyleSheet(link);
+}
+function _linkedAttributeChanged(link, name) {
+  if (!["href", "rel", "type", "crossorigin", "disabled"].includes(name) || !link.isConnected) return;
+  _releaseLinkedStylesheet(link);
+  _loadLinkedStylesheet(link);
 }
 function _releaseLinkedStylesheetsIn(root) {
   if (!root || root.nodeType !== 1 && root.nodeType !== 11) return;
@@ -11241,10 +14424,23 @@ Object.defineProperty(Element.prototype, "sheet", {
 });
 globalThis.CSSRule = CSSRule;
 globalThis.CSSStyleRule = CSSStyleRule;
+globalThis.CSSFontFeatureValuesRule = CSSFontFeatureValuesRule;
+globalThis.CSSFontFeatureValuesMap = CSSFontFeatureValuesMap;
+globalThis.CSSNestedDeclarations = CSSNestedDeclarations;
+globalThis.CSSFontFaceRule = CSSFontFaceRule;
+globalThis.CSSKeyframeRule = CSSKeyframeRule;
+globalThis.CSSKeyframesRule = CSSKeyframesRule;
 globalThis.CSSGroupingRule = CSSGroupingRule;
+globalThis.CSSStartingStyleRule = CSSStartingStyleRule;
 globalThis.CSSConditionRule = CSSConditionRule;
 globalThis.CSSMediaRule = CSSMediaRule;
 globalThis.CSSSupportsRule = CSSSupportsRule;
+globalThis.CSSContainerRule = CSSContainerRule;
+globalThis.CSSScopeRule = CSSScopeRule;
+globalThis.CSSLayerBlockRule = CSSLayerBlockRule;
+globalThis.CSSLayerStatementRule = CSSLayerStatementRule;
+globalThis.CSSPropertyRule = CSSPropertyRule;
+globalThis.CSSCounterStyleRule = CSSCounterStyleRule;
 globalThis.CSSRuleList = CSSRuleList;
 globalThis.StyleSheet = StyleSheet;
 globalThis.CSSStyleSheet = CSSStyleSheet;
@@ -11296,7 +14492,7 @@ function _syncAdoptedStyles(root) {
       target.appendChild(node);
       nodes.set(sheet, node);
     }
-    const css = Array.from(sheet.cssRules || [], rule => rule.cssText || "").join("\n");
+    const css = Array.from(sheet.cssRules || [], _ruleSourceText).join("\n");
     if (node.textContent !== css) node.textContent = css;
   }
 }
@@ -11464,17 +14660,23 @@ globalThis.MutationObserver = class MutationObserver {
     }
     init.attributes = !!init.attributes;
     init.characterData = !!init.characterData;
+    (_adoptionAuthority(target) || _adoptionView).noteObservedDocument(target);
     const existing = this._targets.find(registration => registration.target === target);
     if (existing) existing.options = init;
     else this._targets.push({ target, options: init });
-    if (!globalThis.__mutationObservers.includes(this)) globalThis.__mutationObservers.push(this);
+    const view = _adoptionAuthority(target) || _adoptionView;
+    const registration = this._targets.find(entry => entry.target === target);
+    if (!registration.view) {
+      registration.view = view;
+      view.observe(this);
+    }
     if (!_mutationObserverRegistry.includes(this)) _mutationObserverRegistry.push(this);
   }
   disconnect() {
+    const targets = this._targets;
     this._targets = [];
     this._records = [];
-    const idx = globalThis.__mutationObservers.indexOf(this);
-    if (idx >= 0) globalThis.__mutationObservers.splice(idx, 1);
+    for (const {view} of targets) view.unobserve(this);
     const registered = _mutationObserverRegistry.indexOf(this);
     if (registered >= 0) _mutationObserverRegistry.splice(registered, 1);
   }
@@ -11515,7 +14717,7 @@ function _queueMutationRecord(type, target, init) {
       } else if (!options.childList) {
         continue;
       }
-      if (root !== target && root._nid !== target._nid) {
+      if (root !== target) {
         if (!options.subtree || !_isObservedAncestor(root, target)) continue;
       }
       if (oldValue) wantsOldValue = true;
@@ -11527,7 +14729,7 @@ function _queueMutationRecord(type, target, init) {
 // Subtree registrations match inclusive ancestors. One native bounded walk
 // replaces a JS parentNode walk per mutation; JS-only shadow parents keep it.
 function _isObservedAncestor(root, target) {
-  if (target._shadowParent || root._shadowParent) {
+  if (_nodeCacheGet(root._nid) !== root || target._shadowParent || root._shadowParent) {
     for (let cur = target.parentNode; cur; cur = cur.parentNode) if (cur === root) return true;
     return false;
   }
@@ -11565,6 +14767,7 @@ globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
     this._serializable = !!options.serializable;
   }
   get host() { return this._host; }
+  getAnimations() { return Document.prototype.getAnimations.call(this); }
   get mode() { return this._mode; }
   get delegatesFocus() { return this._delegatesFocus; }
   get slotAssignment() { return this._slotAssignment; }
@@ -11599,7 +14802,7 @@ globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
   getRootNode(options) {
     return options?.composed ? this._host.getRootNode(options) : this;
   }
-  get activeElement() { return null; }
+  get activeElement() { return _activeElementIn(this); }
   get styleSheets() {
     if (!this._styleSheetList) this._styleSheetList = new StyleSheetList(this);
     return this._styleSheetList;
@@ -11610,8 +14813,8 @@ globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
       'NotSupportedError'
     );
   }
-  setHTMLUnsafe(value) { this.innerHTML = String(value == null ? '' : value); }
-  getHTML() { return this.innerHTML; }
+  setHTMLUnsafe(value) { DocumentFragment.prototype[_setInnerHTML].call(this, String(value), true); }
+  getHTML(options) { return _serializeShadowHTML(this, options); }
 };
 // Constructible-stylesheet adoption, mirroring Document.adoptedStyleSheets.
 Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', {
@@ -11622,27 +14825,50 @@ Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', {
 globalThis.__obscura_shadowHostNames = new Set(['article','aside','blockquote','body','div','footer','h1','h2','h3','h4','h5','h6','header','main','nav','p','section','span']);
 function _isConstructorCE(v) {
   if (typeof v !== 'function') return false;
-  try { Reflect.construct(function () {}, [], v); return true; } catch (e) { return false; }
+  try { new (new Proxy(v, _ceConstructorProbe))(); return true; } catch (e) { return false; }
 }
+const _ceConstructorProbe = {construct() { return {}; }};
 const _CE_RESERVED = new Set(['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph']);
 function _isValidCustomElementName(name) {
-  if (typeof name !== 'string' || _CE_RESERVED.has(name)) return false;
-  // PotentialCustomElementName (approx): lowercase start, a hyphen, no uppercase.
-  return /^[a-z][a-z0-9._\u00b7\u00c0-\uffff-]*-[a-z0-9._\u00b7\u00c0-\uffff-]*$/.test(name);
+  return /^[a-z]/.test(name) && name.includes("-") && !/[A-Z]/.test(name)
+    && _validElementLocalName.test(name) && !_CE_RESERVED.has(name);
 }
-// Read once at define time, as the spec does, and only when the class has an
-// attributeChangedCallback.
-function _observedAttributesOf(cls) {
-  if (typeof cls.prototype?.attributeChangedCallback !== 'function') return null;
-  const list = cls.observedAttributes;
-  if (list == null) return null;
+const _genericHtmlTags = new Set("abbr address article aside b bdi bdo center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav nobr noembed noframes noscript plaintext rp rt ruby s samp search section small strike strong sub summary sup u var wbr".split(" "));
+function _supportedBuiltin(local) {
+  return _genericHtmlTags.has(local) || _elementClassForKnownName("http://www.w3.org/1999/xhtml", local) !== Element;
+}
+function _customElementTypeSelector(name) {
+  return name.replace(/[^a-z0-9_-]/gu, c => "\\" + c.codePointAt(0).toString(16) + " ");
+}
+function _ceStringSet(value) {
+  if (value === undefined) return null;
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) throw new TypeError("Expected a sequence");
   const names = new Set();
-  for (const name of list) names.add(String(name));
-  return names.size ? names : null;
+  for (const name of value) names.add(`${name}`);
+  return names;
+}
+function _ceDefinition(cls) {
+  const prototype = cls.prototype;
+  if (!prototype || (typeof prototype !== "object" && typeof prototype !== "function")) throw new TypeError("Expected a prototype object");
+  const callbacks = Object.create(null);
+  function read(name) {
+    const callback = prototype[name];
+    if (callback !== undefined && typeof callback !== "function") throw new TypeError("Expected a lifecycle callback");
+    if (callback) callbacks[name] = callback;
+  }
+  for (const name of ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"]) read(name);
+  const observed = callbacks.attributeChangedCallback ? _ceStringSet(cls.observedAttributes) : null;
+  const disabled = _ceStringSet(cls.disabledFeatures);
+  const formAssociated = !!cls.formAssociated;
+  if (formAssociated) {
+    for (const name of ["formAssociatedCallback", "formDisabledCallback", "formResetCallback", "formStateRestoreCallback"]) read(name);
+  }
+  return {callbacks, observed, disabled, formAssociated};
 }
 class CustomElementRegistry {
-  constructor() { this._registry = new Map(); this._byCtor = new Map(); this._observedAttributes = new Map(); this._whenDefinedResolvers = new Map(); this._defining = false; }
+  constructor() { this._isScoped = true; this._registry = new Map(); this._extends = new Map(); this._extendedTags = new Set(); this._byCtor = new Map(); this._definitions = new Map(); this._whenDefinedResolvers = new Map(); this._defining = false; }
   define(name, cls, opts) {
+    name = String(name);
     if (!_isConstructorCE(cls)) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.");
     if (!_isValidCustomElementName(name)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name", "SyntaxError");
     if (this._defining) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': operation is not supported while a definition is in progress", "NotSupportedError");
@@ -11650,11 +14876,20 @@ class CustomElementRegistry {
     if (this._byCtor.has(cls)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the constructor has already been used with this registry", "NotSupportedError");
     this._defining = true;
     try {
-      const observed = _observedAttributesOf(cls);
+      const extension = opts == null ? undefined : opts.extends;
+      const local = extension === undefined ? null : String(extension);
+      if (local !== null && (!_validElementLocalName.test(local) || _isValidCustomElementName(local)
+          || (local !== local.toLowerCase()) || !_supportedBuiltin(local))) {
+        throw new DOMException("Unknown built-in element", "NotSupportedError");
+      }
+      const definition = _ceDefinition(cls);
+      if (local !== null) { this._extends.set(name, local); this._extendedTags.add(local); }
       this._byCtor.set(cls, name);
-      if (observed) this._observedAttributes.set(name, observed);
-      this._defineInner(name, cls, opts);
+      this._definitions.set(name, definition);
+      _definedCustomTags.add(local ?? name);
+      if (this._isScoped && !_scopedConstructorRegistries.has(cls)) _scopedConstructorRegistries.set(cls, this);
     } finally { this._defining = false; }
+    this._defineInner(name, cls, opts);
   }
   _defineInner(name, cls, opts) {
     this._registry.set(name, cls);
@@ -11664,8 +14899,13 @@ class CustomElementRegistry {
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
     try {
-      const matches = globalThis.document?.querySelectorAll(name) || [];
-      for (const el of matches) this._upgradeElement(el, cls);
+      const local = this._extends.get(name) || name;
+      const candidates = _mayHaveShadowRoots
+        ? (_domParse("shadow_including_elements", document._nid, JSON.stringify([local])) || []).map(_wrapEl)
+        : Array.from(document.querySelectorAll(_customElementTypeSelector(local)));
+      for (const el of candidates) {
+        if (_customRegistryOf(el) === this) this._upgradeCandidate(el);
+      }
     } catch (e) {}
     const resolvers = this._whenDefinedResolvers.get(name);
     if (resolvers) {
@@ -11673,9 +14913,24 @@ class CustomElementRegistry {
       this._whenDefinedResolvers.delete(name);
     }
   }
+  _definitionName(el) {
+    if (el._customName) return el._customName;
+    const local = el.localName;
+    if (this._registry.has(local) && !this._extends.has(local)) return local;
+    if (!this._extendedTags.has(local)) return null;
+    if (el._customIs === undefined) el._customIs = _domParse("custom_element_is", el._nid);
+    return this._extends.get(el._customIs) === local ? el._customIs : null;
+  }
+  _upgradeCandidate(el) {
+    const name = this._definitionName(el);
+    if (name) this._upgradeElement(el, this._registry.get(name));
+  }
   _upgradeElement(el, cls) {
-    if (el.__customUpgraded) return;
+    if (el.__customUpgraded || el.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
     el.__customUpgraded = true;
+    el._customName = this._byCtor.get(cls);
+    el._customDefinition = this._definitions.get(el._customName);
+    _noteFormAssociated(el);
     try {
       // Upgrade preserves object identity but installs the definition's
       // prototype before running its class constructor. HTMLElement's
@@ -11693,7 +14948,7 @@ class CustomElementRegistry {
       if (constructed !== el) {
         throw new TypeError("Custom element constructor did not produce the element being upgraded");
       }
-      const observed = this._observedAttributes.get(el.localName);
+      const observed = el._customDefinition?.observed;
       if (observed) {
         for (const attr of Array.from(el.attributes)) {
           if (observed.has(attr.localName)) {
@@ -11702,6 +14957,7 @@ class CustomElementRegistry {
         }
       }
       if (el.isConnected) _customElementCallback(el, 'connectedCallback');
+      if (el._formAssociation) _refreshFormAssociation(el);
     } catch (e) {
       el.__customUpgradeFailed = true;
     }
@@ -11712,6 +14968,7 @@ class CustomElementRegistry {
     return this._byCtor.has(cls) ? this._byCtor.get(cls) : null;
   }
   whenDefined(name) {
+    name = String(name);
     if (!_isValidCustomElementName(name)) return Promise.reject(new DOMException("Failed to execute 'whenDefined' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name", "SyntaxError"));
     const cls = this._registry.get(name);
     if (cls) return Promise.resolve(cls);
@@ -11722,40 +14979,197 @@ class CustomElementRegistry {
     });
   }
   upgrade(root) {
-    if (!root || !root.querySelectorAll) return;
-    for (const [name, cls] of this._registry.entries()) {
-      const matches = root.querySelectorAll(name);
-      for (const el of matches) this._upgradeElement(el, cls);
+    _requireNodeArgument(root, "upgrade", 1, "CustomElementRegistry");
+    if (!_definedCustomTags.size || ![1, 9, 11].includes(root.nodeType)) return;
+    const view = _adoptionAuthority(root);
+    const descendants = view.upgradeCandidates(root, Array.from(_definedCustomTags));
+    if (root.nodeType === 1) _customRegistryOf(root)?._upgradeCandidate(root);
+    for (const element of descendants) _customRegistryOf(element)?._upgradeCandidate(element);
+  }
+  // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
+  initialize(root) {
+    _requireNodeArgument(root, "initialize", 1, "CustomElementRegistry");
+    if (root.nodeType !== 9 && root.nodeType !== 11 && root.nodeType !== 1) return;
+    if (root.nodeType === 11 && root.host && root._customRegistry === null) root._customRegistry = this;
+    const elements = root.nodeType === 1 ? [root] : [];
+    for (const element of root.querySelectorAll('*')) elements.push(element);
+    for (const element of elements) {
+      if (_customRegistryOf(element) !== null) continue;
+      element._customRegistry = this;
+      if (!this._isScoped || element.isConnected) this._upgradeCandidate(element);
     }
   }
 }
 globalThis.CustomElementRegistry = CustomElementRegistry;
-globalThis.customElements = new CustomElementRegistry();
+const _documentCustomRegistry = new CustomElementRegistry();
+_documentCustomRegistry._isScoped = false;
+Object.defineProperty(Element.prototype, 'customElementRegistry', {
+  get() { return _customRegistryOf(this); }, configurable: true, enumerable: true,
+});
+Object.defineProperty(ShadowRoot.prototype, 'customElementRegistry', {
+  get() { return this._customRegistry === undefined ? _documentCustomRegistry : _effectiveRegistry(this._customRegistry); },
+  configurable: true, enumerable: true,
+});
+Object.defineProperty(Document.prototype, 'customElementRegistry', {
+  get() { return this === document ? _documentCustomRegistry : null; },
+  configurable: true, enumerable: true,
+});
+globalThis.customElements = _documentCustomRegistry;
 globalThis.HTMLUnknownElement = Element;
-// ElementInternals: form-associated custom element internals. Validity/state
-// are JS-observable; ARIA reflection that needs the accessibility tree is not.
+const _customStateToken = Symbol();
+class CustomStateSet {
+  #states = new Set();
+  #element;
+  constructor(token, el) {
+    if (token !== _customStateToken) throw new TypeError("Illegal constructor");
+    this.#element = el;
+  }
+  #update(command, name = "") {
+    const element = this.#element;
+    (_localAddress(element)?.view || _adoptionView).updateCustomState(element, command, name);
+  }
+  get size() { return this.#states.size; }
+  add(value) {
+    if (!arguments.length) throw new TypeError("add requires a state name");
+    const name = `${value}`;
+    if (!this.#states.has(name)) {
+      this.#update("add_custom_state", name);
+      this.#states.add(name);
+    }
+    return this;
+  }
+  delete(value) {
+    if (!arguments.length) throw new TypeError("delete requires a state name");
+    const name = `${value}`;
+    if (!this.#states.delete(name)) return false;
+    this.#update("delete_custom_state", name);
+    return true;
+  }
+  clear() {
+    if (!this.#states.size) return;
+    this.#update("clear_custom_states");
+    this.#states.clear();
+  }
+  has(value) {
+    if (!arguments.length) throw new TypeError("has requires a state name");
+    return this.#states.has(`${value}`);
+  }
+  values() { return this.#states.values(); }
+  entries() { return this.#states.entries(); }
+  forEach(callback, thisArg) {
+    if (typeof callback !== "function") throw new TypeError("Expected a callback");
+    this.#states.forEach(value => Reflect.apply(callback, thisArg, [value, value, this]));
+  }
+}
+Object.defineProperties(CustomStateSet.prototype, {
+  keys: {value:CustomStateSet.prototype.values, writable:true, configurable:true},
+  [Symbol.iterator]: {value:CustomStateSet.prototype.values, writable:true, configurable:true},
+});
+globalThis.CustomStateSet = CustomStateSet;
+function _isFormAssociatedCustomElement(el) {
+  return !!el.__customUpgraded && !el.__customUpgradeFailed && !!el._customDefinition?.formAssociated;
+}
+function _noteFormAssociated(el) {
+  if (!el._customDefinition?.formAssociated) return;
+  _dom("set_form_associated", el._nid);
+  el._formAssociation = {owner: null, disabled: false};
+  _formAssociatedRefs.add(new WeakRef(el));
+}
+// Form owner and disabled-state changes are compared after each DOM mutation and delivered as form-associated callbacks.
+function _refreshFormAssociatedElements() {
+  for (const ref of Array.from(_formAssociatedRefs)) {
+    const el = ref.deref();
+    if (el) _refreshFormAssociation(el);
+    else _formAssociatedRefs.delete(ref);
+  }
+}
+function _refreshFormAssociation(el) {
+  if (_nodeCacheGet(el._nid) !== el || !_isFormAssociatedCustomElement(el)) return;
+  const state = el._formAssociation;
+  const owner = _formOwner(el);
+  if (owner !== state.owner) {
+    state.owner = owner;
+    _customElementCallback(el, 'formAssociatedCallback', [owner]);
+  }
+  const disabled = _isActuallyDisabled(el);
+  if (disabled !== state.disabled) {
+    state.disabled = disabled;
+    _customElementCallback(el, 'formDisabledCallback', [disabled]);
+  }
+}
+// https://html.spec.whatwg.org/multipage/custom-elements.html#the-elementinternals-interface
 globalThis.ElementInternals = class ElementInternals {
-  constructor(el) { this._el = el; this._valid = true; this._flags = {}; this._message = ''; this._value = null; this._states = new Set(); }
-  setFormValue(value, state) { this._value = value; }
-  setValidity(flags, message, anchor) {
-    flags = flags || {};
-    const bad = Object.keys(flags).some((k) => k !== 'valid' && flags[k]);
-    if (bad && (message == null || message === '')) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
-    this._flags = flags; this._valid = !bad; this._message = bad ? String(message) : '';
+  constructor(el) { this._el = el; this._states = new CustomStateSet(_customStateToken, el); }
+  _target() {
+    if (!_isFormAssociatedCustomElement(this._el)) {
+      throw new DOMException("The target element is not a form-associated custom element.", "NotSupportedError");
+    }
+    return this._el;
   }
-  checkValidity() { return this._valid; }
-  reportValidity() { return this._valid; }
-  get validity() {
-    const f = this._flags || {};
-    return { valid: this._valid, valueMissing: !!f.valueMissing, typeMismatch: !!f.typeMismatch, patternMismatch: !!f.patternMismatch, tooLong: !!f.tooLong, tooShort: !!f.tooShort, rangeUnderflow: !!f.rangeUnderflow, rangeOverflow: !!f.rangeOverflow, stepMismatch: !!f.stepMismatch, badInput: !!f.badInput, customError: !!f.customError };
+  setFormValue(value, state = value) {
+    const el = this._target();
+    el._formValue = value;
+    el._formState = state;
   }
-  get validationMessage() { return this._message || ''; }
-  get willValidate() { return true; }
-  get form() { return this._el && this._el.closest ? this._el.closest('form') : null; }
-  get labels() { return _nodeList([]); }
+  setValidity(flags = {}, message, anchor) {
+    const el = this._target();
+    const names = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow',
+      'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+    const set = {};
+    for (const name of names) set[name] = !!flags[name];
+    const invalid = names.some(name => set[name]);
+    if (invalid && (message === undefined || `${message}` === '')) {
+      throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
+    }
+    if (anchor !== undefined && anchor !== null) {
+      if (!_isPlatformElement(anchor)) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.");
+      if (anchor !== el && !_isShadowIncludingDescendant(anchor, el)) {
+        throw new DOMException("The anchor element is not a shadow-including descendant of the element.", "NotFoundError");
+      }
+    }
+    el._internalsValidity = invalid ? set : null;
+    el._internalsMessage = invalid ? `${message}` : '';
+  }
+  get form() { return _formOwner(this._target()); }
+  get labels() { return this._target().labels; }
   get shadowRoot() { return this._el ? _shadowRootForHost(this._el, true) : null; }
   get states() { return this._states; }
 };
+function _isShadowIncludingDescendant(node, ancestor) {
+  for (let current = node; current;) {
+    const parent = current.parentNode ?? (current.nodeType === 11 ? current.host : null) ?? null;
+    if (parent === ancestor) return true;
+    current = parent;
+  }
+  return false;
+}
+const _internalsAriaValues = new WeakMap();
+function _defineInternalsAria(name, convert) {
+  Object.defineProperty(ElementInternals.prototype, name, Object.getOwnPropertyDescriptor({
+    get [name]() { return _internalsAriaValues.get(this)?.get(name) ?? null; },
+    set [name](value) {
+      const converted = value == null ? null : convert(value);
+      let values = _internalsAriaValues.get(this);
+      if (!values) _internalsAriaValues.set(this, values = new Map());
+      values.set(name, converted);
+    },
+  }, name));
+}
+function _ariaElement(value) {
+  if (!_isDomNode(value) || value.nodeType !== 1) throw new TypeError("Expected an Element");
+  return value;
+}
+for (const name of ["role", ...Object.keys(_ariaAttributes)]) _defineInternalsAria(name, String);
+_defineInternalsAria("ariaActiveDescendantElement", _ariaElement);
+for (const name of ["ariaControlsElements", "ariaDescribedByElements", "ariaDetailsElements",
+  "ariaErrorMessageElements", "ariaFlowToElements", "ariaLabelledByElements", "ariaOwnsElements"]) {
+  _defineInternalsAria(name, value => {
+    if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Expected a sequence");
+    const elements = [];
+    for (const element of value) elements.push(_ariaElement(element));
+    return Object.freeze(elements);
+  });
+}
 // Full standard constant set (issue #439). The partial version here lacked
 // FILTER_ACCEPT/REJECT/SKIP and most SHOW_* values, so the canonical
 // `acceptNode() { return NodeFilter.FILTER_ACCEPT; }` filter idiom returned
@@ -12235,15 +15649,24 @@ globalThis.__obscura_markTrusted = function(ev) {
 // user change. When no framework wrapper is present this is identical to a
 // direct assignment.
 globalThis.__obscura_setFieldValue = function(el, field, value) {
+  _userEditDepth++;
   try {
-    let proto = Object.getPrototypeOf(el);
-    let desc;
-    while (proto && !((desc = Object.getOwnPropertyDescriptor(proto, field)) && desc.set)) {
-      proto = Object.getPrototypeOf(proto);
-    }
-    if (desc && desc.set) { desc.set.call(el, value); return; }
-  } catch (_e) {}
-  el[field] = value;
+    try {
+      let proto = Object.getPrototypeOf(el);
+      let desc;
+      while (proto && !((desc = Object.getOwnPropertyDescriptor(proto, field)) && desc.set)) {
+        proto = Object.getPrototypeOf(proto);
+      }
+      if (desc && desc.set) { desc.set.call(el, value); return; }
+    } catch (_e) {}
+    el[field] = value;
+  } finally {
+    _userEditDepth--;
+  }
+};
+// The text a user is editing: a string the control could not convert keeps its characters here while the value is empty.
+globalThis.__obscura_fieldText = function(el) {
+  return el._userEdit?.text ?? el.value ?? '';
 };
 globalThis.__obscura_setHovered = function(el) {
   if (typeof __obscuraCore.ops.op_set_hovered === 'function') {
@@ -12290,10 +15713,15 @@ globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
   _dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", { bubbles: true })));
   return true;
 };
+function _eventDictionary(value) {
+  if (value == null) return {};
+  if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Expected an event dictionary");
+  return value;
+}
 globalThis.Event = class Event {
-  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this.timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
+  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); o = _eventDictionary(o); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this.timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
   get isTrusted() { return _eventSetHas(__obscuraCore.ops.__obscura_eventTrust, this); }
-  preventDefault() { if (this.cancelable) this.defaultPrevented=true; } stopPropagation(){ this._propagationStopped=true; } stopImmediatePropagation(){ this._propagationStopped=true; this._immediatePropagationStopped=true; }
+  preventDefault() { if (this.cancelable && !this._inPassiveListener) this.defaultPrevented=true; } stopPropagation(){ this._propagationStopped=true; } stopImmediatePropagation(){ this._propagationStopped=true; this._immediatePropagationStopped=true; }
   initEvent(type,bubbles,cancelable) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
     type = String(type);
@@ -12301,13 +15729,17 @@ globalThis.Event = class Event {
     _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, this);
     this.type=type;this.bubbles=!!bubbles;this.cancelable=!!cancelable;this.defaultPrevented=false;this._propagationStopped=false;this._immediatePropagationStopped=false;
   }
+  get srcElement() { return this.target; }
+  get cancelBubble() { return this._propagationStopped; }
+  set cancelBubble(value) { if (value) this._propagationStopped = true; }
+  get returnValue() { return !this.defaultPrevented; }
+  set returnValue(value) { if (!value && this.cancelable && !this._inPassiveListener) this.defaultPrevented = true; }
   composedPath() {
-    if (!this.target) return [];
-    const path = [];
-    let n = this.target;
-    while (n) { path.push(n); n = n.parentNode || null; }
-    if (typeof window !== "undefined" && window && path[path.length - 1] !== window) path.push(window);
-    return path;
+    const path = _eventPaths.get(this);
+    if (!path) return [];
+    if (Array.isArray(path)) return path.slice();
+    return path.entries.filter(entry => entry.scopes.every(scope =>
+      scope.mode !== "closed" || path.current.scopes.includes(scope))).map(entry => entry.node);
   }
 };
 
@@ -12340,9 +15772,14 @@ globalThis.__obscura_fireBeforeUnload = function() {
   return _hasStickyActivation && (!allowed || event.returnValue !== '');
 };
 _markNative(BeforeUnloadEvent);
+for (const [name, value] of Object.entries({NONE:0, CAPTURING_PHASE:1, AT_TARGET:2, BUBBLING_PHASE:3})) {
+  for (const target of [Event, Event.prototype]) {
+    Object.defineProperty(target, name, {value, enumerable:true});
+  }
+}
 _markNative(Event);
 globalThis.CustomEvent = class extends Event {
-  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'CustomEvent': 1 argument required, but only 0 present."); super(t,o);this.detail=o.detail!==undefined?o.detail:null; }
+  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'CustomEvent': 1 argument required, but only 0 present."); super(t,o);this.detail=o?.detail ?? null; }
   // Legacy DOM Level 2 init; some libraries (Starbucks China bundle, older
   // analytics shims) still call createEvent('CustomEvent') + initCustomEvent
   // instead of new CustomEvent(...). See issue #41.
@@ -12353,8 +15790,24 @@ globalThis.CustomEvent = class extends Event {
     this.detail = detail;
   }
 };
-globalThis.MouseEvent = class extends Event {
-  constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0;this.screenX=o.screenX||0;this.screenY=o.screenY||0;this.clientX=o.clientX||0;this.clientY=o.clientY||0;this.ctrlKey=!!o.ctrlKey;this.altKey=!!o.altKey;this.shiftKey=!!o.shiftKey;this.metaKey=!!o.metaKey;this.button=o.button||0;this.buttons=o.buttons||0;this.relatedTarget=o.relatedTarget||null;this.movementX=o.movementX||0;this.movementY=o.movementY||0; }
+globalThis.UIEvent = class extends Event {
+  constructor(type, options) {
+    super(...arguments);
+    const view = options?.view ?? null;
+    if (view !== null && !(view instanceof Window)) throw new TypeError("Expected a Window");
+    this.view = view;
+    this.detail = options?.detail | 0;
+  }
+  // Legacy DOM Level 2 initializer. Positional signature per UI Events spec.
+  initUIEvent(type,canBubble,cancelable,view,detail) {
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'initUIEvent' on 'UIEvent': 1 argument required, but only 0 present.");
+    this.initEvent(type,canBubble,cancelable);
+    this.view=view===undefined?null:view;
+    this.detail=detail||0;
+  }
+};
+globalThis.MouseEvent = class extends UIEvent {
+  constructor(t,o={}) { super(...arguments); o ??= {}; this.screenX=o.screenX||0;this.screenY=o.screenY||0;this.clientX=o.clientX||0;this.clientY=o.clientY||0;this.ctrlKey=!!o.ctrlKey;this.altKey=!!o.altKey;this.shiftKey=!!o.shiftKey;this.metaKey=!!o.metaKey;this.button=o.button||0;this.buttons=o.buttons||0;this.relatedTarget=o.relatedTarget||null;this.movementX=o.movementX||0;this.movementY=o.movementY||0; }
   get pageX() { return this.clientX + (globalThis.scrollX || 0); }
   get pageY() { return this.clientY + (globalThis.scrollY || 0); }
   get x() { return this.clientX; }
@@ -12395,8 +15848,8 @@ globalThis.MouseEvent = class extends Event {
     this.relatedTarget=relatedTarget===undefined?null:relatedTarget;
   }
 };
-globalThis.KeyboardEvent = class extends Event {
-  constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0;this.key=o.key||"";this.code=o.code||"";this.location=o.location||0;this.ctrlKey=!!o.ctrlKey;this.altKey=!!o.altKey;this.shiftKey=!!o.shiftKey;this.metaKey=!!o.metaKey;this.repeat=!!o.repeat;this.keyCode=o.keyCode||0;this.charCode=o.charCode||0;this.which=o.which||0; }
+globalThis.KeyboardEvent = class extends UIEvent {
+  constructor(t,o={}) { super(...arguments); o ??= {}; this.key=o.key||"";this.code=o.code||"";this.location=o.location||0;this.ctrlKey=!!o.ctrlKey;this.altKey=!!o.altKey;this.shiftKey=!!o.shiftKey;this.metaKey=!!o.metaKey;this.repeat=!!o.repeat;this.isComposing=!!o.isComposing;this.keyCode=o.keyCode||0;this.charCode=o.charCode||0;this.which=o.which||0; }
   getModifierState(key) {
     switch (String(key)) {
       case 'Alt': return this.altKey;
@@ -12419,22 +15872,30 @@ globalThis.KeyboardEvent = class extends Event {
     this.metaKey=!!metaKey;
   }
 };
-globalThis.FocusEvent = class extends Event { constructor(t,o={}) { super(t,o);this.relatedTarget=o.relatedTarget||null; } };
-globalThis.InputEvent = class extends Event { constructor(t,o={}) { super(t,o);this.data=o.data||null;this.inputType=o.inputType||""; } };
+globalThis.FocusEvent = class extends UIEvent { constructor(t,o={}) { super(...arguments); o ??= {}; this.relatedTarget=o.relatedTarget||null; } };
+globalThis.InputEvent = class extends UIEvent { constructor(t,o={}) { super(...arguments); o ??= {}; this.data=o.data||null;this.inputType=o.inputType||""; } };
 globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.error=o.error||null; } };
 const _browserErrorEvent = globalThis.ErrorEvent;
-__obscuraCore.setReportExceptionCallback(error => {
+let _reportingBrowserException = false;
+function _reportBrowserException(error) {
   // deno_core's default reporter terminates execution, discarding the rest of
   // the microtask checkpoint. Browser callback errors must leave queued work live.
   let message;
   try { message = String(error?.message ?? error); }
   catch (_) { message = "Uncaught exception"; }
   const event = new _browserErrorEvent("error", { message, error, cancelable: true });
-  if (_eventTargetDispatch(globalThis, event)) {
-    __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
-    _consoleFn("error", [error]);
+  if (!_reportingBrowserException) {
+    _reportingBrowserException = true;
+    try {
+      if (!_eventTargetDispatch(globalThis, event)) return;
+    } finally {
+      _reportingBrowserException = false;
+    }
   }
-});
+  __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
+  _consoleFn("error", [error]);
+}
+__obscuraCore.setReportExceptionCallback(_reportBrowserException);
 globalThis.PointerEvent = class extends MouseEvent {
   constructor(t,o={}) {
     super(t,o);
@@ -12448,6 +15909,23 @@ globalThis.PointerEvent = class extends MouseEvent {
     this.isPrimary=!!o.isPrimary;
   }
 };
+const _playbackEventFields = new WeakMap();
+Object.defineProperty(globalThis, 'AnimationPlaybackEvent', {configurable:true, writable:true, value:class AnimationPlaybackEvent extends Event {
+  constructor(type, options = {}) {
+    if (!arguments.length) throw new TypeError('Expected an event type');
+    super(type, options || {});
+    const number = value => {
+      if (value == null || globalThis.CSSNumericValue && value instanceof CSSNumericValue) return value ?? null;
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) throw new TypeError('Expected a finite animation time');
+      return numeric;
+    };
+    _playbackEventFields.set(this, {currentTime:number(options?.currentTime), timelineTime:number(options?.timelineTime)});
+  }
+  get currentTime() { return _playbackEventFields.get(this).currentTime; }
+  get timelineTime() { return _playbackEventFields.get(this).timelineTime; }
+}});
+
 const _animationEventFields = new WeakMap();
 const _transitionEventFields = new WeakMap();
 globalThis.AnimationEvent = class extends Event {
@@ -12458,11 +15936,13 @@ globalThis.AnimationEvent = class extends Event {
     const elapsedTime = Number(options.elapsedTime === undefined ? 0 : options.elapsedTime);
     if (!Number.isFinite(elapsedTime)) throw new TypeError('elapsedTime must be finite');
     _animationEventFields.set(this, {
+      animation: options.animation ?? null,
       animationName: String(options.animationName === undefined ? '' : options.animationName),
       elapsedTime,
       pseudoElement: String(options.pseudoElement === undefined ? '' : options.pseudoElement),
     });
   }
+  get animation() { return _animationEventFields.get(this).animation; }
   get animationName() { return _animationEventFields.get(this).animationName; }
   get elapsedTime() { return _animationEventFields.get(this).elapsedTime; }
   get pseudoElement() { return _animationEventFields.get(this).pseudoElement; }
@@ -12475,12 +15955,15 @@ globalThis.TransitionEvent = class extends Event {
     super(type, options);
     const elapsedTime = Number(options.elapsedTime === undefined ? 0 : options.elapsedTime);
     if (!Number.isFinite(elapsedTime)) throw new TypeError('elapsedTime must be finite');
-    _transitionEventFields.set(this, {
+    const animation = options.animation ?? null;
+    if (animation !== null && !(animation instanceof CSSTransition)) throw new TypeError('Expected a CSS transition');
+    _transitionEventFields.set(this, {animation,
       propertyName: String(options.propertyName === undefined ? '' : options.propertyName),
       elapsedTime,
       pseudoElement: String(options.pseudoElement === undefined ? '' : options.pseudoElement),
     });
   }
+  get animation() { return _transitionEventFields.get(this).animation; }
   get propertyName() { return _transitionEventFields.get(this).propertyName; }
   get elapsedTime() { return _transitionEventFields.get(this).elapsedTime; }
   get pseudoElement() { return _transitionEventFields.get(this).pseudoElement; }
@@ -12497,12 +15980,14 @@ function _scheduleCssAnimationRefresh(checkRules = false) {
   _cssAnimationCheckRules ||= checkRules;
   if (_cssAnimationRefreshPending) return;
   _cssAnimationRefreshPending = true;
+  if (_frameClock === null && _cssAnimationHasRules) { _scheduleAnimationUpdate(); return; }
   const generation = _cssAnimationGeneration;
   queueMicrotask(() => {
     if (generation === _cssAnimationGeneration) _refreshCssAnimations();
   });
 }
 function _cssAnimationMutation(cmd, a1, a2) {
+  if (_activeViewTransitions.size) _scheduleCssAnimationRefresh();
   if (!_cssAnimationHasRules && (cmd === 'set_attribute' || cmd === 'remove_attribute')
       && !/^(?:rel|href|media|disabled)(?:\0|$)/i.test(String(a2 || ''))) return;
   const mayContainSheet = (node, descendants) => {
@@ -12522,15 +16007,29 @@ function _cssAnimationMutation(cmd, a1, a2) {
           && mayContainSheet(_cache.get(+a1), false));
   if (_cssAnimationHasRules || sheetChanged) _scheduleCssAnimationRefresh(sheetChanged);
 }
+function _cssAnimationObject(instance) {
+  if (!instance.animation) {
+    const {duration, delay, count, fill, direction, local, paused, index} = instance;
+    instance.animation = new CSSAnimation(instance, index, {duration, delay, iterations:count ?? Infinity,
+      fill, direction}, local, paused);
+  }
+  return instance.animation;
+}
 function _cssAnimationEvent(instance, type, elapsed) {
+  const animation = _cssAnimationObject(instance);
   const event = new _nativeAnimationEvent(type, {
-    bubbles: true, animationName: instance.name, elapsedTime: elapsed / 1000,
+    bubbles: true, animation, animationName: instance.name, pseudoElement: instance.pseudo || '', elapsedTime: elapsed / 1000,
   });
   _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, event);
-  _domEventDispatch(instance.target, event);
+  const cancel = type === 'animationcancel';
+  const order = cancel ? {_instance:{target:instance.target, pseudo:instance.pseudo, slot:instance.slot},
+    _canceledPosition:true, _nativeId:animation._nativeId} : animation;
+  const scheduled = _animationScheduledTime(animation, cancel ? instance.local : (instance.delay || 0) + elapsed);
+  _queueAnimationEvent(order, Number.isFinite(scheduled) ? scheduled : null, () => _domEventDispatch(instance.target, event));
 }
-function _refreshCssAnimations() {
-  _cssAnimationRefreshPending = false;
+function _refreshCssAnimations(query = false) {
+  for (const transition of _activeViewTransitions) transition._refresh();
+  if (!query) _cssAnimationRefreshPending = false;
   if (!_cssAnimationWatching) return;
   const check = _cssAnimationCheckRules;
   _cssAnimationCheckRules = false;
@@ -12545,76 +16044,76 @@ function _refreshCssAnimations() {
   for (const [id, instance] of _cssAnimationInstances) {
     if (live.get(id) === instance.name) continue;
     if (instance.timer !== undefined) _cancelScheduled(instance.timer);
-    if (!instance.ended) {
+    if (instance.phase !== undefined && instance.phase !== 'after') {
       const elapsed = Math.max(0, instance.local - instance.delay
-        + (instance.paused ? 0 : Math.max(0, performance.now() - instance.observedAt)));
+        + (instance.paused ? 0 : Math.max(0, _documentTime() - instance.observedAt)));
       _cssAnimationEvent(instance, 'animationcancel', Math.min(elapsed, instance.total));
     }
+    if (instance.animation) instance.animation._detachFromStyle();
     _cssAnimationInstances.delete(id);
   }
-  for (const [id, name, local, duration, delay, count, paused, index] of rows) {
+  for (const [id, name, local, duration, delay, count, paused, index, fill, direction, pseudo, slot] of rows) {
     const key = id + ':' + index;
     let instance = _cssAnimationInstances.get(key);
     if (!instance) {
       const target = _wrapEl(id);
       if (!target) continue;
-      instance = { name, target, started: false, ended: false, iteration: 0 };
+      instance = {name, target, pseudo, slot, index};
       _cssAnimationInstances.set(key, instance);
     }
+    const total = duration === 0 || count === 0 ? 0 : duration * (count ?? Infinity);
+    Object.assign(instance, {local, duration, delay, total, count, paused, direction, fill, slot, observedAt:_documentTime()});
+    if (instance.animation) instance.animation._syncStyleTiming(instance);
+    if (query) { _cssAnimationObject(instance); continue; }
     if (instance.timer !== undefined) { _cancelScheduled(instance.timer); instance.timer = undefined; }
-    if (instance.ended) continue;
-    const active = Math.max(0, local - delay);
-    const total = count === null ? Infinity : Math.max(0, duration * count);
-    Object.assign(instance, { local, delay, total, paused, observedAt: performance.now() });
-    if (local >= delay && !instance.started) {
-      instance.started = true;
-      _cssAnimationEvent(instance, 'animationstart', Math.min(Math.max(0, -delay), total));
+    if (instance.animation?.pending) continue;
+    const rate = instance.animation?.playbackRate ?? 1;
+    const intervalStart = Math.min(total, Math.max(0, -delay));
+    const endTime = Math.max(0, delay + total);
+    const before = Math.max(0, Math.min(delay, endTime));
+    const phase = _effectPhase(local, before, endTime, rate);
+    const active = Math.max(0, Math.min(total, local - delay));
+    const iteration = duration ? Math.min(Math.floor(active / duration), Math.max(0, Math.ceil(count ?? Infinity) - 1)) : 0;
+    const previous = instance.phase ?? 'idle';
+    _animationIntervalEvents(previous, phase, intervalStart, total, (kind, elapsed) =>
+      _cssAnimationEvent(instance, 'animation' + kind, elapsed));
+    if (previous === 'active' && phase === 'active' && iteration !== instance.iteration) {
+      const boundary = iteration + (iteration < instance.iteration ? 1 : 0);
+      _cssAnimationEvent(instance, 'animationiteration', boundary * duration);
     }
-    if (instance.started && duration > 0 && count !== null) {
-      const boundary = Math.min(Math.floor(active / duration), Math.max(0, Math.ceil(count) - 1));
-      let delivered = 0;
-      while (instance.iteration < boundary && delivered++ < 100) {
-        instance.iteration++;
-        _cssAnimationEvent(instance, 'animationiteration', instance.iteration * duration);
-      }
-      instance.iteration = boundary;
+    instance.phase = phase;
+    instance.iteration = iteration;
+    if (instance.animation) {
+      const animation = instance.animation;
+      if (animation._playState === 'running' && animation._atEnd() && _frameClock === null)
+        animation._finish(animation._seekFinishTime);
     }
-    if (instance.started && active >= total) {
-      instance.ended = true;
-      _cssAnimationEvent(instance, 'animationend', total);
-    } else if (!paused) {
-      let wait = instance.started ? total - active : delay - local;
-      if (instance.started && duration > 0 && count !== null) {
-        // Iterations are observed at rendering opportunities, not by a tight
-        // timer loop for sub-millisecond durations. Start/end remain punctual.
-        const iterationWait = (instance.iteration + 1) * duration - active;
-        if (iterationWait < wait) wait = Math.min(wait, Math.max(16, iterationWait));
+    if (!paused && rate && _frameClock === null) {
+      let boundary;
+      if (rate > 0 && phase === 'before') boundary = before;
+      else if (rate < 0 && phase === 'after') boundary = endTime;
+      else if (phase === 'active') {
+        boundary = rate > 0 ? endTime : before;
+        if (duration > 0) {
+          const next = rate > 0 ? (iteration + 1) * duration : Math.max(0, (Math.ceil(active / duration) - 1) * duration);
+          boundary = rate > 0 ? Math.min(boundary, delay + next) : Math.max(boundary, delay + next);
+        }
       }
-      if (Number.isFinite(wait)) {
-        instance.timer = _scheduleAfter(Math.max(0, wait), () => _scheduleCssAnimationRefresh());
+      if (Number.isFinite(boundary)) {
+        instance.timer = _scheduleAfter(Math.max(0, (boundary - local) / rate), () => _scheduleCssAnimationRefresh());
       }
     }
   }
 }
-globalThis.UIEvent = class extends Event {
-  constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0; }
-  // Legacy DOM Level 2 initializer. Positional signature per UI Events spec.
-  initUIEvent(type,canBubble,cancelable,view,detail) {
-    if (arguments.length < 1) throw new TypeError("Failed to execute 'initUIEvent' on 'UIEvent': 1 argument required, but only 0 present.");
-    this.initEvent(type,canBubble,cancelable);
-    this.view=view===undefined?null:view;
-    this.detail=detail||0;
-  }
-};
 // WheelEvent inherits all MouseEvent coordinates and modifier state. CDP
 // Input.dispatchMouseEvent supplies those fields and automation libraries use
 // them to distinguish wheel gestures over nested panes.
 globalThis.WheelEvent = class extends MouseEvent {
-  constructor(t,o={}) { super(t,o);this.deltaX=o.deltaX||0;this.deltaY=o.deltaY||0;this.deltaZ=o.deltaZ||0;this.deltaMode=o.deltaMode||0; }
+  constructor(t,o={}) { super(...arguments);o ??= {};this.deltaX=o.deltaX||0;this.deltaY=o.deltaY||0;this.deltaZ=o.deltaZ||0;this.deltaMode=o.deltaMode||0; }
 };
 
-globalThis.CompositionEvent = class extends Event {
-  constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0;this.data=o.data||""; }
+globalThis.CompositionEvent = class extends UIEvent {
+  constructor(t,o={}) { super(...arguments);this.data=String(o?.data ?? ""); }
   // Legacy DOM Level 3 initializer. Positional signature per UI Events spec.
   initCompositionEvent(type,canBubble,cancelable,view,data) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'initCompositionEvent' on 'CompositionEvent': 1 argument required, but only 0 present.");
@@ -12959,7 +16458,6 @@ if (typeof Blob === "undefined") globalThis.Blob = class Blob {
     const t = opts.type != null ? String(opts.type) : "";
     this.type = /^[\x20-\x7e]*$/.test(t) ? t.toLowerCase() : "";
   }
-  get [Symbol.toStringTag]() { return "Blob"; }
   slice(start, end, contentType) {
     const len = this.size;
     const s = start === undefined ? 0 : (start < 0 ? Math.max(len + start, 0) : Math.min(start, len));
@@ -12982,7 +16480,6 @@ if (typeof File === "undefined") globalThis.File = class File extends Blob {
     this.name = String(name);
     this.lastModified = opts.lastModified != null ? Number(opts.lastModified) : Date.now();
   }
-  get [Symbol.toStringTag]() { return "File"; }
 };
 // Issue #1232: `typeof FileList` was `undefined`, so apps that reference it
 // while booting crash with a ReferenceError. Not directly constructible,
@@ -12991,7 +16488,6 @@ if (typeof FileList === "undefined") globalThis.FileList = class FileList {
   constructor() { throw new TypeError("Illegal constructor"); }
   item(i) { const v = this[i]; return v === undefined ? null : v; }
   [Symbol.iterator]() { return Array.prototype[Symbol.iterator].call(this); }
-  get [Symbol.toStringTag]() { return "FileList"; }
 };
 // A FormData value keeps Blob/File objects as-is (the multipart serializer reads
 // their bytes); every other value is coerced to a string per the Fetch spec.
@@ -13110,318 +16606,43 @@ if (typeof URLSearchParams === "undefined") globalThis.URLSearchParams = class U
   [Symbol.iterator](){ return this.entries(); }
 };
 
-// Conservative XML well-formedness check for DOMParser. Only detects clear
-// errors (tag balance / single root); defaults to well-formed when unsure so
-// valid XML is never falsely flagged.
-const _checkXmlWellFormed = (html) => {
-  // Strip comments, CDATA sections, processing instructions, and DOCTYPE
-  // declarations: they may contain angle brackets.
-  const s = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<!DOCTYPE\s[^>]*?>/gi, '');
-
-  const stack = [];
-  // Match open / close / self-closing tags.
-  // Group 1: tag name.  Group 2: optional '/' before '>'.
-  const tagRe = /<\/?([a-zA-Z_][\w.\-:]*)(?:\s[^>]*?)?(\/)?>/g;
-  let rootFound = false;
-  let match;
-
-  while ((match = tagRe.exec(s)) !== null) {
-    const fullTag = match[0];
-    const tagName = match[1];
-    const isClosing = fullTag.startsWith('</');
-    const isSelfClosing = match[2] === '/';
-
-    if (isClosing) {
-      if (stack.length === 0) {
-        return { wellFormed: false, error: 'error on line 1: extra closing tag </' + tagName + '>' };
-      }
-      const open = stack.pop();
-      if (open !== tagName) {
-        return { wellFormed: false, error: 'error on line 1: opening and ending tag mismatch: ' + open + ' and ' + tagName };
-      }
-      if (stack.length === 0) rootFound = true;
-    } else {
-      // Opening or self-closing tag. Check for extra content after root.
-      if (stack.length === 0 && rootFound) {
-        return { wellFormed: false, error: 'error on line 1: extra content after root element' };
-      }
-      if (isSelfClosing) {
-        // Self-closing: complete element, mark rootFound if at root level.
-        if (stack.length === 0) rootFound = true;
-      } else {
-        stack.push(tagName);
-      }
-    }
-  }
-
-  if (stack.length > 0) {
-    return { wellFormed: false, error: 'error on line 1: unclosed tag <' + stack[stack.length - 1] + '>' };
-  }
-
-  return { wellFormed: true };
-};
-
-// Real-enough DOMParser. The previous one-liner returned `globalThis.document`,
-// so anything that did `new DOMParser().parseFromString(s, 'text/html')` and
-// then read `.body.innerHTML` mutated the LIVE page (jQuery 3.x's selector
-// feature-detect writes `<form></form>` and wiped real bodies). We parse the
-// HTML uses an inert document parse; XML retains the limited HTML-backed shim.
-// Conservative XML well-formedness check. obscura has no XML parser, so this
-// only decides whether to surface a <parsererror> (it does not build an XML
-// tree). It flags clear structural errors (mismatched or unclosed tags,
-// multiple/no root elements, unterminated comment/CDATA/PI) and defaults to
-// "well-formed" whenever the scan is ambiguous, so valid XML is never falsely
-// flagged. Quoted attribute regions, comments, CDATA, PIs and the doctype are
-// skipped; a literal '<' in text (invalid in XML) reads as a bad tag.
-// Pages replace String.prototype.startsWith with polyfills that ignore the
-// position argument (`this.substr(0, a.length) === a`; iasWorld county sites
-// ship one). Every `startsWith(x, i)` below then tested the start of the
-// input, so any XML beginning with `<?xml` read as a parse error.
-const _startsWithAt = Function.prototype.call.bind(String.prototype.startsWith);
-
-function _xmlWellFormed(src) {
-  const s = String(src);
-  const stack = [];
-  let rootsClosed = 0; // top-level elements fully closed (or self-closed)
-  let i = 0;
-  const n = s.length;
-  while (i < n) {
-    const lt = s.indexOf('<', i);
-    if (lt === -1) break;
-    i = lt;
-    if (_startsWithAt(s, '<!--', i)) { const e = s.indexOf('-->', i + 4); if (e === -1) return false; i = e + 3; continue; }
-    if (_startsWithAt(s, '<![CDATA[', i)) { const e = s.indexOf(']]>', i + 9); if (e === -1) return false; i = e + 3; continue; }
-    if (_startsWithAt(s, '<?', i)) { const e = s.indexOf('?>', i + 2); if (e === -1) return false; i = e + 2; continue; }
-    if (_startsWithAt(s, '<!', i)) { const e = s.indexOf('>', i + 2); if (e === -1) return false; i = e + 1; continue; }
-    // A start/end/self-closing tag: find its '>' while skipping quoted regions.
-    let j = i + 1, quote = null;
-    while (j < n) {
-      const c = s[j];
-      if (quote) { if (c === quote) quote = null; }
-      else if (c === '"' || c === "'") quote = c;
-      else if (c === '>') break;
-      j++;
-    }
-    if (j >= n) return false; // unterminated tag
-    const inner = s.slice(i + 1, j).trim();
-    i = j + 1;
-    if (!inner) return false;
-    if (inner[0] === '/') {
-      const name = inner.slice(1).trim().split(/\s/)[0];
-      if (stack.length === 0 || stack[stack.length - 1] !== name) return false;
-      stack.pop();
-      if (stack.length === 0) rootsClosed++;
-    } else if (inner[inner.length - 1] === '/') {
-      if (stack.length === 0) rootsClosed++;
-    } else {
-      const name = inner.split(/\s/)[0];
-      if (!name) return false;
-      stack.push(name);
-    }
-  }
-  return stack.length === 0 && rootsClosed === 1;
-}
-
-// The parsererror detail quotes tag names taken from the input, and it is
-// written through innerHTML, so `<` and `&` have to stop being markup.
-const _escapeXmlErrorText = (text) =>
-  String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-const _parserCreateElementNS = Function.prototype.call.bind(Document.prototype.createElementNS);
-const _parserCreateText = Function.prototype.call.bind(Document.prototype.createTextNode);
-const _parserAppend = Function.prototype.call.bind(Node.prototype.appendChild);
-
+const _parserOwners = new WeakMap();
 globalThis.DOMParser = class DOMParser {
+  constructor() { _parserOwners.set(this, document); }
   parseFromString(source, mimeType) {
-    const html = String(source ?? "");
-    const parserURL = document.URL;
-    const isXml = typeof mimeType === "string" && /xml/i.test(mimeType);
-    if (!isXml) {
-      const doc = _createDetachedDocument("text/html", false);
-      doc._documentURL = parserURL;
-      doc._documentCompatMode = _dom("parse_html_document", doc._nid, html);
-      return doc;
+    const resolve = _documentRealmMember(this, 'parserOwnerURL');
+    const owner = _parserOwners.get(this);
+    if (!owner && !resolve) throw new TypeError("Illegal invocation");
+    const parserURL = owner ? owner.URL : Reflect.apply(resolve, this, []);
+    const xml = mimeType !== "text/html";
+    if (xml && !["text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"].includes(mimeType)) {
+      throw new TypeError("Unsupported document content type");
     }
-
-    // For XML mime types, surface a <parsererror> on clearly-malformed input so
-    // error-detection code (doc.querySelector('parsererror')) works, matching
-    // Chrome. obscura has no XML parser, so the tree stays HTML-parsed.
-    //
-    // Two checks, one decision. `_xmlWellFormed` is the stricter of the pair --
-    // it also rejects input with no root element at all, and an unterminated
-    // comment/CDATA/PI -- so it decides whether this is an error. What it cannot
-    // do is say why: it returns a bool. `_checkXmlWellFormed` names the fault,
-    // so its message fills the <div> when it has one.
-    //
-    // These used to run as two independent blocks, the second overwriting the
-    // first. Since the stricter check flags everything the descriptive one
-    // flags, the description never reached a caller.
-    const xmlError = isXml ? _checkXmlWellFormed(html) : null;
-    const isParserError = isXml && (!_xmlWellFormed(html) || !xmlError.wellFormed);
-    if (isParserError) {
-      const doc = _createDetachedDocument(mimeType, true);
-      doc._documentURL = parserURL;
-      const report = _parserCreateElementNS(doc, "http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror");
-      _parserAppend(report, _parserCreateText(doc, "This page contains the following errors:"));
-      const detail = _parserCreateElementNS(doc, "http://www.w3.org/1999/xhtml", "div");
-      _parserAppend(detail, _parserCreateText(doc, (xmlError && xmlError.error) || 'error while parsing XML'));
-      _parserAppend(report, detail);
-      _parserAppend(doc, report);
-      return doc;
-    }
-    // shortcut: valid XML still uses HTML fragments; replace this with a native XML parser.
-    const root = document.createElement("html");
-    try { root.innerHTML = html; } catch (e) { /* leave empty on parse error */ }
-
-    // Helper: depth-first walk to find an element by predicate.
-    const walk = (node, pred) => {
-      if (!node) return null;
-      if (node.nodeType === 1 && pred(node)) return node;
-      const children = node.children || [];
-      for (let i = 0; i < children.length; i++) {
-        const r = walk(children[i], pred);
-        if (r) return r;
-      }
-      return null;
-    };
-
-    const findByTagName = (name) => walk(root, n => n.tagName === name);
-
-    const docNode = {
-      _root: root,
-      nodeName: "#document",
-      nodeType: 9,
-      queryCommandSupported: Document.prototype.queryCommandSupported,
-      contentType: isXml ? (mimeType || "application/xml") : "text/html",
-      get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); },
-      get body() { return _documentPart(this, 'body', 'document_body'); },
-      get head() { return _documentPart(this, 'head', 'document_head'); },
-      get title() {
-        const t = findByTagName("TITLE");
-        return t ? (t.textContent || "").replace(/[\t\n\f\r ]+/g, " ").trim() : "";
-      },
-      set title(value) {
-        let t = findByTagName("TITLE");
-        if (!t) {
-          let head = findByTagName("HEAD");
-          if (!head) {
-            head = document.createElement("head");
-            root.insertBefore(head, findByTagName("BODY"));
-          }
-          t = document.createElement("title");
-          head.appendChild(t);
-        }
-        t.textContent = String(value);
-      },
-      get firstChild() { return root; },
-      get lastChild() { return root; },
-      get children() { return [root]; },
-      get childNodes() { return [root]; },
-      // Inert documents inherit the parser realm's URL, not its browsing context.
-      get URL() { return parserURL; },
-      get documentURI() { return parserURL; },
-      get domain() { return _incumbentDocumentDomain(); },
-      set domain(value) { String(value); _throwDocumentDomainSecurityError(); },
-      get referrer() { return ""; },
-      get baseURI() { return Node.prototype.__lookupGetter__('baseURI').call(this); },
-      get compatMode() { return "CSS1Compat"; },
-      get characterSet() { return "UTF-8"; },
-      get charset() { return "UTF-8"; },
-      get inputEncoding() { return "UTF-8"; },
-      get readyState() { return "complete"; },
-      get styleSheets() { return { length: 0, item() { return null; }, [Symbol.iterator]: function* () {} }; },
-      get defaultView() { return null; },
-      get ownerDocument() { return null; },
-      createTreeWalker(r, ws, f) { return document.createTreeWalker(r || root, ws, f); },
-      createNodeIterator(r, ws, f) { return document.createNodeIterator(r || root, ws, f); },
-      querySelector(s) {
-        // For XML parsererror docs, check the root element as well;
-        // the <parsererror> is the documentElement, not a descendant.
-        return root.querySelector(s) || (isParserError && root.matches(s) ? root : null);
-      },
-      querySelectorAll(s) { return root.querySelectorAll(s); },
-      getElementById(id) {
-        return walk(root, n => n.getAttribute && n.getAttribute("id") === id);
-      },
-      getElementsByTagName(t) {
-        return root.querySelectorAll(t);
-      },
-      getElementsByClassName(c) {
-        return _getElementsByClassName(root, c);
-      },
-      getElementsByName(n) {
-        return root.querySelectorAll(`[name="${n}"]`);
-      },
-      createElement: (t) => _stampNodeDocument(document.createElement(t), docNode),
-      createElementNS: (ns, t) => _stampNodeDocument(document.createElement(t), docNode),
-      createTextNode: (t) => _stampNodeDocument(document.createTextNode(t), docNode),
-      createComment: (t) => _stampNodeDocument(document.createComment(t), docNode),
-      createDocumentFragment: () => _stampNodeDocument(document.createDocumentFragment(), docNode),
-      createRange: () => new Range(),
-      createEvent: (type) => document.createEvent(type),
-      createCDATASection: (data) => {
-        if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
-        const s = String(data);
-        if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s)), docNode);
-      },
-      createProcessingInstruction: (target, data) => {
-        const t = String(target), s = String(data);
-        if (!_isValidPITarget(t)) throw new DOMException("Invalid processing instruction target", "InvalidCharacterError");
-        if (s.indexOf("?>") !== -1) throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
-        return _stampNodeDocument(new ProcessingInstruction(+_dom("create_text_node", s), t), docNode);
-      },
-      adoptNode: (n) => n,
-      importNode: (n) => n,
-      // Document-level node insertion. Detached docs from createHTMLDocument /
-      // createDocument back onto the same tree, so appending lands under the
-      // documentElement; enough for dom/common.js to build its Range fixtures.
-      appendChild: function (n) { try { root.appendChild(n); } catch (e) {} return n; },
-      removeChild: function (n) { try { root.removeChild(n); } catch (e) {} return n; },
-      insertBefore: function (n, ref) { try { root.insertBefore(n, ref); } catch (e) {} return n; },
-      _docType: null,
-      _documentShim: true,
-      get doctype() { return this._docType; },
-      cloneNode: function (deep) {
-        return Node.prototype.cloneNode.call(this, deep);
-      },
-      contains(n) { return root.contains ? root.contains(n) : false; },
-      addEventListener() {}, removeEventListener() {}, dispatchEvent(event) { _demoteAuthorEvent(event); return true; },
-    };
-    // The parsed tree belongs to this document, not the main one.
-    _registerForeignDocument();
-    _stampNodeDocument(root, docNode);
-    _setDocumentRootState(_documentInstances, docNode, { nid:root._nid, element:true });
-    return docNode;
+    return _parseMarkupDocument(String(source), mimeType, xml, parserURL, true);
   }
 };
+
+function _parseMarkupDocument(text, mimeType, xml, parserURL, reportErrors) {
+  const doc = _createDetachedDocument(mimeType, xml);
+  doc._documentURL = parserURL;
+  if (!xml) {
+    doc._documentCompatMode = _dom("parse_html_document", doc._nid, text);
+    return doc;
+  }
+  if (reportErrors) {
+    _dom("parse_xml_for_display", doc._nid, text);
+  } else if (_domParse("parse_xml_document", doc._nid, text)) {
+    return null;
+  }
+  return doc;
+}
 globalThis.XMLSerializer = class XMLSerializer {
   serializeToString(node) {
-    if (!node) return "";
-    if (node.nodeType === 10) {
-      let s = "<!DOCTYPE " + (node.name || "html");
-      if (node.publicId) s += ' PUBLIC "' + node.publicId + '"';
-      if (node.systemId) {
-        if (!node.publicId) s += " SYSTEM";
-        s += ' "' + node.systemId + '"';
-      }
-      s += ">";
-      return s;
-    }
-    if (node.outerHTML !== undefined) return node.outerHTML;
-    if (node.nodeType === 9) {
-      let s = "";
-      if (node.doctype) s += this.serializeToString(node.doctype);
-      if (node.documentElement) s += node.documentElement.outerHTML;
-      return s;
-    }
-    if (node.nodeType === 3) return node.textContent || "";
-    if (node.nodeType === 8) return "<!--" + (node.textContent || "") + "-->";
-    return "";
+    _requireNodeArgument(node, "serializeToString", 1, "XMLSerializer");
+    if (node.nodeType === 2) return "";
+    const view = _adoptionAuthority(node);
+    if (!view) throw new TypeError("Expected a current DOM node");
+    return view.serializeXML(node);
   }
 };
 globalThis.performance = globalThis.performance || {
@@ -13825,6 +17046,8 @@ function _structuredClone(value, seen) {
   }
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) return seen.get(value);
+  const geometry = _geometryKind.get(value);
+  if (geometry) return _cloneGeometry(value, geometry, seen);
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
   if (ArrayBuffer.isView(value)) {
@@ -14255,7 +17478,6 @@ globalThis.atob = globalThis.atob || ((s) => {
       },
     }),
   });
-  Object.defineProperty(History.prototype, Symbol.toStringTag, {value: "History"});
   Object.defineProperty(globalThis, "History", {
     value: History, writable: true, configurable: true,
   });
@@ -14791,79 +18013,7 @@ function _cssSplitTopLevel(text, operator) {
   return parts;
 }
 
-function _cssHasTopLevelComma(text) {
-  let depth = 0, quote = "";
-  for (let i = 0; i < text.length; i++) {
-    const character = text[i];
-    if (quote) {
-      if (character === "\\") i++;
-      else if (character === quote) quote = "";
-      continue;
-    }
-    if (character === "\\") { i++; continue; }
-    if (character === "'" || character === '"') quote = character;
-    else if (character === "(" || character === "[") depth++;
-    else if (character === ")" || character === "]") depth--;
-    else if (character === "," && depth === 0) return true;
-    if (depth < 0) return false;
-  }
-  return false;
-}
-
-const _CSS_SUPPORTED_SIMPLE_PSEUDOS = new Set((
-  "hover active focus focus-visible focus-within enabled disabled checked link any-link visited " +
-  "first-child last-child only-child root empty scope first-of-type last-of-type only-of-type " +
-  "before after"
-).split(/\s+/));
-const _CSS_SUPPORTED_FUNCTIONAL_PSEUDOS = new Set((
-  "nth-child nth-of-type nth-last-child nth-last-of-type is where has host not"
-).split(/\s+/));
-
-function _cssSupportsSelector(selector) {
-  selector = selector.trim();
-  if (!selector || /[{};]/.test(selector)) return false;
-  const split = _cssSplitTopLevel(selector, ",");
-  if (!split && _cssHasTopLevelComma(selector)) return false;
-  const selectors = split || [selector];
-  return selectors.every((part) => {
-    part = part.trim();
-    if (!part || /^[>+~]/.test(part) || /[>+~]\s*$/.test(part)) return false;
-    let parens = 0, brackets = 0, quote = "";
-    for (let i = 0; i < part.length; i++) {
-      const character = part[i];
-      if (quote) {
-        if (character === "\\") i++;
-        else if (character === quote) quote = "";
-        continue;
-      }
-      if (character === "\\") { i++; continue; }
-      if (character === "'" || character === '"') quote = character;
-      else if (character === "(") parens++;
-      else if (character === ")") parens--;
-      else if (character === "[") brackets++;
-      else if (character === "]") brackets--;
-      else if (character === ":" && brackets === 0) {
-        const doubleColon = part[i + 1] === ":";
-        let end = i + (doubleColon ? 2 : 1);
-        const start = end;
-        while (end < part.length && /[a-z0-9_-]/i.test(part[end])) end++;
-        if (end === start) return false;
-        const name = part.slice(start, end).toLowerCase();
-        const functional = part[end] === "(";
-        if (doubleColon) {
-          if (functional || !["before", "after"].includes(name)) return false;
-        } else if (functional) {
-          if (!_CSS_SUPPORTED_FUNCTIONAL_PSEUDOS.has(name)) return false;
-        } else if (!_CSS_SUPPORTED_SIMPLE_PSEUDOS.has(name)) {
-          return false;
-        }
-        i = end - 1;
-      }
-      if (parens < 0 || brackets < 0) return false;
-    }
-    return !quote && parens === 0 && brackets === 0;
-  });
-}
+const _knownComputedPseudo = /^::(?:before|after|marker|first-line|first-letter|placeholder|backdrop|selection|file-selector-button|grammar-error|spelling-error|view-transition|(?:highlight|view-transition-(?:group|old|new|image-pair))\([\w-]+\))$/;
 
 function _cssBalancedSupportsSyntax(condition) {
   const stack = [];
@@ -14907,7 +18057,7 @@ function _cssSupportsConditionResult(condition) {
     return results.includes(null) ? null : results.every(Boolean);
   }
   if (/^selector\(/i.test(condition) && condition.endsWith(")")) {
-    return _cssSupportsSelector(condition.slice(condition.indexOf("(") + 1, -1));
+    return __obscuraCore.ops.op_valid_selector(condition.slice(condition.indexOf("(") + 1, -1), true);
   }
   const colon = condition.indexOf(":");
   if (colon < 0) {
@@ -14929,8 +18079,31 @@ globalThis.CSS = {
       return _cssSupportsCondition(String(prop));
     } catch (e) { return false; }
   },
-  escape(s){ return s; }
+  escape(value) {
+    if (!arguments.length) throw new TypeError("CSS.escape requires an identifier");
+    return _escapeCssIdentifier(value);
+  }
 };
+Object.defineProperty(globalThis.CSS, Symbol.toStringTag, { value: "CSS", configurable: true });
+
+function _installPropertyRegistration() {
+  if (!__obscuraCore.ops.op_register_css_property) return;
+  CSS.registerProperty = function registerProperty(definition) {
+    if (definition == null) throw new TypeError("Expected a property definition");
+    const inherits = definition.inherits;
+    if (inherits === undefined) throw new TypeError("Missing inherits descriptor");
+    const initial = definition.initialValue;
+    const initialValue = initial === undefined ? undefined : String(initial);
+    const key = definition.name;
+    if (key === undefined) throw new TypeError("Missing property name");
+    const name = String(key), syntax = definition.syntax;
+    const error = __obscuraCore.ops.op_register_css_property(_realmFrameId, name,
+      syntax === undefined ? "*" : String(syntax), !!inherits, initialValue);
+    if (error) throw new DOMException("Cannot register " + name, error);
+    _domMutationEpoch++;
+  };
+  _webIdlMember(CSS, 'registerProperty', 'namespace');
+}
 
 globalThis.HTMLElement = Element;
 globalThis.HTMLDivElement = Element;
@@ -14964,27 +18137,39 @@ const _formIndexProxy = {
   },
 };
 globalThis.HTMLFormElement = class HTMLFormElement extends Element {
-  constructor(nid) { super(nid); return new Proxy(this, _formIndexProxy); }
+  constructor(nid) { super(nid); return this.__customUpgraded ? this : new Proxy(this, _formIndexProxy); }
   get elements() { return _formControls(this); }
   get length() { return this.elements.length; }
   // submit() bypasses the submit event; requestSubmit() dispatches it.
+  // https://html.spec.whatwg.org/multipage/forms.html#concept-form-reset
   reset() {
-    if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
-    for (const f of this.elements) {
-      if (f.localName === 'input') {
-        const type = (f.getAttribute('type') || 'text').toLowerCase();
-        if (type === 'checkbox' || type === 'radio') {
-          f.checked = f.hasAttribute('checked');
-          f.indeterminate = false;
-        } else {
-          f.value = f.getAttribute('value') || '';
-        }
-      } else if ('value' in f) {
-        f.value = '';
-      }
+    if (this._lockedForReset) return;
+    this._lockedForReset = true;
+    try {
+      if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
+      for (const control of Array.from(this.elements)) _resetFormControl(control);
+    } finally {
+      this._lockedForReset = false;
     }
   }
 };
+function _resetFormControl(el) {
+  switch (el.localName) {
+    case 'input': case 'textarea':
+      el._userEdit = null;
+      el._files = undefined;
+      delete _formValues[el._nid];
+      delete _formChecked[el._nid];
+      _formStateLoaded.add(el._nid);
+      _dom("reset_form_control", el._nid);
+      _clampTextSelection(el);
+      return;
+    case 'select':
+      for (const option of _selectOptions(el)) option._selected = undefined;
+      return;
+  }
+  if (_isFormAssociatedCustomElement(el)) _customElementCallback(el, 'formResetCallback');
+}
 globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
   get readOnly() { return this.hasAttribute('readonly'); }
   set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
@@ -15013,6 +18198,10 @@ for (const proto of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype])
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
 // itself and failed with "Couldn't find a style target".
 globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
+  get width() { return this.getAttribute('width') || ''; }
+  set width(value) { this.setAttribute('width', value); }
+  get height() { return this.getAttribute('height') || ''; }
+  set height(value) { this.setAttribute('height', value); }
   get srcdoc() { return this.getAttribute('srcdoc') || ''; }
   set srcdoc(value) { this.setAttribute('srcdoc', value); }
 };
@@ -15127,7 +18316,7 @@ for (const [name, tags] of Object.entries({
               constructor(nid) {
                 if (typeof nid !== 'number' || (nid >>> 0) !== nid) throw new TypeError('Could not initialize native select');
                 const select = new allocate();
-                select._nid = nid;
+                select._localId = nid;
                 return select;
               }
             };
@@ -15138,7 +18327,8 @@ for (const [name, tags] of Object.entries({
           return new nativeSelectConstructor(nid);
         }
         const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
-        if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
+        if ((!entry || new.target !== entry.constructor || entry.constructed)
+              && !tags.includes(_documentCustomRegistry._extends.get(_documentCustomRegistry._byCtor.get(new.target)))) throw new TypeError('Illegal constructor');
         super(nid);
       }
     };
@@ -15147,7 +18337,8 @@ for (const [name, tags] of Object.entries({
       constructor(nid, token) {
         if (token !== _htmlInterfaceToken) {
           const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
-          if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
+          if ((!entry || new.target !== entry.constructor || entry.constructed)
+              && !tags.includes(_documentCustomRegistry._extends.get(_documentCustomRegistry._byCtor.get(new.target)))) throw new TypeError('Illegal constructor');
         }
         super(nid);
       }
@@ -15161,6 +18352,37 @@ for (const [name, tags] of Object.entries({
     _additionalHtmlElementClasses[tag] = Interface;
     _additionalHtmlElementClasses[tag.toUpperCase()] = Interface;
   }
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
+function _optionText(node) {
+  let text = '';
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 || child.nodeType === 4) text += child.data;
+    else if (child.nodeType === 1 && !(child.localName === 'script'
+        && (child.namespaceURI === 'http://www.w3.org/1999/xhtml' || child.namespaceURI === 'http://www.w3.org/2000/svg'))) text += _optionText(child);
+  }
+  return text;
+}
+Object.defineProperty(HTMLOptionElement.prototype, 'text', {
+  get() { return _optionText(this).replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, ''); },
+  set(value) { this.textContent = String(value); },
+  configurable: true, enumerable: true,
+});
+for (const Interface of [HTMLAnchorElement, HTMLScriptElement, HTMLTitleElement]) {
+  Object.defineProperty(Interface.prototype, 'text', {
+    get() { return this.textContent; },
+    set(value) { this.textContent = String(value); },
+    configurable: true, enumerable: true,
+  });
+}
+
+for (const Interface of [HTMLAnchorElement, HTMLAreaElement, HTMLBaseElement, HTMLFormElement]) {
+  Object.defineProperty(Interface.prototype, 'target', {
+    get() { return this.getAttribute('target') || ''; },
+    set(value) { this.setAttribute('target', value); },
+    configurable: true, enumerable: true,
+  });
 }
 
 // Ordinary elements must be able to store their own form references.
@@ -15181,6 +18403,17 @@ for (const name of ['protocol','username','password','host','hostname',
   Object.defineProperty(HTMLAnchorElement.prototype, name, descriptor);
   Object.defineProperty(HTMLAreaElement.prototype, name, descriptor);
   delete Element.prototype[name];
+}
+
+for (const iface of [HTMLAnchorElement, HTMLAreaElement]) {
+  const href = Object.getOwnPropertyDescriptor(Element.prototype, 'href').get;
+  const stringify = {toString() {
+    if (!(this instanceof iface)) throw new TypeError('Illegal invocation');
+    return href.call(this);
+  }}.toString;
+  Object.defineProperty(iface.prototype, 'toString', {
+    value: _markNative(stringify), configurable: true, writable: true, enumerable: true,
+  });
 }
 
 HTMLScriptElement.supports = {
@@ -15488,51 +18721,288 @@ _markNative(_optionIndexGetter);
 // SVGAnimatedString backs the className and href reflections on SVG elements.
 // baseVal and animVal both read the live attribute (no SMIL animation), and
 // baseVal is writable. Used by the SVG-aware get className()/get href() above.
-function SVGAnimatedString(el, attr, fallbackAttr) {
+const _svgStringKey = {};
+function SVGAnimatedString(key, el, attr, fallbackAttr) {
+  if (key !== _svgStringKey) throw new TypeError("Illegal constructor");
   this._el = el;
   this._attr = attr;
   this._fallback = fallbackAttr || null;
 }
 SVGAnimatedString.prototype._read = function() {
-  let v = this._el.getAttribute(this._attr);
-  if (v === null && this._fallback) v = this._el.getAttribute(this._fallback);
+  if (!this._fallback) return this._el.getAttribute(this._attr) ?? "";
+  let v = this._el.getAttributeNS(null,this._attr);
+  if (v === null && this._fallback) {
+    v = this._el.getAttributeNS("http://www.w3.org/1999/xlink",this._attr) ?? this._el.getAttribute(this._fallback);
+  }
   return v == null ? '' : v;
 };
-Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
-  get() { return this._read(); },
-  set(v) { this._el.setAttribute(this._attr, String(v)); },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(SVGAnimatedString.prototype, 'animVal', {
-  get() { return this._read(); },
-  configurable: true, enumerable: true,
-});
+Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', Object.getOwnPropertyDescriptor({
+  get baseVal() { return this._read(); },
+  set baseVal(v) {
+    if (!this._fallback) { this._el.setAttribute(this._attr,String(v)); return; }
+    if (!this._el.hasAttributeNS(null,this._attr)) {
+      const ns="http://www.w3.org/1999/xlink";
+      const old=this._el.attributes.getNamedItemNS(ns,this._attr);
+      if (old) { this._el.setAttributeNS(ns,old.name,String(v)); return; }
+    }
+    this._el.setAttributeNS(null,this._attr,String(v));
+  },
+}, 'baseVal'));
+Object.defineProperty(SVGAnimatedString.prototype, 'animVal', Object.getOwnPropertyDescriptor({
+  get animVal() { return _svgAnimatedValue(this._el, this._attr) ?? this._read(); },
+}, 'animVal'));
 Object.defineProperty(SVGAnimatedString.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
 _markNative(SVGAnimatedString);
+globalThis.SVGAnimatedString = SVGAnimatedString;
 
 class SVGElement extends Element {
-  get [Symbol.toStringTag]() { return "SVGElement"; }
+  get ownerSVGElement() {
+    for (let ancestor = this.parentElement; ancestor instanceof SVGElement; ancestor = ancestor.parentElement) {
+      if (ancestor.localName === 'svg') return ancestor;
+    }
+    return null;
+  }
+  get viewportElement() { return this.ownerSVGElement; }
 }
-class SVGGraphicsElement extends SVGElement {}
-class SVGGeometryElement extends SVGGraphicsElement {}
-class SVGTextContentElement extends SVGGraphicsElement {}
-class SVGTextPositioningElement extends SVGTextContentElement {}
-class SVGGradientElement extends SVGElement {}
-class SVGAnimationElement extends SVGElement {}
-class SVGComponentTransferFunctionElement extends SVGElement {}
-class SVGPathElement extends SVGGeometryElement {
+// SVG 2 used geometry: lengths resolve against the nearest viewport's viewBox, or its used size.
+function _svgViewportSize(el) {
+  for (let node = el.parentElement; node instanceof SVGElement; node = node.parentElement) {
+    if (node.localName !== "svg") continue;
+    const box = (_svgAnimatedValue(node, "viewBox") ?? node.getAttribute("viewBox") ?? "").trim().split(/[ ,]+/).map(Number);
+    if (box.length === 4 && box[2] > 0 && box[3] > 0) return [box[2], box[3]];
+    if (node.parentElement instanceof SVGElement) return [_svgUsedLength(node, "width"), _svgUsedLength(node, "height")];
+    const viewport = __obscuraCore.ops.op_svg_viewport_matrix?.(node._nid, _realmFrameId);
+    if (viewport) return [viewport[1], viewport[2]];
+    const rect = node.getBoundingClientRect();
+    return [rect.width, rect.height];
+  }
+  return [0, 0];
+}
+function _svgPercentBasis(el, name) {
+  const [w, h] = _svgViewportSize(el);
+  if (["x", "cx", "rx", "width", "x1", "x2", "dx", "fx"].includes(name)) return w;
+  if (["y", "cy", "ry", "height", "y1", "y2", "dy", "fy"].includes(name)) return h;
+  return Math.hypot(w, h) / Math.SQRT2;
+}
+function _svgUsedLength(el, name) {
+  const css = el.localName !== "svg" && ["x", "y", "cx", "cy", "r", "rx", "ry", "width", "height"].includes(name)
+    ? getComputedStyle(el).getPropertyValue(name).trim() : "";
+  if (css.endsWith("px")) return parseFloat(css);
+  if (css.endsWith("%")) return parseFloat(css) / 100 * _svgPercentBasis(el, name);
+  return el[name]?.animVal?.value ?? (parseFloat(el.getAttribute(name)) || 0);
+}
+function _svgLocalMatrix(el, viewport) {
+  const nested = el.parentElement instanceof SVGElement;
+  const root = el.localName === "svg" && !nested;
+  const css = nested ? __obscuraCore.ops.op_svg_css_transform?.(el._nid, _realmFrameId) : null;
+  const attribute = css == null && !root
+    ? __obscuraCore.ops.op_svg_transform(_svgAnimatedValue(el, "transform") ?? el.getAttribute("transform") ?? "")
+    : undefined;
+  let matrix = new DOMMatrix(css ?? attribute);
+  const motion = css == null && !root ? _svgAnimatedValue(el, "#motion") : null;
+  if (motion) matrix = new DOMMatrix(__obscuraCore.ops.op_svg_transform(motion)).multiply(matrix);
+  if (el.localName !== "svg") return matrix;
+  if (nested) matrix = matrix.translate(_svgUsedLength(el, "x"), _svgUsedLength(el, "y"));
+  if (!nested) {
+    const scale = el.currentScale;
+    if (scale !== 1) matrix = matrix.scale(scale);
+  }
+  const box = (_svgAnimatedValue(el, "viewBox") ?? el.getAttribute("viewBox") ?? "").trim().split(/[ ,]+/).map(Number);
+  if (box.length !== 4 || !(box[2] > 0 && box[3] > 0)) return matrix;
+  const rect = !nested && !viewport ? el.getBoundingClientRect() : null;
+  const w = nested ? _svgUsedLength(el, "width") : viewport?.[1] ?? rect.width;
+  const h = nested ? _svgUsedLength(el, "height") : viewport?.[2] ?? rect.height;
+  if (!(w > 0 && h > 0)) return matrix;
+  let sx = w/box[2], sy = h/box[3];
+  const aspect = el.getAttribute("preserveAspectRatio") || "xMidYMid meet";
+  if (!aspect.includes("none")) {
+    sx = sy = aspect.includes("slice") ? Math.max(sx, sy) : Math.min(sx, sy);
+    matrix = matrix.translate((w-sx*box[2]) * (aspect.includes("xMax") ? 1 : aspect.includes("xMin") ? 0 : .5),
+      (h-sy*box[3]) * (aspect.includes("YMax") ? 1 : aspect.includes("YMin") ? 0 : .5));
+  }
+  return matrix.scale(sx, sy).translate(-box[0], -box[1]);
+}
+
+function _svgShapePath(el) {
+  const n = name => _svgUsedLength(el, name);
+  switch (el.localName) {
+    case "path": {
+      const value = getComputedStyle(el).getPropertyValue("d");
+      if (value.startsWith('path("') && value.endsWith('")')) return value.slice(6, -2);
+      return value === "none" ? "" : el.getAttribute("d") || "";
+    }
+    case "line": return `M${n("x1")} ${n("y1")} L${n("x2")} ${n("y2")}`;
+    case "polyline": case "polygon": {
+      const points = _svgAnimatedValue(el, "points") ?? el.getAttribute("points") ?? "";
+      return "M" + points + (el.localName === "polygon" ? "Z" : "");
+    }
+    case "rect": case "image": case "foreignObject": {
+      const x = n("x"), y = n("y"), w = n("width"), h = n("height");
+      if (w <= 0 || h <= 0) return "";
+      const radius = name => {
+        const css = el.localName === "rect" ? getComputedStyle(el).getPropertyValue(name).trim() : "";
+        return css === "auto" || (!css && !el.hasAttribute(name)) ? null : Math.max(n(name), 0);
+      };
+      let rx = radius("rx"), ry = radius("ry");
+      rx ??= ry ?? 0;
+      ry ??= rx;
+      rx = Math.min(rx, w / 2);
+      ry = Math.min(ry, h / 2);
+      if (!(rx > 0 && ry > 0)) return `M${x} ${y} h${w} v${h} h${-w} Z`;
+      const arc = (px, py) => `A${rx} ${ry} 0 0 1 ${px} ${py}`;
+      return `M${x+rx} ${y} H${x+w-rx} ${arc(x+w, y+ry)} V${y+h-ry} ${arc(x+w-rx, y+h)} H${x+rx} ${arc(x, y+h-ry)} V${y+ry} ${arc(x+rx, y)} Z`;
+    }
+    case "circle": case "ellipse": {
+      const rx = n(el.localName === "circle" ? "r" : "rx"), ry = n(el.localName === "circle" ? "r" : "ry");
+      if (rx <= 0 || ry <= 0) return "";
+      return `M${n("cx")-rx} ${n("cy")} a${rx} ${ry} 0 1 0 ${2*rx} 0 a${rx} ${ry} 0 1 0 ${-2*rx} 0Z`;
+    }
+    default: return "";
+  }
+}
+
+function _svgHits(root,x,y,layoutHits) {
+  const hits=[];
+  const stack=Array.from(root.children, el=>[el,false]);
+  while (stack.length) {
+    const [el,visited]=stack.pop();
+    if (!(el instanceof SVGGraphicsElement)) continue;
+    const container=["svg","g","a","switch"].includes(el.localName);
+    const style=getComputedStyle(el);
+    if (style.display==="none") continue;
+    if (container && !visited) {
+      stack.push([el,true]);
+      for (const child of el.children) stack.push([child,false]);
+      continue;
+    }
+    if (style.pointerEvents==="none" || style.visibility==="hidden") continue;
+    const matrix = el.getScreenCTM();
+    let p;
+    if (matrix.is2D) p = matrix.inverse().transformPoint({x, y});
+    else {
+      const point = __obscuraCore.ops.op_unproject_point?.(_matrixValues.get(matrix), x, y);
+      if (!point) continue;
+      p = {x: point[0], y: point[1]};
+    }
+    if (container) {
+      if (el.localName!=="svg" && style.pointerEvents!=="bounding-box") continue;
+      const r=el.getBBox();
+      if (p.x>=r.left && p.x<=r.right && p.y>=r.top && p.y<=r.bottom) hits.push(el);
+    } else if (el instanceof SVGTextContentElement) {
+      if (el.getCharNumAtPosition(p) >= 0) hits.push(el);
+    } else if (__obscuraCore.ops.op_svg_contains(_svgShapePath(el),p.x,p.y,style.fillRule==="evenodd")) {
+      if (el.localName === 'foreignObject') {
+        layoutHits ??= __obscuraCore.ops.op_layout_hits?.(x,y,_realmFrameId).map(id => _wrapEl(id)) || [];
+        for (const child of layoutHits) {
+          if (child !== el && el.contains(child)) hits.push(child);
+        }
+      }
+      hits.push(el);
+    }
+  }
+  return hits;
+}
+
+class SVGGraphicsElement extends SVGElement {
+  getBoundingClientRect() {
+    if (this.localName === 'svg' && !(this.parentElement instanceof SVGElement)) return super.getBoundingClientRect();
+    if (!__obscuraCore.ops.op_project_rect || !['rect','circle','ellipse','path','line','polyline','polygon','image','foreignObject','g','a'].includes(this.localName))
+      return super.getBoundingClientRect();
+    if (!this.isConnected) return new DOMRect();
+    for (let node = this; node instanceof SVGElement; node = node.parentElement) {
+      if (['defs','symbol','clipPath','mask','pattern','marker'].includes(node.localName) || getComputedStyle(node).display === 'none') return new DOMRect();
+    }
+    const box = this.getBBox();
+    const matrix = this.getScreenCTM();
+    return new DOMRect(...__obscuraCore.ops.op_project_rect(_matrixValues.get(matrix), box.x, box.y, box.width, box.height));
+  }
+  getBBox() {
+    const stack = [[this, new DOMMatrix(), []]];
+    let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
+    while (stack.length) {
+      const [el, m, uses] = stack.pop();
+      if (el.localName === "use") {
+        const href = el.getAttribute("href") ?? el.getAttribute("xlink:href") ?? "";
+        const target = href.startsWith("#") ? el.ownerDocument.getElementById(href.slice(1)) : null;
+        const chain = [...uses, el];
+        if (target instanceof SVGGraphicsElement && !chain.some(use => target === use || target.contains(use))) {
+          stack.push([target, m.translate(_svgUsedLength(el, "x"), _svgUsedLength(el, "y"))
+            .multiply(target.localName === "symbol" ? new DOMMatrix() : _svgLocalMatrix(target)), chain]);
+        }
+        continue;
+      }
+      if (["g", "a", "svg", "symbol"].includes(el.localName)) {
+        for (const child of el.children) {
+          if (child instanceof SVGGraphicsElement && getComputedStyle(child).display !== "none" && child.localName !== "symbol") {
+            stack.push([child, m.multiply(_svgLocalMatrix(child)), uses]);
+          }
+        }
+        continue;
+      }
+      if (el instanceof SVGTextContentElement) {
+        for (const [, , , , l, t, r, b] of _svgTextCells(el)) {
+          for (const [x,y] of [[l,t],[r,t],[r,b],[l,b]]) {
+            const p = m.transformPoint({x,y});
+            left = Math.min(left,p.x); right = Math.max(right,p.x);
+            top = Math.min(top,p.y); bottom = Math.max(bottom,p.y);
+          }
+        }
+        continue;
+      }
+      const data = _svgShapePath(el);
+      if (!data) continue;
+      const box = __obscuraCore.ops.op_svg_path_bounds(data, [m.a,m.b,m.c,m.d,m.e,m.f]);
+      if (box.length) {
+        left = Math.min(left, box[0]); top = Math.min(top, box[1]);
+        right = Math.max(right, box[0]+box[2]); bottom = Math.max(bottom, box[1]+box[3]);
+      }
+    }
+    return Number.isFinite(left) ? new DOMRect(left, top, right-left, bottom-top) : new DOMRect();
+  }
+  _coordinateMatrix(screen) {
+    let matrix = new DOMMatrix();
+    for (let el = this; el instanceof SVGElement; el = el.parentElement) {
+      const root = el.localName === 'svg' && !(el.parentElement instanceof SVGElement);
+      const viewport = root && __obscuraCore.ops.op_svg_viewport_matrix?.(el._nid, _realmFrameId);
+      matrix = _svgLocalMatrix(el, viewport).multiply(matrix);
+      if (el.localName === "svg") {
+        if (!screen) {
+          if (el !== this || root) break;
+          continue;
+        }
+        if (viewport) {
+          const [m, , , affine] = viewport;
+          matrix = new DOMMatrix(affine ? [m[0],m[1],m[4],m[5],m[12],m[13]] : m).multiply(matrix);
+        } else if (root) {
+          const rect = el.getBoundingClientRect();
+          matrix = new DOMMatrix().translate(rect.x, rect.y).multiply(matrix);
+        }
+      }
+    }
+    return matrix;
+  }
+  getCTM() { return this._coordinateMatrix(false); }
+  getScreenCTM() { return this._coordinateMatrix(true); }
+}
+class SVGGeometryElement extends SVGGraphicsElement {
   getTotalLength() {
-    return __obscuraCore.ops.op_svg_path_metrics(this.getAttribute('d') || '', 0)[0] || 0;
+    return __obscuraCore.ops.op_svg_path_metrics(_svgShapePath(this), 0)[0] || 0;
   }
   getPointAtLength(distance) {
     if (arguments.length === 0) throw new TypeError("getPointAtLength requires a distance");
     const value = Math.fround(Number(distance));
     if (!Number.isFinite(value)) throw new TypeError("The distance must be finite");
-    const result = __obscuraCore.ops.op_svg_path_metrics(this.getAttribute('d') || '', value);
+    const result = __obscuraCore.ops.op_svg_path_metrics(_svgShapePath(this), value);
     if (!result.length) throw new DOMException("The element's path is empty.", "InvalidStateError");
     return new DOMPoint(result[1], result[2]);
   }
 }
+class SVGTextContentElement extends SVGGraphicsElement {}
+class SVGTextPositioningElement extends SVGTextContentElement {}
+class SVGGradientElement extends SVGElement {}
+class SVGAnimationElement extends SVGElement {}
+class SVGComponentTransferFunctionElement extends SVGElement {}
+class SVGPathElement extends SVGGeometryElement {}
 class SVGRectElement extends SVGGeometryElement {}
 class SVGCircleElement extends SVGGeometryElement {}
 class SVGEllipseElement extends SVGGeometryElement {}
@@ -15542,7 +19012,15 @@ class SVGPolygonElement extends SVGGeometryElement {}
 class SVGTextElement extends SVGTextPositioningElement {}
 class SVGTSpanElement extends SVGTextPositioningElement {}
 class SVGTextPathElement extends SVGTextContentElement {}
-class SVGSVGElement extends SVGGraphicsElement {}
+class SVGSVGElement extends SVGGraphicsElement {
+  get currentScale() { return _svgTime(this, 'viewScale') ?? 1; }
+  set currentScale(value) {
+    const scale = Math.fround(value);
+    if (!Number.isFinite(scale)) throw new TypeError('Expected a finite scale');
+    _svgTime(this, 'setViewScale', scale);
+  }
+  deselectAll() { this.ownerDocument.defaultView.getSelection().removeAllRanges(); }
+}
 class SVGGElement extends SVGGraphicsElement {}
 class SVGDefsElement extends SVGGraphicsElement {}
 class SVGSymbolElement extends SVGGraphicsElement {}
@@ -15559,7 +19037,10 @@ class SVGMaskElement extends SVGElement {}
 class SVGPatternElement extends SVGElement {}
 class SVGFilterElement extends SVGElement {}
 class SVGScriptElement extends SVGElement {}
-class SVGStyleElement extends SVGElement {}
+class SVGStyleElement extends SVGElement {
+  get media() { return this.getAttribute('media') || ''; }
+  set media(value) { this.setAttribute('media', value); }
+}
 class SVGViewElement extends SVGElement {}
 class SVGTitleElement extends SVGElement {}
 class SVGDescElement extends SVGElement {}
@@ -15636,6 +19117,131 @@ globalThis.SVGFEFuncRElement = SVGFEFuncRElement;
 globalThis.SVGFEFuncGElement = SVGFEFuncGElement;
 globalThis.SVGFEFuncBElement = SVGFEFuncBElement;
 globalThis.SVGFEFuncAElement = SVGFEFuncAElement;
+const _svgReflections = new WeakMap();
+function _svgReflect(proto, property, create) {
+  Object.defineProperty(proto, property, {enumerable: true, configurable: true, get() {
+    let cache = _svgReflections.get(this);
+    if (!cache) _svgReflections.set(this, cache = new Map());
+    if (!cache.has(property)) cache.set(property, create(this));
+    return cache.get(property);
+  }});
+}
+
+class SVGAnimatedNumber {
+  constructor(el, attr, index, initial) {
+    this._element = el; this._attribute = attr; this._index = index; this._initial = initial;
+  }
+  _values(value = this._element.getAttribute(this._attribute)) {
+    const raw = (value || "").trim();
+    if (this._attribute === "offset" && this._element instanceof SVGStopElement && raw.endsWith("%")) {
+      const value = Number(raw.slice(0,-1));
+      if (Number.isFinite(value)) return [value / 100];
+    }
+    const numbers = raw.split(/\s*,\s*|\s+/);
+    if (numbers.length > (this._index < 0 ? 1 : 2) ||
+        !numbers.every(n => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(n) && Number.isFinite(+n))) {
+      return [this._initial];
+    }
+    return numbers.map(Number);
+  }
+  get baseVal() {
+    const v = this._values();
+    return Math.fround(v[this._index] ?? v[0]);
+  }
+  set baseVal(value) {
+    value = Math.fround(value);
+    if (!Number.isFinite(value)) throw new TypeError("Expected a finite number");
+    let text = String(value);
+    if (this._index >= 0) {
+      const values = this._values();
+      values[1] ??= values[0];
+      values[this._index] = value;
+      text = values.join(" ");
+    }
+    this._element.setAttribute(this._attribute, text);
+  }
+  get animVal() {
+    const raw = _svgAnimatedValue(this._element, this._attribute);
+    if (raw == null) return this.baseVal;
+    const values = this._values(raw);
+    return Math.fround(values[this._index] ?? values[0]);
+  }
+}
+globalThis.SVGAnimatedNumber = SVGAnimatedNumber;
+for (const [type, numbers] of [
+  [SVGComponentTransferFunctionElement, {slope:1, intercept:0, amplitude:1, exponent:1, offset:0}],
+  [_feClasses.Composite, {k1:0, k2:0, k3:0, k4:0}],
+  [_feClasses.ConvolveMatrix, {divisor:1, bias:0, kernelUnitLength:[0]}],
+  [_feClasses.DiffuseLighting, {surfaceScale:1, diffuseConstant:1, kernelUnitLength:[0]}],
+  [_feClasses.DisplacementMap, {scale:0}], [_feClasses.DistantLight, {azimuth:0, elevation:0}],
+  [_feClasses.DropShadow, {dx:2, dy:2, stdDeviation:[2]}], [_feClasses.GaussianBlur, {stdDeviation:[0]}],
+  [_feClasses.Morphology, {radius:[0]}], [_feClasses.Offset, {dx:0, dy:0}],
+  [_feClasses.PointLight, {x:0, y:0, z:0}],
+  [_feClasses.SpecularLighting, {surfaceScale:1, specularConstant:1, specularExponent:1, kernelUnitLength:[0]}],
+  [_feClasses.SpotLight, {x:0,y:0,z:0,pointsAtX:0,pointsAtY:0,pointsAtZ:0,specularExponent:1,limitingConeAngle:0}],
+  [_feClasses.Turbulence, {baseFrequency:[0], seed:0}], [SVGGeometryElement, {pathLength:0}], [SVGStopElement, {offset:0}],
+]) {
+  for (const [attr, initial] of Object.entries(numbers)) {
+    if (Array.isArray(initial)) {
+      for (const [i, axis] of ["X","Y"].entries()) {
+        _svgReflect(type.prototype, attr + axis, el => new SVGAnimatedNumber(el, attr, i, initial[0]));
+      }
+    } else _svgReflect(type.prototype, attr, el => new SVGAnimatedNumber(el, attr, -1, initial));
+  }
+}
+
+class SVGAnimatedEnumeration {
+  constructor(el, attr, values, initial) {
+    this._element = el; this._attribute = attr; this._values = values; this._initial = initial;
+  }
+  get baseVal() {
+    const index = this._values.indexOf(this._element.getAttribute(this._attribute));
+    return index >= 0 ? index + 1 : this._initial;
+  }
+  set baseVal(v) {
+    const index = Number(v) >>> 0;
+    if (!index || index > this._values.length) throw new TypeError("Invalid SVG enumeration value");
+    this._element.setAttribute(this._attribute, this._values[index-1]);
+  }
+  get animVal() {
+    const index = this._values.indexOf(_svgAnimatedValue(this._element, this._attribute));
+    return index >= 0 ? index + 1 : this.baseVal;
+  }
+}
+globalThis.SVGAnimatedEnumeration = SVGAnimatedEnumeration;
+globalThis.SVGUnitTypes = class SVGUnitTypes {};
+Object.assign(SVGUnitTypes, {SVG_UNIT_TYPE_UNKNOWN:0, SVG_UNIT_TYPE_USERSPACEONUSE:1, SVG_UNIT_TYPE_OBJECTBOUNDINGBOX:2});
+for (const [type, attr, initial] of [
+  [SVGClipPathElement,"clipPathUnits",1], [SVGPatternElement,"patternUnits",2],
+  [SVGPatternElement,"patternContentUnits",1], [SVGGradientElement,"gradientUnits",2],
+  [SVGMaskElement,"maskUnits",2], [SVGMaskElement,"maskContentUnits",1],
+  [SVGFilterElement,"filterUnits",2], [SVGFilterElement,"primitiveUnits",1],
+]) {
+  _svgReflect(type.prototype, attr, el => new SVGAnimatedEnumeration(el, attr, ["userSpaceOnUse","objectBoundingBox"], initial));
+}
+for (const [type,attr,prefix,values,initial=1] of [
+  [_feClasses.Blend, "mode", "SVG_FEBLEND_MODE", ["normal", "multiply", "screen", "darken",
+    "lighten", "overlay", "color-dodge", "color-burn", "hard-light", "soft-light",
+    "difference", "exclusion", "hue", "saturation", "color", "luminosity"]],
+  [_feClasses.ConvolveMatrix,"edgeMode","SVG_EDGEMODE",["duplicate","wrap","none"]],
+  [SVGTextContentElement,"lengthAdjust","LENGTHADJUST",["spacing","spacingAndGlyphs"]],
+  [_feClasses.Composite,"operator","SVG_FECOMPOSITE_OPERATOR",["over","in","out","atop","xor","arithmetic"]],
+  [_feClasses.Morphology,"operator","SVG_MORPHOLOGY_OPERATOR",["erode","dilate"]],
+  [_feClasses.Turbulence,"type","SVG_TURBULENCE_TYPE",["fractalNoise","turbulence"],2],
+  [_feClasses.Turbulence,"stitchTiles","SVG_STITCHTYPE",["stitch","noStitch"],2],
+  [_feClasses.ColorMatrix,"type","SVG_FECOLORMATRIX_TYPE",["matrix","saturate","hueRotate","luminanceToAlpha"]],
+  [SVGGradientElement,"spreadMethod","SVG_SPREADMETHOD",["pad","reflect","repeat"]],
+  [SVGMarkerElement,"markerUnits","SVG_MARKERUNITS",["userSpaceOnUse","strokeWidth"],2],
+  [SVGTextPathElement,"method","TEXTPATH_METHODTYPE",["align","stretch"]],
+  [SVGTextPathElement,"spacing","TEXTPATH_SPACINGTYPE",["auto","exact"],2],
+]) {
+  _svgReflect(type.prototype, attr, el=>new SVGAnimatedEnumeration(el,attr,values,initial));
+  ["unknown",...values].forEach((value,index)=>{
+    const key=prefix+"_"+value.toUpperCase().replace(/-/g, "_");
+    Object.defineProperty(type,key,{value:index,enumerable:true});
+    Object.defineProperty(type.prototype,key,{value:index,enumerable:true});
+  });
+}
 // Element interfaces keyed by the case-sensitive SVG local name the tree
 // reports: the HTML parser uppercases HTML tagName but preserves foreign
 // casing, so `linearGradient` and `clipPath` match as written. `_elementClassFor`
@@ -15713,10 +19319,6 @@ globalThis.Comment = Comment;
 
 globalThis.CDATASection = CDATASection;
 globalThis.ProcessingInstruction = ProcessingInstruction;
-// True when the document was loaded from an XML/XHTML source. Obscura has no
-// native XML tree, so this is inferred from contentType. Only the XML types
-// count: a plain-text document (text/plain, text/markdown) is still an HTML
-// document for createCDATASection/createProcessingInstruction purposes.
 function _isXMLDocument(doc) {
   const ct = (doc && doc.contentType) || "text/html";
   return ct === "application/xhtml+xml" || ct === "text/xml"
@@ -15743,7 +19345,16 @@ globalThis.Document = Document;
 globalThis.CSSStyleDeclaration = CSSStyleDeclaration;
 globalThis.DOMStringMap = DOMStringMap;
 globalThis.Animation = Animation;
+for (const prototype of [AnimationEffect.prototype, KeyframeEffect.prototype]) {
+  for (const name of Object.getOwnPropertyNames(prototype)) {
+    if (name !== 'constructor') Object.defineProperty(prototype, name, {enumerable:true});
+  }
+}
+globalThis.CSSAnimation = CSSAnimation;
+globalThis.CSSTransition = CSSTransition;
+globalThis.AnimationEffect = AnimationEffect;
 globalThis.KeyframeEffect = KeyframeEffect;
+Object.defineProperty(globalThis, 'AnimationTimeline', {value:AnimationTimeline, configurable:true, writable:true});
 globalThis.DocumentTimeline = DocumentTimeline;
 globalThis.XPathResult = globalThis.XPathResult || class XPathResult {};
 Object.assign(globalThis.XPathResult, {
@@ -15760,16 +19371,28 @@ Object.assign(globalThis.XPathResult, {
 });
 // XMLDocument is a subclass of Document (DOMParser of an XML type and
 // implementation.createDocument produce one). The interface must exist globally.
-if (typeof XMLDocument === "undefined") globalThis.XMLDocument = class XMLDocument extends Document {};
+if (typeof XMLDocument === "undefined") globalThis.XMLDocument = class XMLDocument extends Document {
+  get rootElement() {
+    const root = this.documentElement;
+    return root?.namespaceURI === "http://www.w3.org/2000/svg" && root.localName === "svg" ? root : null;
+  }
+};
 const _nativeXMLDocument = XMLDocument;
+const _nativeHTMLDocument = class HTMLDocument extends Document {
+  constructor(nid, token) {
+    if (token !== _domImplementationToken) throw new TypeError("Illegal constructor");
+    super(nid, token);
+  }
+};
+globalThis.HTMLDocument = _nativeHTMLDocument;
 // ParentNode mixin: Document and DocumentFragment are ParentNodes too, so they
 // share Element's append / prepend / replaceChildren.
 for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
+  _proto.moveBefore = Element.prototype.moveBefore;
   _proto.append = Element.prototype.append;
   _proto.prepend = Element.prototype.prepend;
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
-globalThis.EventTarget = Node;
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;
@@ -15822,19 +19445,21 @@ function _tableRowsGetter() {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
   if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
-  const collection = _createTableCollection(this, 'table_rows');
+  const collection = _liveElementCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
 }
-function _createTableCollection(table, op) {
+function _liveElementCollection(root, op, names) {
   let epoch = -1;
+  let owner;
   let elements = [];
   function refresh() {
-    if (epoch !== _domMutationEpoch) {
-      const ids = _domParse(op, table._nid);
-      if (ids === null) throw new TypeError('Illegal invocation');
-      elements = ids.map(_wrapEl);
-      epoch = _domMutationEpoch;
+    const view = _localAddress(root)?.view || _adoptionView;
+    const current = view.mutationEpoch();
+    if (owner !== view || epoch !== current) {
+      elements = view.collection(root, op, names);
+      epoch = current;
+      owner = view;
     }
     return elements;
   }
@@ -15861,7 +19486,7 @@ function _createTableCollection(table, op) {
       const keys = new Set();
       for (let i = 0; i < rows.length; i++) keys.add(String(i));
       rows.forEach(row => {
-        for (const name of [row.id, row.getAttribute('name')]) {
+        for (const name of [row.id, _isHTMLEl(row) && row.getAttribute('name')]) {
           if (name && !Reflect.has(t, name)) keys.add(name);
         }
       });
@@ -15944,19 +19569,18 @@ function _tableElementTag(value) {
 }
 function _defineTableGetter(iface, member, op, collection = false, element = false) {
   const cache = collection ? new WeakMap() : null;
-  const getter = function () {
+  const getter = Object.getOwnPropertyDescriptor({get [member]() {
     const foreign = _tableMemberReceiver(this, iface, member, 'get');
     if (foreign) return foreign.call(this);
     if (cache) {
       if (cache.has(this)) return cache.get(this);
-      const value = _createTableCollection(this, op);
+      const value = _liveElementCollection(this, op);
       cache.set(this, value);
       return value;
     }
     const value = _tableMemberValue(this, op);
     return element ? (value.length ? _wrapEl(value[0]) : null) : value;
-  };
-  Object.defineProperty(getter, 'name', {value: 'get ' + member, configurable: true});
+  }}, member).get;
   Object.defineProperty(globalThis[iface].prototype, member, {
     get: getter, enumerable: true, configurable: true,
   });
@@ -15974,7 +19598,7 @@ _defineTableGetter('HTMLTableCellElement', 'cellIndex', 'table_cell_index');
 const _tableAttributeGet = Element.prototype.getAttribute;
 const _tableAttributeSet = Element.prototype.setAttribute;
 function _defineTableSpan(member, attr, minimum, maximum) {
-  const getter = function () {
+  const {get: getter, set: setter} = Object.getOwnPropertyDescriptor({get [member]() {
     const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'get');
     if (foreign) return foreign.call(this);
     if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
@@ -15982,17 +19606,15 @@ function _defineTableSpan(member, attr, minimum, maximum) {
     if (!parsed) return 1;
     const value = +parsed[1];
     return value < 0 ? 1 : value <= minimum ? minimum : value > maximum ? maximum : value;
-  };
-  const setter = function (value) {
+  }, set [member](value) {
     const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'set');
     if (foreign) return foreign.call(this, value);
     if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
     // Reflection stores the unsigned value; only the getter applies span limits.
     const number = value >>> 0;
     _tableAttributeSet.call(this, attr, String(number <= 2147483647 ? number : 1));
-  };
+  }}, member);
   for (const [accessor, implementation] of [['get', getter], ['set', setter]]) {
-    Object.defineProperty(implementation, 'name', {value: accessor + ' ' + member, configurable: true});
     _markNative(implementation);
     _tableRealmMembers['HTMLTableCellElement.' + member + '.' + accessor] = implementation;
   }
@@ -16002,17 +19624,14 @@ function _defineTableSpan(member, attr, minimum, maximum) {
 }
 _defineTableSpan('colSpan', 'colspan', 1, 1000);
 _defineTableSpan('rowSpan', 'rowspan', 0, 65534);
+function _callTableMethod(entry, unused, receiver, args) {
+  const foreign = _tableMemberReceiver(receiver, entry.iface, entry.member);
+  if (foreign) return Reflect.apply(foreign, receiver, args);
+  if (_tableMemberValue(receiver, 'table_interface') !== entry.iface) throw new TypeError('Illegal invocation');
+  return Reflect.apply(entry.implementation, receiver, args);
+}
 function _defineTableMethod(iface, member, implementation) {
-  const method = function (...args) {
-    const foreign = _tableMemberReceiver(this, iface, member);
-    if (foreign) return foreign.apply(this, args);
-    if (_tableMemberValue(this, 'table_interface') !== iface) throw new TypeError('Illegal invocation');
-    return implementation.apply(this, args);
-  };
-  Object.defineProperty(method, 'name', {value: member, configurable: true});
-  Object.defineProperty(method, 'length', {
-    value: member.startsWith('delete') ? 1 : 0, configurable: true,
-  });
+  const method = _shapedMethod(member, member.startsWith('delete') ? 1 : 0, _callTableMethod, {iface, member, implementation});
   Object.defineProperty(globalThis[iface].prototype, member, {
     value: method, writable: true, enumerable: true, configurable: true,
   });
@@ -16089,7 +19708,7 @@ _defineTableMethod('HTMLTableRowElement', 'deleteCell', function (index) {
   _deleteTableMember(this.cells, index, 'deleteCell', 'HTMLTableRowElement');
 });
 for (const [member, tag, op] of [['tHead', 'thead', 'table_head'], ['tFoot', 'tfoot', 'table_foot']]) {
-  const setter = function (value) {
+  const setter = Object.getOwnPropertyDescriptor({set [member](value) {
     const foreign = _tableMemberReceiver(this, 'HTMLTableElement', member, 'set');
     if (foreign) return foreign.call(this, value);
     _tableMemberValue(this, op);
@@ -16107,8 +19726,7 @@ for (const [member, tag, op] of [['tHead', 'thead', 'table_head'], ['tFoot', 'tf
       }
       this.insertBefore(value, before);
     }
-  };
-  Object.defineProperty(setter, 'name', {value: 'set ' + member, configurable: true});
+  }}, member).set;
   Object.defineProperty(HTMLTableElement.prototype, member, {set: setter});
   _markNative(setter);
   _tableRealmMembers['HTMLTableElement.' + member + '.set'] = setter;
@@ -16238,16 +19856,83 @@ globalThis.NodeList = class NodeList {
   *entries() { for (let i = 0; i < this.length; i++) yield [i, this[i]]; }
   *keys() { for (let i = 0; i < this.length; i++) yield i; }
   *values() { for (let i = 0; i < this.length; i++) yield this[i]; }
-  get [Symbol.toStringTag]() { return 'NodeList'; }
 };
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
-// Live Range over the real DOM tree. dom/ranges/* tests are pure boundary-point
-// algorithms (no layout, no editing engine), so a property-storing Range with
-// correct tree-order comparison passes them. Mutating ops (extract/delete/
-// insert/surround) are kept minimal: they do not throw, but do not rewrite the
-// tree (that is the editing mega-bucket, out of scope).
+const _rangePointSets = new Map();
+function _removeRangePoint({container, reference, points}) {
+  if (!points) return;
+  points.delete(reference);
+  if (!points.size) points.registry.delete(container);
+}
+const _rangePointFinalizer = new FinalizationRegistry(_removeRangePoint);
+
+class _RangePoint {
+  constructor(container) {
+    this.reference = new WeakRef(this);
+    this.move(container, 0);
+  }
+  move(container, offset) {
+    this.offset = offset;
+    if (this.container === container) return;
+    if (this.container) {
+      _rangePointFinalizer.unregister(this);
+      _removeRangePoint(this);
+    }
+    this.container = container;
+    if (!container) { this.points = null; return; }
+    const registry = (_nodeCacheGet(container._nid) === container ? null : _adoptionAuthority(container))?.points || _rangePointSets;
+    let points = registry.get(container);
+    if (!points) {
+      points = new Set();
+      points.registry = registry;
+      registry.set(container, points);
+    }
+    this.points = points;
+    points.add(this.reference);
+    _rangePointFinalizer.register(this, {container, reference: this.reference, points}, this);
+  }
+}
+
+function _forRangePoints(container, update) {
+  const points = _rangePointSets.get(container);
+  if (!points) return;
+  for (const reference of points) {
+    const point = reference.deref();
+    if (point) update(point);
+    else points.delete(reference);
+  }
+  if (!points.size) _rangePointSets.delete(container);
+}
+
+function _relocateRangePoints(subtree, parent, offset) {
+  if (!_rangePointSets.size) return;
+  const descendants = _domParse("bounded_descendants", subtree._nid, _rangePointSets.size);
+  if (descendants !== null) {
+    if (subtree !== parent) _forRangePoints(subtree, point => point.move(parent, offset));
+    for (const id of descendants) {
+      const container = _cache.get(id);
+      if (container) _forRangePoints(container, point => point.move(parent, offset));
+    }
+    return;
+  }
+  for (const container of _rangePointSets.keys()) {
+    if (container === parent) continue;
+    if (_rngIsInclusiveAncestor(subtree, container)) {
+      _forRangePoints(container, point => point.move(parent, offset));
+    }
+  }
+}
+function _rangeRemove(child, parent, index) {
+  _forRangePoints(parent, point => { if (point.offset > index) point.offset--; });
+  _relocateRangePoints(child, parent, index);
+}
+function _rangeReplaceChildren(parent) {
+  if (!_rangePointSets.size) return;
+  _forRangePoints(parent, point => { point.offset = 0; });
+  _relocateRangePoints(parent, parent, 0);
+}
 function _rngNodeLength(n) {
   const t = n.nodeType;
   if (t === 3 || t === 4 || t === 8 || t === 7) return (n.data || n.nodeValue || "").length;
@@ -16257,27 +19942,34 @@ function _rngNodeLength(n) {
 // whole childNodes list per call: the Range matrices call this heavily.
 function _rngNodeIndex(n) {
   if (!n.parentNode) return 0;
+  if (_nodeCacheGet(n._nid) !== n) {
+    let index = 0;
+    for (let sibling = n.previousSibling; sibling; sibling = sibling.previousSibling) index++;
+    return index;
+  }
   return +_dom("node_index", n._nid);
 }
-function _rngSame(a, b) { return a === b || (!!a && !!b && a._nid === b._nid); }
-// Root nid in one op (callers only read ._nid), instead of an O(depth) walk.
-function _rngRoot(n) { return { _nid: +_dom("node_root", n._nid) }; }
+function _rngSame(a, b) { return a === b; }
+function _rngRoot(n) { return n._nid === undefined ? n : n.getRootNode(); }
 function _rngAncestors(n) { const a = []; let c = n; while (c) { a.push(c); c = c.parentNode; } return a; }
 // document (preorder) tree order: -1 if a precedes b, 1 if a follows b, 0 same.
 // Computed in Rust (one op) rather than walking ancestor chains over per-step
 // DOM ops, which made the large dom/ranges matrices time out.
 function _rngOrder(a, b) {
   if (_rngSame(a, b)) return 0;
+  if (_nodeCacheGet(a._nid) !== a || _nodeCacheGet(b._nid) !== b) {
+    return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  }
   return +_dom("compare_order", a._nid, b._nid) || 0;
 }
 // Position of (nA,oA) relative to (nB,oB): -1 before, 0 equal, 1 after.
 function _rngCmp(nA, oA, nB, oB) {
   if (_rngSame(nA, nB)) return oA < oB ? -1 : (oA > oB ? 1 : 0);
   if (_rngOrder(nA, nB) > 0) return -_rngCmp(nB, oB, nA, oA);
-  if (_dom("is_inclusive_ancestor", nA._nid, nB._nid) === "true") { // nA is a strict ancestor of nB
+  if (_rngIsInclusiveAncestor(nA, nB)) {
     let child = nB;
-    while (child && child.parentNode && child.parentNode._nid !== nA._nid) child = child.parentNode;
-    if (child && child.parentNode && child.parentNode._nid === nA._nid && _rngNodeIndex(child) < oA) return 1;
+    while (child && child.parentNode && child.parentNode !== nA) child = child.parentNode;
+    if (child && child.parentNode && child.parentNode === nA && _rngNodeIndex(child) < oA) return 1;
     return -1;
   }
   return -1;
@@ -16288,7 +19980,13 @@ function _rngIsCharacterData(n) {
 }
 // One native walk up from n; Node.contains enumerates a's whole subtree.
 function _rngIsInclusiveAncestor(a, n) {
-  return _rngSame(a, n) || _dom("is_inclusive_ancestor", a._nid, n._nid) === "true";
+  if (a === n) return true;
+  if (a._nid === undefined || n._nid === undefined) return false;
+  if (_nodeCacheGet(a._nid) !== a || _nodeCacheGet(n._nid) !== n) {
+    for (let parent = n.parentNode; parent; parent = parent.parentNode) if (a === parent) return true;
+    return false;
+  }
+  return _dom("is_inclusive_ancestor", a._nid, n._nid) === "true";
 }
 // A node is contained when all of it lies between the boundary points, and
 // partially contained when it is an inclusive ancestor of just one of them.
@@ -16362,8 +20060,17 @@ function _rngCheckOffset(n, o) {
 globalThis.Range = class Range {
   constructor() {
     const d = globalThis.document || null;
-    this._sc = d; this._so = 0; this._ec = d; this._eo = 0;
+    this._start = new _RangePoint(d);
+    this._end = new _RangePoint(d);
   }
+  get _sc() { return this._start.container; }
+  set _sc(n) { this._start.move(n, this._so); }
+  get _ec() { return this._end.container; }
+  set _ec(n) { this._end.move(n, this._eo); }
+  get _so() { return this._start.offset; }
+  set _so(offset) { this._start.offset = offset; }
+  get _eo() { return this._end.offset; }
+  set _eo(offset) { this._end.offset = offset; }
   get startContainer() { return this._sc; }
   get startOffset() { return this._so; }
   get endContainer() { return this._ec; }
@@ -16371,13 +20078,13 @@ globalThis.Range = class Range {
   get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
   get commonAncestorContainer() {
     if (!this._sc || !this._ec) return null;
-    const setA = new Set(_rngAncestors(this._sc).map(n => n._nid));
+    const setA = new Set(_rngAncestors(this._sc));
     let c = this._ec;
-    while (c) { if (setA.has(c._nid)) return c; c = c.parentNode; }
+    while (c) { if (setA.has(c)) return c; c = c.parentNode; }
     return null;
   }
-  setStart(n, o) { _rngCheckOffset(n, o); this._sc = n; this._so = o; if (_rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._ec = n; this._eo = o; } }
-  setEnd(n, o) { _rngCheckOffset(n, o); this._ec = n; this._eo = o; if (_rngRoot(n)._nid !== _rngRoot(this._sc)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._sc = n; this._so = o; } }
+  setStart(n, o) { _rngCheckOffset(n, o); this._sc = n; this._so = o; if (_rngRoot(n) !== _rngRoot(this._ec) || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._ec = n; this._eo = o; } }
+  setEnd(n, o) { _rngCheckOffset(n, o); this._ec = n; this._eo = o; if (_rngRoot(n) !== _rngRoot(this._sc) || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._sc = n; this._so = o; } }
   setStartBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n)); }
   setStartAfter(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n) + 1); }
   setEndBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setEnd(p, _rngNodeIndex(n)); }
@@ -16387,7 +20094,7 @@ globalThis.Range = class Range {
   selectNodeContents(n) { if (n && n.nodeType === 10) throw new DOMException("cannot select a DocumentType", "InvalidNodeTypeError"); const len = _rngNodeLength(n); this._sc = n; this._so = 0; this._ec = n; this._eo = len; }
   comparePoint(n, o) {
     o = o >>> 0; // offset is a WebIDL unsigned long: -1 -> 4294967295 -> IndexSizeError
-    if (_rngRoot(n)._nid !== _rngRoot(this._sc)._nid) throw new DOMException("nodes are in different trees", "WrongDocumentError");
+    if (_rngRoot(n) !== _rngRoot(this._sc)) throw new DOMException("nodes are in different trees", "WrongDocumentError");
     if (n.nodeType === 10) throw new DOMException("node is a DocumentType", "InvalidNodeTypeError");
     if (o > _rngNodeLength(n)) throw new DOMException("offset out of bounds", "IndexSizeError");
     if (_rngCmp(n, o, this._sc, this._so) < 0) return -1;
@@ -16396,7 +20103,7 @@ globalThis.Range = class Range {
   }
   isPointInRange(n, o) {
     o = o >>> 0;
-    if (!this._sc || _rngRoot(n)._nid !== _rngRoot(this._sc)._nid) return false;
+    if (!this._sc || _rngRoot(n) !== _rngRoot(this._sc)) return false;
     if (n.nodeType === 10) throw new DOMException("node is a DocumentType", "InvalidNodeTypeError");
     if (o > _rngNodeLength(n)) throw new DOMException("offset out of bounds", "IndexSizeError");
     return _rngCmp(n, o, this._sc, this._so) >= 0 && _rngCmp(n, o, this._ec, this._eo) <= 0;
@@ -16418,13 +20125,14 @@ globalThis.Range = class Range {
     // Different roots -> WrongDocumentError. Guard so a null/foreign container
     // raises that DOMException rather than a raw TypeError from _rngRoot.
     let differ;
-    try { differ = _rngRoot(a[0])._nid !== _rngRoot(b[0])._nid; }
+    try { differ = _rngRoot(a[0]) !== _rngRoot(b[0]); }
     catch (e) { differ = true; }
     if (differ) throw new DOMException("The two Ranges are not in the same tree.", "WrongDocumentError");
     return _rngCmp(a[0], a[1], b[0], b[1]);
   }
   intersectsNode(n) {
-    if (_rngRoot(n)._nid !== _rngRoot(this._sc)._nid) return false;
+    _requireNodeArgument(n, "intersectsNode", 1, "Range");
+    if (_rngRoot(n) !== _rngRoot(this._sc)) return false;
     const p = n.parentNode;
     if (!p) return true;
     const o = _rngNodeIndex(n);
@@ -16442,23 +20150,24 @@ globalThis.Range = class Range {
     _dom(
       "set_fragment_html_executable",
       frag._nid,
-      _fragmentContextPayload(context || 'body', html),
+      _fragmentContextPayload(context || 'body', String(html)),
     );
     return frag;
   }
-  toString() {
+  toString() { return this._textSegments((_, value) => value); }
+  _textSegments(convert) {
     const sc = this._sc, ec = this._ec;
     if (!sc) return "";
-    if (_rngSame(sc, ec) && (sc.nodeType === 3 || sc.nodeType === 4)) return (sc.data || "").slice(this._so, this._eo);
+    if (_rngSame(sc, ec) && (sc.nodeType === 3 || sc.nodeType === 4)) return convert(sc, (sc.data || "").slice(this._so, this._eo));
     let s = "";
-    if (sc.nodeType === 3 || sc.nodeType === 4) s += (sc.data || "").slice(this._so);
+    if (sc.nodeType === 3 || sc.nodeType === 4) s += convert(sc, (sc.data || "").slice(this._so));
     const cac = this.commonAncestorContainer;
     if (cac) {
       const walk = (node) => {
         if (node.nodeType === 3 || node.nodeType === 4) {
           if (!_rngSame(node, sc) && !_rngSame(node, ec) &&
               _rngCmp(node, 0, this._sc, this._so) >= 0 && _rngCmp(node, _rngNodeLength(node), this._ec, this._eo) <= 0) {
-            s += (node.data || "");
+            s += convert(node, node.data || "");
           }
         }
         const kids = node.childNodes;
@@ -16466,7 +20175,7 @@ globalThis.Range = class Range {
       };
       walk(cac);
     }
-    if (!_rngSame(sc, ec) && (ec.nodeType === 3 || ec.nodeType === 4)) s += (ec.data || "").slice(0, this._eo);
+    if (!_rngSame(sc, ec) && (ec.nodeType === 3 || ec.nodeType === 4)) s += convert(ec, (ec.data || "").slice(0, this._eo));
     return s;
   }
   cloneContents() { return _rngCopyContents(this, false); }
@@ -16539,7 +20248,7 @@ globalThis.Range = class Range {
   }
   surroundContents(newParent) {
     _requireNodeArgument(newParent, "surroundContents", 1, "Range");
-    const partial = (node) => node.nodeType !== 3 && _rngPartiallyContains(this, node);
+    const partial = (node) => node.nodeType !== 3 && node.nodeType !== 4 && _rngPartiallyContains(this, node);
     for (let n = this._sc; n; n = n.parentNode) {
       if (partial(n)) throw new DOMException("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", "InvalidStateError");
     }
@@ -16558,33 +20267,84 @@ globalThis.Range = class Range {
   }
   detach() {}
   getBoundingClientRect() {
-    if (this.collapsed) return new DOMRect();
-    let cac = this.commonAncestorContainer;
-    while (cac && cac.nodeType !== 1 && cac.nodeType !== 9) cac = cac.parentNode;
-    if (cac && cac.getBoundingClientRect) {
-      const r = cac.getBoundingClientRect();
-      return new DOMRect(r.x, r.y, r.width, r.height);
+    const rects = this.getClientRects();
+    if (!rects.length) return new DOMRect();
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const rect of rects) {
+      if (!rect.width || !rect.height) continue;
+      left = Math.min(left, rect.left);
+      top = Math.min(top, rect.top);
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
     }
-    return new DOMRect();
+    if (left === Infinity) return DOMRect.fromRect(rects[0]);
+    return new DOMRect(left, top, right - left, bottom - top);
   }
   getClientRects() {
+    const measure = __obscuraCore.ops.op_layout_text_range;
+    const sc = this._sc, ec = this._ec;
+    if (!sc || !ec) return new DOMRectList([]);
+    if (typeof measure !== "function") {
+      if (this.collapsed) return new DOMRectList([]);
+      let owner = this.commonAncestorContainer;
+      while (owner && !owner.getBoundingClientRect) owner = owner.parentNode;
+      return new DOMRectList([owner ? DOMRect.fromRect(owner.getBoundingClientRect()) : new DOMRect()]);
+    }
+    const rects = [];
+    const text = (n, start, end) => {
+      for (const [x, y, width, height] of measure(n._nid, start, end, _realmFrameId)) {
+        rects.push(new DOMRect(x, y, width, height));
+      }
+    };
+    if (sc === ec && (sc.nodeType === 3 || sc.nodeType === 4)) {
+      text(sc, this._so, this._eo);
+      return new DOMRectList(rects);
+    }
     if (this.collapsed) return new DOMRectList([]);
-    return new DOMRectList([this.getBoundingClientRect()]);
+    const root = this.commonAncestorContainer;
+    if (!root) return new DOMRectList([]);
+    const stack = [[root, false, false]];
+    while (stack.length) {
+      const [n, selected, parentSelected] = stack.pop();
+      if (n.nodeType === 3 || n.nodeType === 4) {
+        text(n, n === sc ? this._so : 0, n === ec ? this._eo : n.length);
+        continue;
+      }
+      if (selected && !parentSelected && n.nodeType === 1) {
+        for (const rect of n.getClientRects()) rects.push(DOMRect.fromRect(rect));
+      }
+      const children = n.childNodes;
+      const from = n === sc ? this._so : 0, to = n === ec ? this._eo : children.length;
+      for (let i = to - 1; i >= from; --i) {
+        const child = children[i];
+        if (!selected && !this.intersectsNode(child)) continue;
+        const full = selected || (!_rngIsInclusiveAncestor(child, sc) && !_rngIsInclusiveAncestor(child, ec));
+        stack.push([child, full, selected]);
+      }
+    }
+    return new DOMRectList(rects);
   }
-  static get START_TO_START() { return 0; }
-  static get START_TO_END() { return 1; }
-  static get END_TO_END() { return 2; }
-  static get END_TO_START() { return 3; }
+  static START_TO_START = 0;
+  static START_TO_END = 1;
+  static END_TO_END = 2;
+  static END_TO_START = 3;
 };
-Object.assign(globalThis.Range.prototype, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
 globalThis.StaticRange = class StaticRange {
   constructor(init) {
-    if (!init || init.startContainer == null || init.endContainer == null)
-      throw new TypeError("Failed to construct 'StaticRange': required members are undefined");
-    const sc = init.startContainer, ec = init.endContainer;
-    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 7 || ec.nodeType === 7)
-      throw new DOMException("StaticRange endpoints cannot be DocumentType or ProcessingInstruction", "InvalidNodeTypeError");
-    this._sc = sc; this._so = init.startOffset >>> 0; this._ec = ec; this._eo = init.endOffset >>> 0;
+    if (init == null) throw new TypeError("StaticRange requires boundary points");
+    const ec = init.endContainer;
+    _requireNodeArgument(ec, "StaticRange", 1);
+    const endOffset = init.endOffset;
+    if (endOffset === undefined) throw new TypeError("StaticRange requires endOffset");
+    const eo = endOffset >>> 0;
+    const sc = init.startContainer;
+    _requireNodeArgument(sc, "StaticRange", 1);
+    const startOffset = init.startOffset;
+    if (startOffset === undefined) throw new TypeError("StaticRange requires startOffset");
+    const so = startOffset >>> 0;
+    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 2 || ec.nodeType === 2)
+      throw new DOMException("Invalid StaticRange boundary container", "InvalidNodeTypeError");
+    this._sc = sc; this._so = so; this._ec = ec; this._eo = eo;
   }
   get startContainer() { return this._sc; }
   get startOffset() { return this._so; }
@@ -16617,70 +20377,30 @@ globalThis.Selection = class Selection {
   setPosition(node, offset) { this.collapse(node, offset); }
   collapseToStart() { if (!this._range) throw new DOMException('There is no selection to collapse.', 'InvalidStateError'); const r = new Range(); r.setStart(this._range.startContainer, this._range.startOffset); r.setEnd(this._range.startContainer, this._range.startOffset); this._setRange(r, 'forwards'); }
   collapseToEnd() { if (!this._range) throw new DOMException('There is no selection to collapse.', 'InvalidStateError'); const r = new Range(); r.setStart(this._range.endContainer, this._range.endOffset); r.setEnd(this._range.endContainer, this._range.endOffset); this._setRange(r, 'forwards'); }
-  extend(node, offset) { if (!this._range) throw new DOMException('There is no selection to extend.', 'InvalidStateError'); if (!this._inDoc(node)) return; offset = offset >>> 0; _rngCheckOffset(node, offset); const a = this._anchor; const r = new Range(); if (_rngRoot(node)._nid !== _rngRoot(a[0])._nid) { r.setStart(node, offset); r.setEnd(node, offset); this._setRange(r, 'forwards'); return; } if (_rngCmp(a[0], a[1], node, offset) <= 0) { r.setStart(a[0], a[1]); r.setEnd(node, offset); this._setRange(r, 'forwards'); } else { r.setStart(node, offset); r.setEnd(a[0], a[1]); this._setRange(r, 'backwards'); } }
+  extend(node, offset) { if (!this._range) throw new DOMException('There is no selection to extend.', 'InvalidStateError'); if (!this._inDoc(node)) return; offset = offset >>> 0; _rngCheckOffset(node, offset); const a = this._anchor; const r = new Range(); if (_rngRoot(node) !== _rngRoot(a[0])) { r.setStart(node, offset); r.setEnd(node, offset); this._setRange(r, 'forwards'); return; } if (_rngCmp(a[0], a[1], node, offset) <= 0) { r.setStart(a[0], a[1]); r.setEnd(node, offset); this._setRange(r, 'forwards'); } else { r.setStart(node, offset); r.setEnd(a[0], a[1]); this._setRange(r, 'backwards'); } }
   setBaseAndExtent(aN, aO, fN, fO) { if (arguments.length < 4) throw new TypeError("Failed to execute 'setBaseAndExtent' on 'Selection': 4 arguments required."); if (aN == null || fN == null) throw new TypeError("Failed to execute 'setBaseAndExtent' on 'Selection': nodes must not be null."); aO = +aO; fO = +fO; if (aO < 0 || aO > _rngNodeLength(aN)) throw new DOMException('anchor offset out of range', 'IndexSizeError'); if (fO < 0 || fO > _rngNodeLength(fN)) throw new DOMException('focus offset out of range', 'IndexSizeError'); if (!this._inDoc(aN) || !this._inDoc(fN)) { this.removeAllRanges(); return; } const r = new Range(); if (_rngCmp(aN, aO, fN, fO) <= 0) { r.setStart(aN, aO); r.setEnd(fN, fO); this._setRange(r, 'forwards'); } else { r.setStart(fN, fO); r.setEnd(aN, aO); this._setRange(r, 'backwards'); } }
   selectAllChildren(node) { if (node && node.nodeType === 10) throw new DOMException('cannot selectAllChildren of a DocumentType', 'InvalidNodeTypeError'); if (!this._inDoc(node)) return; const len = _rngNodeLength(node); const r = new Range(); r.setStart(node, 0); r.setEnd(node, len); this._setRange(r, 'forwards'); }
-  containsNode(node, allowPartial) { const r = this._range; if (!r || !node) return false; if (_rngRoot(node)._nid !== _rngRoot(r.startContainer)._nid) return false; const len = _rngNodeLength(node); if (allowPartial) return _rngCmp(node, len, r.startContainer, r.startOffset) > 0 && _rngCmp(node, 0, r.endContainer, r.endOffset) < 0; return _rngCmp(node, 0, r.startContainer, r.startOffset) >= 0 && _rngCmp(node, len, r.endContainer, r.endOffset) <= 0; }
+  containsNode(node, allowPartial) { const r = this._range; if (!r || !node) return false; if (_rngRoot(node) !== _rngRoot(r.startContainer)) return false; const len = _rngNodeLength(node); if (allowPartial) return _rngCmp(node, len, r.startContainer, r.startOffset) > 0 && _rngCmp(node, 0, r.endContainer, r.endOffset) < 0; return _rngCmp(node, 0, r.startContainer, r.startOffset) >= 0 && _rngCmp(node, len, r.endContainer, r.endOffset) <= 0; }
   deleteFromDocument() { if (this._range) this._range.deleteContents(); }
-  toString() { return this._range ? this._range.toString() : ''; }
+  toString() {
+    return this._range ? this._range._textSegments((node, text) => {
+      const el = node.parentElement;
+      if (!el) return text;
+      const transform = getComputedStyle(el).textTransform;
+      if (transform !== "uppercase" && transform !== "lowercase" && transform !== "capitalize") return text;
+      const lang = el.closest("[lang]")?.lang || undefined;
+      const change = (value, upper) => {
+        try { return upper ? value.toLocaleUpperCase(lang) : value.toLocaleLowerCase(lang); }
+        catch { return upper ? value.toUpperCase() : value.toLowerCase(); }
+      };
+      return transform === "capitalize" ? text.replace(/(^|\s)(\S)/gu, (_, space, c) => space + change(c, true))
+        : change(text, transform === "uppercase");
+    }) : "";
+  }
   modify() {}
 };
 _markNative(globalThis.Selection);
 
-[
-  navigator.getBattery, navigator.getGamepads, navigator.sendBeacon,
-  navigator.javaEnabled, navigator.geolocation?.getCurrentPosition,
-  navigator.geolocation?.watchPosition,
-  navigator.serviceWorker?.register,
-  navigator.permissions?.query, navigator.credentials?.get,
-  navigator.storage?.estimate, navigator.storage?.persist, navigator.storage?.persisted,
-  globalThis.fetch, globalThis.matchMedia, globalThis.getComputedStyle,
-  globalThis.getSelection, globalThis.requestAnimationFrame,
-  globalThis.cancelAnimationFrame, globalThis.setTimeout, globalThis.clearTimeout,
-  globalThis.setInterval, globalThis.clearInterval, globalThis.queueMicrotask,
-  globalThis.structuredClone, globalThis.reportError,
-  globalThis.btoa, globalThis.atob,
-  console.log, console.warn, console.error, console.info, console.debug,
-  console.dir, console.assert,
-  Element.prototype.getAttribute, Element.prototype.setAttribute,
-  Element.prototype.removeAttribute, Element.prototype.hasAttribute,
-  Element.prototype.querySelector, Element.prototype.querySelectorAll,
-  Element.prototype.getElementsByTagName, Element.prototype.getElementsByClassName,
-  Element.prototype.matches, Element.prototype.closest,
-  Element.prototype.getBoundingClientRect, Element.prototype.getClientRects,
-  Element.prototype.checkVisibility,
-  Element.prototype.addEventListener, Element.prototype.removeEventListener,
-  Element.prototype.dispatchEvent, Element.prototype.click,
-  Element.prototype.focus, Element.prototype.blur,
-  Element.prototype.showPopover, Element.prototype.hidePopover, Element.prototype.togglePopover,
-  Element.prototype.cloneNode, Element.prototype.attachShadow,
-  Element.prototype.insertAdjacentHTML, Element.prototype.insertAdjacentText,
-  Element.prototype.insertAdjacentElement, Element.prototype.scrollIntoView,
-  Element.prototype.scrollTo, Element.prototype.scrollBy, Element.prototype.scroll,
-  Element.prototype.append, Element.prototype.prepend, Element.prototype.remove,
-  Element.prototype.before, Element.prototype.after, Element.prototype.replaceWith,
-  HTMLFormElement.prototype.reset,
-  Element.prototype.getContext, Element.prototype.toDataURL, Element.prototype.toBlob,
-  Element.prototype.getBBox,
-  Node.prototype.appendChild, Node.prototype.removeChild,
-  Node.prototype.replaceChild, Node.prototype.insertBefore,
-  Node.prototype.contains, Node.prototype.hasChildNodes, Node.prototype.cloneNode,
-  CharacterData.prototype.before, CharacterData.prototype.after,
-  CharacterData.prototype.replaceWith, CharacterData.prototype.remove,
-  Document.prototype.getElementById, Document.prototype.querySelector,
-  Document.prototype.querySelectorAll, Document.prototype.getElementsByTagName,
-  Document.prototype.createElement, Document.prototype.createElementNS,
-  Document.prototype.createTextNode, Document.prototype.createComment,
-  Document.prototype.createCDATASection, Document.prototype.createProcessingInstruction,
-  Document.prototype.createDocumentFragment, Document.prototype.createEvent,
-  Document.prototype.hasFocus,
-  Storage, Storage.prototype.getItem, Storage.prototype.setItem,
-  Storage.prototype.removeItem, Storage.prototype.clear, Storage.prototype.key,
-  Notification, Notification.requestPermission,
-  window.chrome?.csi, window.chrome?.loadTimes,
-  MutationObserver, MutationRecord, ResizeObserver, IntersectionObserver, PerformanceObserver,
-  XMLSerializer, XMLSerializer.prototype.serializeToString,
-].forEach(fn => { if (typeof fn === 'function') _markNative(fn); });
 
 class _IframeDocument {
   get _documentShim() { return true; }
@@ -16939,8 +20659,14 @@ globalThis.__obscura_liveFrameIds = function () {
 // Drop everything this realm holds for a frame the host has discarded. One
 // place, so a registry added later cannot be missed by the discard path: any
 // surviving reference keeps the frame's context and DOM tree alive.
+const _frameViewportObservers = new Map();
+function _reportFrameViewports() {
+  for (const { report } of _frameViewportObservers.values()) report();
+}
 globalThis.__obscura_forgetFrame = function (frameId) {
   _dom('retire_frame', frameId);
+  _frameViewportObservers.get(frameId)?.observer.disconnect();
+  _frameViewportObservers.delete(frameId);
   delete globalThis.__obscura_frameElements[frameId];
   delete globalThis.__obscura_frameObjects[frameId];
   delete globalThis.__obscura_frameWindows[frameId];
@@ -17024,18 +20750,20 @@ function _frameObjectsFor(element) {
 }
 
 function _connectInsertedResources(root, html) {
-  if (root.isConnected && /<(?:iframe|img)[\s/>]/i.test(html)) {
-    _runPostConnectionSteps(Array.from(root.querySelectorAll('iframe,img[onload],img[onerror]')));
+  if (root.isConnected && /<(?:iframe|img|object|embed)[\s/>]/i.test(html)) {
+    _runPostConnectionSteps(Array.from(root.querySelectorAll('iframe,object,embed,img[onload],img[onerror]')));
   }
 }
 
 function _ensureInitialFrameRealm(element, srcdoc) {
-  if (element._frameId || !element.isConnected) return;
+  if (element._frameId || !element.isConnected || (_foreignDocumentCount && _nodeDocumentOf(element) !== document)) return;
   _connectFrameContext(element);
   // An opaque sandbox must never receive the creator's security token.
   let opaque = element.hasAttribute('sandbox') &&
       !element.getAttribute('sandbox').toLowerCase().split(/\s+/).includes('allow-same-origin');
   if (opaque && srcdoc === undefined) return false;
+  // Chromium sizes a frame at the embedder's next layout, which geometry reads in the frame force.
+  const width = parseInt(element.width, 10) || 300, height = parseInt(element.height, 10) || 150;
   const frameId = __obscuraCore.ops.op_initial_frame(_realmFrameId, (child, id, sandboxOpaque) => {
     opaque = sandboxOpaque;
     const core = child.__obscura_core_handoff;
@@ -17043,8 +20771,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__obscura_core_handoff;
     delete child.Deno;
     delete child.__bootstrap;
-    for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
-                       '__obscura_ua_platform_version', '__obscura_stealth',
+    for (const name of ['__obscura_ua', '__obscura_language', '__obscura_ua_override', '__obscura_window_w', '__obscura_window_h',
                        '__obscura_screen_w', '__obscura_screen_h', '__obscura_screen_emulated',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
@@ -17062,9 +20789,46 @@ function _ensureInitialFrameRealm(element, srcdoc) {
         window: child, document: child.document, initial: true,
       };
     }
-    child.innerWidth = 300;
-    child.innerHeight = 150;
-  }, element._nid, srcdoc);
+    child.innerWidth = child.visualViewport.width = width;
+    child.innerHeight = child.visualViewport.height = height;
+    if (typeof __obscuraCore.ops.op_resize_frame === 'function') {
+      const viewport = { width, height, reported: [width, height], measured: false };
+      const layout = () => {
+        if (!element.isConnected) return;
+        const box = _roMeasurement(element).contentRect;
+        const w = Math.round(box.width), h = Math.round(box.height);
+        const initial = !viewport.measured;
+        if (initial) {
+          viewport.measured = true;
+          viewport.reported = [w, h];
+        }
+        if ((w === viewport.width && h === viewport.height) || !__obscuraCore.ops.op_resize_frame(id, w, h)) return;
+        viewport.width = child.visualViewport.width = w;
+        viewport.height = child.visualViewport.height = h;
+        if (initial) child.__obscura_recompute_media_queries();
+      };
+      Object.defineProperties(child, {
+        innerWidth: { get() { layout(); return viewport.width; }, set(value) { viewport.width = value; }, configurable: true, enumerable: true },
+        innerHeight: { get() { layout(); return viewport.height; }, set(value) { viewport.height = value; }, configurable: true, enumerable: true },
+      });
+      Object.defineProperties(child.visualViewport, {
+        width: { get() { layout(); return viewport.width; }, set(value) { viewport.width = value; }, configurable: true, enumerable: true },
+        height: { get() { layout(); return viewport.height; }, set(value) { viewport.height = value; }, configurable: true, enumerable: true },
+      });
+      _webIdlMember(child, 'innerWidth', 'global');
+      _webIdlMember(child, 'innerHeight', 'global');
+      const report = () => {
+        layout();
+        if (viewport.reported[0] === viewport.width && viewport.reported[1] === viewport.height) return;
+        viewport.reported = [viewport.width, viewport.height];
+        child.dispatchEvent(new child.Event('resize'));
+        child.__obscura_recompute_media_queries(true);
+      };
+      const observer = new ResizeObserver(report);
+      observer.observe(element);
+      _frameViewportObservers.set(id, { observer, report });
+    }
+  }, element._nid, width, height, srcdoc);
   if (frameId) {
     element._frameId = frameId;
     element._iframeOpaque = opaque;
@@ -17546,6 +21310,12 @@ class _Canvas2D {
   }
   _parseColor(css) {
     if (!css || typeof css !== 'string' || css === 'none') return [0,0,0,0];
+    if (__obscuraCore.ops.op_canvas_color) {
+      const ink = /currentcolor/i.test(css) ? getComputedStyle(this.canvas).color : "";
+      const dark = /light-dark/i.test(css) && getComputedStyle(this.canvas).colorScheme === "dark";
+      const rgba = __obscuraCore.ops.op_canvas_color(css, ink, dark);
+      return rgba.length ? rgba : [0, 0, 0, 255];
+    }
     if (css.startsWith('#')) {
       const hex = css.slice(1);
       if (hex.length === 3) return [parseInt(hex[0]+hex[0],16),parseInt(hex[1]+hex[1],16),parseInt(hex[2]+hex[2],16),255];
@@ -17884,18 +21654,6 @@ class _Canvas2D {
 }
 
 class HTMLCanvasElement extends Element {
-  get width() {
-    const raw = this.getAttribute('width');
-    const parsed = raw === null ? 300 : Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 300;
-  }
-  set width(value) { this.setAttribute('width', Math.max(0, Number(value) || 0)); }
-  get height() {
-    const raw = this.getAttribute('height');
-    const parsed = raw === null ? 150 : Number.parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 150;
-  }
-  set height(value) { this.setAttribute('height', Math.max(0, Number(value) || 0)); }
   setAttribute(name, value) {
     super.setAttribute(name, value);
     const normalized = String(name).toLowerCase();
@@ -17916,7 +21674,7 @@ globalThis.HTMLCanvasElement = HTMLCanvasElement;
 HTMLCanvasElement.prototype.getContext = function getContext(type) {
   if (type === '2d') {
     if (!this._ctx) {
-      try { this._ctx = new _Canvas2D(this); }
+      try { this._ctx = typeof __obscuraCore.ops.op_canvas_draw === "function" ? new _RasterCanvas2D(this) : new _Canvas2D(this); }
       catch (_error) { return null; }
     }
     return this._ctx;
@@ -17935,7 +21693,7 @@ HTMLCanvasElement.prototype.toDataURL = function(type) {
   const ctx = this._ctx || this.getContext('2d');
   if (ctx && ctx._buf) {
     if (ctx._w === 0 || ctx._h === 0) return 'data:,';
-    return _encodePNG(ctx._w, ctx._h, ctx._buf);
+    return _encodePNG(ctx._w, ctx._h, ctx instanceof _RasterCanvas2D ? ctx.getImageData(0,0,ctx._w,ctx._h).data : ctx._buf);
   }
   return 'data:,';
 };
@@ -17946,7 +21704,7 @@ HTMLCanvasElement.prototype.toBlob = function(cb, type, q) {
   const binary = atob(url.slice(comma + 1));
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  cb(new Blob([bytes], {type: String(type || 'image/png')}));
+  setTimeout(()=>cb(new Blob([bytes], {type:'image/png'})),0);
 };
 Element.prototype.getBBox = function() { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getComputedTextLength = function() { return 0; };
@@ -17962,18 +21720,31 @@ Element.prototype.attachShadow = function attachShadow(opts) {
   if (_mode !== 'open' && _mode !== 'closed') {
     throw new TypeError('Failed to execute attachShadow on Element: the mode value is not a valid ShadowRootMode.');
   }
-  var _ln = (this.localName || '').toLowerCase();
-  if (!globalThis.__obscura_shadowHostNames.has(_ln) && _ln.indexOf('-') === -1) {
+  if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml' || (!globalThis.__obscura_shadowHostNames.has(this.localName) && !_isValidCustomElementName(this.localName))) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
-  if (__obscuraCore.ops.op_shadow_root_info(this._nid, _realmFrameId)) {
-    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+  const definition = this._customDefinition || _customRegistryOf(this)?._definitions.get(this.localName);
+  const registry = opts.customElementRegistry;
+  if (registry !== undefined && registry !== null && !(registry instanceof CustomElementRegistry)) {
+    throw new TypeError("Failed to execute 'attachShadow' on 'Element': member customElementRegistry is not of type 'CustomElementRegistry'.");
   }
-  const rootNid = __obscuraCore.ops.op_shadow_attach(this._nid, _mode, _realmFrameId);
+  if (definition?.disabled?.has("shadow")) throw new DOMException("Shadow roots are disabled for this element", "NotSupportedError");
+  _mayHaveShadowRoots = true;
+  const existing = _shadowRootForHost(this, true);
+  const options = { mode: _mode, delegatesFocus: !!opts.delegatesFocus, clonable: !!opts.clonable,
+    serializable: !!opts.serializable, slotAssignment: opts.slotAssignment };
+  const flags = +options.delegatesFocus | (+options.clonable << 1) | (+options.serializable << 2)
+    | ((options.slotAssignment === 'manual') << 3);
+  const rootNid = __obscuraCore.ops.op_shadow_attach(this._nid, _mode, flags, _realmFrameId);
   if (rootNid < 0) {
-    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
+    throw new DOMException('Failed to attach a shadow root to this element.', 'NotSupportedError');
   }
-  const shadow = new ShadowRoot(rootNid, this, opts);
+  if (existing) {
+    existing.replaceChildren();
+    return existing;
+  }
+  const shadow = new ShadowRoot(rootNid, this, options);
+  if (registry !== undefined) shadow._customRegistry = registry;
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
   shadow._treeParent = null;
@@ -17990,12 +21761,15 @@ function _shadowRootForHost(host, includeClosed) {
   if (!host) return null;
   const info = __obscuraCore.ops.op_shadow_root_info(host._nid, _realmFrameId);
   if (!info) return null;
+  _mayHaveShadowRoots = true;
   const parts = info.split('\0');
   if (!includeClosed && parts[1] !== 'open') return null;
   const rootNid = +parts[0];
   let root = _cache.get(rootNid);
   if (!(root instanceof ShadowRoot)) {
-    root = new ShadowRoot(rootNid, host, { mode: parts[1] });
+    const flags = +parts[2];
+    root = new ShadowRoot(rootNid, host, { mode: parts[1], delegatesFocus: !!(flags & 1),
+      clonable: !!(flags & 2), serializable: !!(flags & 4), slotAssignment: flags & 8 ? 'manual' : 'named' });
     _cache.set(rootNid, root);
   }
   return root;
@@ -18009,36 +21783,35 @@ Object.defineProperty(Element.prototype, 'shadowRoot', {
   },
 });
 
-// setHTMLUnsafe / getHTML: shims over innerHTML. setHTMLUnsafe parses markup
-// like innerHTML (declarative shadow roots inside are not expanded yet, but the
-// call no longer throws so the rest of a test file can run); getHTML serializes
-// like innerHTML.
-Element.prototype.setHTMLUnsafe = function setHTMLUnsafe(html) { this.innerHTML = String(html == null ? "" : html); };
-Element.prototype.getHTML = function getHTML() { return this.innerHTML; };
+Element.prototype.setHTMLUnsafe = function setHTMLUnsafe(html) { Element.prototype[_setInnerHTML].call(this, String(html), true); };
+function _serializeShadowHTML(node, options) {
+  const serializable = !!options?.serializableShadowRoots;
+  const ids = [];
+  if (options?.shadowRoots !== undefined) {
+    for (const root of options.shadowRoots) {
+      if (!root || root.nodeType !== 11 || !root.host) throw new TypeError('Expected a ShadowRoot');
+      if (root.ownerDocument === node.ownerDocument) ids.push(root._nid);
+    }
+  }
+  return serializable || ids.length
+    ? _domParse("html_with_shadow_roots", node._nid, JSON.stringify([serializable, ids]))
+    : node.innerHTML;
+}
+Element.prototype.getHTML = function getHTML(options) { return _serializeShadowHTML(this, options); };
 _markNative(Element.prototype.setHTMLUnsafe);
 _markNative(Element.prototype.getHTML);
 // Document.parseHTMLUnsafe(html): static that parses into a new HTML document.
 if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'function') {
   Document.parseHTMLUnsafe = function parseHTMLUnsafe(html) {
-    return new DOMParser().parseFromString(String(html == null ? "" : html), "text/html");
+    const doc = _createDetachedDocument("text/html", false);
+    doc._documentURL = document.URL;
+    _mayHaveShadowRoots = true;
+    doc._documentCompatMode = _dom("parse_html_document", doc._nid, String(html), false, true);
+    return doc;
   };
   _markNative(Document.parseHTMLUnsafe);
 }
 
-globalThis.AudioBuffer = class AudioBuffer {
-  constructor(opts) {
-    var o = (typeof opts === 'object' && opts !== null) ? opts : {};
-    this.numberOfChannels = o.numberOfChannels || 1;
-    this.length = o.length || 0;
-    this.sampleRate = o.sampleRate || 44100;
-    this.duration = this.length / (this.sampleRate || 44100);
-    this._chs = [];
-    for (var c = 0; c < this.numberOfChannels; c++) this._chs.push(new Float32Array(this.length));
-  }
-  getChannelData(c) { return this._chs[c] || this._chs[0] || new Float32Array(0); }
-  copyFromChannel(dst, ch, start) { var s=this._chs[ch]||this._chs[0]; start=start||0; for(var i=0;i<dst.length;i++) dst[i]=(s&&s[start+i])||0; }
-  copyToChannel(src, ch, start) { var d=this._chs[ch]||this._chs[0]; start=start||0; if(d) for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
-};
 globalThis.AudioContext = class AudioContext {
   constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
   addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
@@ -18057,54 +21830,10 @@ globalThis.AudioContext = class AudioContext {
   createBufferSource() { return {context:this,buffer:null,connect(){},start(){},stop(){},disconnect(){},loop:false}; }
   createBuffer(ch,len,rate) { return new globalThis.AudioBuffer({numberOfChannels:ch||1,length:len||0,sampleRate:rate||44100}); }
   createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  decodeAudioData(buf) { return Promise.resolve(this.createBuffer(2,44100,44100)); }
+  decodeAudioData(buf, success, failure) { return _decodeAudioData(this.sampleRate, buf, success, failure); }
   resume() { this.state='running'; return Promise.resolve(); }
   suspend() { this.state='suspended'; return Promise.resolve(); }
   close() { this.state='closed'; return Promise.resolve(); }
-};
-globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext {
-  constructor(ch,len,rate) {
-    super();
-    if (typeof ch === 'object' && ch !== null) {
-      this.length = ch.length || 44100;
-      this.sampleRate = ch.sampleRate || 44100;
-    } else {
-      this.length = len || 44100;
-      this.sampleRate = rate || 44100;
-    }
-    this.oncomplete = null;
-  }
-  startRendering() {
-    var self = this;
-    var buf = this.createBuffer(1, self.length, 44100);
-    var data = buf.getChannelData(0);
-    // Simulate compressed triangle wave at 10kHz.
-    // Target: sum(|data[4500..5000]|) matches Chrome Linux (~124.04347527516074).
-    var target = 124.04347527516074 + (_fpRand(9991) - 0.5) * 0.002;
-    var freq = 10000, sr = 44100;
-    for (var i = 0; i < self.length; i++) {
-      var phase = ((i * freq / sr) % 1 + 1) % 1;
-      data[i] = phase < 0.5 ? 4*phase - 1 : 3 - 4*phase;
-    }
-    var s = 0;
-    for (var i = 4500; i < 5000; i++) s += Math.abs(data[i]);
-    var scale = s > 0 ? target / s : 0;
-    for (var i = 0; i < self.length; i++) data[i] *= scale;
-    // Fire oncomplete + 'complete' listeners on next microtask so callers
-    // can register handlers synchronously after startRendering().
-    var p = Promise.resolve().then(function() {
-      var evt = {renderedBuffer: buf, target: self, type: 'complete'};
-      if (typeof self.oncomplete === 'function') {
-        try { self.oncomplete(evt); } catch(e) {}
-      }
-      var listeners = (self._listeners && self._listeners['complete']) || [];
-      for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](evt); } catch(e) {}
-      }
-      return buf;
-    });
-    return p;
-  }
 };
 globalThis.webkitAudioContext = globalThis.AudioContext;
 
@@ -18349,11 +22078,11 @@ globalThis.RTCPeerConnection = class RTCPeerConnection {
   getStats(){return Promise.resolve(new Map());}
 };
 for (const type of ['negotiationneeded','signalingstatechange','icegatheringstatechange','icecandidate','iceconnectionstatechange','connectionstatechange','datachannel']) {
-  Object.defineProperty(RTCPeerConnection.prototype, 'on' + type, {
-    configurable: true, enumerable: true,
-    get() { return _rtcStates.get(this).handlers[type] || null; },
-    set(value) { _rtcHandler(this, type, value); },
-  });
+  const key = 'on' + type;
+  Object.defineProperty(RTCPeerConnection.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _rtcStates.get(this).handlers[type] || null; },
+    set [key](value) { _rtcHandler(this, type, value); },
+  }, key));
 }
 const _rtcChannelHandlers = new WeakMap();
 function _rtcCloseChannel(channel, fromPeer = false) {
@@ -18382,16 +22111,16 @@ globalThis.RTCDataChannel = class RTCDataChannel {
   dispatchEvent(event) { return _eventTargetDispatch(this, event); }
 };
 for (const type of ['open', 'close', 'error', 'message', 'bufferedamountlow']) {
-  Object.defineProperty(RTCDataChannel.prototype, 'on' + type, {
-    configurable: true, enumerable: true,
-    get() { return _rtcChannelHandlers.get(this)[type] || null; },
-    set(value) {
+  const key = 'on' + type;
+  Object.defineProperty(RTCDataChannel.prototype, key, Object.getOwnPropertyDescriptor({
+    get [key]() { return _rtcChannelHandlers.get(this)[type] || null; },
+    set [key](value) {
       const handlers = _rtcChannelHandlers.get(this);
       if (handlers[type]) _eventTargetRemove(this, type, handlers[type]);
       handlers[type] = typeof value === 'function' ? value : null;
       if (handlers[type]) _eventTargetAdd(this, type, handlers[type]);
     },
-  });
+  }, key));
 }
 globalThis.RTCSessionDescription = class RTCSessionDescription {
   constructor(d = {}) { this.type = d.type; this.sdp = d.sdp || ''; }
@@ -18416,7 +22145,7 @@ globalThis.RTCIceCandidate = class RTCIceCandidate {
   toJSON() { return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex, usernameFragment: this.usernameFragment }; }
 };
 
-/* INDEXED_DB */
+/* EMBEDDED_MODULES */
 
 // Do not advertise CacheStorage until it can retain responses. A successful
 // no-op cache selects broken persistence paths instead of normal fetch fallbacks.
@@ -18471,15 +22200,6 @@ navigator.keyboard = {
   lock() { return Promise.resolve(); },
   unlock() {},
 };
-const _gpu = {
-  requestAdapter() { return Promise.resolve(null); },
-  getPreferredCanvasFormat: _markNative(function getPreferredCanvasFormat() {
-    if (this !== _gpu) throw new TypeError('Illegal invocation');
-    const platform = globalThis.__obscura_ua_platform || 'Windows';
-    return platform === 'Linux' || platform === 'Android' ? 'rgba8unorm' : 'bgra8unorm';
-  }),
-};
-navigator.gpu = _gpu;
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
 
 globalThis.opener = null;
@@ -18495,6 +22215,7 @@ const WORKER_GLOBALS = [
   'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'isFinite', 'isNaN',
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
+  'DOMPoint', 'DOMPointReadOnly', 'DOMRect', 'DOMRectReadOnly', 'DOMQuad',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
@@ -18603,6 +22324,7 @@ globalThis.Worker = class Worker {
         super(new URLImpl(url, workerUrl).href, ...options);
       }
     }, writable:true, configurable:true});
+    _matrixInterfaces(scope, false);
     _markNative(scope.fetch);
     _markNative(scope.Request);
     _markNative(scope.Request.prototype.clone);
@@ -18753,7 +22475,14 @@ URL.revokeObjectURL = function(url) {
 // the legacy synthetic offset used by automation-only consumers.
 function _scrollRoot() {
   const doc = globalThis.document;
-  return (doc && doc.scrollingElement) || null;
+  return doc?.scrollingElement || doc?.documentElement || null;
+}
+function _validateScrollOptions(options, count) {
+  if (count !== 1 || options == null) return;
+  if (typeof options !== "object" && typeof options !== "function") throw new TypeError("Expected ScrollToOptions");
+  if (options.behavior !== undefined && !["auto","instant","smooth"].includes(String(options.behavior))) {
+    throw new TypeError("Invalid scroll behavior");
+  }
 }
 function _windowScroll(x, y, relative) {
   const root = _scrollRoot();
@@ -18784,9 +22513,9 @@ function _windowScroll(x, y, relative) {
     } catch (e) {}
   }, 0);
 }
-globalThis.scrollTo = function(x, y) { _windowScroll(x, y, false); };
-globalThis.scrollBy = function(x, y) { _windowScroll(x, y, true); };
-globalThis.scroll = function(x, y) { _windowScroll(x, y, false); };
+globalThis.scrollTo = async function scrollTo(x, y) { _validateScrollOptions(x, arguments.length); _windowScroll(x, y, false); };
+globalThis.scrollBy = async function scrollBy(x, y) { _validateScrollOptions(x, arguments.length); _windowScroll(x, y, true); };
+globalThis.scroll = async function scroll(x, y) { _validateScrollOptions(x, arguments.length); _windowScroll(x, y, false); };
 _markNative(globalThis.scrollTo);
 _markNative(globalThis.scrollBy);
 _markNative(globalThis.scroll);
@@ -18797,11 +22526,9 @@ for (const [name, offset] of [
   ['scrollX', 'scrollLeft'], ['pageXOffset', 'scrollLeft'],
   ['scrollY', 'scrollTop'], ['pageYOffset', 'scrollTop'],
 ]) {
-  Object.defineProperty(globalThis, name, {
-    configurable: true,
-    enumerable: true,
-    get() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
-  });
+  Object.defineProperty(globalThis, name, Object.getOwnPropertyDescriptor({
+    get [name]() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
+  }, name));
 }
 globalThis.focus = function() {}; _markNative(globalThis.focus);
 globalThis.blur = function() {}; _markNative(globalThis.blur);
@@ -19121,7 +22848,6 @@ if (!globalThis.crypto.subtle) {
 
   class CryptoKey {
     constructor() { throw new TypeError("Illegal constructor"); }
-    get [Symbol.toStringTag]() { return "CryptoKey"; }
   }
   function makeKey(type, extractable, algorithm, usages, bytes) {
     const k = Object.create(CryptoKey.prototype);
@@ -19455,17 +23181,10 @@ if (!globalThis.crypto.subtle) {
   globalThis.crypto.subtle = subtle;
 }
 
-if (typeof DOMRect === 'undefined') {
-  globalThis.DOMRect = class DOMRect {
-    constructor(x=0,y=0,w=0,h=0) { this.x=x;this.y=y;this.width=w;this.height=h;this.top=y;this.right=x+w;this.bottom=y+h;this.left=x; }
-    toJSON() { return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,right:this.right,bottom:this.bottom,left:this.left}; }
-    static fromRect(r={}) { return new DOMRect(r.x,r.y,r.width,r.height); }
-  };
-}
-
 if (typeof DOMRectList === 'undefined') {
   globalThis.DOMRectList = class DOMRectList {
     constructor(arr=[]) {
+      _geometryKind.set(this, DOMRectList);
       this.length = arr.length;
       for (let i = 0; i < arr.length; i++) this[i] = arr[i];
     }
@@ -19476,27 +23195,6 @@ if (typeof DOMRectList === 'undefined') {
     }
   };
 }
-if (typeof DOMPoint === 'undefined') {
-  globalThis.DOMPoint = class DOMPoint {
-    constructor(x=0,y=0,z=0,w=1) { this.x=x;this.y=y;this.z=z;this.w=w; }
-    static fromPoint(p={}) { return new DOMPoint(p.x,p.y,p.z,p.w); }
-  };
-}
-if (typeof DOMMatrix === 'undefined') {
-  globalThis.DOMMatrix = class DOMMatrix {
-    constructor() { this.a=1;this.b=0;this.c=0;this.d=1;this.e=0;this.f=0;this.is2D=true;this.isIdentity=true; }
-    static fromMatrix() { return new DOMMatrix(); }
-    static fromFloat32Array() { return new DOMMatrix(); }
-    static fromFloat64Array() { return new DOMMatrix(); }
-    multiply() { return new DOMMatrix(); }
-    inverse() { return new DOMMatrix(); }
-    translate() { return new DOMMatrix(); }
-    scale() { return new DOMMatrix(); }
-    rotate() { return new DOMMatrix(); }
-    transformPoint(p) { return new DOMPoint(p?.x||0,p?.y||0); }
-  };
-}
-
 if (typeof Image === 'undefined') {
   // In a real browser `new Image()` is `document.createElement('img')`, i.e. a
   // full HTMLImageElement. The old plain-class shim had no `.style`, so
@@ -19532,11 +23230,15 @@ if (typeof Option === 'undefined') {
 }
 
 if (typeof Audio === 'undefined') {
-  globalThis.Audio = class Audio {
-    constructor(src) { this.src = src || ''; this.paused = true; this.volume = 1; this.currentTime = 0; this.duration = 0; }
-    play() { return Promise.resolve(); } pause() { this.paused = true; } load() {}
-    addEventListener() {} removeEventListener() {}
+  // https://html.spec.whatwg.org/multipage/media.html#dom-audio
+  globalThis.Audio = function Audio(src) {
+    if (!new.target) throw new TypeError("Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    const audio = document.createElement('audio');
+    audio.setAttribute('preload', 'auto');
+    if (src !== undefined) audio.setAttribute('src', String(src));
+    return audio;
   };
+  globalThis.Audio.prototype = globalThis.HTMLAudioElement.prototype;
 }
 
 if (typeof FileReader === 'undefined') {
@@ -19547,7 +23249,6 @@ if (typeof FileReader === 'undefined') {
       this.onabort = null; this.onerror = null; this.onloadend = null;
       this._listeners = {};
     }
-    get [Symbol.toStringTag]() { return "FileReader"; }
     _read(blob, kind, encoding) {
       // Spec: reading while LOADING throws InvalidStateError.
       if (this.readyState === 1) throw new DOMException("The object is already busy reading Blobs.", "InvalidStateError");
@@ -19802,7 +23503,6 @@ if (typeof BroadcastChannel === 'undefined') {
       channels.delete(this);
       if (!channels.size) channelsByName.delete(state.name);
     }
-    get [Symbol.toStringTag]() { return 'BroadcastChannel'; }
   };
   // EventTarget is currently Node-backed in this runtime; link the prototype
   // without invoking Node's DOM-node constructor or exposing a fake `_nid`.
@@ -19821,7 +23521,9 @@ globalThis.MediaQueryListEvent = class MediaQueryListEvent extends Event {
 globalThis.MediaQueryList = class MediaQueryList {
   constructor(token, media) {
     if (token !== _mediaQueryToken) throw new TypeError('Illegal constructor');
-    _mediaQueryState.set(this, { media, matches: _evaluateMediaQueryList(media), onchange: null });
+    const state = { media, onchange: null };
+    _mediaQueryState.set(this, state);
+    state.matches = this.matches;
     _mediaQueries.add(new WeakRef(this));
     _eventTargetListenerChanged.set(this, () => {
       if (_eventTargetListeners.get(this)?.get('change')?.length) _activeMediaQueries.add(this);
@@ -19829,7 +23531,17 @@ globalThis.MediaQueryList = class MediaQueryList {
     });
   }
   get media() { return _mediaQueryState.get(this).media; }
-  get matches() { return _evaluateMediaQueryList(this.media); }
+  get matches() {
+    const state = _mediaQueryState.get(this);
+    const match = __obscuraCore.ops.op_media_query_matches;
+    if (!match) return _evaluateMediaQueryList(state.media);
+    const w = globalThis.innerWidth, h = globalThis.innerHeight, scale = globalThis.devicePixelRatio;
+    if (state.generation !== _mediaGeneration || state.width !== w || state.height !== h || state.scale !== scale) {
+      state.result = match(_realmFrameId, state.media, w, h, scale);
+      state.width = w; state.height = h; state.scale = scale; state.generation = _mediaGeneration;
+    }
+    return state.result;
+  }
   get onchange() { return _mediaQueryState.get(this).onchange; }
   set onchange(value) {
     const state = _mediaQueryState.get(this);
@@ -19849,7 +23561,6 @@ globalThis.MediaQueryList = class MediaQueryList {
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
   dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
-  get [Symbol.toStringTag]() { return 'MediaQueryList'; }
 };
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
 
@@ -19863,25 +23574,60 @@ if (typeof ImageData === 'undefined') {
 }
 
 if (typeof CanvasRenderingContext2D === 'undefined') {
-  globalThis.CanvasRenderingContext2D = class CanvasRenderingContext2D {};
+  globalThis.CanvasRenderingContext2D = _Canvas2D;
 }
 
 if (typeof OffscreenCanvas === 'undefined') {
   globalThis.OffscreenCanvas = class OffscreenCanvas {
-    constructor(w, h) { this.width = w; this.height = h; }
-    getContext(type) { return globalThis.document?.createElement('canvas')?.getContext(type) || null; }
-    convertToBlob() { return Promise.resolve(new Blob([''])); }
-    transferToImageBitmap() { return {}; }
+    constructor(w,h) {
+      this._canvas=document.createElement("canvas");
+      this.width=w; this.height=h;
+    }
+    get width() { return this._canvas.width; }
+    set width(value) { this._canvas.width=value; }
+    get height() { return this._canvas.height; }
+    set height(value) { this._canvas.height=value; }
+    getContext(type,opts) { return this._canvas.getContext(type,opts); }
+    convertToBlob(options={}) {
+      return new Promise((resolve,reject)=>this._canvas.toBlob(blob=>blob ? resolve(blob) : reject(new DOMException("Empty bitmap","IndexSizeError")),options.type,options.quality));
+    }
+    transferToImageBitmap() {
+      const bitmap=new ImageBitmap(this._canvas);
+      this.width=this.width;
+      return bitmap;
+    }
   };
 }
 
-if (typeof Path2D === 'undefined') {
-  globalThis.Path2D = class Path2D { constructor(){} moveTo(){} lineTo(){} arc(){} rect(){} closePath(){} addPath(){} };
-}
+
 
 if (typeof ImageBitmap === 'undefined') {
-  globalThis.ImageBitmap = class ImageBitmap { constructor(){this.width=0;this.height=0;} close(){} };
-  globalThis.createImageBitmap = function() { return Promise.resolve(new ImageBitmap()); };
+  globalThis.ImageBitmap = class ImageBitmap {
+    constructor(source,...rect) {
+      this._canvas=document.createElement("canvas");
+      const image=source instanceof ImageBitmap || source instanceof OffscreenCanvas ? source._canvas : source;
+      const [x=0,y=0,w=image?.naturalWidth ?? image?.width,h=image?.naturalHeight ?? image?.height]=rect;
+      if (!image || !w || !h) throw new DOMException("Empty bitmap","InvalidStateError");
+      this._canvas.width=Math.abs(w); this._canvas.height=Math.abs(h);
+      const ctx=this._canvas.getContext("2d");
+      if (image instanceof ImageData) ctx.putImageData(image,-x,-y);
+      else ctx.drawImage(image,x,y,w,h,0,0,this.width,this.height);
+    }
+    get width() { return this._canvas?.width || 0; }
+    get height() { return this._canvas?.height || 0; }
+    close() { this._canvas=null; }
+  };
+  globalThis.createImageBitmap = async function(source,...rect) {
+    if (rect.length && typeof rect[rect.length-1]==="object") rect.pop();
+    if (source instanceof Blob) {
+      const image=new Image();
+      const bytes=new Uint8Array(await source.arrayBuffer());
+      image.src="data:application/octet-stream;base64,"+btoa(_bytesToBinaryString(bytes));
+      await image.decode();
+      source=image;
+    }
+    return new ImageBitmap(source,...rect);
+  };
 }
 
 if (typeof Selection === 'undefined') {
@@ -19889,18 +23635,6 @@ if (typeof Selection === 'undefined') {
     constructor(){this.anchorNode=null;this.focusNode=null;this.rangeCount=0;this.isCollapsed=true;this.type='None';}
     getRangeAt(){return null;} collapse(){} extend(){} selectAllChildren(){} deleteFromDocument(){}
     addRange(){} removeRange(){} removeAllRanges(){} toString(){return '';}
-  };
-}
-
-if (typeof TreeWalker === 'undefined') {
-  globalThis.TreeWalker = class TreeWalker {
-    constructor(root){this.root=root;this.currentNode=root;this.whatToShow=0xFFFFFFFF;this.filter=null;}
-    parentNode(){return this.currentNode?.parentNode||null;}
-    firstChild(){return this.currentNode?.firstChild||null;}
-    lastChild(){return this.currentNode?.lastChild||null;}
-    previousSibling(){return this.currentNode?.previousSibling||null;}
-    nextSibling(){return this.currentNode?.nextSibling||null;}
-    nextNode(){return null;} previousNode(){return null;}
   };
 }
 
@@ -19930,8 +23664,8 @@ if (typeof FontFace === 'undefined') {
   };
   const _fontFaceSource = source => {
     if (typeof source === 'string') {
-      if (!source.trim()) throw new DOMException('The font source is empty', 'SyntaxError');
-      return { css: source, binary: false };
+      const parse = __obscuraCore.ops.op_specified_text_paint_value;
+      return { css: parse ? parse("src", source) : source, binary: false };
     }
     let bytes;
     if (source instanceof ArrayBuffer) {
@@ -19954,7 +23688,7 @@ if (typeof FontFace === 'undefined') {
     const commit = end => {
       const declaration = block.slice(start, end);
       const colon = declaration.indexOf(':');
-      if (colon > 0) declarations[declaration.slice(0, colon).trim().toLowerCase()] =
+      if (colon > 0) declarations[declaration.slice(0, colon).replace(/\/\*[\s\S]*?\*\//g, "").trim().toLowerCase()] =
         declaration.slice(colon + 1).trim();
     };
     for (let i = 0; i <= block.length; i++) {
@@ -19962,6 +23696,12 @@ if (typeof FontFace === 'undefined') {
       if (escaped) { escaped = false; continue; }
       if (ch === '\\') { escaped = true; continue; }
       if (quote) { if (ch === quote) quote = ''; continue; }
+      if (ch === '/' && block[i + 1] === '*') {
+        const end = block.indexOf('*/', i + 2);
+        if (end < 0) break;
+        i = end + 1;
+        continue;
+      }
       if (ch === '"' || ch === "'") { quote = ch; continue; }
       if (ch === '(') depth++;
       else if (ch === ')') depth = Math.max(0, depth - 1);
@@ -19972,9 +23712,20 @@ if (typeof FontFace === 'undefined') {
     }
     return declarations;
   };
+  const _linkedFontSources = new WeakMap();
   const _fontFaceAuthoredRules = doc => {
     const out = [];
-    for (const style of doc.querySelectorAll('style')) {
+    for (const style of doc.querySelectorAll('style,link[rel]')) {
+      if (style.localName === 'link') {
+        const rules = __obscuraCore.ops.op_linked_font_faces?.(style._nid, _realmFrameId) || [];
+        for (let i = 0; i < rules.length; i++) {
+          const [rule, handle] = rules[i];
+          rule.handle = handle;
+          rule.owner = [style._nid, i];
+          out.push(rule);
+        }
+        continue;
+      }
       const css = style.textContent || '';
       const pattern = /@font-face\s*\{([\s\S]*?)\}/gi;
       let match;
@@ -20006,13 +23757,14 @@ if (typeof FontFace === 'undefined') {
   };
 
   globalThis.FontFace = class FontFace {
-    constructor(family, source, descriptors={}) {
+    constructor(family, source, descriptors={}, linked) {
       if (arguments.length < 2) throw new TypeError('FontFace requires family and source');
       this._sets = new Set();
       this._family = _fontFaceString(family);
       if (!this._family.trim()) throw new DOMException('The font family is empty', 'SyntaxError');
-      const normalizedSource = _fontFaceSource(source);
+      const normalizedSource = linked === _linkedFontSources ? { css: source, binary: false } : _fontFaceSource(source);
       this._source = normalizedSource.css;
+      this._binary = normalizedSource.binary;
       this._style = _fontFaceDescriptor(descriptors, 'style', 'normal');
       this._weight = _fontFaceDescriptor(descriptors, 'weight', 'normal');
       this._stretch = _fontFaceDescriptor(descriptors, 'stretch', 'normal');
@@ -20024,13 +23776,18 @@ if (typeof FontFace === 'undefined') {
       this._ascentOverride = _fontFaceDescriptor(descriptors, 'ascentOverride', 'normal');
       this._descentOverride = _fontFaceDescriptor(descriptors, 'descentOverride', 'normal');
       this._lineGapOverride = _fontFaceDescriptor(descriptors, 'lineGapOverride', 'normal');
-      this._status = normalizedSource.binary ? 'loaded' : 'unloaded';
-      this._loadedPromise = normalizedSource.binary ? Promise.resolve(this) : null;
+      this._status = this._source ? 'unloaded' : 'error';
+      this._loadedPromise = null;
+      if (!this._source) {
+        this._loadedPromise = Promise.reject(new DOMException('Invalid font source', 'SyntaxError'));
+        this._loadedPromise.catch(() => {});
+      }
+      if (normalizedSource.binary) this.load().catch(() => {});
     }
     _changed() { for (const set of this._sets) set._faceChanged(this); }
     _setDescriptor(slot, value) {
       this[slot] = String(value);
-      this._changed();
+      for (const set of this._sets) set._syncNative();
     }
     get family() { return this._family; }
     set family(value) { this._setDescriptor('_family', value); }
@@ -20067,18 +23824,31 @@ if (typeof FontFace === 'undefined') {
       return this._loadedPromise;
     }
     load() {
-      if (this._status === 'loaded') return this.loaded;
-      if (this._status === 'loading') return this.loaded;
+      if (this._status !== 'unloaded') return this.loaded;
+      const loaded = this.loaded;
       this._status = 'loading';
       this._changed();
-      const loaded = this.loaded;
-      Promise.resolve().then(() => {
-        if (this._status !== 'loading') return;
-        this._status = 'loaded';
-        this._resolveLoaded?.(this);
+      this._loadSource().then(ok => {
+        this._status = ok ? 'loaded' : 'error';
+        if (ok) this._resolveLoaded(this);
+        else this._rejectLoaded(new DOMException('The font could not be loaded', this._binary ? 'SyntaxError' : 'NetworkError'));
         this._changed();
       });
       return loaded;
+    }
+    async _loadSource() {
+      const linked = _linkedFontSources.get(this);
+      if (linked) return __obscuraCore.ops.op_load_linked_font(linked, _realmFrameId);
+      const load = __obscuraCore.ops.op_load_font_url;
+      if (typeof load !== 'function') return true;
+      for (const entry of _cssSplitTopLevel(this._source, ',') || [this._source]) {
+        const match = /^\s*url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/i.exec(entry);
+        if (!match) continue;
+        const url = match[1] ?? match[2] ?? match[3];
+        if (!url.startsWith('data:') && /\.(eot|svg)$/i.test(url.split(/[?#]/, 1)[0])) continue;
+        try { if (await load(url, _realmFrameId)) return true; } catch (_) {}
+      }
+      return false;
     }
   };
 
@@ -20088,16 +23858,65 @@ if (typeof FontFace === 'undefined') {
     if (!size) throw new DOMException('Invalid font shorthand', 'SyntaxError');
     const family = size[1].split(',')[0].trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase();
     const prefix = value.slice(0, size.index + size[0].length - size[1].length).toLowerCase();
-    const weight = /\b(?:[1-9]00|bold)\b/.exec(prefix)?.[0] || 'normal';
-    const style = /\b(?:italic|oblique)\b/.exec(prefix)?.[0] || 'normal';
-    return { family, weight: weight === 'bold' ? 700 : weight === 'normal' ? 400 : +weight, style };
+    const terms = prefix.trim().split(/\s+/);
+    const weight = terms.find(t => t === 'bold' || /^(?:\d+\.?\d*|\.\d+)$/.test(t)) || 'normal';
+    const style = terms.find(t => t === "italic" || t === "oblique") || "normal";
+    const width = _fontWidths.get(terms.find(t => _fontWidths.has(t))) || 100;
+    return {family, weight: weight === 'bold' ? 700 : weight === 'normal' ? 400 : +weight, style, width};
   };
-  const _fontFaceMatches = (face, selection) => {
-    if (face.family.trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase() !== selection.family) return false;
-    const faceWeight = face.weight.toLowerCase() === 'bold' ? 700 :
-      face.weight.toLowerCase() === 'normal' ? 400 : +(face.weight.split(/\s+/)[0]) || 400;
-    const italic = /^(?:italic|oblique)/i.test(face.style);
-    return Math.abs(faceWeight - selection.weight) < 350 && italic === (selection.style !== 'normal');
+  const _fontRangeValue = (range, desired, number) => {
+    const bounds = range.split(/\s+/).map(number);
+    const min = Math.min(...bounds), max = Math.max(...bounds);
+    return Math.min(max, Math.max(min, desired));
+  };
+  const _fontFaceSelectionRank = (face, selection) => {
+    const width = _fontRangeValue(face.stretch, selection.width, s => _fontWidths.get(s) || parseFloat(s) || 100);
+    const widthSide = selection.width <= 100 ? width > selection.width : width < selection.width;
+    const style = face.style.split(/\s+/)[0];
+    const styleRank = style === selection.style ? 0 : (style === 'oblique' || (style === 'italic' && selection.style === 'oblique')) ? 1 : 2;
+    const want = selection.weight;
+    const weight = _fontRangeValue(face.weight, want, s => s === 'bold' ? 700 : Number(s) || 400);
+    const weightSide = want < 400 ? +(weight > want) : want > 500 ? +(weight < want)
+      : weight > 500 ? 2 : +(weight < want);
+    return [+widthSide, Math.abs(selection.width - width), styleRank, weightSide, Math.abs(want - weight)];
+  };
+  const _fontRangeContains = (range, text) => {
+    if (text == null) return true;
+    const intervals = range.split(',').map(value => {
+      const match = /^U\+([0-9a-f?]{1,6})(?:-([0-9a-f]{1,6}))?$/i.exec(value.trim());
+      return match && [parseInt(match[1].replace(/\?/g, '0'),16), parseInt((match[2] || match[1]).replace(/\?/g,'f'),16)];
+    });
+    return Array.from(text).some(c => intervals.some(i => i && c.codePointAt(0) >= i[0] && c.codePointAt(0) <= i[1]));
+  };
+  const _matchingFontFaces = (faces, selection, text) => {
+    let best = null, matches = [];
+    for (const face of faces) {
+      if (face.family.trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase() !== selection.family) continue;
+      const rank = _fontFaceSelectionRank(face, selection);
+      const i = best ? rank.findIndex((v, i) => v !== best[i]) : -1;
+      if (best && i >= 0 && rank[i] > best[i]) continue;
+      if (!best || i >= 0) { best = rank; matches = []; }
+      matches.push(face);
+    }
+    return matches.filter(face => _fontRangeContains(face.unicodeRange, text));
+  };
+
+  // Start the faces the owner document's text uses, as layout would request them.
+  const _loadUsedFontFaces = set => {
+    set._discoverCssFaces();
+    const used = __obscuraCore.ops.op_document_text_fonts;
+    if (set._ownerDocument && typeof used === 'function' &&
+        Array.from(set._faces).some(face => face.status === 'unloaded')) {
+      const fonts = JSON.parse(used(_realmFrameId));
+      for (const [stack, weight, italic] of fonts) {
+        for (const name of _cssSplitTopLevel(stack, ',') || [stack]) {
+          const selection = _fontFaceSelection((italic ? 'italic ' : '') + weight + ' 16px ' + name);
+          const faces = _matchingFontFaces(set._faces, selection, null);
+          for (const face of faces) if (face.status === 'unloaded') face.load().catch(() => {});
+          if (faces.length) break;
+        }
+      }
+    }
   };
 
   globalThis.FontFaceSet = class FontFaceSet extends EventTarget {
@@ -20106,6 +23925,9 @@ if (typeof FontFace === 'undefined') {
       this._faces = new Set();
       this._ownerDocument = ownerDocument;
       this._cssFaces = new Map();
+      this._loadingFaces = new Set();
+      this._loadedFaces = [];
+      this._failedFaces = [];
       this._status = 'loaded';
       this._readyPromise = Promise.resolve(this);
       this.onloading = null;
@@ -20114,17 +23936,21 @@ if (typeof FontFace === 'undefined') {
       if (initialFaces != null) for (const face of initialFaces) this.add(face);
     }
     get status() { return this._status; }
-    get ready() { return this._readyPromise; }
+    get ready() {
+      _loadUsedFontFaces(this);
+      return this._readyPromise;
+    }
     get size() { this._discoverCssFaces(); return this._faces.size; }
     _discoverCssFaces() {
       if (!this._ownerDocument) return;
       const retained = new Set();
       for (const rule of _fontFaceAuthoredRules(this._ownerDocument)) {
-        const key = JSON.stringify([rule.family, rule.source, rule.descriptors]);
+        const key = JSON.stringify([rule.owner, rule.family, rule.source, rule.descriptors]);
         retained.add(key);
         if (this._cssFaces.has(key)) continue;
         try {
-          const face = new FontFace(rule.family, rule.source, rule.descriptors);
+          const face = new FontFace(rule.family, rule.source, rule.descriptors, rule.handle && _linkedFontSources);
+          if (rule.handle) _linkedFontSources.set(face, rule.handle);
           face._cssConnected = true;
           face._sets.add(this);
           this._cssFaces.set(key, face);
@@ -20135,6 +23961,7 @@ if (typeof FontFace === 'undefined') {
         if (retained.has(key)) continue;
         face._sets.delete(this);
         this._faces.delete(face);
+        this._faceChanged(face);
         this._cssFaces.delete(key);
       }
     }
@@ -20158,20 +23985,31 @@ if (typeof FontFace === 'undefined') {
         weight: face.weight,
         unicodeRange: face.unicodeRange
       });
-      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)));
+      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)), _realmFrameId);
       _scheduleResizeRenderCheckpoint();
     }
     _faceChanged(face) {
-      this._syncNative();
-      if (face.status === 'loading' && this._status !== 'loading') {
-        this._status = 'loading';
-        const pending = Array.from(this._faces).filter(candidate => candidate.status === 'loading');
-        this._readyPromise = Promise.all(pending.map(candidate => candidate.loaded)).then(() => {
+      if (face.status === 'loading' && this._faces.has(face)) {
+        this._loadingFaces.add(face);
+        if (this._status === 'loaded') {
+          this._status = 'loading';
+          this._readyPromise = new Promise(resolve => { this._resolveReady = resolve; });
+          this._dispatch('loading', [face]);
+        }
+      } else if (this._loadingFaces.delete(face)) {
+        if (face.status === 'loaded') this._loadedFaces.push(face);
+        if (face.status === 'error') this._failedFaces.push(face);
+        if (this._loadingFaces.size === 0) {
           this._status = 'loaded';
-          this._dispatch('loadingdone', Array.from(this._faces));
-          return this;
-        });
-        this._dispatch('loading', [face]);
+          if (_documentLoadDeferred && this._ownerDocument === _document) {
+            queueMicrotask(() => { if (_documentLoadDeferred) _finishDocumentLoad(); });
+          }
+          this._resolveReady(this);
+          const loaded = this._loadedFaces.splice(0);
+          const failed = this._failedFaces.splice(0);
+          this._dispatch('loadingdone', loaded);
+          if (failed.length) this._dispatch('loadingerror', failed);
+        }
       }
     }
     add(face) {
@@ -20181,21 +24019,22 @@ if (typeof FontFace === 'undefined') {
         this._faces.add(face);
         face._sets.add(this);
         this._syncNative();
+        this._faceChanged(face);
       }
       return this;
     }
     check(font, text=' ') {
-      void String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
-      const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
+      const matches = _matchingFontFaces(this._faces, selection, String(text));
       return matches.length === 0 || matches.every(face => face.status === 'loaded');
     }
     clear() {
       for (const face of Array.from(this._faces)) {
         if (face._cssConnected) continue;
-        face._sets.delete(this);
         this._faces.delete(face);
+        face._sets.delete(this);
+        this._faceChanged(face);
       }
       this._syncNative();
     }
@@ -20204,13 +24043,13 @@ if (typeof FontFace === 'undefined') {
       if (!(face instanceof FontFace) || face._cssConnected || !this._faces.delete(face)) return false;
       face._sets.delete(this);
       this._syncNative();
+      this._faceChanged(face);
       return true;
     }
     load(font, text=' ') {
-      void String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
-      const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
+      const matches = _matchingFontFaces(this._faces, selection, String(text));
       return Promise.all(matches.map(face => face.load())).then(() => matches);
     }
     forEach(callback, thisArg=undefined) {
@@ -20223,6 +24062,12 @@ if (typeof FontFace === 'undefined') {
     keys() { this._discoverCssFaces(); return Array.from(this._faces).values(); }
     values() { this._discoverCssFaces(); return Array.from(this._faces).values(); }
     [Symbol.iterator]() { return this.values(); }
+  };
+  _documentFontLoadsPending = () => {
+    if (!_document) return false;
+    const fonts = _document.fonts;
+    _loadUsedFontFaces(fonts);
+    return fonts._loadingFaces.size > 0;
   };
   Object.defineProperty(Document.prototype, 'fonts', {
     get() {
@@ -20250,34 +24095,74 @@ if (typeof URLPattern === 'undefined') {
 
 if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
   Document.prototype.importNode = function(node) {
-    const deep = arguments[1];
+    const method = _documentRealmMember(this, 'importNode');
+    if (method) return Reflect.apply(method, this, arguments);
     _requireNodeArgument(node, "importNode", 1, "Document");
-    if (node.nodeType === 9 || node instanceof ShadowRoot) {
-      throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", "NotSupportedError");
+    const type = node.nodeType;
+    if (type === 9 || (type === 11 && node.host)) {
+      throw new DOMException("This node cannot be imported", "NotSupportedError");
     }
-    const clone = node.cloneNode(!!deep);
-    return _stampNodeDocument(clone, this);
+    const options = arguments[1];
+    const deep = options && typeof options === 'object' ? options.selfOnly !== true : !!options;
+    if (type === 2) {
+      const attr = this.createAttributeNS(node.namespaceURI, node.name);
+      attr.value = node.value;
+      return attr;
+    }
+    if (type === 7) return this.createProcessingInstruction(node.target, node.data);
+    if (type === 10) return this.implementation.createDocumentType(node.name, node.publicId, node.systemId);
+    const binding = _localAddress(node);
+    const address = binding ? [binding.view.frame(), binding.id] : _cache.get(node._nid) === node
+      ? [_realmFrameId, node._nid] : Reflect.apply(_documentRealmMember(node, 'nodeAddress'), node, []);
+    const id = __obscuraCore.ops.op_import_node(_realmFrameId, address[0], address[1], deep);
+    if (id < 0) throw new DOMException("The node is unavailable", "InvalidStateError");
+    const copy = type === 11 ? new DocumentFragment(id) : _wrap(id);
+    _cache.set(id, copy);
+    _seedDetachedTreeState(copy);
+    _stampNodeDocument(copy, this);
+    if (_documentCustomRegistry._registry.size) _documentCustomRegistry.upgrade(copy);
+    return copy;
   };
 }
 
-// Document.adoptNode: standard DOM (HTML living spec). Frameworks that move
-// nodes between documents (portals, iframe hand-off) call it; the missing
-// method throws "adoptNode is not a function". With no second document to
-// transfer ownership from, the node is already ours, so return it as-is,
-// matching the observable effect of adoption into this document.
+function _sameRealmAdoptionReactions(node, parent) {
+  if (!_foreignDocumentCount || (!_documentCustomRegistry._registry.size && !_adoptedCustomTags.size)) return null;
+  const oldDocument = node.ownerDocument;
+  const newDocument = _nodeDocumentForInsertion(parent);
+  if (oldDocument === newDocument) return null;
+  const elements = _definedCustomElementsIn(node, true);
+  return elements?.length ? {elements, oldDocument, newDocument} : null;
+}
+function _deliverAdoptionReactions({elements, oldDocument, newDocument}) {
+  for (const element of elements) _customElementCallback(element, "adoptedCallback", [oldDocument, newDocument]);
+}
+
+function _adoptDetachedNode(node, doc) {
+  _noteObservedNodesAdopted(node, doc);
+  if (doc !== document && !_foreignDocumentCount) _registerForeignDocument();
+  node._nodeDocument = doc === document ? undefined : doc;
+}
+
 if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
   Document.prototype.adoptNode = function(node) {
+    const method = _documentRealmMember(this, 'adoptNode');
+    if (method) return Reflect.apply(method, this, [node]);
     _requireNodeArgument(node, "adoptNode", 1, "Document");
     if (node.nodeType === 9) {
       throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a document, which may not be adopted.", "NotSupportedError");
     }
-    if (node instanceof ShadowRoot) {
+    if (node.nodeType === 11 && node.host) {
       throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.", "HierarchyRequestError");
     }
+    const adoption = _nodeCacheGet(node._nid) === node && _sameRealmAdoptionReactions(node, this);
     const parent = node.parentNode;
     if (parent) parent.removeChild(node);
-    if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
-    return _stampNodeDocument(node, this);
+    if (node._nid !== undefined && _nodeCacheGet(node._nid) !== node) _adoptAcrossFrames(node, this);
+    const assign = _nodeCacheGet(node._nid) === node ? null : _documentRealmMember(node, 'adoptDetachedNode');
+    if (assign) Reflect.apply(assign, node, [this]);
+    else _adoptDetachedNode(node, this);
+    if (adoption) _deliverAdoptionReactions(adoption);
+    return node;
   };
 }
 
@@ -20286,7 +24171,8 @@ if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
 // true adds, force false removes; returns the new presence.
 if (typeof Element !== 'undefined' && !Element.prototype.toggleAttribute) {
   Element.prototype.toggleAttribute = function(name, force) {
-    const n = String(name);
+    const n = _htmlAttrName(this, String(name));
+    if (!_isValidAttributeLocalName(n)) throw new DOMException(`Failed to execute 'toggleAttribute' on 'Element': '${n}' is not a valid attribute name.`, 'InvalidCharacterError');
     const present = this.hasAttribute(n);
     const want = arguments.length < 2 ? !present : !!force;
     if (want && !present) { this.setAttribute(n, ''); return true; }
@@ -20315,15 +24201,19 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
     var h = (typeof window !== 'undefined' && window.innerHeight) || 720;
     if (x < 0 || y < 0 || x > w || y > h) return null;
     if (typeof __obscuraCore.ops.op_layout_hit_test === 'function') {
+      if (this === globalThis.document && __obscuraCore.ops.op_view_captured_elements(_realmFrameId)) return this.documentElement;
       var hitNid = __obscuraCore.ops.op_layout_hit_test(x, y, _realmFrameId);
       if (hitNid >= 0) {
         var hit = _wrapEl(hitNid);
-        return hit === this.documentElement && this.body ? this.body : hit;
+        if (hit === this.documentElement && this.compatMode === "BackCompat" && this.body) return this.body;
+        const root = hit instanceof SVGSVGElement ? hit : hit.closest?.('foreignObject')?.ownerSVGElement;
+        if (root) return _svgHits(root,x,y)[0] || root;
+        return hit;
       }
       // The root canvas still belongs to the document when no descendant box
       // is hit. Preserve the long-standing in-viewport fallback used by pages
       // before renderer-backed hit testing was available.
-      return this.body || this.documentElement || null;
+      return (this.compatMode === "BackCompat" && this.body) || this.documentElement || null;
     }
     var all = this.querySelectorAll('*');
     var best = null;
@@ -20388,6 +24278,26 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
     return best || this.body || this.documentElement || null;
   };
   Document.prototype.elementsFromPoint = function(x, y) {
+    const method = _documentRealmMember(this, "elementsFromPoint");
+    if (method) return Reflect.apply(method, this, [x,y]);
+    if (typeof __obscuraCore.ops.op_layout_hits === "function") {
+      x=Number(x); y=Number(y);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x<0 || y<0 || x>=innerWidth || y>=innerHeight) return [];
+      const hits=[];
+      const layoutHits = __obscuraCore.ops.op_layout_hits(x,y,_realmFrameId).map(id => _wrapEl(id));
+      const visited = new Set();
+      for (const el of layoutHits) {
+        const root = el instanceof SVGSVGElement ? el : el.closest?.('foreignObject')?.ownerSVGElement;
+        if (root) {
+          if (visited.has(root)) continue;
+          visited.add(root);
+          for (const item of _svgHits(root,x,y,layoutHits)) if (!hits.includes(item)) hits.push(item);
+          if (!hits.includes(root)) hits.push(root);
+        } else if (!hits.includes(el)) hits.push(el);
+      }
+      if (this.documentElement && !hits.includes(this.documentElement)) hits.push(this.documentElement);
+      return _viewTransitionHits(this, hits);
+    }
     var el = this.elementFromPoint(x, y);
     return el ? [el] : [];
   };
@@ -20425,14 +24335,7 @@ const _installCaretGeometry = (function _installCaretGeometry() {
   Object.defineProperty(globalThis, 'CaretPosition', {
     value: CaretPosition, writable: true, configurable: true,
   });
-  Object.defineProperty(CaretPosition.prototype, Symbol.toStringTag, { value: 'CaretPosition', configurable: true });
-  for (const name of ['offsetNode', 'offset', 'getClientRect']) {
-    const descriptor = Object.getOwnPropertyDescriptor(CaretPosition.prototype, name);
-    descriptor.enumerable = true;
-    Object.defineProperty(CaretPosition.prototype, name, descriptor);
-    _markNative(descriptor.value || descriptor.get);
-  }
-  _markNative(CaretPosition);
+  _webIdlGlobal('CaretPosition');
   function nativeCaret(receiver, x, y, rescopeShadow = false) {
     if (receiver !== globalThis.document && !(receiver instanceof Document)) throw new TypeError('Illegal invocation');
     if (receiver._nid !== globalThis.document?._nid) return null;
@@ -20499,20 +24402,68 @@ const _installCaretGeometry = (function _installCaretGeometry() {
     positions.set(position, state);
     return position;
   };
-  _markNative(Document.prototype.caretRangeFromPoint);
-  _markNative(Document.prototype.caretPositionFromPoint);
-  return {
+  const members = {
     caretRangeFromPoint: Document.prototype.caretRangeFromPoint,
     caretPositionFromPoint: Document.prototype.caretPositionFromPoint,
   };
+  _webIdlMember(Document.prototype, 'caretRangeFromPoint');
+  _webIdlMember(Document.prototype, 'caretPositionFromPoint');
+  return members;
 });
 
 // Capture late-defined members too, before page code can replace them.
 const _nativeElementClick = Element.prototype.click;
 const _nativeDocumentUrl = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Document.prototype, 'URL').get);
 const _nativeNodeBaseUri = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI').get);
+function _sampleFrameClock(time, initialize, forwardOnly) {
+  _frameClockCanRewind = !forwardOnly;
+  _frameClock = time;
+  if (_svgTimingObservers.size) _sampleSvgTimingEvents();
+  if (initialize) {
+    _finishDeadlines.clear();
+    _armFinishWake(Infinity);
+    for (const animation of _waapiAnimations) {
+      if (animation._playState === 'running' && !animation._progressTimeline) animation._setLocalTime(animation._holdTime ?? 0);
+      if (animation.timeline?.currentTime != null) animation._runPendingTask();
+    }
+    for (const animation of Array.from(_pendingReadyAnimations)) {
+      if (animation.timeline?.currentTime != null) animation._runPendingTask();
+    }
+    if (_queuedViewTransitions.size) _startQueuedViewTransitions();
+  } else {
+    if (_cssAnimationHasRules) _refreshCssAnimations();
+    if (_transitionWatching || _cssTransitions.size) _refreshTransitions();
+    for (const animation of _waapiAnimations) {
+      if (!animation._progressTimeline) animation._sampleTimeline();
+    }
+    for (const client of _progressClients) client._sampleTimeline();
+    for (const transition of _activeViewTransitions) transition._refresh();
+    for (const transition of _retiredViewTransitions) transition._sampleVisibility();
+    if (_rafFrameScheduled || _animationUpdatePending || _pendingAnimationEvents.length) _runAnimationFrameBatch();
+  }
+}
+
 const _documentMembers = Object.freeze(Object.fromEntries([
-  ...['documentElement', 'head', 'body', 'URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'open', 'write', 'close', 'elementFromPoint', 'queryCommandSupported'].map(name => {
+  ['reportException', _reportBrowserException],
+  ['sampleFrameClock', _sampleFrameClock],
+  ['getAnimations', Document.prototype.getAnimations],
+  ['timeline', Object.getOwnPropertyDescriptor(Document.prototype, 'timeline').get],
+  ['isAnimationTimeline', function() { return this instanceof AnimationTimeline; }],
+  ['triggerAnimation', function(change, value) { return _triggerAnimation(this, change, value); }],
+  ['typedAnimationRangeOffset', function() { return _typedAnimationRangeOffset(this); }],
+  ['animationTargetRealm', function() {
+    const binding = _localAddress(this);
+    if (binding && binding.view !== _adoptionView) return binding.view.documentMember('animationTargetRealm').call(this);
+    if (_nodeCacheGet(this._nid) !== this) return null;
+    return this instanceof Element || +_dom('node_type', this._nid) === 1 ? _animationRealm : null;
+  }],
+  ['isElement', function() { return _isLocalElement(this); }],
+  ['parserOwnerURL', function() {
+    const owner = _parserOwners.get(this);
+    if (!owner) throw new TypeError("Illegal invocation");
+    return owner.URL;
+  }],
+  ...['documentElement', 'head', 'body', 'URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'adoptNode', 'importNode', 'open', 'write', 'close', 'elementFromPoint', 'elementsFromPoint', 'queryCommandSupported'].map(name => {
     const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, name);
     return [name, descriptor.value || descriptor.get];
   }),
@@ -20529,12 +24480,20 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['optionIndex', _optionIndexMember],
   ['tableMember', _tableRealmDispatch],
   ['tableElementTag', _tableElementTagMember],
-  ['domNodeReference', function() {
+  ['adoptionView', function() {
+    const binding = _localAddress(this);
+    return binding ? binding.view : _nodeCacheGet(this._nid) === this ? _adoptionView : null;
+  }],
+  ['adoptDetachedNode', function(doc) { _adoptDetachedNode(this, doc); }],
+  ['nodeAddress', function() {
+    const binding = _localAddress(this);
+    if (binding) return [binding.view.frame(), binding.id];
     const nid = this._nid;
-    if (_nodeCacheGet(nid) !== this) throw new TypeError('Not a current DOM node');
-    const doc = _nodeDocumentOf(this);
-    const url = doc === document && globalThis.__virtualUrl || _nativeDocumentUrl(doc);
-    return [nid, url, _nativeNodeBaseUri(this)];
+    if (_nodeCacheGet(nid) !== this) throw new TypeError('Expected a current DOM node');
+    return [_realmFrameId, nid];
+  }],
+  ['domNodeReference', function() {
+    return (_localAddress(this)?.view || _adoptionView).reference(this);
   }],
   ['windowOrigin', _windowOriginDescriptor.get],
   ['setWindowOrigin', _windowOriginDescriptor.set],
@@ -20542,24 +24501,79 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['setEventHandler', _eventHandlerSet],
 ]));
 
+for (const Interface of [HTMLObjectElement, HTMLEmbedElement, HTMLIFrameElement]) {
+  Object.defineProperty(Interface.prototype, 'getSVGDocument', {
+    configurable: true, enumerable: true, writable: true,
+    value: function getSVGDocument() {
+      const doc = _embeddedSvgDocument(this);
+      return doc?.contentType === 'image/svg+xml' ? doc : null;
+    },
+  });
+}
+
+function _svgDocumentSource(el) {
+  if (!el.isConnected || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return null;
+  if (el.localName !== 'object' && el.localName !== 'embed') return null;
+  const src = el.getAttribute(el.localName === 'object' ? 'data' : 'src');
+  if (!src) return null;
+  const type = (el.getAttribute('type') || '').split(';',1)[0].trim().toLowerCase();
+  if (type) return type === 'image/svg+xml' ? src : null;
+  if (/^data:/i.test(src) && !/^data:image\/svg\+xml[;,]/i.test(src)) return null;
+  return src;
+}
+function _refreshSvgDocument(el) {
+  const src = _svgDocumentSource(el);
+  if (src) el._loadIframeSrc(src);
+  else if (el._iframeRequest || el._frameId) el._resetIframeFrame();
+}
+function _embeddedSvgDocument(el) {
+  if (el._iframeOpaque || !el._frameId || !el.isConnected) return null;
+  return _frameObjectsFor(el)?.document || null;
+}
+
 globalThis.__obscura_init_frames = function() {
   // A parser-created <iframe src> never went through the src setter, so
   // nothing had started its load and the frame stayed empty (issue #600).
   // This also runs inside a frame realm, so a frame nested in a frame loads
   // by the same path, with op_frame_document_ready recording the caller as
   // its parent.
-  for (const frame of globalThis.document.querySelectorAll('iframe')) {
+  for (const frame of globalThis.document.querySelectorAll('iframe,object[data],embed[src]')) {
     if (frame.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
+    if (frame.localName !== 'iframe') {
+      _refreshSvgDocument(frame);
+      continue;
+    }
     const src = frame.getAttribute('src');
     if (frame.hasAttribute('srcdoc')) frame._loadIframeSrcdoc();
     else if (src && src !== 'about:blank') frame._loadIframeSrc(src);
     else if (_ensureInitialFrameRealm(frame)) frame.dispatchEvent(new Event('load'));
   }
-
 };
 
 globalThis.__obscura_init = (function(skipFrames) {
+  _linkNativeTextRealms();
+  _installPropertyRegistration();
+  _installViewTransitions();
+  _frameClock = null;
+  _frameClockCanRewind = true;
+  _finishDeadlines.clear();
+  _armFinishWake(Infinity);
+  _lastAnimationFrameTime = null;
+  for (const client of _progressClients) _animationRealm.watchProgress(client, false);
+  _waapiAnimations.clear();
+  _pendingReadyAnimations.clear();
+  _retiredViewTransitions.clear();
+  _queuedViewTransitions.clear();
+  _pendingAnimationEvents.length = 0;
+  _animationUpdatePending = false;
+  _clockEventDeliveryPending = false;
   _cssAnimationGeneration++;
+  if (_transitionTimer !== undefined) _cancelScheduled(_transitionTimer);
+  _transitionTimer = undefined;
+  _transitionWatching = false;
+  _transitionRefreshPending = false;
+  _cssTransitions.clear();
+  _transitionStyleCheckpointPending = false;
   if (_cssAnimationInstances) {
     for (const instance of _cssAnimationInstances.values()) {
       if (instance.timer !== undefined) _cancelScheduled(instance.timer);
@@ -20594,8 +24608,20 @@ globalThis.__obscura_init = (function(skipFrames) {
   _installWasmStreamingFallback();
 
   const documentNid = +_dom("document_node_id");
-  const document = new Document(documentNid);
+  const mime = _docContentType();
+  const DocumentClass = mime && (mime === 'application/xml' || mime === 'text/xml' || mime.endsWith('+xml'))
+    ? _nativeXMLDocument : _nativeHTMLDocument;
+  const document = new DocumentClass(documentNid, _domImplementationToken);
   _document = document;
+  if (_realmFrameId) _documentURLs.set(document, _domParse("document_url") || "about:blank");
+  _autofocusDone = false;
+  _pendingAutofocus = null;
+  _mayHaveShadowRoots = _dom("has_shadow_roots") === "true";
+  _checkedParserImages = false;
+  _loadDelayingImages.clear();
+  if (_pendingImages.size) _setImageQueueActive(false);
+  _pendingImages.clear();
+  _documentLoadDeferred = false;
   // parentNode on <html> reaches the backing document node. Keep that wrapper
   // canonical so getRootNode(), isConnected, and identity comparisons return
   // the same Document object exposed as globalThis.document.
@@ -20614,32 +24640,24 @@ globalThis.__obscura_init = (function(skipFrames) {
   // Materialize only parser images whose HTML handlers observe completion.
   document.querySelectorAll('img[onload],img[onerror]');
 
-  const scr = _fp('screen');
-  const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
-    ? globalThis.__obscura_screen_w : scr[0];
-  const sh = Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0
-    ? globalThis.__obscura_screen_h : scr[1];
-  // The OS screen and the page viewport are different browser concepts.
-  // Keep the fingerprinted screen, but let the embedding browser provide the
-  // actual CSS viewport so responsive JavaScript, layout, and screenshots all
-  // observe the same dimensions.
-  const vw = Number.isFinite(globalThis.__obscura_viewport_w) && globalThis.__obscura_viewport_w > 0
-    ? globalThis.__obscura_viewport_w : sw;
-  const vh = Number.isFinite(globalThis.__obscura_viewport_h) && globalThis.__obscura_viewport_h > 0
-    ? globalThis.__obscura_viewport_h : sh - 80;
-  _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
+  // Headless Chrome: screen and outer size are the window; metrics emulation changes only the viewport.
+  const positive = v => Number.isFinite(v) && v > 0;
+  const vw = positive(globalThis.__obscura_viewport_w) ? globalThis.__obscura_viewport_w : 1280;
+  const vh = positive(globalThis.__obscura_viewport_h) ? globalThis.__obscura_viewport_h : 720;
+  const ww = positive(globalThis.__obscura_window_w) ? globalThis.__obscura_window_w : vw;
+  const wh = positive(globalThis.__obscura_window_h) ? globalThis.__obscura_window_h : vh;
+  const sw = positive(globalThis.__obscura_screen_w) ? globalThis.__obscura_screen_w : ww;
+  const sh = positive(globalThis.__obscura_screen_h) ? globalThis.__obscura_screen_h : wh;
+  _applyScreenSize(sw, sh);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
   // Screen dimensions do not determine the output device scale. The embedding
   // browser applies an explicit device metric after page initialization; the
   // standalone runtime has the same 1x default as Obscura's render surface.
   globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = sw; globalThis.outerHeight = sh - 40;
-
-  var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
-  globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
-  var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
-  globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  globalThis.outerWidth = ww; globalThis.outerHeight = wh;
+  globalThis.navigator.onLine = _identity().onLine;
+  globalThis.navigator.pdfViewerEnabled = _identity().pdfViewer;
 
   const timing = {};
   for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {
@@ -20653,11 +24671,11 @@ globalThis.__obscura_init = (function(skipFrames) {
   Object.defineProperty(globalThis.performance, 'timing', {
     configurable: true, value: timing, writable: false,
   });
-  var _totalHeap = 15000000 + Math.floor(_fpRand(620) * 85000000);
+  const heap = JSON.parse(__obscuraCore.ops.op_heap_sizes());
   globalThis.performance.memory = {
-    jsHeapSizeLimit: 4294705152,
-    totalJSHeapSize: _totalHeap,
-    usedJSHeapSize: Math.floor(_totalHeap * (0.3 + _fpRand(621) * 0.5)),
+    jsHeapSizeLimit: heap[2],
+    totalJSHeapSize: heap[1],
+    usedJSHeapSize: heap[0],
   };
   globalThis.Notification.permission = "default";
 
@@ -20761,47 +24779,15 @@ _markNative(Node.prototype.isDefaultNamespace);
 
 // ---- getElementsByTagNameNS on Element and Document ----
 // getElementsByTagNameNS on Element and Document
-if (!Element.prototype.getElementsByTagNameNS) {
-  Element.prototype.getElementsByTagNameNS = function(namespaceURI, localName) {
-    const all = this.querySelectorAll('*');
-    const filtered = [];
-    const nsMatch = namespaceURI === '*';
-    const tagMatch = localName === '*';
-    for (let i = 0; i < all.length; i++) {
-      const el = all[i];
-      if (!el) continue;
-      const elNs = el.namespaceURI;
-      const elTag = el.localName;
-      const nsOk = nsMatch || (elNs === (namespaceURI || null));
-      const tagOk = tagMatch || (elTag === localName);
-      if (nsOk && tagOk) filtered.push(el);
-    }
-    const result = new HTMLCollection(...filtered);
-    result.item = (i) => result[i] != null ? result[i] : null;
-    return result;
-  };
-  _markNative(Element.prototype.getElementsByTagNameNS);
+function _tagCollection(root, namespace, name) {
+  return _liveElementCollection(root, "elements_by_tag", [namespace, name]);
 }
-if (!Document.prototype.getElementsByTagNameNS) {
-  Document.prototype.getElementsByTagNameNS = function(namespaceURI, localName) {
-    const all = this.querySelectorAll('*');
-    const filtered = [];
-    const nsMatch = namespaceURI === '*';
-    const tagMatch = localName === '*';
-    for (let i = 0; i < all.length; i++) {
-      const el = all[i];
-      if (!el) continue;
-      const elNs = el.namespaceURI;
-      const elTag = el.localName;
-      const nsOk = nsMatch || (elNs === (namespaceURI || null));
-      const tagOk = tagMatch || (elTag === localName);
-      if (nsOk && tagOk) filtered.push(el);
-    }
-    const result = new HTMLCollection(...filtered);
-    result.item = (i) => result[i] != null ? result[i] : null;
-    return result;
+for (const prototype of [Document.prototype, Element.prototype]) {
+  prototype.getElementsByTagNameNS = function getElementsByTagNameNS(namespace, name) {
+    if (arguments.length < 2) throw new TypeError("Expected a namespace and a local name");
+    return _tagCollection(this, namespace == null ? "" : String(namespace), String(name));
   };
-  _markNative(Document.prototype.getElementsByTagNameNS);
+  _markNative(prototype.getElementsByTagNameNS);
 }
 
 // ---- Attr nodes and createAttribute ----
@@ -20818,7 +24804,6 @@ if (!globalThis.Attr) {
       this.ownerElement = null;
       this.specified = true;
     }
-    get [Symbol.toStringTag]() { return 'Attr'; }
     get ownerDocument() { return this.ownerElement?.ownerDocument || this._nodeDocument || document; }
     get value() {
       if (this.ownerElement) {
@@ -20857,7 +24842,7 @@ if (!globalThis.Attr) {
     isSameNode(other) { return other === this; }
     isEqualNode(other) {
       return other?.nodeType === 2 && this.namespaceURI === other.namespaceURI
-        && this.prefix === other.prefix && this.localName === other.localName && this.value === other.value;
+        && this.localName === other.localName && this.value === other.value;
     }
     cloneNode() {
       const clone = new Attr(this.name, this.value, this.namespaceURI, this.prefix);
@@ -20867,18 +24852,18 @@ if (!globalThis.Attr) {
   };
 }
 
-// XML Name validation helper for attribute/processing instruction names
-const _ns_isValidXmlName = (name) => {
-  if (typeof name !== 'string' || !name.length) return false;
-  return /^[A-Za-z_:][\w.\-:]*$/.test(name);
-};
-
+// https://dom.spec.whatwg.org/#validate-and-extract for attributes: strictly split on ":", the first two parts are the prefix and local name; returns prefix:localName.
 const _ns_validateQualifiedName = (namespaceURI, qualifiedName) => {
   const parts = qualifiedName.split(':');
-  if (parts.length > 2 || parts.some((part) => !_ns_isValidXmlName(part))) {
+  const prefix = parts.length > 1 ? parts[0] : null;
+  const localName = parts.length > 1 ? parts[1] : qualifiedName;
+  if ((prefix !== null && !_isValidNamespacePrefix(prefix)) || !_isValidAttributeLocalName(localName)) {
     throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
   }
-  const prefix = parts.length === 2 ? parts[0] : null;
+  _validateNamespace(namespaceURI, qualifiedName, prefix);
+  return prefix === null ? localName : prefix + ':' + localName;
+};
+function _validateNamespace(namespaceURI, qualifiedName, prefix) {
   const XML = 'http://www.w3.org/XML/1998/namespace';
   const XMLNS = 'http://www.w3.org/2000/xmlns/';
   if ((prefix && !namespaceURI)
@@ -20887,13 +24872,13 @@ const _ns_validateQualifiedName = (namespaceURI, qualifiedName) => {
       || (namespaceURI === XMLNS && qualifiedName !== 'xmlns' && prefix !== 'xmlns')) {
     throw new DOMException('The namespace is invalid', 'NamespaceError');
   }
-};
+}
 
 // Document.prototype.createAttribute: create a detached Attr node
 if (!Document.prototype.createAttribute) {
   Document.prototype.createAttribute = function(localName) {
-    const name = String(localName || '');
-    if (!_ns_isValidXmlName(name)) {
+    const name = String(localName);
+    if (!_isValidAttributeLocalName(name)) {
       throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
     }
     const attr = new Attr(name, '', null, null);
@@ -20907,24 +24892,9 @@ if (!Document.prototype.createAttribute) {
 if (!Document.prototype.createAttributeNS) {
   Document.prototype.createAttributeNS = function(namespaceURI, qualifiedName) {
     const ns = namespaceURI ? String(namespaceURI) : null;
-    const qn = String(qualifiedName || '');
-    if (!qn.length) {
-      throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
-    }
-    let prefix = null;
-    let localName = qn;
+    const qn = _ns_validateQualifiedName(ns, String(qualifiedName));
     const colonIdx = qn.indexOf(':');
-    if (colonIdx !== -1) {
-      prefix = qn.substring(0, colonIdx);
-      localName = qn.substring(colonIdx + 1);
-      if (!_ns_isValidXmlName(prefix) || !_ns_isValidXmlName(localName)) {
-        throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
-      }
-    } else {
-      if (!_ns_isValidXmlName(localName)) {
-        throw new DOMException('Invalid attribute name', 'InvalidCharacterError');
-      }
-    }
+    const prefix = colonIdx === -1 ? null : qn.substring(0, colonIdx);
     const attr = new Attr(qn, '', ns, prefix);
     attr._nodeDocument = this;
     return attr;
@@ -20993,98 +24963,6 @@ if (!Element.prototype.removeAttributeNode) {
 
 
 // ---- form control validity and text selection ----
-
-// ValidityState class for form validation state reporting
-if (typeof ValidityState === 'undefined') {
-  globalThis.ValidityState = class ValidityState {
-    constructor() {
-      this.badInput = false;
-      this.customError = false;
-      this.patternMismatch = false;
-      this.rangeOverflow = false;
-      this.rangeUnderflow = false;
-      this.stepMismatch = false;
-      this.tooLong = false;
-      this.tooShort = false;
-      this.typeMismatch = false;
-      this.valueMissing = false;
-      this.valid = true;
-    }
-  };
-}
-
-// Validity and validation message storage on elements
-const _ns_validityCache = new WeakMap();
-const _ns_customValidityMsg = new WeakMap();
-
-// Element.prototype.validity - returns cached ValidityState for the element
-if (!Element.prototype.validity) {
-  Object.defineProperty(Element.prototype, 'validity', {
-    get: function() {
-      if (!_ns_validityCache.has(this)) {
-        _ns_validityCache.set(this, new ValidityState());
-      }
-      return _ns_validityCache.get(this);
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-// Element.prototype.willValidate - whether element is subject to constraint validation
-if (!Element.prototype.willValidate) {
-  Object.defineProperty(Element.prototype, 'willValidate', {
-    get: function() {
-      return true;
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-// Element.prototype.validationMessage - custom validation message if set
-if (!Element.prototype.validationMessage) {
-  Object.defineProperty(Element.prototype, 'validationMessage', {
-    get: function() {
-      return _ns_customValidityMsg.get(this) || '';
-    },
-    enumerable: true,
-    configurable: true
-  });
-}
-
-// Element.prototype.checkValidity - stub returns true
-if (!Element.prototype.checkValidity) {
-  Element.prototype.checkValidity = function checkValidity() {
-    return true;
-  };
-  _markNative(Element.prototype.checkValidity);
-}
-
-// Element.prototype.reportValidity - stub returns true
-if (!Element.prototype.reportValidity) {
-  Element.prototype.reportValidity = function reportValidity() {
-    return true;
-  };
-  _markNative(Element.prototype.reportValidity);
-}
-
-// Element.prototype.setCustomValidity - set custom validation message
-if (!Element.prototype.setCustomValidity) {
-  Element.prototype.setCustomValidity = function setCustomValidity(msg) {
-    const validity = this.validity;
-    if (msg && msg.length > 0) {
-      _ns_customValidityMsg.set(this, msg);
-      validity.customError = true;
-      validity.valid = false;
-    } else {
-      _ns_customValidityMsg.delete(this);
-      validity.customError = false;
-      validity.valid = true;
-    }
-  };
-  _markNative(Element.prototype.setCustomValidity);
-}
 
 // Text selection on Element.prototype
 const _ns_selectionStart = new WeakMap();
@@ -21236,17 +25114,6 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
 // engine's Response provides it natively, so it is intentionally not shimmed
 // here (a JS fallback could only recurse into itself).
 
-// tamperedFunctions: obscura reimplements much of the DOM/Web platform in JS.
-// Real Chrome reports "[native code]" from toString() for every builtin method,
-// accessor, and constructor; any JS-backed member that leaks its source is a
-// detection tell (pixelscan's tamperedFunctions check flags e.g.
-// Element.prototype.nodeType, whose getter returned "get nodeType() {...}").
-// Individual _markNative calls throughout this file cover methods but miss the
-// property accessors and several constructors. Sweep every builtin constructor
-// reachable from the global object and mark its prototype members (methods and
-// accessors) plus the constructor itself native. This runs once at snapshot
-// build time, so it costs nothing per page, and genuinely-native V8 builtins
-// already report native, so only the JS-backed members are affected.
 (function _collectIframeRealmGlobals() {
   const standardGlobals = [
     'Infinity', 'NaN', 'undefined',
@@ -21266,87 +25133,9 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
   _iframeRealmGlobalNameSet = new Set(_iframeRealmGlobalNames);
 })();
 
-// WebIDL creates interface operations on the interface prototype object with
-// { writable: true, enumerable: true, configurable: true }
-// (https://webidl.spec.whatwg.org/#dfn-create-operation-function), so in a real
-// browser `Object.keys(MutationObserver.prototype)` is
-// ['observe', 'disconnect', 'takeRecords']. ES class methods are
-// enumerable: false, so every interface written as a `class` here disagrees with
-// the platform on that one descriptor bit.
-//
-// zone.js (which Angular installs on every page) discovers methods by walking
-// `for (prop in instance)` in patchClass(), applied to MutationObserver,
-// WebKitMutationObserver, IntersectionObserver and FileReader. With
-// enumerable: false it finds no methods at all and builds its proxy prototype
-// out of whatever instance fields happen to be enumerable, so the patched class
-// ends up with `_callback`/`_targets`/`_records` and no `observe`. Angular's
-// router then dies on `TypeError: n.observe is not a function` and the page
-// never renders. #245 was the same disagreement on the
-// getOwnPropertyDescriptor path; this is the for-in path.
-//
-// Only spec operations are exposed. Internals stay hidden behind the `_` prefix,
-// which keeps Object.keys() output identical to Chrome's.
-(function _markWebIdlOperationsEnumerable() {
-  var INTERFACES = [
-    'MutationObserver',
-    'IntersectionObserver',
-    'ResizeObserver',
-    'PerformanceObserver',
-    'FileReader',
-  ];
-  for (var i = 0; i < INTERFACES.length; i++) {
-    var ctor;
-    try { ctor = globalThis[INTERFACES[i]]; } catch (e) { continue; }
-    if (typeof ctor !== 'function' || !ctor.prototype) { continue; }
-    var proto = ctor.prototype;
-    var keys = Object.getOwnPropertyNames(proto);
-    for (var k = 0; k < keys.length; k++) {
-      var key = keys[k];
-      if (key === 'constructor' || key.charAt(0) === '_') { continue; }
-      var d;
-      try { d = Object.getOwnPropertyDescriptor(proto, key); } catch (e) { continue; }
-      if (!d || d.enumerable || !d.configurable) { continue; }
-      if (typeof d.value !== 'function') { continue; }
-      try {
-        Object.defineProperty(proto, key, {
-          value: d.value,
-          writable: d.writable,
-          enumerable: true,
-          configurable: true,
-        });
-      } catch (e) {}
-    }
-  }
-})();
-
-(function _markBuiltinsNative() {
-  var seen = new Set();
-  function walk(ctor) {
-    if (typeof ctor !== 'function') { return; }
-    _markNative(ctor);
-    var proto = ctor.prototype;
-    if (!proto || seen.has(proto)) { return; }
-    seen.add(proto);
-    var keys = Object.getOwnPropertyNames(proto);
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var d;
-      try { d = Object.getOwnPropertyDescriptor(proto, key); } catch (e) { continue; }
-      if (!d) { continue; }
-      if (typeof d.value === 'function') { _markNative(d.value); }
-      if (typeof d.get === 'function') { _markNativeAs(d.get, 'function get ' + key + '() { [native code] }'); }
-      if (typeof d.set === 'function') { _markNativeAs(d.set, 'function set ' + key + '() { [native code] }'); }
-    }
-  }
-  var names = Object.getOwnPropertyNames(globalThis);
-  for (var i = 0; i < names.length; i++) {
-    var name = names[i];
-    if (!/^[A-Z]/.test(name)) { continue; }
-    var val;
-    try { val = globalThis[name]; } catch (e) { continue; }
-    if (typeof val === 'function') { walk(val); }
-  }
-})();
+if (typeof globalThis.__obscura_snapshot_compile === 'function') globalThis.__obscura_snapshot_compile([]);
+_installAdoptionMembers();
+_webIdlShapeGlobal();
 
 // Compile common bodies at snapshot build time without invoking them.
 if (typeof globalThis.__obscura_snapshot_compile === 'function') {

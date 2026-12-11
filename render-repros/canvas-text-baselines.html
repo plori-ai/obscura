@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas text baselines</title>
+<style>body { margin: 0; } canvas { display: block; }</style>
+<canvas id="sample" width="960" height="840"></canvas>
+<script>
+const baselines = ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"];
+const metricNames = [
+  "width", "actualBoundingBoxLeft", "actualBoundingBoxRight",
+  "actualBoundingBoxAscent", "actualBoundingBoxDescent",
+  "fontBoundingBoxAscent", "fontBoundingBoxDescent",
+  "emHeightAscent", "emHeightDescent", "hangingBaseline",
+  "alphabeticBaseline", "ideographicBaseline",
+];
+const chromeInkBounds = [
+  [1, 44], [0, 43], [-22, 21], [-34, 9], [-45, -2], [-45, -2],
+  [4, 122], [2, 120], [-59, 59], [-92, 26], [-122, -4], [-122, -4],
+  [4, 44], [2, 42], [-19, 21], [-31, 9], [-41, -1], [-42, -2],
+  [12, 123], [6, 117], [-51, 60], [-84, 27], [-111, 0], [-114, -3],
+];
+window.verifyBaselineSamples = (rows) => rows.flatMap(({face, size, baseline, ink}, index) => {
+  const expected = chromeInkBounds[index];
+  return ink.every((y, edge) => Number.isFinite(y) && Math.abs(y - expected[edge]) <= 1)
+    ? [] : [{face, size, baseline, ink, expected}];
+});
+const text = "Ag";
+const line = 140;
+const anchor = 130;
+const canvas = document.createElement("canvas");
+canvas.width = 240;
+canvas.height = 280;
+const ctx = canvas.getContext("2d");
+const output = document.getElementById("sample").getContext("2d");
+
+window.baselineSamples = (middleAsAlphabetic = false) => {
+  const rows = [];
+  for (const [face, family] of [["sans", "system-ui"], ["serif", '"Times New Roman", serif']]) {
+    for (const size of [46, 126]) {
+      ctx.font = `700 ${size}px ${family}`;
+      for (const [index, baseline] of baselines.entries()) {
+        ctx.clearRect(0, 0, 240, 280);
+        ctx.textBaseline = middleAsAlphabetic && baseline === "middle" ? "alphabetic" : baseline;
+        ctx.fillText(text, 10, anchor);
+        const data = ctx.getImageData(0, 0, 240, 280).data;
+        const ink = [];
+        for (let y = 0; y < 280; y++) {
+          for (let x = 0; x < 240; x++) {
+            if (data[(y * 240 + x) * 4 + 3] >= 128) {
+              ink.push(y - anchor);
+              break;
+            }
+          }
+        }
+        const metrics = ctx.measureText(text);
+        rows.push({face, size, baseline, ink: [ink[0], ink.at(-1)],
+          metrics: Array.from(metricNames, name => metrics[name] ?? null)});
+        const column = Math.floor((rows.length - 1) / baselines.length);
+        output.drawImage(canvas, 0, 60, 240, line, column * 240, index * line, 240, line);
+      }
+    }
+  }
+  return rows;
+};
+
+window.DUR = 1;
+window.FPS = 30;
+window.seek = () => {};
+window.READY = document.fonts.ready.then(() => window.baselineSamples());
+</script>

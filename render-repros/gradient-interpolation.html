@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gradient interpolation and color stops</title>
+<style>
+html,body { margin: 0; }
+div { width: 256px; height: 64px; }
+#light { background-image: linear-gradient(to right in srgb-linear, black, white); }
+#hue { background-image: radial-gradient(in hsl longer hue, red, blue); }
+#hint { background-image: conic-gradient(from .25turn, white, 20%, black); }
+</style>
+<div id="light"></div><div id="hue"></div><div id="hint"></div>

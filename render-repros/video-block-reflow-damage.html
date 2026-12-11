@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin: 0; background: white; font: 14px sans-serif }
+.owner { position: absolute; top: 10px; width: 62px; height: 70px; background: #eef }
+#first { left: 4px }
+#second { left: 74px }
+#third { left: 144px }
+#space, #margin { display: block; height: 4px; opacity: 0; background: red }
+#shown { display: none; height: 12px; background: green }
+#mover { position: absolute; left: 10px; top: 100px; width: 10px; height: 10px; background: blue }
+</style>
+<div class="owner" id="first"><div id="space"></div>Hello text</div><div class="owner" id="second"><div id="shown"></div>Other text</div><div class="owner" id="third"><div id="margin"></div>Margin text</div><div id="mover"></div>
+<script>
+window.DUR = 0.5;
+window.FPS = 30;
+window.READY = Promise.resolve();
+const space = document.getElementById('space');
+const shown = document.getElementById('shown');
+const margin = document.getElementById('margin');
+const mover = document.getElementById('mover');
+window.seek = time => {
+    const frame = Math.round(time * 30);
+    space.style.height = (4 + frame * 3) + 'px';
+    shown.style.display = frame % 4 < 2 ? 'none' : 'block';
+    margin.style.marginBottom = (frame * 2) + 'px';
+    mover.style.left = (10 + frame) + 'px';
+};
+</script>

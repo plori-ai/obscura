@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Draft device scale with an effectful clipped layer</title>
+<style>
+  body { margin: 0; background: white }
+  section { position: absolute; overflow: hidden; left: 60px; top: 30px; width: 72px; height: 60px;
+    border-radius: 10px; background: blue; box-shadow: 0 4px 6px #0005 }
+  article { position: absolute; left: 14px; top: 12px; width: 90px; height: 30px;
+    transform-origin: 0 0; transform: translate(2px, 2px) scale(1.25); filter: brightness(.8); background: lime }
+  svg { position: absolute; left: 10px; top: 39px; width: 18px; height: 18px }
+</style>
+<section><article></article><svg viewBox="0 0 18 18"><rect width="18" height="18" fill="red"/></svg></section>
+<script>
+  window.DUR = 1;
+  window.FPS = 24;
+  window.READY = Promise.resolve();
+  window.seek = t => {
+    document.querySelector('article').style.transform = `translate(${2 + t * 8}px, 2px) scale(1.25)`;
+  };
+</script>

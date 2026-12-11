@@ -138,8 +138,11 @@ version = "1.0.1"
 version = "0.2.2"
 default-features = false
 
+[dependencies.skrifa]
+version = "0.44.0"
+
 [dependencies.swash]
-version = "0.2.0"
+version = "0.2.10"
 features = [
     "render",
     "scale",

@@ -67,6 +67,17 @@ impl FrameRealm {
         url: &str,
         html: &str,
     ) -> Option<Self> {
+        Self::from_response(parent, frame_id, parent_frame_id, url, html, false)
+    }
+
+    pub fn from_response(
+        parent: &mut ObscuraJsRuntime,
+        frame_id: u32,
+        parent_frame_id: u32,
+        url: &str,
+        html: &str,
+        svg: bool,
+    ) -> Option<Self> {
         let realms = parent.realm_states();
         let existing = realms.borrow().context(frame_id);
         if let Some(context) = existing {
@@ -111,7 +122,10 @@ impl FrameRealm {
 
         let mut state = ObscuraState::new();
         state.navigation_timing.record("domLoading");
-        state.dom = Some(parse_html(html));
+        state.dom = Some(if svg {
+            state.content_type = "image/svg+xml".to_owned();
+            obscura_dom::xml::parse_xml(html).ok()?
+        } else { parse_html(html) });
         state.url = url.to_string();
         state.frame_id = frame_id;
         state.parent_frame_id = parent_frame_id;
@@ -121,11 +135,10 @@ impl FrameRealm {
         parent.share_resources_with(&mut state);
 
         let realms = parent.realm_states();
-        realms.borrow_mut().register(
-            context.clone(),
-            frame_id,
-            Rc::new(std::cell::RefCell::new(state)),
-        );
+        let state = Rc::new(std::cell::RefCell::new(state));
+        realms.borrow_mut().register(context.clone(), frame_id, state.clone());
+        #[cfg(feature = "render")]
+        if svg { realms.borrow().attach_embedded_svg(frame_id, &state); }
 
         let realm = FrameRealm {
             context,
@@ -973,7 +986,9 @@ mod tests {
         let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TestAgent/150.0.0.0";
         let mut parent = ObscuraJsRuntime::new();
         parent.set_user_agent(user_agent);
-        parent.set_platform("Win32", "Windows", "19.0.0");
+        parent.set_locale("pt-BR");
+        parent.set_viewport(1000.0, 600.0);
+        parent.set_window_size(1100.0, 700.0);
         parent.set_dom(parse_html("<html><body></body></html>"));
         parent.set_url("https://parent.example/");
         parent.run_page_init();
@@ -991,6 +1006,10 @@ mod tests {
             "navigator.userAgent",
             "navigator.platform",
             "navigator.userAgentData.platform",
+            "JSON.stringify(navigator.userAgentData.brands)",
+            "navigator.language",
+            "String(navigator.hardwareConcurrency)",
+            "[screen.width, screen.height, outerWidth, outerHeight].join()",
         ] {
             assert_eq!(
                 frame.evaluate(&mut parent, surface).unwrap(),
@@ -1002,6 +1021,8 @@ mod tests {
             frame.evaluate(&mut parent, "navigator.userAgent").unwrap(),
             serde_json::json!(user_agent)
         );
+        assert_eq!(frame.evaluate(&mut parent, "[screen.width, outerHeight, navigator.language].join()").unwrap(),
+            serde_json::json!("1100,700,pt-BR"));
     }
 
     #[test]

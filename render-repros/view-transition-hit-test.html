@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hit testing during a view transition</title>
+<style>
+body { margin: 0 }
+#t { width: 100px; height: 100px; background: red; view-transition-name: t }
+#c { width: 50px; height: 50px }
+::view-transition-group(t) { animation-duration: 30s }
+.no-root { view-transition-name: none }
+</style>
+<div id="t"><div id="c"></div></div><p id="p">x</p>
+<script>
+const names = list => list.map(element => element.id || element.localName);
+async function sample(rootCaptured) {
+  document.documentElement.classList.toggle('no-root', !rootCaptured);
+  let during;
+  const transition = document.startViewTransition(() => {
+    during = [document.elementFromPoint(20, 20)?.localName, names(document.elementsFromPoint(20, 20))];
+  });
+  await transition.ready;
+  const result = [during, document.elementFromPoint(20, 20)?.localName, names(document.elementsFromPoint(20, 20)),
+                  names(document.elementsFromPoint(20, 110))];
+  transition.skipTransition();
+  await transition.finished;
+  result.push(document.elementFromPoint(20, 20)?.id);
+  return result;
+}
+async function inspect() { return [await sample(false), await sample(true)]; }
+if (location.hash === '#inspect') inspect().then(values => { window.inspected = values; });
+</script>

@@ -1,3 +1,6 @@
+mod adopt;
+mod svg_animation;
+
 use html5ever::{LocalName, Namespace, Prefix, QualName};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -45,6 +48,16 @@ pub struct ShadowRoot {
     pub id: NodeId,
     pub host: NodeId,
     pub mode: ShadowRootMode,
+    pub options: ShadowRootOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShadowRootOptions {
+    pub declarative: bool,
+    pub delegates_focus: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub manual_slots: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +158,17 @@ impl Node {
 
     pub fn is_text(&self) -> bool {
         matches!(self.data, NodeData::Text { .. })
+    }
+
+    /// Returns the HTML input type state, including its missing and invalid value default.
+    pub fn input_type(&self) -> String {
+        let kind = self.get_attribute("type").unwrap_or("text").to_ascii_lowercase();
+        match kind.as_str() {
+            "hidden" | "date" | "month" | "week" | "time" | "datetime-local" | "color" |
+            "checkbox" | "radio" | "file" | "image" | "range" | "number" | "button" |
+            "reset" | "submit" | "search" | "email" | "password" | "tel" | "url" => kind,
+            _ => "text".to_owned(),
+        }
     }
 
     pub fn as_element(&self) -> Option<&QualName> {
@@ -299,13 +323,28 @@ pub struct FormControlState {
     pub indeterminate: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TopLayerKind { Modal, Popover }
+
 #[derive(Default)]
 struct NodeAllocationGenerations {
     reused: HashMap<NodeId, u64>,
     next: u64,
     // EOF state shares this rare allocation without enlarging ordinary DOM storage.
     parser_started_scripts: HashSet<NodeId>,
+    top_layer: Vec<(NodeId, TopLayerKind)>,
+    cdata_sections: HashSet<NodeId>,
+    detached_documents: HashSet<NodeId>,
+    svg_view_scales: HashMap<NodeId, f32>,
+    adopted: Option<Box<adopt::ArenaAddresses>>,
     incomplete_document: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredCustomProperty {
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
 }
 
 pub(crate) struct DomTreeInner {
@@ -313,13 +352,21 @@ pub(crate) struct DomTreeInner {
     pub(crate) free_list: Vec<u32>,
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
+    svg_animations: HashMap<String, Vec<NodeId>>,
     pub(crate) id_index: HashMap<String, NodeId>,
     form_controls: HashMap<NodeId, FormControlState>,
+    custom_states: HashMap<NodeId, HashSet<String>>,
+    is_values: HashMap<NodeId, String>,
+    form_associated: HashSet<NodeId>,
     // Only parser-associated controls outside their form subtree need records.
     parser_form_owners: HashMap<NodeId, NodeId>,
+    registered_properties: Option<Arc<HashMap<String, RegisteredCustomProperty>>>,
     external_stylesheets: HashMap<NodeId, ExternalStylesheet>,
     external_stylesheet_generation: u64,
     hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    focus_visible: bool,
+    autofocus_candidates: Vec<NodeId>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -331,6 +378,34 @@ pub(crate) struct DomTreeInner {
     // Whether the document was parsed in (full) quirks mode. In quirks mode CSS
     // class and id selectors match ASCII-case-insensitively.
     pub(crate) quirks: bool,
+    live_mutations: u64,
+}
+
+impl DomTreeInner {
+    fn allocate_node_slot(&mut self) -> NodeId {
+        if let Some(slot) = self.free_list.pop() {
+            let generations = self.node_generations
+                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
+            generations.next = generations.next.wrapping_add(1).max(1);
+            let generation = generations.next;
+            generations.reused.insert(NodeId(slot), generation);
+            NodeId(slot)
+        } else {
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(None);
+            NodeId(idx)
+        }
+    }
+
+    fn changed(&mut self, node: NodeId) {
+        if self.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(|node| node.connected) {
+            self.live_mutations = self.live_mutations.wrapping_add(1);
+        }
+    }
+
+    fn adoption_addresses(&mut self) -> &mut adopt::ArenaAddresses {
+        self.node_generations.get_or_insert_with(Default::default).adopted.get_or_insert_with(Default::default)
+    }
 }
 
 impl DomTree {
@@ -356,22 +431,36 @@ impl DomTree {
                 free_list: Vec::new(),
                 node_generations: None,
                 document: NodeId(0),
+                svg_animations: HashMap::new(),
                 id_index: HashMap::new(),
                 form_controls: HashMap::new(),
+                custom_states: HashMap::new(),
+                is_values: HashMap::new(),
+                form_associated: HashSet::new(),
                 parser_form_owners: HashMap::new(),
+                registered_properties: None,
                 external_stylesheets: HashMap::new(),
                 external_stylesheet_generation: 0,
                 hovered: None,
+                focused: None,
+                focus_visible: true,
+                autofocus_candidates: Vec::new(),
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
                 allow_declarative_shadow_roots: false,
                 quirks: false,
+                live_mutations: 0,
             }),
         }
     }
 
     pub fn document(&self) -> NodeId {
         self.inner.borrow().document
+    }
+
+    /// Counts changes to connected nodes and to document state; detached construction does not count.
+    pub fn live_mutations(&self) -> u64 {
+        self.inner.borrow().live_mutations
     }
 
     pub fn replace_external_stylesheet(
@@ -398,6 +487,7 @@ impl DomTree {
             },
         );
         inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        inner.changed(owner);
         true
     }
 
@@ -427,6 +517,7 @@ impl DomTree {
         sheet.sources.push(Arc::from(source));
         sheet.origin_clean &= origin_clean;
         inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        inner.changed(owner);
         true
     }
 
@@ -435,8 +526,24 @@ impl DomTree {
         let removed = inner.external_stylesheets.remove(&owner).is_some();
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+            inner.changed(owner);
         }
         removed
+    }
+
+    pub fn registered_properties(&self) -> Option<Arc<HashMap<String, RegisteredCustomProperty>>> {
+        self.inner.borrow().registered_properties.clone()
+    }
+
+    pub fn register_property(&self, name: String, registration: RegisteredCustomProperty) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let properties = inner.registered_properties.get_or_insert_with(Default::default);
+        if properties.contains_key(&name) { return false; }
+        Arc::make_mut(properties).insert(name, registration);
+        inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+        let document = inner.document;
+        inner.changed(document);
+        true
     }
 
     pub fn external_stylesheet_generation(&self) -> u64 {
@@ -468,6 +575,7 @@ impl DomTree {
             if index > existing.len() || delete_count > existing.len() - index { return false; }
             existing.splice(index..index + delete_count, rules.into_iter().map(Arc::from));
         }
+        inner.changed(owner);
         true
     }
 
@@ -475,11 +583,19 @@ impl DomTree {
         Self::clear_cssom_stylesheet_inner(&mut self.inner.borrow_mut(), owner)
     }
 
+    fn disconnect_element_state(inner: &mut DomTreeInner, id: NodeId) {
+        Self::clear_cssom_stylesheet_inner(inner, id);
+        if let Some(metadata) = &mut inner.node_generations {
+            metadata.top_layer.retain(|&(node, _)| node != id);
+        }
+    }
+
     fn clear_cssom_stylesheet_inner(inner: &mut DomTreeInner, owner: NodeId) -> bool {
         let removed = inner.external_stylesheets.get_mut(&owner)
             .is_some_and(|sheet| sheet.cssom_rules.take().is_some());
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
+            inner.changed(owner);
             if inner.external_stylesheets.get(&owner).is_some_and(|sheet| sheet.sources.is_empty()) {
                 inner.external_stylesheets.remove(&owner);
             }
@@ -507,6 +623,28 @@ impl DomTree {
 
     pub fn external_stylesheets(&self) -> HashMap<NodeId, ExternalStylesheet> {
         self.inner.borrow().external_stylesheets.clone()
+    }
+
+    pub fn has_custom_state(&self, node: NodeId, name: &str) -> bool {
+        self.inner.borrow().custom_states.get(&node).is_some_and(|states| states.contains(name))
+    }
+
+    pub fn set_custom_state(&self, node: NodeId, name: &str, present: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if present {
+            if inner.nodes.get(node.0 as usize).is_some_and(Option::is_some) {
+                inner.custom_states.entry(node).or_default().insert(name.to_owned());
+            }
+        } else if let Some(states) = inner.custom_states.get_mut(&node) {
+            states.remove(name);
+            if states.is_empty() { inner.custom_states.remove(&node); }
+        }
+        inner.changed(node);
+    }
+
+    pub fn clear_custom_states(&self, node: NodeId) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.custom_states.remove(&node).is_some() { inner.changed(node); }
     }
 
     pub fn form_control_state(&self, node: NodeId) -> Option<FormControlState> {
@@ -538,39 +676,141 @@ impl DomTree {
             .is_some_and(|control| control.indeterminate)
     }
 
+    pub fn set_focused(&self, node: Option<NodeId>) -> bool {
+        self.set_focus_state(node, true)
+    }
+
+    pub fn set_focus_state(&self, node: Option<NodeId>, visible: bool) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if inner.focused == node && inner.focus_visible == visible { return false; }
+        inner.focused = node;
+        inner.focus_visible = visible;
+        let document = inner.document;
+        inner.changed(document);
+        true
+    }
+
+    pub fn is_focus_visible(&self, target: NodeId) -> bool {
+        self.inner.borrow().focus_visible && self.is_focused(target)
+    }
+
+    pub fn top_layer_state(&self, node: NodeId, kind: TopLayerKind) -> bool {
+        self.inner.borrow().node_generations.as_ref().is_some_and(|g| g.top_layer.contains(&(node, kind)))
+    }
+
+    pub fn set_top_layer_state(&self, node: NodeId, kind: TopLayerKind, show: bool) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if show {
+            if !inner.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(|n| n.connected && n.is_element()) { return false; }
+            let list = &mut inner.node_generations.get_or_insert_with(Default::default).top_layer;
+            if list.contains(&(node, kind)) { return false; }
+            list.push((node, kind));
+        } else {
+            let Some(list) = inner.node_generations.as_mut().map(|g| &mut g.top_layer) else { return false };
+            let Some(index) = list.iter().position(|&entry| entry == (node, kind)) else { return false };
+            list.remove(index);
+        }
+        let document = inner.document;
+        inner.changed(document);
+        true
+    }
+
+    fn user_action_within(&self, source: Option<NodeId>, target: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        let Some(mut node) = source else { return false };
+        if !self.is_connected(node) { return false; }
+        let top_layer = inner.node_generations.as_ref().map(|g| g.top_layer.as_slice()).unwrap_or_default();
+        for _ in 0..=inner.nodes.len() {
+            if target == node { return true; }
+            if top_layer.iter().any(|&(element, _)| element == node) { break; }
+            let Some(parent) = self.assigned_slot(node).or_else(|| Self::host_including_parent(&inner, node)) else { break };
+            node = parent;
+        }
+        false
+    }
+
+    pub fn is_focus_within(&self, target: NodeId) -> bool {
+        self.user_action_within(self.inner.borrow().focused, target)
+    }
+
+    pub fn is_focused(&self, target: NodeId) -> bool {
+        let Some(mut node) = self.inner.borrow().focused else { return false; };
+        if (target != node && self.shadow_root(target).is_none()) || !self.is_connected(node) { return false; }
+        loop {
+            if target == node { return true; }
+            let Some(host) = self.containing_shadow_root(node).and_then(|root| self.shadow_root_info(root)) else {
+                return false;
+            };
+            node = host.host;
+        }
+    }
+
+    pub fn take_autofocus_candidates(&self) -> Vec<NodeId> {
+        std::mem::take(&mut self.inner.borrow_mut().autofocus_candidates)
+    }
+
+    pub fn custom_element_is(&self, node: NodeId) -> Option<String> {
+        self.inner.borrow().is_values.get(&node).cloned()
+    }
+
+    pub fn set_custom_element_is(&self, node: NodeId, value: Option<String>) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(value) = value {
+            if inner.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(Node::is_element) {
+                inner.is_values.insert(node, value);
+            }
+        } else { inner.is_values.remove(&node); }
+        inner.changed(node);
+    }
+
+    /// Whether an upgraded custom element's definition is form-associated (listed, labelable and disableable).
+    pub fn is_form_associated(&self, node: NodeId) -> bool {
+        self.inner.borrow().form_associated.contains(&node)
+    }
+
+    /// Mark an upgraded custom element whose definition is form-associated, so it is a listed element.
+    pub fn set_form_associated(&self, node: NodeId) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.nodes.get(node.index()).and_then(Option::as_ref).is_some_and(Node::is_element)
+            && inner.form_associated.insert(node) {
+            inner.changed(node);
+            drop(inner);
+            self.invalidate_form_caches();
+        }
+    }
+
+
     pub fn set_hovered(&self, node: Option<NodeId>) -> bool {
         let mut inner = self.inner.borrow_mut();
         if inner.hovered == node {
             return false;
         }
         inner.hovered = node;
+        let document = inner.document;
+        inner.changed(document);
         true
     }
 
     pub fn is_hovered(&self, node: NodeId) -> bool {
-        let inner = self.inner.borrow();
-        let mut current = inner.hovered;
-        while let Some(id) = current {
-            if id == node {
-                return true;
-            }
-            current = inner.nodes.get(id.index())
-                .and_then(|entry| entry.as_ref())
-                .and_then(|entry| entry.parent);
-        }
-        false
+        self.user_action_within(self.inner.borrow().hovered, node)
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
         let mut inner = self.inner.borrow_mut();
         if inner.nodes.get(node.index()).is_some_and(|entry| entry.as_ref().is_some_and(Node::is_element)) {
             update(inner.form_controls.entry(node).or_default());
+            inner.changed(node);
         }
     }
 
     /// Record whether the document was parsed in (full) quirks mode.
     pub fn set_quirks(&self, quirks: bool) {
-        self.inner.borrow_mut().quirks = quirks;
+        let mut inner = self.inner.borrow_mut();
+        if inner.quirks != quirks {
+            inner.quirks = quirks;
+            let document = inner.document;
+            inner.changed(document);
+        }
     }
 
     /// Whether the document is in (full) quirks mode, in which CSS class and id
@@ -584,6 +824,30 @@ impl DomTree {
     pub fn parser_script_already_started(&self, node: NodeId) -> bool {
         self.inner.borrow().node_generations.as_ref()
             .is_some_and(|metadata| metadata.parser_started_scripts.contains(&node))
+    }
+
+    pub fn is_cdata(&self, node: NodeId) -> bool {
+        self.inner.borrow().node_generations.as_ref().is_some_and(|metadata| metadata.cdata_sections.contains(&node))
+    }
+
+    fn mark_cdata(&self, node: NodeId) {
+        self.inner.borrow_mut().node_generations.get_or_insert_with(Default::default).cdata_sections.insert(node);
+    }
+
+    pub fn new_detached_document(&self) -> NodeId {
+        let id = self.new_node(NodeData::Document);
+        self.inner.borrow_mut().node_generations.get_or_insert_with(Default::default).detached_documents.insert(id);
+        id
+    }
+
+    pub(crate) fn is_document_root(&self, id: NodeId) -> bool {
+        id == self.document() || self.inner.borrow().node_generations.as_ref().is_some_and(|g| g.detached_documents.contains(&id))
+    }
+
+    pub fn new_cdata(&self, contents: String) -> NodeId {
+        let node = self.new_node(NodeData::Text { contents });
+        self.mark_cdata(node);
+        node
     }
 
     pub fn has_parser_started_scripts(&self) -> bool {
@@ -701,6 +965,7 @@ impl DomTree {
             id: root,
             host,
             mode,
+            options: ShadowRootOptions::default(),
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
@@ -710,7 +975,28 @@ impl DomTree {
             .and_then(|node| node.as_ref())
             .is_some_and(|node| node.connected);
         Self::set_subtree_connected(&mut inner, root, connected);
+        inner.changed(host);
         Ok(())
+    }
+
+    pub fn set_shadow_options(&self, root: NodeId, options: ShadowRootOptions) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(info) = inner.shadow_roots.get_mut(&root) {
+            info.options = options;
+            let host = info.host;
+            inner.changed(host);
+        }
+    }
+
+    fn copy_shadow_children(
+        &self, host: NodeId, source: &DomTree, root: ShadowRoot, stack: &mut Vec<(NodeId, NodeId)>,
+    ) {
+        if let Ok(copy) = self.attach_shadow_root(host, root.mode) {
+            self.set_shadow_options(copy, root.options);
+            for child in source.children(root.id).into_iter().rev() {
+                stack.push((copy, child));
+            }
+        }
     }
 
     /// Return the native root hosted by `host`, including closed roots. Web API
@@ -792,7 +1078,7 @@ impl DomTree {
             .is_some_and(|node| node.first_child.is_none())
             && !inner.shadow_roots_by_host.contains_key(&root);
         if is_leaf {
-            if !connected { Self::clear_cssom_stylesheet_inner(inner, root); }
+            if !connected { Self::disconnect_element_state(inner, root); }
             if let Some(Some(node)) = inner.nodes.get_mut(root.index()) {
                 node.connected = connected;
             }
@@ -805,7 +1091,7 @@ impl DomTree {
             if !seen.insert(node_id) {
                 continue;
             }
-            if !connected { Self::clear_cssom_stylesheet_inner(inner, node_id); }
+            if !connected { Self::disconnect_element_state(inner, node_id); }
             let (mut child, shadow_root) = match inner
                 .nodes
                 .get_mut(node_id.index())
@@ -911,20 +1197,17 @@ impl DomTree {
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
-        let id = if let Some(slot) = inner.free_list.pop() {
-            let generations = inner.node_generations
-                .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
-            generations.next = generations.next.wrapping_add(1).max(1);
-            let generation = generations.next;
-            generations.reused.insert(NodeId(slot), generation);
-            NodeId(slot)
-        } else {
-            let idx = inner.nodes.len() as u32;
-            inner.nodes.push(None);
-            NodeId(idx)
-        };
+        let id = inner.allocate_node_slot();
 
-        if let NodeData::Element { ref attrs, .. } = data {
+        if let NodeData::Element { ref attrs, ref name, .. } = data {
+            if name.ns == html5ever::ns!(html) {
+                if let Some(is) = attrs.iter().find(|a| a.name.ns.as_ref().is_empty() && a.name.local.as_ref() == "is") {
+                    inner.is_values.insert(id, is.value.clone());
+                }
+            }
+            if attrs.iter().any(|attr| attr.name.ns.as_ref().is_empty() && attr.name.local.as_ref() == "autofocus") {
+                inner.autofocus_candidates.push(id);
+            }
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "id") {
                 // Keep the FIRST element created with a given id. Parse order is
                 // document order, so getElementById / querySelector('#id') return
@@ -943,6 +1226,7 @@ impl DomTree {
             next_sibling: None,
             data,
         });
+        inner.index_svg_animation(id);
         id
     }
 
@@ -997,13 +1281,19 @@ impl DomTree {
         } else {
             None
         };
+        let previous = inner.nodes.get(id.index())?.as_ref()?.svg_animation_href().and_then(|s| s.strip_prefix('#')).map(str::to_owned);
         let result = inner.nodes.get_mut(id.index())?.as_mut().map(f);
+        if previous.as_deref() != inner.nodes[id.index()].as_ref()?.svg_animation_href().and_then(|s| s.strip_prefix('#')) {
+            if let Some(fragment) = previous { inner.unindex_svg_animation(id, &fragment); }
+            inner.index_svg_animation(id);
+        }
         if !inner.parser_form_owners.is_empty() && inner.parser_form_owners.contains_key(&id)
             && inner.nodes.get(id.index())?.as_ref()?.get_attribute("form") != old_form.as_deref() {
             inner.parser_form_owners.remove(&id);
         }
         let ownership_changed = form_cache_active
             && inner.nodes.get(id.index()).and_then(Option::as_ref).map(FormOwnershipKey::of) != old_key;
+        inner.changed(id);
         drop(inner);
         if ownership_changed { self.invalidate_form_caches(); }
         result
@@ -1094,6 +1384,7 @@ impl DomTree {
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, child_id, true);
         }
+        inner.changed(parent_id);
     }
 
     pub fn insert_before(&self, existing_id: NodeId, new_sibling_id: NodeId) {
@@ -1179,6 +1470,7 @@ impl DomTree {
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, new_sibling_id, true);
         }
+        inner.changed(parent_id);
     }
 
     pub fn detach(&self, node_id: NodeId) {
@@ -1208,6 +1500,9 @@ impl DomTree {
                 !Self::ordinary_ancestor(nodes, node_id, *control)
                     && !Self::ordinary_ancestor(nodes, node_id, *form)
             });
+        }
+        if parent_id.is_some() {
+            inner.changed(node_id);
         }
         if disconnect && inner
             .nodes
@@ -1280,7 +1575,7 @@ impl DomTree {
     }
 
     pub fn remove(&self, node_id: NodeId) {
-        let nodes_to_remove = self.inclusive_owned_subtrees(node_id);
+        let nodes_to_remove = self.inclusive_owned_subtrees(node_id, false);
         if nodes_to_remove.is_empty() {
             return;
         }
@@ -1323,11 +1618,26 @@ impl DomTree {
                 !freed.contains(control) && !freed.contains(form)
             });
         }
+        if !inner.autofocus_candidates.is_empty() {
+            let freed: HashSet<_> = nodes_to_remove.iter().copied().collect();
+            inner.autofocus_candidates.retain(|id| !freed.contains(id));
+        }
         for id in nodes_to_remove {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.form_controls.remove(&id);
+                inner.custom_states.remove(&id);
+                inner.is_values.remove(&id);
+                inner.form_associated.remove(&id);
+                if inner.focused == Some(id) { inner.focused = None; }
                 if let Some(metadata) = inner.node_generations.as_mut() {
                     metadata.parser_started_scripts.remove(&id);
+                    metadata.cdata_sections.remove(&id);
+                    metadata.detached_documents.remove(&id);
+                    metadata.svg_view_scales.remove(&id);
+                    if let Some(addresses) = metadata.adopted.as_mut() { addresses.remove(id); }
+                }
+                if let Some(fragment) = inner.nodes[id.index()].as_ref().and_then(Node::svg_animation_href).and_then(|s| s.strip_prefix('#')).map(str::to_owned) {
+                    inner.unindex_svg_animation(id, &fragment);
                 }
                 inner.nodes[id.index()] = None;
                 inner.free_list.push(id.0);
@@ -1336,9 +1646,9 @@ impl DomTree {
     }
 
     /// Collect an ordinary subtree plus every shadow tree owned by a host in
-    /// that subtree. This is used only by the arena-freeing path; normal DOM
+    /// that subtree. Normal DOM
     /// traversal must remain tree-scoped and therefore never follows host edges.
-    fn inclusive_owned_subtrees(&self, node_id: NodeId) -> Vec<NodeId> {
+    fn inclusive_owned_subtrees(&self, node_id: NodeId, include_templates: bool) -> Vec<NodeId> {
         let inner = self.inner.borrow();
         if !inner
             .nodes
@@ -1364,10 +1674,11 @@ impl DomTree {
             };
             result.push(current);
 
-            if let Some(root) = inner.shadow_roots_by_host.get(&current) {
-                stack.push(*root);
+            if include_templates {
+                if let NodeData::Element { template_contents: Some(contents), .. } = node.data {
+                    stack.push(contents);
+                }
             }
-
             let mut children = Vec::new();
             let mut child = node.first_child;
             while let Some(child_id) = child {
@@ -1382,8 +1693,33 @@ impl DomTree {
                     .and_then(|entry| entry.next_sibling);
             }
             stack.extend(children.into_iter().rev());
+            if let Some(root) = inner.shadow_roots_by_host.get(&current) {
+                stack.push(*root);
+            }
         }
         result
+    }
+
+    pub fn elements_by_tag(&self, root: NodeId, name: &str, namespace: Option<&str>, html: bool) -> Vec<NodeId> {
+        let folded = (html && namespace.is_none()).then(|| name.to_ascii_lowercase());
+        self.descendants(root).into_iter().filter(|&id| self.with_node(id, |node| {
+            let Some(tag) = node.as_element() else { return false };
+            if let Some(ns) = namespace {
+                return (ns == "*" || tag.ns.as_ref() == ns) && (name == "*" || tag.local.as_ref() == name);
+            }
+            if name == "*" { return true; }
+            let query = if tag.ns == ns!(html) { folded.as_deref().unwrap_or(name) } else { name };
+            match &tag.prefix {
+                None => tag.local.as_ref() == query,
+                Some(prefix) => query.split_once(':') == Some((prefix.as_ref(), tag.local.as_ref())),
+            }
+        }).unwrap_or(false)).collect()
+    }
+
+    pub fn shadow_including_elements(&self, root: NodeId, names: &HashSet<String>) -> Vec<NodeId> {
+        self.inclusive_owned_subtrees(root, false).into_iter().skip(1)
+            .filter(|&id| self.with_node(id, |node| node.as_element().is_some_and(|name|
+                name.ns == ns!(html) && names.contains(name.local.as_ref()))).unwrap_or(false)).collect()
     }
 
     /// Find an immediate child without allocating a child-list snapshot.
@@ -1562,8 +1898,9 @@ impl DomTree {
             .map(|name| name.local.as_ref())
     }
 
-    fn is_listed_control(node: &Node) -> bool {
+    fn is_listed_control(inner: &DomTreeInner, id: NodeId, node: &Node) -> bool {
         matches!(Self::html_tag(node), Some("button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"))
+            || inner.form_associated.contains(&id)
     }
 
     // One borrowed preorder walk, carrying the nearest form rather than doing
@@ -1604,7 +1941,7 @@ impl DomTree {
     pub fn form_owner(&self, control: NodeId) -> Option<NodeId> {
         let inner = self.inner.borrow();
         let node = inner.nodes.get(control.index())?.as_ref()?;
-        if Self::is_listed_control(node) {
+        if Self::is_listed_control(&inner, control, node) {
             if let Some(id) = node.get_attribute("form").filter(|_| node.connected) {
                 if id.is_empty() { return None; }
                 let root = Self::ordinary_root(&inner, control)?;
@@ -1667,7 +2004,7 @@ impl DomTree {
             if first_id.is_none() && id.is_some() && node.is_element() && node.get_attribute("id") == id {
                 first_id = Some(nid);
             }
-            if Self::is_listed_control(node) {
+            if Self::is_listed_control(&inner, nid, node) {
                 if let Some(attribute) = node.get_attribute("form").filter(|_| node.connected) {
                     if Some(attribute) == id { candidates.push((nid, true)); }
                 } else {
@@ -2136,6 +2473,7 @@ impl DomTree {
                 if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
                     if let NodeData::Text { contents } = &mut node.data {
                         contents.push_str(text);
+                        inner.changed(last_child_id);
                         return;
                     }
                 }
@@ -2186,33 +2524,41 @@ impl DomTree {
     /// element type and namespace. Template contents are stored in a separate
     /// document node and therefore need their own remapped clone.
     pub fn clone_node(&self, source_node_id: NodeId, deep: bool) -> Option<NodeId> {
-        // DOM cloneNode is not defined for ShadowRoot nodes. A host clone keeps
-        // its light subtree only; the separate registry means the shadow root
-        // is naturally omitted from that traversal.
-        if self.is_shadow_root(source_node_id) {
+        self.clone_node_from(self, source_node_id, deep)
+    }
+
+    pub fn clone_node_from(&self, source: &DomTree, source_node_id: NodeId, deep: bool) -> Option<NodeId> {
+        self.clone_node_with(source, source_node_id, deep, |_, _| {})
+    }
+
+    pub fn clone_node_with(&self, source: &DomTree, source_node_id: NodeId, deep: bool,
+        mut copied: impl FnMut(NodeId, NodeId)) -> Option<NodeId> {
+        if source.is_shadow_root(source_node_id) {
             return None;
         }
-        let source_data = self.get_node(source_node_id)?.data;
+        let source_data = source.get_node(source_node_id)?.data;
         let cloned_root = self.new_node(source_data);
-        if let Some(mut state) = self.form_control_state(source_node_id) {
-            state.indeterminate = false;
+        copied(source_node_id, cloned_root);
+        self.set_custom_element_is(cloned_root, source.custom_element_is(source_node_id));
+        if let Some(state) = source.form_control_state(source_node_id) {
             self.update_form_control_state(cloned_root, |control| *control = state);
         }
         let mut stack = Vec::new();
-        self.prepare_cloned_children(source_node_id, cloned_root, deep, &mut stack);
+        self.prepare_cloned_children(source, source_node_id, cloned_root, deep, &mut stack);
 
         while let Some((dest_parent, source_node)) = stack.pop() {
-            let source_data = match self.get_node(source_node) {
+            let source_data = match source.get_node(source_node) {
                 Some(node) => node.data,
                 None => continue,
             };
             let cloned_node = self.new_node(source_data);
-            if let Some(mut state) = self.form_control_state(source_node) {
-                state.indeterminate = false;
+            copied(source_node, cloned_node);
+            self.set_custom_element_is(cloned_node, source.custom_element_is(source_node));
+            if let Some(state) = source.form_control_state(source_node) {
                 self.update_form_control_state(cloned_node, |control| *control = state);
             }
             self.append_child(dest_parent, cloned_node);
-            self.prepare_cloned_children(source_node, cloned_node, true, &mut stack);
+            self.prepare_cloned_children(source, source_node, cloned_node, true, &mut stack);
         }
 
         Some(cloned_root)
@@ -2220,12 +2566,19 @@ impl DomTree {
 
     fn prepare_cloned_children(
         &self,
+        source: &DomTree,
         source_node: NodeId,
         cloned_node: NodeId,
         deep: bool,
         stack: &mut Vec<(NodeId, NodeId)>,
     ) {
-        let source_contents = self
+        if source.is_cdata(source_node) { self.mark_cdata(cloned_node); }
+        if let Some(info) = source.shadow_root(source_node).and_then(|r| source.shadow_root_info(r)) {
+            if info.options.clonable {
+                self.copy_shadow_children(cloned_node, source, info, stack);
+            }
+        }
+        let source_contents = source
             .with_node(source_node, |node| match &node.data {
                 NodeData::Element { template_contents, .. } => *template_contents,
                 _ => None,
@@ -2240,14 +2593,14 @@ impl DomTree {
                 }
             });
             if deep {
-                for child in self.children(source_contents).into_iter().rev() {
+                for child in source.children(source_contents).into_iter().rev() {
                     stack.push((cloned_contents, child));
                 }
             }
         }
 
         if deep {
-            for child in self.children(source_node).into_iter().rev() {
+            for child in source.children(source_node).into_iter().rev() {
                 stack.push((cloned_node, child));
             }
         }
@@ -2280,6 +2633,8 @@ impl DomTree {
             };
 
             let new_id = self.new_node(node_data);
+            if source.is_cdata(src_id) { self.mark_cdata(new_id); }
+            self.set_custom_element_is(new_id, source.custom_element_is(src_id));
             if parser_started {
                 self.mark_parser_script_started(new_id);
             }
@@ -2321,6 +2676,9 @@ impl DomTree {
                 }
             }
 
+            if let Some(info) = source.shadow_root(src_id).and_then(|r| source.shadow_root_info(r)) {
+                self.copy_shadow_children(new_id, source, info, &mut stack);
+            }
             for child_id in source.children(src_id).into_iter().rev() {
                 stack.push((new_id, child_id));
             }
@@ -2330,7 +2688,8 @@ impl DomTree {
 
     pub fn len(&self) -> usize {
         let inner = self.inner.borrow();
-        inner.nodes.len() - inner.free_list.len()
+        let reserved = inner.node_generations.as_ref().and_then(|meta| meta.adopted.as_ref()).map_or(0, |a| a.reserved);
+        inner.nodes.len() - inner.free_list.len() - reserved
     }
 
     // Number of node slots (live plus freed), i.e. the same upper bound
@@ -2483,6 +2842,30 @@ mod tests {
         tree.detach(first);
         assert_eq!(tree.find_child(parent, Node::is_element), Some(last));
         assert_eq!(tree.find_child(NodeId::new(u32::MAX), |_| true), None);
+    }
+
+    #[test]
+    fn live_mutations_count_changes_to_the_connected_document_only() {
+        let tree = crate::parse_html("<!doctype html><main id='root'><p>text</p><template id='t'></template></main>");
+        let root = tree.get_element_by_id("root").unwrap();
+        let template = tree.get_element_by_id("t").unwrap();
+        let start = tree.live_mutations();
+        assert!(tree.is_inclusive_ancestor(tree.document(), root));
+        assert!(tree.next_in_subtree(tree.document(), root).is_some());
+        let _ = (tree.children(root), tree.form_owner(root), tree.template_contents(template));
+        let detached = element(&tree, "div");
+        let child = element(&tree, "span");
+        tree.append_child(detached, child);
+        tree.with_node_mut(child, |node| node.set_attribute("class", "x".into()));
+        tree.set_custom_state(detached, "on", true);
+        tree.detach(child);
+        assert_eq!(tree.live_mutations(), start);
+        tree.append_child(root, detached);
+        assert_eq!(tree.live_mutations(), start + 1);
+        tree.with_node_mut(detached, |node| node.set_attribute("class", "y".into()));
+        tree.set_quirks(true);
+        tree.detach(detached);
+        assert_eq!(tree.live_mutations(), start + 4);
     }
 
     #[test]
@@ -2840,6 +3223,7 @@ mod tests {
                 id: root,
                 host,
                 mode: ShadowRootMode::Closed,
+                options: ShadowRootOptions::default(),
             })
         );
         assert!(tree.is_shadow_root(root));
@@ -3154,6 +3538,32 @@ mod tests {
         let clone = tree.clone_node(host, true).expect("host itself is clonable");
         assert_eq!(tree.shadow_root(clone), None);
         assert_eq!(tree.children(clone).len(), 1);
+    }
+
+    #[test]
+    fn adoption_moves_shadow_and_template_contents_into_local_slots() {
+        let origin = crate::parse_html("<main><div id=host><template><span>inside</span></template></div></main>");
+        let dest = crate::parse_html("<p>unrelated</p>");
+        let host = origin.get_element_by_id("host").unwrap();
+        let template = origin.children(host)[0];
+        let contents = origin.template_contents(template).unwrap();
+        let child = origin.children(contents)[0];
+        let shadow = origin.attach_shadow_root(host, ShadowRootMode::Closed).unwrap();
+        let script = element(&origin, "script");
+        origin.append_child(shadow, script);
+        origin.mark_parser_script_started(script);
+        origin.set_custom_state(host, "active", true);
+        assert!(dest.adopt_from(&origin, shadow).is_none());
+        let unrelated = dest.children(dest.document());
+        let pairs: HashMap<_, _> = dest.adopt_from(&origin, host).unwrap().into_iter().collect();
+        for &old in pairs.keys() { assert!(origin.get_node(old).is_none()); }
+        assert_eq!(dest.children(dest.document()), unrelated);
+        assert_eq!(dest.children(pairs[&host]), [pairs[&template]]);
+        assert_eq!(dest.template_contents(pairs[&template]), Some(pairs[&contents]));
+        assert_eq!(dest.children(pairs[&contents]), [pairs[&child]]);
+        assert_eq!(dest.shadow_root(pairs[&host]), Some(pairs[&shadow]));
+        assert!(dest.parser_script_already_started(pairs[&script]));
+        assert!(dest.has_custom_state(pairs[&host], "active"));
     }
 
     #[test]

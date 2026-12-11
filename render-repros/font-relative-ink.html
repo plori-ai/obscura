@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Foreground and background colour channels use their computed font metrics</title>
+<style>
+html { font: 17px/41px serif }
+body { font-size: 23px }
+p { display: inline-block; padding: 12px; color: rgb(calc(3em / 1px) 10 20);
+    background-color: rgb(calc(3em / 1px) 10 20) }
+#first { font-size: 11px }
+#second { font-size: 29px }
+</style>
+<p id="first">Small text</p><p id="second">Large text</p>

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; background: #f4f1e8 }
+svg { font: 700 34px Arial, sans-serif; fill: #173638 }
+.tracking { letter-spacing: 3px }
+.tight { letter-spacing: -2px }
+.words { word-spacing: 6px }
+</style>
+<svg width="840" height="360">
+  <defs>
+    <symbol id="caption" viewBox="0 0 350 60">
+      <text x="12" y="37">SHARED SCALE</text>
+    </symbol>
+  </defs>
+  <text x="24" y="55">DOOR VISITS</text>
+  <text x="430" y="55" text-anchor="middle">DOOR VISITS</text>
+  <text x="824" y="55" text-anchor="end">DOOR VISITS</text>
+  <g class="tracking">
+    <text x="24" y="109">DOOR VISITS</text>
+    <text x="430" y="109" text-anchor="middle">DOOR VISITS</text>
+    <text x="824" y="109" text-anchor="end">DOOR VISITS</text>
+  </g>
+  <text x="24" y="175">DOOR <tspan class="tracking words">VISITS</tspan></text>
+  <text x="790" y="175" class="tight words" text-anchor="end">SHARED SCALE</text>
+  <text x="24" y="235" letter-spacing=".09em" dx="0 2 -1">DOOR VISITS</text>
+  <text x="790" y="235" text-anchor="end" letter-spacing=".09em" textLength="300">SHARED SCALE</text>
+  <use href="#caption" x="12" y="276" width="350" height="60"/>
+  <use href="#caption" x="390" y="276" width="350" height="60" class="tracking"/>
+</svg>

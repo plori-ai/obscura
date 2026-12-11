@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin: 0; background: white; font: 16px sans-serif }
+#owner { position: absolute; left: 10px; top: 10px; width: 180px; height: 40px; background: #eef }
+#space { display: inline-block; width: 10px; height: 10px; opacity: 0; background: red }
+#mover { position: absolute; left: 10px; top: 80px; width: 10px; height: 10px; background: blue }
+</style>
+<div id="owner"><span id="space"></span>Hello text</div><div id="mover"></div>
+<script>
+window.DUR = 0.5;
+window.FPS = 30;
+window.READY = Promise.resolve();
+const space = document.getElementById('space');
+const mover = document.getElementById('mover');
+window.seek = time => {
+    const frame = Math.round(time * 30);
+    space.style.width = (10 + frame * 5) + 'px';
+    mover.style.left = (10 + frame) + 'px';
+};
+</script>

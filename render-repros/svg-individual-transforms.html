@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Individual transform properties on SVG shapes</title>
+<style>
+  body { margin: 0; background: white }
+  svg { display: block }
+  .fill { transform-box: fill-box }
+</style>
+<svg width="400" height="100">
+  <rect id="rotate" class="fill" x="10" y="10" width="40" height="20" fill="black" style="rotate: 90deg"/>
+  <rect id="scale" class="fill" x="110" y="10" width="40" height="20" fill="black" style="transform-origin: center; scale: 2"/>
+  <rect id="translate" x="210" y="10" width="40" height="20" fill="black" style="translate: 20px 30px"/>
+  <rect id="combined" class="fill" x="310" y="10" width="40" height="20" fill="black" style="transform-origin: 50% 50%; rotate: 45deg; transform: translate(10px, 10px)"/>
+  <image id="image" class="fill" x="10" y="60" width="40" height="20" style="transform-origin: 25% 75%; rotate: 90deg"/>
+</svg>

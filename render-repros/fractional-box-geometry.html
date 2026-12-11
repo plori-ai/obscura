@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: white }
+  .box { box-sizing: border-box; width: 20.49px; height: 11.5px; background: red; border: 1px solid blue }
+  #a, #b { position: absolute; top: 3.41px }
+  #a { left: 3.5px }
+  #b { left: 34.49px }
+  section { position: absolute; left: 4.42px; width: 100px }
+  #block { top: 34.4px }
+  #flex { top: 55.5px; display: flex; justify-content: center }
+  #grid { top: 78.4px; display: grid; grid-template-columns: repeat(3, 1fr) }
+  #grid .box { width: auto }
+  #grow { top: 540px; display: flex }
+  #grow i { flex: 1 }
+  .distribute { position: absolute; left: 640px; top: 540px; display: flex; width: 40.7px; justify-content: space-between }
+  .distribute i { width: 5px; min-height: 5px }
+  #lines, #stretch { width: 5px; height: 40.1px; flex-wrap: wrap }
+  #lines { left: 700px; height: 40.7px; align-content: space-between }
+  #stretch { left: 740px; align-content: stretch }
+  #scroll { overflow: auto; position: absolute; top: 103.6px; left: 3.6px; width: 20.49px; height: 11.5px }
+  #scroll div { width: 30.6px; height: 5px }
+  img { position: absolute; left: 3.6px; top: 132.4px; width: 20.49px; height: 10.4px }
+  article { position: absolute; top: 160px; width: 720px; display: flex; flex-direction: column; align-items: center }
+  #title { font: bold 76px "Liberation Serif", serif; letter-spacing: .02em }
+  #anonymous { position: absolute; top: 260px; width: 1280px; display: flex; justify-content: center; font: bold 46px "Liberation Sans", sans-serif }
+  #absolute { position: absolute; left: 64px; top: 340px; font: bold 40px "DejaVu Sans", sans-serif; letter-spacing: .5px }
+  #caption { position: absolute; left: 71.42px; top: 420.41px; font: 40px/1.18 "Liberation Serif", serif; letter-spacing: -1.15px }
+  #tile { position: absolute; top: 490px; left: 575.375px; display: inline-flex; width: 73px; padding: 0 5.22px; border: 1px solid blue }
+</style>
+<div id="a" class="box"></div><div id="b" class="box"></div>
+<section id="block"><div class="box"></div></section>
+<section id="flex"><div class="box"></div></section>
+<section id="grid"><div></div><div class="box"></div></section>
+<div id="scroll"><div></div></div>
+<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3Cpath fill='lime' d='M0 0h1v1H0z'/%3E%3C/svg%3E">
+<article><div id="title">Study copies.</div></article>
+<div id="anonymous">The mainland clock reads three hours later: 3 PM.</div>
+<div id="absolute">One day was dry. One day was never measured.</div>
+<div id="caption">Across the water.</div>
+<div id="tile">R</div>
+
+<section id="grow"><i id="first"></i><i id="middle"></i><i id="last"></i></section>
+<div class="distribute" id="spaces"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i id="spaces-last"></i></div>
+<div class="distribute" id="lines"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i id="lines-last"></i></div>
+<div class="distribute" id="stretch"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i id="stretch-last"></i></div>

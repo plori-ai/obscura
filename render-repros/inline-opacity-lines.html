@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nested inline opacity across lines</title>
+<style>
+  body { margin: 0; width: 120px; font: 24px/32px sans-serif; background: white }
+  .outer { opacity: .5; background: black; color: white }
+  .inner { opacity: .5 }
+</style>
+<div><span class="outer"><span class="inner">one<br>two</span></span></div>

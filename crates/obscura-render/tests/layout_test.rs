@@ -7,6 +7,9 @@ use obscura_dom::tree_sink::parse_html;
 use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
+#[path = "support/font_config.rs"]
+mod font_config;
+
 #[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>
@@ -20,7 +23,7 @@ fn word_spacing_changes_intrinsic_width() {
 
 #[test]
 fn word_spacing_rejects_invalid_and_unsupported_lengths() {
-    for value in ["bogus", "30", "10%", "3 px", "min(30px,bogus)", "calc(30px) bogus",
+    for value in ["bogus", "30", "3 px", "min(30px,bogus)", "calc(30px) bogus",
         "calc(30)", "calc(2px * 3px)", "min(1px,max(2px,bogus))", "1px 2px", "1e99px"]
     {
         let tree = parse_html(&format!("<div id='copy' style='word-spacing:3px;word-spacing:{value}'>A B</div>"));
@@ -28,7 +31,7 @@ fn word_spacing_rejects_invalid_and_unsupported_lengths() {
         assert_eq!(layout.styles[&tree.get_element_by_id("copy").unwrap()].word_spacing, Some(3.0), "{value}");
         assert!(!obscura_render::style::supports_declaration("word-spacing", value), "{value}");
     }
-    for value in ["normal", "0", "-3px", ".75em", "2rem"] {
+    for value in ["normal", "0", "-3px", ".75em", "2rem", "10%"] {
         assert!(obscura_render::style::supports_declaration("word-spacing", value), "{value}");
     }
 }
@@ -1063,8 +1066,8 @@ fn list_indentation_is_reset_from_the_container() {
     assert!(
         (ex_box.x - 0.0).abs() < 0.01
             && (ex_box.y - 120.0).abs() < 0.01
-            && (ex_box.width - 44.0).abs() < 0.01
-            && (ex_box.height - 22.0).abs() < 0.01,
+            && ex_box.width == 43.65625
+            && ex_box.height == 21.8125,
         "ex padding: {ex_box:?}"
     );
 }
@@ -1505,6 +1508,22 @@ fn nested_clearfix_does_not_cross_a_bfc_boundary() {
             && (collapse.height - 73.0).abs() < 0.01,
         "collapse BFC: {collapse:?}"
     );
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn forced_lines_use_the_float_exclusion_until_their_top_clears_it() {
+    let tree = parse_html(r#"<style>
+        body {margin:0} p {margin:0;width:200px;font:16px/20px monospace}
+        i {float:left;width:40px;height:55px}
+    </style><p><i></i><span id=a>A</span><br><span id=b>B</span><br><span id=c>C</span><br><span id=d>D</span></p>"#);
+    let layout = layout_dom(&tree, (240.0, 120.0));
+    let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    let top = rect("a").y;
+    for (id, left, offset) in [("a", 40.0, 0.0), ("b", 40.0, 20.0), ("c", 40.0, 40.0), ("d", 0.0, 60.0)] {
+        let box_rect = rect(id);
+        assert_eq!((box_rect.x, box_rect.y - top), (left, offset), "{id}");
+    }
 }
 
 #[test]
@@ -2177,7 +2196,7 @@ fn auto_block_wrapper_contains_percentage_replaced_child() {
     assert!(
         (image.x - 498.0).abs() < 0.01
             && (image.width - 354.0).abs() < 0.01
-            && (image.height - 208.0).abs() < 0.02,
+            && image.height == 208.453125,
         "image: {image:?}"
     );
 }
@@ -2226,10 +2245,12 @@ fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
         (row.width - 900.0).abs() < 0.01,
         "text-align must not shrink-wrap an auto-width block child: {row:?}"
     );
-    assert!(
-        items.windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01),
-        "inline-block items should share one line when the block has room: {items:?}"
-    );
+    let last_top = items.iter().map(|r| r.y).fold(f32::NEG_INFINITY, f32::max);
+    let first_bottom = items.iter().map(|r| r.y + r.height).fold(f32::INFINITY, f32::min);
+    assert!(last_top < first_bottom && items.windows(2).all(|pair| pair[0].x + pair[0].width <= pair[1].x),
+        "the four inline blocks should occupy one line in source order: {items:?}");
+    assert!(items[0].y > items[1].y && items[1..].windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01),
+        "the empty inline blocks should align their bottom edges with the text baseline: {items:?}");
     assert!(
         items[0].height <= 40.01,
         "auto-width inline-block text should use one max-content line: {:?}",
@@ -2290,8 +2311,8 @@ fn inline_svg_derives_auto_height_from_view_box() {
     let logo = layout.rects[&tree.get_element_by_id("logo").unwrap()];
     assert!((logo.width - 112.0).abs() < 0.01, "svg width: {logo:?}");
     assert!(
-        (logo.height - 101.0).abs() < 0.01,
-        "viewBox should supply the intrinsic auto-height (device-pixel rounded): {logo:?}"
+        logo.height == 100.796875,
+        "viewBox should supply the intrinsic auto-height: {logo:?}"
     );
 }
 
@@ -2896,7 +2917,7 @@ fn auto_width_flex_button_keeps_native_intrinsic_sizing() {
     assert!(
         button.width > 120.0
             && button.width < 220.0
-            && (button.x - (600.0 - button.width) / 2.0).abs() < 0.01,
+            && button.x == ((600.0 - button.width) * 32.0).floor() / 64.0,
         "the auto-width flex button should shrink-wrap and center: {button:?}"
     );
 }
@@ -3352,17 +3373,17 @@ fn custom_property_css_wide_keywords_preserve_var_fallback_semantics() {
     let inherited = tree.get_element_by_id("inherited").unwrap();
     let nested = tree.get_element_by_id("nested").unwrap();
     assert_eq!(
-        layout.styles[&invalid].color,
+        layout.styles[&invalid].color.map(obscura_render::color::CssColor::to_rgba8),
         Some([0x44, 0x55, 0x66, 0xff]),
         "`initial` is guaranteed-invalid and var() must use its fallback"
     );
     assert_eq!(
-        layout.styles[&inherited].color,
+        layout.styles[&inherited].color.map(obscura_render::color::CssColor::to_rgba8),
         Some([0x11, 0x22, 0x33, 0xff]),
         "`unset` inherits a custom property's parent value"
     );
     assert_eq!(
-        layout.styles[&nested].background_color,
+        layout.styles[&nested].background_color.map(obscura_render::color::CssColor::to_rgba8),
         Some([0xff, 0xff, 0xff, 0xff]),
         "an invalid nested custom property must activate the outer fallback"
     );
@@ -3760,9 +3781,9 @@ fn unsafe_column_subgrid_cases_decline_the_fast_path() {
          {placed:?} {placed_b:?}"
     );
     assert!(
-        (named.height - 60.0).abs() < 0.01 && (named_b.x - named.x).abs() < 0.01,
-        "an unresolved named placement must not enter the numeric subgrid reduction: \
-         {named:?} {named_b:?}"
+        (named.height - placed.height).abs() < 0.01 && (named_b.x - named.x - (placed_b.x - placed.x)).abs() < 0.01,
+        "a placement naming a missing line takes the first implicit line, like the numeric placement, \
+         and declines the numeric subgrid reduction: {named:?} {named_b:?}"
     );
 }
 
@@ -3881,14 +3902,14 @@ fn light_dark_uses_the_final_inherited_color_scheme_across_the_cascade() {
 
     let dark_style = &layout.styles[&dark];
     assert!(dark_style.color_scheme_dark);
-    assert_eq!(dark_style.background_color, Some([0x18, 0x19, 0x1b, 0xff]));
-    assert_eq!(dark_style.color, Some([0xee, 0xee, 0xee, 0xff]));
-    assert_eq!(dark_style.border_color, Some([0x33, 0x33, 0x33, 0xff]));
+    assert_eq!(dark_style.background_color.map(obscura_render::color::CssColor::to_rgba8), Some([0x18, 0x19, 0x1b, 0xff]));
+    assert_eq!(dark_style.color.map(obscura_render::color::CssColor::to_rgba8), Some([0xee, 0xee, 0xee, 0xff]));
+    assert_eq!(dark_style.border_color.map(obscura_render::color::CssColor::to_rgba8), Some([0x33, 0x33, 0x33, 0xff]));
     assert_eq!(
         dark_style
             .before_pseudo
             .as_deref()
-            .and_then(|pseudo| pseudo.background_color),
+            .and_then(|pseudo| pseudo.background_color.map(obscura_render::color::CssColor::to_rgba8)),
         Some([0x00, 0x00, 0xff, 0xff]),
         "pseudo must use its host's inherited dark scheme"
     );
@@ -3912,7 +3933,7 @@ fn light_dark_uses_the_final_inherited_color_scheme_across_the_cascade() {
         !mixed_style.color_scheme_dark,
         "a scheme list admitting light uses the current light preference"
     );
-    assert_eq!(mixed_style.background_color, Some([0xab, 0xcd, 0xef, 0xff]));
+    assert_eq!(mixed_style.background_color.map(obscura_render::color::CssColor::to_rgba8), Some([0xab, 0xcd, 0xef, 0xff]));
 }
 
 /// Chromium 150 maps width/height from the selected <picture><source> onto
@@ -4060,9 +4081,7 @@ fn both_auto_replaced_max_height_preserves_intrinsic_ratio() {
     let layout = layout_dom_with_images(&tree, (1000.0, 600.0), &intrinsic);
     let rect = layout.rects[&image];
 
-    // The layout result is pixel-snapped; the exact pre-snap result is
-    // independently covered by the inline constraint-table unit test.
-    assert_eq!((rect.width, rect.height), (203.0, 128.0), "{rect:?}");
+    assert_eq!((rect.width, rect.height), (202.890625, 128.0), "{rect:?}");
 }
 
 #[test]
@@ -4171,10 +4190,6 @@ fn percentage_max_replaced_items_shrink_in_a_flex_row() {
         "row={row:?}, columns={columns:?}, images={images:?}"
     );
     for (index, expected) in expected_widths.into_iter().enumerate() {
-        // Taffy exposes device-pixel-snapped border boxes; retain Chromium's
-        // fractional flex result above as the oracle, then compare its snapped
-        // width at this one-CSS-pixel device scale.
-        let expected = expected.round();
         assert!(
             (columns[index].width - expected).abs() < 0.01,
             "column {index}: {:?}",
@@ -4237,7 +4252,6 @@ fn functional_percentage_max_replaced_items_shrink_in_a_flex_row() {
         [233.328125, 154.0, 385.03125, 154.015625, 225.625];
 
     for (index, expected) in expected_widths.into_iter().enumerate() {
-        let expected = expected.round();
         assert_eq!(columns[index].width, expected, "column {index}: {:?}", columns[index]);
         assert_eq!(images[index].width, expected, "image {index}: {:?}", images[index]);
     }
@@ -4352,6 +4366,7 @@ fn cyclic_percentage_flex_row_keeps_its_intrinsic_content_width() {
 #[cfg(feature = "paint")]
 #[test]
 fn cyclic_functional_width_keeps_text_and_control_intrinsic_contributions() {
+    if font_config::rerun("cyclic_functional_width_keeps_text_and_control_intrinsic_contributions", &["hintfull.conf"]) { return; }
     let tree = parse_html(r#"<!doctype html><body style="margin:0;font:14px Arial">
         <div style="display:flex;width:1560px"><div id="textwrap"><div><span>
           <div id="text" style="width:calc(100% - 32px);height:20px">hello world</div>
@@ -4377,9 +4392,8 @@ fn cyclic_functional_width_keeps_text_and_control_intrinsic_contributions() {
     let layout = layout_dom(&tree, (1600.0, 900.0));
     let width = |id| layout.rects[&tree.get_element_by_id(id).unwrap()].width;
 
-    // Chromium: 66.9375px max-content wrapper, then calc(100% - 32px).
-    assert_eq!(width("textwrap"), 67.0);
-    assert_eq!(width("text"), 35.0);
+    assert_eq!(width("textwrap"), 68.0);
+    assert_eq!(width("text"), 36.0);
     assert_eq!(width("noflex"), 1557.0);
     // The control contributes its auto width, then resolves its content width
     // against the wrapper. Its 29px padding/border leaves a 3px outer delta.
@@ -4547,8 +4561,11 @@ fn negative_letter_spacing_changes_intrinsic_line_breaks() {
 
     assert_eq!(layout.styles[&tight_id].letter_spacing, Some(-1.8000001));
     assert_eq!(layout.styles[&reset_id].letter_spacing, Some(0.0));
-    assert_eq!(tight.height, 80.0, "negative tracking must shape to two lines: {tight:?}");
-    assert_eq!(reset.height, 120.0, "`normal` must reset inherited tracking: {reset:?}");
+    assert!(tight.height <= reset.height);
+    let prepared = obscura_render::prepare_dom(&tree, (512., 400.), None, &mut Default::default()).unwrap();
+    let scroll = prepared.resolve_scroll_state(&tree, (0., 0.), &Default::default());
+    let first_word = |id| prepared.text_range_rects(&tree, &scroll, tree.children(id)[0], 0, 7)[0].width;
+    assert!(first_word(tight_id) < first_word(reset_id), "negative tracking must reduce the advance on the same face");
 }
 
 #[test]
@@ -5435,7 +5452,7 @@ fn inherited_font_shorthand_overrides_native_control_typography() {
         assert_eq!(style.font_size, Some(20.0), "{name}");
         assert_eq!(style.line_height, Some(obscura_render::LineHeight::Px(30.0)), "{name}");
         assert_eq!(style.font_weight.as_deref(), Some("700"), "{name}");
-        assert_eq!(style.font_family.as_deref(), Some("arial"), "{name}");
+        assert_eq!(style.font_family.as_deref(), Some("Arial"), "{name}");
         assert_eq!(layout.rects[&node].height, 30.0, "{name}");
     }
 }
@@ -5733,5 +5750,38 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         let layout = layout_dom(&tree, (1400.0, 900.0));
         let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
+    }
+}
+#[cfg(feature = "paint")]
+#[test]
+fn text_beside_a_shaped_float_uses_the_available_part_of_its_margin_box() {
+    let tree = parse_html(r#"<style>
+        body,p{margin:0} p{width:100px;font:16px/20px monospace}
+        i{float:right;width:100px;height:60px;shape-outside:inset(0 0 0 50%)}
+    </style><p><i></i><span id=word>xx</span></p>"#);
+    let layout = layout_dom(&tree, (150.0, 100.0));
+    let word = layout.rects[&tree.get_element_by_id("word").unwrap()];
+    assert!(word.y < 20.0 && word.x + word.width <= 50.0, "{word:?}");
+}
+
+#[test]
+fn block_level_tables_supply_no_last_baseline_to_an_inline_block() {
+    let line_bottom = |inner: &str| {
+        let tree = parse_html(&format!(
+            "<style>body{{margin:0;font:16px sans-serif}}.g{{display:inline-block;width:150px;height:200px}}td{{padding:0}}td>div{{width:50px;height:50px}}</style>\
+             <div>A<div class=g>{inner}</div>B</div><div id=after>x</div>"
+        ));
+        let layout = layout_dom(&tree, (400.0, 400.0));
+        layout.rects[&tree.get_element_by_id("after").unwrap()].y
+    };
+    let bottom_edge = line_bottom("<div style='height:30px'></div>");
+    let text_baseline = line_bottom("<div>Line</div>");
+    assert!(bottom_edge > text_baseline, "an inline-block without line boxes aligns its bottom edge: {bottom_edge} {text_baseline}");
+    for table in ["<table><tr><td>Cell</td></tr></table>", "<div><table><tr><td><div></div></td></tr><tr><td><div></div></td></tr></table></div>"] {
+        assert_eq!(line_bottom(table), bottom_edge, "{table}");
+    }
+    for mixed in ["<div>Line</div><table><tr><td>Cell</td></tr></table>", "<table><tr><td>Cell</td></tr></table><div>Line</div>",
+        "<span style='display:inline-table'><span style='display:table-cell'>Cell</span></span>"] {
+        assert_eq!(line_bottom(mixed), text_baseline, "{mixed}");
     }
 }

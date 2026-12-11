@@ -1,9 +1,11 @@
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+#[path = "support/server_ready.rs"]
+mod server_ready;
 
 struct Server(Child, std::path::PathBuf);
 
@@ -31,14 +33,8 @@ async fn first_script_command_on_a_blank_page_has_a_watchdog() {
             .args(["serve", "--host", "127.0.0.1", "--port", "0", "--workers", "1", "--ready-file"])
             .arg(&ready).env("OBSCURA_CDP_COMMAND_TIMEOUT_MS", "100")
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("server"), root);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let address: Value = loop {
-            if let Ok(bytes) = std::fs::read(&ready) { break serde_json::from_slice(&bytes).expect("ready JSON"); }
-            assert!(server.0.try_wait().unwrap().is_none(), "server exited");
-            assert!(Instant::now() < deadline, "server readiness timeout");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), connect_async(format!(
+        let address: Value = server_ready::read(&mut server.0, &ready).await;
+        let (mut socket, _) = tokio::time::timeout(server_ready::HANG_TIMEOUT, connect_async(format!(
             "ws://127.0.0.1:{}/devtools/browser", address["port"],
         ))).await.expect("CDP connection timeout").expect("CDP connection");
 
@@ -74,7 +70,7 @@ async fn response(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     id: u64,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(server_ready::HANG_TIMEOUT, async {
         loop {
             if let Message::Text(text) = socket.next().await.expect("reply").expect("WebSocket frame") {
                 let value: Value = serde_json::from_str(&text).unwrap();

@@ -1,0 +1,35 @@
+<!doctype html>
+<style>
+  #target { opacity: .2; transition: opacity 4s 1s linear }
+  #target.changed { opacity: .8 }
+</style>
+<div id="target"></div>
+<script>
+async function trace() {
+  const e = document.getElementById('target');
+  const log = [];
+  let transition;
+  for (const type of ['transitionrun','transitionstart','transitionend','transitioncancel']) {
+    e.addEventListener(type, event => log.push([event.type, event.elapsedTime, event.animation === transition]));
+  }
+  const frame = () => new Promise(requestAnimationFrame);
+  const sample = async () => { await frame(); await frame(); };
+  getComputedStyle(e).opacity;
+  e.classList.add('changed');
+  transition = e.getAnimations()[0];
+  if (!transition) return 'no transition';
+  transition.pause();
+  await transition.ready;
+  await sample();
+  for (const time of [2500, 6000, 1800, 300, 5800, 3500]) {
+    log.push(time);
+    transition.currentTime = time;
+    await sample();
+  }
+  log.push('cancel');
+  transition.cancel();
+  await sample();
+  return log;
+}
+if (location.hash === '#trace') trace().then(log => { window.traced = log; });
+</script>

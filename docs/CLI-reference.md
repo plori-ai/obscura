@@ -14,7 +14,7 @@ subcommand.
 -v, --verbose                Enable debug logging
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking
+    --stealth                Tracker blocking + Chrome TLS transport
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
@@ -23,6 +23,18 @@ subcommand.
 -h, --help                   Help
 -V, --version                Version
 ```
+
+## `obscura render`
+
+A render-enabled binary can capture a local page to H.264 MP4, check its timeline, or extract a contact sheet. Install `ffmpeg` with libx264 on PATH. Stills also use `ffprobe`.
+
+```sh
+obscura render render-repros/video-frame-invalidation.html out.mp4 --width 640 --height 360
+obscura render --check render-repros/video-frame-invalidation.html --width 640 --height 360
+obscura render --stills out.mp4 --at 0,1,2 --out sheet.jpg
+```
+
+The viewport defaults to 1920 × 1080. Use `--quality draft` for half-size output, `--from` and `--to` for a half-open interval in page seconds, `--frame-rate variable` to omit a frame identical to the one before instead of encoding every frame, and `--stats` for stage times on stderr. The last stdout line is a JSON result. [Video page contract and output format](Video-rendering.md)
 
 ## `obscura fetch <URL>`
 
@@ -41,7 +53,7 @@ Load a URL and print its content or an evaluated expression.
                              (default load)
     --user-agent <UA>        Override the User-Agent
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
 -e, --eval <JS>              Evaluate JS, print the result as JSON
 -o, --output <FILE>          Write to a file instead of stdout
 -s, --screenshot <FILE>      Capture the settled page as PNG (single URL)
@@ -83,7 +95,7 @@ Run the CDP server. Puppeteer and Playwright connect over WebSocket.
     --host <HOST>            Bind host (default 127.0.0.1)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --user-agent <UA>        Override the User-Agent
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --workers <N>            Worker processes (default 1)
     --max-connections <N>    Live CDP connections per worker (default 128; 0 refuses connections)
     --ready-file <PATH>      Publish the bound address after startup (--workers 1)
@@ -115,7 +127,7 @@ Run a JS expression across many URLs in parallel.
     --format <FORMAT>        json or tab-separated text (default json)
     --timeout <SECONDS>      Per-URL timeout (default 60)
     --proxy <URL>            HTTP or SOCKS5 proxy
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
 -q, --quiet                  Suppress logs unless overridden by --verbose or RUST_LOG
 -v, --verbose                Enable debug logging
@@ -142,7 +154,7 @@ Run obscura as an MCP server.
     --port <PORT>            HTTP port (default 3000)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --user-agent <UA>        Override the User-Agent
-    --stealth                Consistent browser fingerprint + tracker blocking (global)
+    --stealth                Tracker blocking + Chrome TLS transport (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
 -v, --verbose                Enable debug logging
 ```

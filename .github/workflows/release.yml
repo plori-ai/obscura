@@ -66,7 +66,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev
+          sudo apt-get install -y cmake
+          bash scripts/ci/install_linux_skia_tools.sh
 
       - name: Configure libclang (macOS)
         if: runner.os == 'macOS'
@@ -80,11 +81,28 @@ jobs:
           echo "CXXFLAGS=-isystem $SDK_PATH/usr/include/c++/v1" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=$XCODE_PATH/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
 
-      - name: Configure libclang (Windows)
+      - name: Configure native build tools (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ build tools were not found' }
+          "VCINSTALLDIR=$(Join-Path $installation 'VC')" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Provision pinned raster source
+        shell: bash
+        run: |
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" scripts/ci/provision_skia.py "$RUNNER_TEMP/obscura-native" >> "$GITHUB_ENV"
+
+      # Reads the dependency graph for THIRD-PARTY-LICENSES. Not linked into
+      # the binaries. Built from source because no prebuilt 0.9 binary exists
+      # for every runner (x86_64 macOS has none); the binary needs the `cli`
+      # feature.
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
 
       - name: Build no-render release binary
         run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --no-default-features
@@ -115,7 +133,7 @@ jobs:
           fi
 
       - name: Build render-enabled release binary
-        run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render
+        run: cargo build --locked --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render
 
       - name: Stage default release binary
         shell: bash
@@ -128,8 +146,19 @@ jobs:
             cp "$BIN_DIR/obscura" "$BIN_DIR/obscura-worker" dist/default/
           fi
 
+      - name: Build x86-64-v3 render-enabled release binary
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_TARGET_DIR: target-v3
+        run: cargo build --locked --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bin obscura --features render
+
+      - name: Stage x86-64-v3 render-enabled release binary
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cp target-v3/${{ matrix.target }}/release-dist/obscura dist/default/obscura-v3
+
       - name: Build render-enabled stealth release binary
-        run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render,stealth
+        run: cargo build --locked --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render,stealth
 
       - name: Stage stealth release binary
         shell: bash
@@ -141,6 +170,29 @@ jobs:
           else
             cp "$BIN_DIR/obscura" "$BIN_DIR/obscura-worker" dist/stealth/
           fi
+
+      - name: Build x86-64-v3 render-enabled stealth release binary
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_TARGET_DIR: target-v3
+        run: cargo build --locked --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bin obscura --features render,stealth
+
+      - name: Stage x86-64-v3 render-enabled stealth release binary
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cp target-v3/${{ matrix.target }}/release-dist/obscura dist/stealth/obscura-v3
+
+      - name: Stage licence notices
+        # Every archive carries LICENSE, NOTICE and THIRD-PARTY-LICENSES next
+        # to the executables. The notice file covers all features of the
+        # target, so the four variants share it.
+        shell: bash
+        run: |
+          cargo about generate --fail --format json -c scripts/ci/about.toml --all-features --locked \
+            --target ${{ matrix.target }} -m crates/obscura-cli/Cargo.toml -o about.json
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" scripts/ci/third_party_licenses.py --about-json about.json \
+            --stage dist/default dist/stealth dist/no-render dist/no-render-stealth
 
       - name: Smoke test release binaries (V8 snapshot)
         # Run the V8 path once so a release never ships a binary that crashes at
@@ -161,6 +213,13 @@ jobs:
             test -s smoke.png
             rm smoke.png
           done
+          for VARIANT in default stealth; do
+            BIN=dist/$VARIANT/obscura-v3
+            [ -f "$BIN" ] || continue
+            "$BIN" fetch "data:text/html,<style>body{margin:0;background:%23123456}</style>" --screenshot smoke.png
+            test -s smoke.png
+            rm smoke.png
+          done
           for VARIANT in no-render no-render-stealth; do
             BIN=dist/$VARIANT/obscura
             [ -f "$BIN.exe" ] && BIN="$BIN.exe"
@@ -174,10 +233,11 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tar czf ${{ matrix.name }}.tar.gz -C dist/default obscura obscura-worker
-          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth obscura obscura-worker
-          tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render obscura obscura-worker
-          tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth obscura obscura-worker
+          FILES="obscura obscura-worker LICENSE NOTICE THIRD-PARTY-LICENSES"
+          tar czf ${{ matrix.name }}.tar.gz -C dist/default $FILES $(cd dist/default && ls obscura-v3 2>/dev/null)
+          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth $FILES $(cd dist/stealth && ls obscura-v3 2>/dev/null)
+          tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render $FILES
+          tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth $FILES
 
       - name: Package and verify Windows runtime dependencies
         if: runner.os == 'Windows'
@@ -234,9 +294,12 @@ jobs:
       - name: Install build and diagnostic tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev gdb
+          sudo apt-get install -y cmake gdb
+          bash scripts/ci/install_linux_skia_tools.sh
+      - name: Provision pinned raster source
+        run: python3 scripts/ci/provision_skia.py "$RUNNER_TEMP/obscura-native" >> "$GITHUB_ENV"
       - name: Build render release
-        run: cargo build --release -p obscura-cli --bins --features render
+        run: cargo build --locked --release -p obscura-cli --bins --features render
       - name: Check native grid redistribution progress
         run: |
           cargo nextest run --manifest-path vendor/taffy/Cargo.toml \

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="local-assets/linked-face.css">
+<style>
+  #sample { font: 32px LinkedRectangle, monospace; }
+</style>
+<span id="sample">AAAA</span>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.seek = () => {};
+  window.READY = (async () => {
+    await document.fonts.ready;
+    if (sample.getBoundingClientRect().width !== 128) {
+      throw new Error("Readiness settled before the used linked face");
+    }
+    const [face] = await document.fonts.load("32px LinkedRectangle");
+    if ([...document.fonts].some(font => font.family === "PrintRectangle")) {
+      throw new Error("A print-only font was exposed in screen media");
+    }
+    if (face?.status !== "loaded" || sample.getBoundingClientRect().width !== 128) {
+      throw new Error("The first layout must use the face from the linked stylesheet");
+    }
+  })();
+</script>

@@ -1,0 +1,32 @@
+<style>
+* { margin: 0 }
+body { background: linear-gradient(140deg, #102030, #304050); color: #eee; font: 13px sans-serif }
+#owner { position: absolute; left: 134.21px; top: 46.71px; width: 73.64px; height: 58.72px; font-size: 11px }
+#mover { position: absolute; left: 81px; top: 9px; width: 11px; height: 10px; background: #689 }
+</style>
+<div id="mover"></div>
+<script>
+window.DUR = 0.5;
+window.FPS = 30;
+window.READY = Promise.resolve();
+const owner = document.createElement('p');
+owner.id = 'owner';
+const block = document.createElement('div');
+block.textContent = 'a';
+block.style.cssText = 'width:72.56px;filter:blur(2.07px);border-radius:9.93px;mask-image:linear-gradient(black,transparent)';
+const inline = document.createElement('span');
+inline.style.cssText = 'width:82.47px;font-size:1.4em';
+const nested = document.createElement('section');
+nested.style.cssText = 'width:76.12px;font-size:11px;mask-image:linear-gradient(black,transparent);filter:blur(1.04px);color:#0cf';
+nested.textContent = 'a';
+inline.append('12', nested);
+owner.append('Longer label text', block, inline);
+document.body.append(owner);
+
+const mover = document.getElementById('mover');
+window.seek = time => {
+    const frame = Math.round(time * 30);
+    inline.style.maskImage = frame % 2 ? 'linear-gradient(black,transparent)' : 'none';
+    mover.style.left = (81 + frame * 3) + 'px';
+};
+</script>

@@ -2,6 +2,7 @@
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::hash::{Hash, Hasher};
 use core::ops::Range;
 use rangemap::RangeMap;
@@ -10,6 +11,23 @@ use smol_str::SmolStr;
 use crate::{CacheKeyFlags, Metrics};
 
 pub use fontdb::{Family, Stretch, Style, Weight};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CssFontMetrics {
+    pub baseline: i32,
+    pub normal_line_height: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CssHyphenation {
+    #[default]
+    Auto,
+    None,
+    Character(alloc::sync::Arc<str>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CssSpaceWrap { #[default] Collapse, Hang, BreakSpaces }
 
 /// CSS-compatible line-breaking policy attached to a rich-text span.
 ///
@@ -20,6 +38,13 @@ pub use fontdb::{Family, Stretch, Style, Weight};
 pub struct CssLineBreak {
     /// Whether soft wrapping is enabled for this span.
     pub wrap: bool,
+    pub anywhere: bool,
+    pub spaces: CssSpaceWrap,
+    pub loose: bool,
+    pub east_asian_hyphens: bool,
+    /// Whether the content language is Chinese or Japanese, which enables the
+    /// language-specific `line-break: loose` opportunities of CSS Text 3.
+    pub chinese_or_japanese: bool,
     /// CSS `word-break` behavior.
     pub word_break: CssWordBreak,
     /// CSS `overflow-wrap` behavior.
@@ -30,6 +55,11 @@ impl Default for CssLineBreak {
     fn default() -> Self {
         Self {
             wrap: true,
+            anywhere: false,
+            spaces: CssSpaceWrap::Collapse,
+            loose: false,
+            east_asian_hyphens: false,
+            chinese_or_japanese: false,
             word_break: CssWordBreak::Normal,
             overflow_wrap: CssOverflowWrap::Normal,
         }
@@ -212,13 +242,12 @@ pub struct Feature {
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct FontFeatures {
     pub features: Vec<Feature>,
+    pub language: Option<rustybuzz::Language>,
 }
 
 impl FontFeatures {
     pub fn new() -> Self {
-        Self {
-            features: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn set(&mut self, tag: FeatureTag, value: u32) -> &mut Self {
@@ -372,6 +401,12 @@ impl Hash for LetterSpacing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NamedFallback {
+    pub font_id: fontdb::ID,
+    pub synthetic_bold: bool,
+}
+
 /// Text attributes
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Attrs<'a> {
@@ -381,6 +416,7 @@ pub struct Attrs<'a> {
     /// A specific database face selected by the caller. Font fallback remains
     /// available when that face does not contain a requested glyph.
     pub font_id_opt: Option<fontdb::ID>,
+    pub named_fallbacks: Option<Arc<[NamedFallback]>>,
     /// High-level CSS `font-weight` coordinate, applied only when the actual
     /// shaped face provides a `wght` axis.
     pub font_weight_axis_opt: Option<VariationValue>,
@@ -400,9 +436,13 @@ pub struct Attrs<'a> {
     /// Additional word-separator advance in EM.
     pub word_spacing_opt: Option<LetterSpacing>,
     pub font_features: FontFeatures,
+    pub css_hyphenation: CssHyphenation,
+    pub shaping_section: usize,
+    pub baseline_shift: VariationValue,
     pub font_variations: FontVariations,
     /// Optional browser-grade line-breaking policy for this text span.
     pub css_line_break: Option<CssLineBreak>,
+    pub css_font_metrics: Option<CssFontMetrics>,
 }
 
 impl<'a> Attrs<'a> {
@@ -414,6 +454,7 @@ impl<'a> Attrs<'a> {
             color_opt: None,
             family: Family::SansSerif,
             font_id_opt: None,
+            named_fallbacks: None,
             font_weight_axis_opt: None,
             font_optical_size_opt: None,
             font_italic_axis: false,
@@ -426,8 +467,11 @@ impl<'a> Attrs<'a> {
             letter_spacing_opt: None,
             word_spacing_opt: None,
             font_features: FontFeatures::new(),
+            css_hyphenation: CssHyphenation::Auto,
+            shaping_section: 0, baseline_shift: VariationValue(0.0),
             font_variations: FontVariations::new(),
             css_line_break: None,
+            css_font_metrics: None,
         }
     }
 
@@ -547,7 +591,14 @@ impl<'a> Attrs<'a> {
     /// Check if this set of attributes can be shaped with another
     pub fn compatible(&self, other: &Self) -> bool {
         self.family == other.family
+            && self.cache_key_flags.contains(CacheKeyFlags::GEOMETRIC_PRECISION)
+                == other.cache_key_flags.contains(CacheKeyFlags::GEOMETRIC_PRECISION)
+            && self.shaping_section == other.shaping_section
+            && self.baseline_shift == other.baseline_shift
+            && self.font_features == other.font_features
+            && self.metrics_opt.map(|m| m.font_size_bits) == other.metrics_opt.map(|m| m.font_size_bits)
             && self.font_id_opt == other.font_id_opt
+            && self.named_fallbacks == other.named_fallbacks
             && self.font_weight_axis_opt == other.font_weight_axis_opt
             && self.font_optical_size_opt == other.font_optical_size_opt
             && self.font_italic_axis == other.font_italic_axis
@@ -585,6 +636,7 @@ pub struct AttrsOwned {
     pub color_opt: Option<Color>,
     pub family_owned: FamilyOwned,
     pub font_id_opt: Option<fontdb::ID>,
+    pub named_fallbacks: Option<Arc<[NamedFallback]>>,
     pub font_weight_axis_opt: Option<VariationValue>,
     pub font_optical_size_opt: Option<VariationValue>,
     pub font_italic_axis: bool,
@@ -599,8 +651,12 @@ pub struct AttrsOwned {
     /// Additional word-separator advance in EM.
     pub word_spacing_opt: Option<LetterSpacing>,
     pub font_features: FontFeatures,
+    pub css_hyphenation: CssHyphenation,
+    pub shaping_section: usize,
+    pub baseline_shift: VariationValue,
     pub font_variations: FontVariations,
     pub css_line_break: Option<CssLineBreak>,
+    pub css_font_metrics: Option<CssFontMetrics>,
 }
 
 impl AttrsOwned {
@@ -609,6 +665,7 @@ impl AttrsOwned {
             color_opt: attrs.color_opt,
             family_owned: FamilyOwned::new(attrs.family),
             font_id_opt: attrs.font_id_opt,
+            named_fallbacks: attrs.named_fallbacks.clone(),
             font_weight_axis_opt: attrs.font_weight_axis_opt,
             font_optical_size_opt: attrs.font_optical_size_opt,
             font_italic_axis: attrs.font_italic_axis,
@@ -621,8 +678,11 @@ impl AttrsOwned {
             letter_spacing_opt: attrs.letter_spacing_opt,
             word_spacing_opt: attrs.word_spacing_opt,
             font_features: attrs.font_features.clone(),
+            css_hyphenation: attrs.css_hyphenation.clone(),
+            shaping_section: attrs.shaping_section, baseline_shift: attrs.baseline_shift,
             font_variations: attrs.font_variations.clone(),
             css_line_break: attrs.css_line_break,
+            css_font_metrics: attrs.css_font_metrics,
         }
     }
 
@@ -631,6 +691,7 @@ impl AttrsOwned {
             color_opt: self.color_opt,
             family: self.family_owned.as_family(),
             font_id_opt: self.font_id_opt,
+            named_fallbacks: self.named_fallbacks.clone(),
             font_weight_axis_opt: self.font_weight_axis_opt,
             font_optical_size_opt: self.font_optical_size_opt,
             font_italic_axis: self.font_italic_axis,
@@ -643,8 +704,11 @@ impl AttrsOwned {
             letter_spacing_opt: self.letter_spacing_opt,
             word_spacing_opt: self.word_spacing_opt,
             font_features: self.font_features.clone(),
+            css_hyphenation: self.css_hyphenation.clone(),
+            shaping_section: self.shaping_section, baseline_shift: self.baseline_shift,
             font_variations: self.font_variations.clone(),
             css_line_break: self.css_line_break,
+            css_font_metrics: self.css_font_metrics,
         }
     }
 }

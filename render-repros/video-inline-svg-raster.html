@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline SVG raster reuse during video capture</title>
+<style>
+  body { margin: 0; }
+  svg { position: absolute; top: 0; left: 0; }
+  aside { position: absolute; inset: 0; z-index: -1; }
+</style>
+<svg width="160" height="120" viewBox="0 0 160 120">
+  <defs><filter id="soft"><feGaussianBlur stdDeviation="2"/></filter></defs>
+  <g filter="url(#soft)"><circle cx="80" cy="60" r="40" fill="#257b91"/></g>
+</svg>
+<aside></aside>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.READY = Promise.resolve();
+  window.seek = t => {
+    document.querySelector('aside').style.backgroundColor = t < .05 ? 'pink' : 'linen';
+    document.querySelector('circle').setAttribute('fill', t < .1 ? '#257b91' : '#833467');
+  };
+  seek(0);
+</script>

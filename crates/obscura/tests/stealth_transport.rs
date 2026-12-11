@@ -6,10 +6,6 @@ use std::time::Duration;
 
 use obscura::Browser;
 
-const STEALTH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
-const ORDINARY_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 fn spawn_server() -> (String, mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -47,29 +43,24 @@ fn spawn_server() -> (String, mpsc::Receiver<String>) {
     (format!("http://{}", addr), request_rx)
 }
 
-async fn navigate_user_agent(stealth: bool) -> String {
+async fn navigation_request(stealth: bool) -> String {
     let (url, request_rx) = spawn_server();
 
     let browser = Browser::builder().stealth(stealth).build().unwrap();
     let mut page = browser.new_page().await.unwrap();
     page.goto(&url).await.unwrap();
 
-    let request = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    request
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find_map(|(name, value)| {
-            name.eq_ignore_ascii_case("user-agent")
-                .then(|| value.trim().to_string())
-        })
-        .expect("request should include a user-agent header")
+    request_rx.recv_timeout(Duration::from_secs(5)).unwrap().to_ascii_lowercase()
 }
 
+// Only the stealth transport adds the emulated Chrome priority header.
 #[tokio::test(flavor = "current_thread")]
 async fn stealth_transport_requires_compile_time_and_runtime_opt_in() {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
-    std::env::set_var("OBSCURA_PROFILE", "0");
+    let user_agent = format!("user-agent: {}\r\n", obscura_net::identity::identity().user_agent).to_ascii_lowercase();
 
-    assert_eq!(navigate_user_agent(true).await, STEALTH_USER_AGENT);
-    assert_eq!(navigate_user_agent(false).await, ORDINARY_USER_AGENT);
+    let stealth = navigation_request(true).await;
+    assert!(stealth.contains(&user_agent) && stealth.contains("priority: u=0, i\r\n"), "{stealth}");
+    let ordinary = navigation_request(false).await;
+    assert!(ordinary.contains(&user_agent) && !ordinary.contains("priority:"), "{ordinary}");
 }

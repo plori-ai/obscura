@@ -163,6 +163,7 @@ cargo build --release -p obscura-cli --bins --features render
 - Keep the JS shim thin. All side effects go through ops.
 - Use async wrappers when validation failures must reject a promise.
 - Match the spec: Web API names and shapes are checked by Puppeteer / Playwright wrappers.
+- Property attributes, accessor and operation names, `Symbol.toStringTag` and the native `toString` text of an interface come from one pass in `crates/obscura-js/js/webidl.js` (Web IDL section 3.7) when the snapshot is built. Write the interface as a class, assign it to the global, and leave those details to the pass. An interface or member installed per page in `__obscura_init` calls `_webIdlGlobal(name)` or `_webIdlMember(holder, key)` itself. Names starting with `_` are treated as internals and keep their shape. `crates/obscura-browser/tests/webidl_shape.rs` checks every interface.
 - DOM mutations go through `op_dom`, not new ops.
 - For events that need to fire across handlers, use the existing `_makeListenerBox` helper in `bootstrap.js`.
 

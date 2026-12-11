@@ -1,9 +1,26 @@
 mod batch;
+mod launcher;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 mod pool;
+#[cfg(feature = "render")]
+mod video_frames;
+#[cfg(feature = "render")]
+mod render;
+#[cfg(feature = "render")]
+mod render_guard;
+#[cfg(feature = "render")]
+mod video_output;
+#[cfg(feature = "render")]
+mod video_nut;
+#[cfg(feature = "render")]
+mod video_media;
+#[cfg(feature = "render")]
+mod video_check;
+#[cfg(feature = "render")]
+mod video_stills;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};
@@ -30,8 +47,9 @@ struct Args {
     #[arg(long, global = true)]
     proxy: Option<String>,
 
-    /// Enable stealth mode (consistent browser fingerprint, and with the
-    /// `stealth` build feature, TLS impersonation plus tracker blocking).
+    /// Enable stealth mode: tracker blocking, and with the `stealth` build
+    /// feature a Chrome TLS and HTTP/2 transport. The reported browser
+    /// identity is the same with and without it.
     /// Global: applies to fetch, serve, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
@@ -41,7 +59,9 @@ struct Args {
     #[arg(long, global = true)]
     obey_robots: bool,
 
-    /// Override the User-Agent sent with every request.
+    /// Override the User-Agent sent with every request and reported by
+    /// navigator.userAgent and Browser.getVersion; the client hints keep
+    /// describing the engine, as with Chrome's --user-agent switch.
     /// Global: applies to fetch, serve, scrape, and mcp. A subcommand-level
     /// --user-agent still wins where one exists.
     #[arg(long, global = true)]
@@ -67,6 +87,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "render")]
+    #[command(hide = true)]
+    VideoFrames(video_frames::VideoArgs),
+    #[cfg(feature = "render")]
+    Render(render::RenderArgs),
+    #[cfg(not(feature = "render"))]
+    #[command(about = "Render a local HTML timeline (requires a render-enabled build)")]
+    Render {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
     Serve {
         #[arg(short, long, default_value_t = 9222)]
         port: u16,
@@ -377,6 +408,7 @@ fn effective_v8_flags(user: Option<&str>) -> String {
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 fn main() -> anyhow::Result<()> {
+    launcher::hop_to_v3_build();
     std::thread::Builder::new()
         .name("obscura-main".to_string())
         // V8 derives its stack guard from the current native thread. Deep but
@@ -397,16 +429,32 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
     }
 }
 
+fn render_invocation() -> bool {
+    use clap::CommandFactory;
+    let command = Args::command();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if !arg.starts_with('-') { return arg == "render"; }
+        if command.get_arguments().any(|option| {
+            option.get_action().takes_values() && (option.get_long().is_some_and(|s| arg.strip_prefix("--") == Some(s))
+                || option.get_short().is_some_and(|s| arg.len() == 2 && arg.ends_with(s)))
+        }) { args.next(); }
+    }
+    false
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|e| {
+        if e.use_stderr() && render_invocation() {
+            println!("{}", serde_json::json!({"ok":false,"error":{"code":"usage","message":e.to_string()}}));
+            std::process::exit(2);
+        }
+        e.exit()
+    });
 
-    // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
-    // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
-    // unset it defaults to UTC for Date while the page layer advertised a different
-    // zone, a cross-surface mismatch fingerprinting scripts flag. Default to
-    // Europe/Berlin; set OBSCURA_TIMEZONE to match the exit IP's region. An existing
-    // TZ from the host is respected.
+    // An explicit zone wins over the host's; V8 reads TZ when it starts.
     // SAFETY: runs before any V8 isolate or worker thread starts, so the env is
     // effectively single threaded here.
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
@@ -415,10 +463,6 @@ async fn run_cli() -> anyhow::Result<()> {
     {
         unsafe {
             std::env::set_var("TZ", tz);
-        }
-    } else if std::env::var_os("TZ").is_none() {
-        unsafe {
-            std::env::set_var("TZ", "Europe/Berlin");
         }
     }
 
@@ -456,6 +500,15 @@ async fn run_cli() -> anyhow::Result<()> {
     let obey_robots = args.obey_robots;
 
     match args.command {
+        #[cfg(feature = "render")]
+        Some(Command::VideoFrames(args)) => video_frames::run(args).await?,
+        #[cfg(feature = "render")]
+        Some(Command::Render(args)) => render::run(args).await,
+        #[cfg(not(feature = "render"))]
+        Some(Command::Render { .. }) => {
+            println!("{}", serde_json::json!({"ok":false,"error":{"code":"engine_failed","message":"Video output requires a render-enabled build."}}));
+            std::process::exit(1);
+        }
         Some(Command::Serve {
             port,
             host,
@@ -474,6 +527,9 @@ async fn run_cli() -> anyhow::Result<()> {
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            if let Some(user_agent) = &user_agent {
+                obscura_net::identity::set_browser_user_agent(user_agent);
+            }
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -515,7 +571,7 @@ async fn run_cli() -> anyhow::Result<()> {
             if stealth {
                 #[cfg(feature = "stealth")]
                 tracing::info!(
-                    "Stealth mode enabled (TLS fingerprint impersonation + tracker blocking)"
+                    "Stealth mode enabled (Chrome TLS transport + tracker blocking)"
                 );
                 #[cfg(not(feature = "stealth"))]
                 tracing::info!("Stealth mode enabled (tracker blocking)");

@@ -84,7 +84,8 @@ impl LayoutGlyph {
             self.glyph_id,
             self.font_size * scale,
             (
-                (self.x + x_offset) * scale + offset.0,
+                crate::GlyphRendering::from_cache_key_flags(self.cache_key_flags)
+                    .origin_x((self.x + x_offset) * scale + offset.0),
                 math::truncf((self.y - y_offset) * scale + offset.1), // Hinting in Y axis
             ),
             self.cache_key_flags,
@@ -138,6 +139,15 @@ impl Display for Wrap {
             Self::Glyph => write!(f, "Character"),
         }
     }
+}
+
+#[derive(Debug, Default, Eq, PartialEq, Clone, Copy)]
+pub enum Justification {
+    #[default]
+    Auto,
+    None,
+    InterWord,
+    InterCharacter,
 }
 
 /// Align or justify

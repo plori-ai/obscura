@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Select children stay inside the closed control</title>
+<style>
+html, body { margin: 0; background: white; font: 16px sans-serif }
+select { position: absolute; width: 140px; top: 10px }
+#plain { left: 10px } #group { left: 170px } #rule { left: 330px }
+hr { border: 3px solid red }
+</style>
+<select id="plain"><option>One</option><option selected>Two</option><option>Three</option></select>
+<select id="group"><optgroup label="Group"><option>One</option><option selected>Two</option></optgroup><option>Three</option></select>
+<select id="rule"><hr><option>One</option><hr><option selected>Two</option><option>Three</option><hr></select>
+<script>
+window.DUR = 2;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = t => { for (const select of document.querySelectorAll('select')) select.style.appearance = t < 1 ? 'auto' : 'base-select'; };
+</script>

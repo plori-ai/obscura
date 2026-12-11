@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8>
+<style>body{margin:0;background:#fff;font:16px sans-serif}#p{position:absolute;left:10px;top:10px;width:180px;height:40px;background:#eef}
+#s{display:inline-block;height:10px;opacity:0;background:red}#m{position:absolute;left:10px;top:80px;width:10px;height:10px;background:blue}</style>
+<div id=p><span id=s style="width:10px"></span>Hello text</div><div id=m></div>
+<script>
+window.DUR=0.5; window.FPS=30; window.READY=Promise.resolve();
+const s=document.getElementById('s'), m=document.getElementById('m');
+const moveSibling = location.hash === '#mover';
+window.seek=t=>{ const i=Math.round(t*30); s.style.width=(10+i*5)+'px'; if (moveSibling) m.style.left=(10+i)+'px'; };
+</script>

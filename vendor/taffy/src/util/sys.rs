@@ -57,7 +57,12 @@ mod std {
     #[must_use]
     #[inline(always)]
     pub(crate) fn round(value: f32) -> f32 {
-        (value + 0.5).floor()
+        ((f64::from(value) + 0.5).floor()) as f32
+    }
+
+    #[inline(always)]
+    pub(crate) fn round_away(value: f64) -> f64 {
+        value.round()
     }
 
     /// Rounds up to the nearest whole number
@@ -142,7 +147,7 @@ mod alloc {
     }
 
     /// Rounds to the nearest whole number
-    pub(crate) use super::polyfill::round;
+    pub(crate) use super::polyfill::{round, round_away};
 
     /// Rounds up to the nearest whole number
     pub(crate) use super::polyfill::ceil;
@@ -209,7 +214,7 @@ mod core {
     }
 
     /// Rounds to the nearest whole number
-    pub(crate) use super::polyfill::round;
+    pub(crate) use super::polyfill::{round, round_away};
 
     /// Computes the absolute value
     pub(crate) use super::polyfill::abs;
@@ -231,6 +236,12 @@ mod core {
 /// Copied from `num-traits` crate
 #[cfg(not(feature = "std"))]
 mod polyfill {
+    pub(crate) fn round_away(value: f64) -> f64 {
+        let fraction = value % 1.0;
+        let whole = value - fraction;
+        if fraction >= 0.5 { whole + 1.0 } else if fraction <= -0.5 { whole - 1.0 } else { whole }
+    }
+
     #[must_use]
     #[inline(always)]
     fn fract(value: f32) -> f32 {

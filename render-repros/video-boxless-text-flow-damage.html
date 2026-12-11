@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body { margin: 0; background: white; font: 14px sans-serif }
+.owner { position: absolute; top: 10px; width: 90px; height: 70px; background: #eef }
+#first { left: 4px }
+#second { left: 110px }
+#space1, #space2 { display: inline-block; width: 10px; height: 10px; opacity: 0; background: red }
+.words { display: inline }
+#mover { position: absolute; left: 10px; top: 100px; width: 10px; height: 10px; background: blue }
+</style>
+<div class="owner" id="first"><span id="space1"></span><span class="words">Hello text held by a span</span></div><div class="owner" id="second"><span id="space2"></span><span class="words"><span class="words">Nested text held by two spans</span></span></div><div id="mover"></div>
+<script>
+window.DUR = 0.5;
+window.FPS = 30;
+window.READY = Promise.resolve();
+const space1 = document.getElementById('space1');
+const space2 = document.getElementById('space2');
+const mover = document.getElementById('mover');
+window.seek = time => {
+    const frame = Math.round(time * 30);
+    space1.style.width = (10 + frame * 5) + 'px';
+    space2.style.width = (10 + frame * 5) + 'px';
+    mover.style.left = (10 + frame) + 'px';
+};
+</script>

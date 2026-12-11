@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS animation event boundaries when seeking and reparenting</title>
+<style>@keyframes drift { from {opacity:.1} to {opacity:.9} }</style>
+<div id="host"><span id="box"></span></div><div id="other"></div>
+<script>
+const events=[];
+const frame=()=>new Promise(requestAnimationFrame);
+window.READY = (async () => {
+  const target=document.getElementById('box');
+  for(const type of ['animationstart','animationiteration','animationend','animationcancel'])
+    target.addEventListener(type, e=>events.push([type,e.elapsedTime]));
+  target.style.animation='drift 1s linear 0.5s 4 both paused';
+  const a=target.getAnimations()[0];
+  for(const time of [650,3750,1600,4900,2100,0,5000]) {
+    a.currentTime=time;
+    await frame(); await frame();
+    events.push(time);
+  }
+  target.style.animation='drift 10s linear both paused';
+  await frame(); await frame();
+  events.push('move');
+  document.getElementById('other').append(target);
+  await frame(); await frame();
+})();
+window.FPS = 30;
+window.DUR = 1;
+window.seek = () => {
+  const expected = [['animationstart', 0], 650, ['animationiteration', 3], 3750,
+    ['animationiteration', 2], 1600, ['animationend', 4], 4900, ['animationstart', 4], 2100,
+    ['animationend', 0], 0, ['animationstart', 0], ['animationend', 4], 5000,
+    ['animationstart', 10], 'move', ['animationcancel', 5], ['animationstart', 0]];
+  if (JSON.stringify(events) !== JSON.stringify(expected)) throw Error(JSON.stringify(events));
+};
+</script>

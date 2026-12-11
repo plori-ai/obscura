@@ -1008,49 +1008,39 @@ pub fn emit_navigation_events(
             tracing::warn!("could not produce navigation screencast frame: {error}");
         }
     }
-    let failed = ctx.get_page(page_id).is_some_and(|page| page.lifecycle == obscura_browser::LifecycleState::Failed);
+    let (failed, pending_load) = ctx.get_page(page_id).map_or((false, false), |page| {
+        (page.lifecycle == obscura_browser::LifecycleState::Failed, page.document_load_pending())
+    });
+    ctx.pending_navigation_loads.remove(page_id);
     let mut lifecycle_timestamps = [Some(ts), None, None, None, None];
     if !failed {
         lifecycle_timestamps[1] = Some(ts);
-        lifecycle_timestamps[2] = Some(ts);
+        ctx.pending_events.extend([
+            CdpEvent {
+                method: "Page.lifecycleEvent".into(),
+                params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
+                session_id: es.clone(),
+            },
+            CdpEvent {
+                method: "Page.domContentEventFired".into(),
+                params: json!({"timestamp": ts}),
+                session_id: es.clone(),
+            },
+        ]);
     }
-    let mut phase3 = if failed {
-        Vec::new()
-    } else { vec![
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.domContentEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.loadEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
-    ] };
-    if !phase3.is_empty() && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
-        let idle_ts = timestamp();
-        lifecycle_timestamps[3] = Some(idle_ts);
-        lifecycle_timestamps[4] = Some(idle_ts);
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": idle_ts}), session_id: es.clone() });
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": idle_ts}), session_id: es.clone() });
+    let emit_idle = reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded);
+    if failed {
+        ctx.pending_events.push(CdpEvent {
+            method: "Page.frameStoppedLoading".into(),
+            params: json!({"frameId": frame_id}),
+            session_id: es,
+        });
+    } else if pending_load {
+        ctx.pending_navigation_loads.insert(page_id.to_string(), (es, emit_idle));
+    } else {
+        emit_navigation_load(&mut ctx.pending_events, &mut lifecycle_timestamps,
+            es, frame_id, loader_id, ts, emit_idle);
     }
-    phase3.push(CdpEvent {
-        method: "Page.frameStoppedLoading".into(),
-        params: json!({"frameId": frame_id}),
-        session_id: es,
-    });
-    ctx.pending_events.extend(phase3);
     ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
 
     // Target.targetInfoChanged: strict CDP clients (browser-use, and
@@ -1077,6 +1067,55 @@ pub fn emit_navigation_events(
         }),
     ));
     fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+fn emit_navigation_load(
+    events: &mut Vec<CdpEvent>, timings: &mut [Option<f64>; 5], session_id: Option<String>,
+    frame_id: &str, loader_id: &str, ts: f64, emit_idle: bool,
+) {
+    timings[2] = Some(ts);
+    events.extend([
+        CdpEvent {
+            method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
+            session_id: session_id.clone(),
+        },
+        CdpEvent {
+            method: "Page.loadEventFired".into(),
+            params: json!({"timestamp": ts}),
+            session_id: session_id.clone(),
+        },
+    ]);
+    if emit_idle {
+        let idle_ts = timestamp();
+        timings[3] = Some(idle_ts);
+        timings[4] = Some(idle_ts);
+        for name in ["networkAlmostIdle", "networkIdle"] {
+            events.push(CdpEvent {
+                method: "Page.lifecycleEvent".into(),
+                params: json!({"frameId": frame_id, "loaderId": loader_id, "name": name, "timestamp": idle_ts}),
+                session_id: session_id.clone(),
+            });
+        }
+    }
+    events.push(CdpEvent {
+        method: "Page.frameStoppedLoading".into(),
+        params: json!({"frameId": frame_id}),
+        session_id,
+    });
+}
+
+pub(crate) fn drain_navigation_loads(ctx: &mut CdpContext) {
+    if ctx.pending_navigation_loads.is_empty() { return; }
+    for page in &ctx.pages {
+        if page.document_load_pending() { continue; }
+        let Some((session_id, emit_idle)) = ctx.pending_navigation_loads.remove(&page.id) else { continue; };
+        let (Some(timings), Some(loader_id)) =
+            (ctx.lifecycle_timestamps.get_mut(&page.id), ctx.current_loader_ids.get(&page.id))
+        else { continue; };
+        emit_navigation_load(&mut ctx.pending_events, timings, session_id, &page.frame_id,
+            loader_id, timestamp(), emit_idle);
+    }
 }
 
 pub(crate) fn cdp_resource_type(resource_type: &str) -> &str {
@@ -1974,6 +2013,7 @@ pub async fn handle(
                     .get_session_page_mut(session_id)
                     .ok_or("No page for session")?;
                 prepare_capture_resources_if_requested(page).await;
+                page.wait_for_local_screenshot_images().await?;
                 let animation_sample = page.live_animation_sample();
                 let viewport = page.viewport;
                 let device_scale_factor = f64::from(page.device_scale_factor);
@@ -2808,6 +2848,74 @@ mod tests {
         assert_eq!(content["width"].as_f64(), Some(1280.0));
         // Without a live page the content height falls back to the viewport.
         assert_eq!(content["height"].as_f64(), Some(720.0));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn capture_repeated_seeks_waits_for_the_local_replacement_image() {
+        use base64::Engine as _;
+        use std::time::Duration;
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+
+        let fixture = Fixture(std::env::temp_dir().join(format!("obscura-image-seek-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let document = fixture.0.join("index.html");
+        std::fs::write(&document, r#"<!doctype html>
+            <style>body{margin:0}img{display:block;width:32px;height:32px}</style>
+            <img id="photo" src="red.png">
+            <script>window.seek = n => { photo.src = 'blue.png?frame=' + n; };</script>
+        "#).unwrap();
+        for (name, rgb) in [("red.png", [255, 0, 0]), ("blue.png", [0, 0, 255])] {
+            image::RgbImage::from_pixel(32, 32, image::Rgb(rgb)).save(fixture.0.join(name)).unwrap();
+        }
+        let url = url::Url::from_file_path(document).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+            let mut context = obscura_browser::BrowserContext::new("local-image-seek".into());
+            context.set_allow_file_access(true);
+            let mut ctx = CdpContext::new_with_shared_context(std::sync::Arc::new(context));
+            let page_id = ctx.create_page();
+            let session_id = format!("{page_id}-session");
+            ctx.sessions.insert(session_id.clone(), page_id);
+            let session = Some(session_id);
+            ctx.get_session_page_mut(&session).unwrap().set_viewport((32.0, 32.0));
+            handle("navigate", &json!({"url": url.as_str(), "waitUntil": "load"}), &mut ctx, &session).await.unwrap();
+
+            let mut first = None;
+            for index in 0..20 {
+                ctx.get_session_page_mut(&session).unwrap()
+                    .evaluate_for_cdp_with_timeout("(photo.src = 'red.png', photo.decode())", true, true, 2_000)
+                    .await.unwrap();
+                let (occupied, started) = tokio::sync::oneshot::channel();
+                let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || {
+                    occupied.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                started.await.unwrap();
+                ctx.get_session_page_mut(&session).unwrap()
+                    .evaluate_for_cdp_with_timeout(&format!("Promise.resolve(window.seek({index}))"), true, true, 2_000)
+                    .await.unwrap();
+                let options = json!({});
+                let capture = handle("captureScreenshot", &options, &mut ctx, &session);
+                let release = async {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    drop(unblock);
+                };
+                let (frame, ()) = tokio::join!(capture, release);
+                worker.await.unwrap();
+                let data = frame.unwrap();
+                let png = base64::engine::general_purpose::STANDARD.decode(data["data"].as_str().unwrap()).unwrap();
+                let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
+                assert_eq!(rgb.get_pixel(16, 16).0, [0, 0, 255], "seek {index}");
+                let pixels = rgb.into_raw();
+                let expected = first.get_or_insert_with(|| pixels.clone());
+                assert_eq!(pixels.as_slice(), expected.as_slice(), "seek {index}");
+            }
+        });
     }
 
     #[cfg(feature = "render")]

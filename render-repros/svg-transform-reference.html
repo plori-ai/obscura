@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG reference boxes for transformed paths and groups</title>
+<style>
+  body { margin: 0 }
+  svg { display: block }
+  path { transform: scale(2); transform-box: fill-box; transform-origin: right bottom }
+  g { transform: rotate(180deg); transform-box: stroke-box; transform-origin: center }
+</style>
+<svg width="160" height="70" viewBox="0 0 160 70">
+  <path d="M50 12h18v10h-18z" fill="blue"/>
+  <g transform="translate(18)">
+    <rect x="94" y="17" width="7" height="13" fill="lime" stroke="purple" stroke-width="4"/>
+    <circle cx="110" cy="26" r="5" fill="teal"/>
+  </g>
+</svg>

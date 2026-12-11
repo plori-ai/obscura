@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+  window.DUR = 1;
+  window.FPS = 30;
+  window.seek = () => {};
+  window.READY = fetch("./local-assets/rectangle.ttf").then(
+    () => { throw new Error("Local script fetch unexpectedly succeeded"); },
+    error => { if (error.name !== "TypeError") throw error; }
+  );
+</script>

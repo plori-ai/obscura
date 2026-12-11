@@ -182,8 +182,17 @@ pub trait LayoutPartialTree: TraversePartialTree {
     /// If you are unsure what to use here then consider `Arc<str>`.
     type CustomIdent: CheapCloneStr;
 
+    /// CSS Writing Modes §7.3.1 uses the nearest scrollport and initial containing block to bound indefinite inline space.
+    fn orthogonal_inline_fallback(&self, _parent: NodeId, _vertical: bool, _inline_basis: Option<f32>) -> Option<f32> { None }
+
     /// Get core style
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_>;
+
+    /// CSS size containment supplies an intrinsic inner size independently on each contained axis.
+    fn contained_inner_size(&self, _node_id: NodeId) -> Size<f32> { Size::ZERO }
+
+    /// The external static margin position is relative to the layout parent's border-box origin.
+    fn static_margin_position(&self, _node: NodeId) -> Option<crate::geometry::Point<Option<crate::geometry::StaticEdge>>> { None }
 
     /// Resolve calc value
     #[inline(always)]

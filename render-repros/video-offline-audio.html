@@ -1,0 +1,40 @@
+<!doctype html>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; background: white; }
+</style>
+<script>
+window.DUR = 1;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = time => {
+  document.body.style.background = time >= 0.5 ? "black" : "white";
+};
+window.renderNotes = async (sampleRate) => {
+  const ctx = new OfflineAudioContext({numberOfChannels: 2, length: sampleRate, sampleRate});
+  const silence = new OfflineAudioContext(2, sampleRate, sampleRate);
+  const first = new OscillatorNode(ctx, {frequency: sampleRate / 16});
+  const second = ctx.createOscillator();
+  second.frequency.value = sampleRate / 8;
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0.5, 0);
+  gain.gain.setValueAtTime(0.25, 0.5);
+  first.connect(gain).connect(ctx.destination);
+  second.connect(gain);
+  first.start(0.25);
+  first.stop(0.375);
+  second.start(0.75);
+  second.stop(0.875);
+  const [buffer, empty] = await Promise.all([ctx.startRendering(), silence.startRendering()]);
+  const ch = buffer.getChannelData(0);
+  const a = sampleRate / 4;
+  const b = sampleRate * 3 / 4;
+  return {
+    channels: buffer.numberOfChannels,
+    frames: buffer.length,
+    sampleRate: buffer.sampleRate,
+    duration: buffer.duration,
+    silence: empty.getChannelData(1).every(value => value === 0),
+    samples: [ch[a - 1], ch[a], ch[a + 4], ch[a + 12], ch[b - 1], ch[b], ch[b + 2], ch[b + 6], ch.at(-1)]
+  };
+};
+</script>

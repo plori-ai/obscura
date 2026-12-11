@@ -1,6 +1,7 @@
 use html5ever::{ns, QualName};
 
-use crate::tree::{DomTree, NodeData, NodeId};
+use crate::tree::{DomTree, NodeData, NodeId, ShadowRoot, ShadowRootMode};
+use std::collections::HashSet;
 
 // A unit of pending serialization work. Held on an explicit heap stack instead
 // of the call stack so a deeply nested tree cannot overflow the thread stack and
@@ -12,12 +13,13 @@ enum SerializeWork {
     Node(NodeId, bool),
     // Emit a previously-opened element's closing tag, after its children.
     CloseTag(String),
+    Shadow(ShadowRoot),
 }
 
 impl DomTree {
     pub fn outer_html(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
-        self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], &mut buf);
+        self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], &mut buf, None);
         buf
     }
 
@@ -28,7 +30,13 @@ impl DomTree {
         if self.with_node(node_id, |n| n.as_element().is_some_and(serializes_as_void)).unwrap_or(false) {
             return buf;
         }
-        self.serialize_worklist(self.child_work(self.content_source(node_id)), &mut buf);
+        self.serialize_worklist(self.child_work(self.content_source(node_id)), &mut buf, None);
+        buf
+    }
+
+    pub fn html_with_shadow_roots(&self, node: NodeId, serializable: bool, roots: &HashSet<NodeId>) -> String {
+        let mut buf = String::new();
+        self.serialize_worklist(vec![SerializeWork::Node(node, false)], &mut buf, Some((serializable, roots)));
         buf
     }
 
@@ -54,7 +62,9 @@ impl DomTree {
             .collect()
     }
 
-    fn serialize_worklist(&self, mut stack: Vec<SerializeWork>, buf: &mut String) {
+    fn serialize_worklist(
+        &self, mut stack: Vec<SerializeWork>, buf: &mut String, shadow: Option<(bool, &HashSet<NodeId>)>,
+    ) {
         // Defense in depth, mirroring descendants(): a well-formed subtree emits
         // at most one Node plus one CloseTag per node, so 2*nodes.len() work
         // items bound a valid walk. Exceeding it means the graph is cyclic (the
@@ -74,6 +84,21 @@ impl DomTree {
             }
 
             let (node_id, include_self) = match work {
+                SerializeWork::Shadow(root) => {
+                    buf.push_str(match root.mode {
+                        ShadowRootMode::Open => "<template shadowrootmode=\"open\"",
+                        ShadowRootMode::Closed => "<template shadowrootmode=\"closed\"",
+                    });
+                    let opts = root.options;
+                    if opts.delegates_focus { buf.push_str(" shadowrootdelegatesfocus=\"\""); }
+                    if opts.serializable { buf.push_str(" shadowrootserializable=\"\""); }
+                    if opts.manual_slots { buf.push_str(" shadowrootslotassignment=\"manual\""); }
+                    if opts.clonable { buf.push_str(" shadowrootclonable=\"\""); }
+                    buf.push('>');
+                    stack.push(SerializeWork::CloseTag("template".into()));
+                    stack.extend(self.child_work(root.id));
+                    continue;
+                }
                 SerializeWork::CloseTag(tag) => {
                     buf.push_str("</");
                     buf.push_str(&tag);
@@ -104,6 +129,13 @@ impl DomTree {
                     if include_self {
                         buf.push('<');
                         buf.push_str(tag);
+                        if let Some(is) = self.custom_element_is(node_id) {
+                            if !attrs.iter().any(|a| a.name.ns.as_ref().is_empty() && a.name.local.as_ref() == "is") {
+                                buf.push_str(" is=\"");
+                                escape_attr(&is, buf);
+                                buf.push('"');
+                            }
+                        }
                         for attr in attrs {
                             buf.push(' ');
                             push_attribute_name(&attr.name, buf);
@@ -125,8 +157,13 @@ impl DomTree {
                         // is already in hand from this node, so read it directly
                         // rather than re-fetching and cloning the node.
                         let source = template_contents.unwrap_or(node_id);
-                        for w in self.child_work(source) {
-                            stack.push(w);
+                        stack.extend(self.child_work(source));
+                        if let Some((serializable, roots)) = shadow {
+                            if let Some(root) = self.shadow_root(node_id).and_then(|r| self.shadow_root_info(r)) {
+                                if (serializable && root.options.serializable) || roots.contains(&root.id) {
+                                    stack.push(SerializeWork::Shadow(root));
+                                }
+                            }
                         }
                     }
                 }
@@ -239,7 +276,7 @@ fn push_attribute_name(name: &QualName, buf: &mut String) {
 /// "Serializes as void": the void elements plus four obsolete ones. Such an
 /// element gets no end tag and its children are not written. HTML elements
 /// only: `<br>` created in another namespace is an ordinary element.
-fn serializes_as_void(name: &QualName) -> bool {
+pub(crate) fn serializes_as_void(name: &QualName) -> bool {
     name.ns == ns!(html)
         && matches!(
             name.local.as_ref(),

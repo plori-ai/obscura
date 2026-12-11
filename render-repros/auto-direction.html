@@ -1,0 +1,6 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Automatic direction uses the first eligible strong character</title>
+<style>section { width: 22em; border: 1px solid; margin: 1em; font: 20px monospace }</style>
+<section dir="auto">12 <bdi>one</bdi><style>.unused { color: red }</style><span>עברית</span> (two)</section>
+<section dir="rtl">12 <bdi>one</bdi><span>עברית</span> (two)</section>

@@ -3,11 +3,11 @@ use super::TrackCounts;
 use crate::compute::grid::OriginZeroLine;
 use crate::geometry::AbsoluteAxis;
 use crate::geometry::Line;
-use crate::util::sys::Vec;
 use core::cmp::max;
 use core::fmt::Debug;
 use core::ops::Range;
-use grid::Grid;
+mod storage;
+use storage::OccupancyStorage;
 
 /// The occupancy state of a single grid cell
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
@@ -25,7 +25,7 @@ pub(crate) enum CellOccupancyState {
 /// It also keeps tabs on how many tracks there are and which tracks are implicit and which are explicit.
 pub(crate) struct CellOccupancyMatrix {
     /// The grid of occupancy states
-    inner: Grid<CellOccupancyState>,
+    inner: OccupancyStorage,
     /// The counts of implicit and explicit columns
     columns: TrackCounts,
     /// The counts of implicit and explicit rows
@@ -45,11 +45,14 @@ impl Debug for CellOccupancyMatrix {
             "Cols: neg_implicit={} explicit={} pos_implicit={}",
             self.columns.negative_implicit, self.columns.explicit, self.columns.positive_implicit
         )?;
+        if self.rows.len().saturating_mul(self.columns.len()) > storage::MAX_DENSE_CELLS {
+            return Ok(());
+        }
         writeln!(f, "State:")?;
 
-        for row_idx in 0..self.inner.rows() {
-            for cell in self.inner.iter_row(row_idx) {
-                let letter = match *cell {
+        for row_idx in 0..self.inner.rows {
+            for col_idx in 0..self.inner.columns {
+                let letter = match self.inner.cell(row_idx, col_idx) {
                     CellOccupancyState::Unoccupied => '_',
                     CellOccupancyState::DefinitelyPlaced => 'D',
                     CellOccupancyState::AutoPlaced => 'A',
@@ -67,20 +70,20 @@ impl CellOccupancyMatrix {
     /// Create a CellOccupancyMatrix given a set of provisional track counts. The grid can expand as needed to fit more tracks,
     /// the provisional track counts represent a best effort attempt to avoid the extra allocations this requires.
     pub fn with_track_counts(columns: TrackCounts, rows: TrackCounts) -> Self {
-        Self { inner: Grid::new(rows.len(), columns.len()), rows, columns }
+        Self { inner: OccupancyStorage::new(rows.len(), columns.len()), rows, columns }
     }
 
     /// Determines whether the specified area fits within the tracks currently represented by the matrix
     pub fn is_area_in_range(
         &self,
         primary_axis: AbsoluteAxis,
-        primary_range: Range<i16>,
-        secondary_range: Range<i16>,
+        primary_range: Range<i32>,
+        secondary_range: Range<i32>,
     ) -> bool {
-        if primary_range.start < 0 || primary_range.end > self.track_counts(primary_axis).len() as i16 {
+        if primary_range.start < 0 || primary_range.end > self.track_counts(primary_axis).len() as i32 {
             return false;
         }
-        if secondary_range.start < 0 || secondary_range.end > self.track_counts(primary_axis.other_axis()).len() as i16
+        if secondary_range.start < 0 || secondary_range.end > self.track_counts(primary_axis.other_axis()).len() as i32
         {
             return false;
         }
@@ -88,52 +91,23 @@ impl CellOccupancyMatrix {
     }
 
     /// Expands the grid (potentially in all 4 directions) in order to ensure that the specified range fits within the allocated space
-    fn expand_to_fit_range(&mut self, row_range: Range<i16>, col_range: Range<i16>) {
+    fn expand_to_fit_range(&mut self, row_range: Range<i32>, col_range: Range<i32>) {
         // Calculate number of rows and columns missing to accommodate ranges (if any)
         let req_negative_rows = max(-row_range.start, 0);
-        let req_positive_rows = max(row_range.end - self.rows.len() as i16, 0);
+        let req_positive_rows = max(row_range.end - self.rows.len() as i32, 0);
         let req_negative_cols = max(-col_range.start, 0);
-        let req_positive_cols = max(col_range.end - self.columns.len() as i16, 0);
+        let req_positive_cols = max(col_range.end - self.columns.len() as i32, 0);
 
         let old_row_count = self.rows.len();
         let old_col_count = self.columns.len();
         let new_row_count = old_row_count + (req_negative_rows + req_positive_rows) as usize;
         let new_col_count = old_col_count + (req_negative_cols + req_positive_cols) as usize;
 
-        let mut data = Vec::with_capacity(new_row_count * new_col_count);
-
-        // Push new negative rows
-        for _ in 0..(req_negative_rows as usize * new_col_count) {
-            data.push(CellOccupancyState::Unoccupied);
-        }
-
-        // Push existing rows
-        for row in 0..old_row_count {
-            // Push new negative columns
-            for _ in 0..req_negative_cols {
-                data.push(CellOccupancyState::Unoccupied);
-            }
-            // Push existing columns
-            for col in 0..old_col_count {
-                data.push(*self.inner.get(row, col).unwrap());
-            }
-            // Push new positive columns
-            for _ in 0..req_positive_cols {
-                data.push(CellOccupancyState::Unoccupied);
-            }
-        }
-
-        // Push new negative rows
-        for _ in 0..(req_positive_rows as usize * new_col_count) {
-            data.push(CellOccupancyState::Unoccupied);
-        }
-
-        // Update self with new data
-        self.inner = Grid::from_vec(data, new_col_count);
-        self.rows.negative_implicit += req_negative_rows as u16;
-        self.rows.positive_implicit += req_positive_rows as u16;
-        self.columns.negative_implicit += req_negative_cols as u16;
-        self.columns.positive_implicit += req_positive_cols as u16;
+        self.inner.grow(new_row_count, new_col_count, req_negative_rows as usize, req_negative_cols as usize);
+        self.rows.negative_implicit += req_negative_rows as u32;
+        self.rows.positive_implicit += req_positive_rows as u32;
+        self.columns.negative_implicit += req_negative_cols as u32;
+        self.columns.positive_implicit += req_positive_cols as u32;
     }
 
     /// Mark an area of the matrix as occupied, expanding the allocated space as necessary to accommodate the passed area.
@@ -161,66 +135,38 @@ impl CellOccupancyMatrix {
             row_range = self.rows.oz_line_range_to_track_range(row_span);
         }
 
-        for x in row_range {
-            for y in col_range.clone() {
-                *self.inner.get_mut(x as usize, y as usize).unwrap() = value;
-            }
-        }
+        self.inner.mark(row_range.start as usize..row_range.end as usize,
+            col_range.start as usize..col_range.end as usize, value);
     }
 
-    /// Determines whether a grid area specified by the bounding grid lines in OriginZero coordinates
-    /// is entirely unnocupied. Returns true if all grid cells within the grid area are unnocupied, else false.
-    pub fn line_area_is_unoccupied(
-        &self,
-        primary_axis: AbsoluteAxis,
-        primary_span: Line<OriginZeroLine>,
-        secondary_span: Line<OriginZeroLine>,
-    ) -> bool {
-        let primary_range = self.track_counts(primary_axis).oz_line_range_to_track_range(primary_span);
-        let secondary_range = self.track_counts(primary_axis.other_axis()).oz_line_range_to_track_range(secondary_span);
-        self.track_area_is_unoccupied(primary_axis, primary_range, secondary_range)
-    }
-
-    /// Determines whether a grid area specified by a range of indexes into this CellOccupancyMatrix
-    /// is entirely unnocupied. Returns true if all grid cells within the grid area are unnocupied, else false.
-    pub fn track_area_is_unoccupied(
-        &self,
-        primary_axis: AbsoluteAxis,
-        primary_range: Range<i16>,
-        secondary_range: Range<i16>,
-    ) -> bool {
-        let (row_range, col_range) = match primary_axis {
-            AbsoluteAxis::Horizontal => (secondary_range, primary_range),
-            AbsoluteAxis::Vertical => (primary_range, secondary_range),
+    pub(in super::super) fn next_candidate(
+        &self, axis: AbsoluteAxis, along: Line<OriginZeroLine>, across: Line<OriginZeroLine>, reverse: bool,
+    ) -> Option<OriginZeroLine> {
+        let index_range = |axis, span| {
+            let range = self.track_counts(axis).oz_line_range_to_track_range(span);
+            range.start.max(0) as usize..range.end.max(0) as usize
         };
+        let boundary = self.inner.collision_edge(axis, index_range(axis, along), index_range(axis.other_axis(), across), reverse)?;
+        let line = self.track_counts(axis).track_to_prev_oz_line(boundary as u32);
+        Some(if reverse { line - 1 } else { line })
+    }
 
-        // Search for occupied cells in the specified area. Out of bounds cells are considered unoccupied.
-        for x in row_range {
-            for y in col_range.clone() {
-                match self.inner.get(x as usize, y as usize) {
-                    None | Some(CellOccupancyState::Unoccupied) => continue,
-                    _ => return false,
-                }
-            }
-        }
-
-        true
+    pub(in super::super) fn next_release(&self, axis: AbsoluteAxis, span: Line<OriginZeroLine>, reverse: bool) -> Option<OriginZeroLine> {
+        let counts = self.track_counts(axis);
+        let range = counts.oz_line_range_to_track_range(span);
+        let boundary = self.inner.next_release(axis, range.start.max(0) as usize..range.end.max(0) as usize, reverse)?;
+        let line = counts.track_to_prev_oz_line(boundary as u32);
+        Some(if reverse { line - 1 } else { line })
     }
 
     /// Determines whether the specified row contains any items
     pub fn row_is_occupied(&self, row_index: usize) -> bool {
-        if row_index >= self.inner.rows() {
-            return false;
-        }
-        self.inner.iter_row(row_index).any(|cell| !matches!(cell, CellOccupancyState::Unoccupied))
+        self.inner.any_occupied(row_index..row_index.saturating_add(1), 0..self.inner.columns)
     }
 
     /// Determines whether the specified column contains any items
     pub fn column_is_occupied(&self, column_index: usize) -> bool {
-        if column_index >= self.inner.cols() {
-            return false;
-        }
-        self.inner.iter_col(column_index).any(|cell| !matches!(cell, CellOccupancyState::Unoccupied))
+        self.inner.any_occupied(0..self.inner.rows, column_index..column_index.saturating_add(1))
     }
 
     /// Returns the track counts of this CellOccunpancyMatrix in the relevant axis
@@ -232,70 +178,32 @@ impl CellOccupancyMatrix {
     }
 
     /// Given an axis and a track index
-    /// Search backwards from the end of the track and find the last grid cell matching the specified state (if any)
+    /// Search backwards from the end of the track and find the last grid cell occupied by an auto-placed item (if any)
     /// Return the index of that cell or None.
-    pub fn last_of_type(
+    pub fn last_auto_placed(
         &self,
         track_type: AbsoluteAxis,
         start_at: OriginZeroLine,
-        kind: CellOccupancyState,
     ) -> Option<OriginZeroLine> {
         let track_counts = self.track_counts(track_type.other_axis());
         let track_computed_index = track_counts.oz_line_to_next_track(start_at);
 
-        let maybe_index = match track_type {
-            AbsoluteAxis::Horizontal => {
-                if track_computed_index < 0 || track_computed_index >= self.inner.rows() as i16 {
-                    // Index out of bounds: no tracks to search
-                    None
-                } else {
-                    self.inner.iter_row(track_computed_index as usize).rposition(|item| *item == kind)
-                }
-            }
-            AbsoluteAxis::Vertical => {
-                if track_computed_index < 0 || track_computed_index >= self.inner.cols() as i16 {
-                    // Index out of bounds: no tracks to search
-                    None
-                } else {
-                    self.inner.iter_col(track_computed_index as usize).rposition(|item| *item == kind)
-                }
-            }
-        };
-
-        maybe_index.map(|idx| track_counts.track_to_prev_oz_line(idx as u16))
+        self.inner.find_auto(track_type, track_computed_index as usize, true)
+            .map(|idx| self.track_counts(track_type).track_to_prev_oz_line(idx as u32))
     }
 
     /// Given an axis and a track index
-    /// Search forwards from the start of the track and find the first grid cell matching the specified state (if any)
+    /// Search forwards from the start of the track and find the first grid cell occupied by an auto-placed item (if any)
     /// Return the index of that cell or None.
-    pub fn first_of_type(
+    pub fn first_auto_placed(
         &self,
         track_type: AbsoluteAxis,
         start_at: OriginZeroLine,
-        kind: CellOccupancyState,
     ) -> Option<OriginZeroLine> {
         let track_counts = self.track_counts(track_type.other_axis());
         let track_computed_index = track_counts.oz_line_to_next_track(start_at);
 
-        let maybe_index = match track_type {
-            AbsoluteAxis::Horizontal => {
-                if track_computed_index < 0 || track_computed_index >= self.inner.rows() as i16 {
-                    // Index out of bounds: no tracks to search
-                    None
-                } else {
-                    self.inner.iter_row(track_computed_index as usize).position(|item| *item == kind)
-                }
-            }
-            AbsoluteAxis::Vertical => {
-                if track_computed_index < 0 || track_computed_index >= self.inner.cols() as i16 {
-                    // Index out of bounds: no tracks to search
-                    None
-                } else {
-                    self.inner.iter_col(track_computed_index as usize).position(|item| *item == kind)
-                }
-            }
-        };
-
-        maybe_index.map(|idx| track_counts.track_to_prev_oz_line(idx as u16))
+        self.inner.find_auto(track_type, track_computed_index as usize, false)
+            .map(|idx| self.track_counts(track_type).track_to_prev_oz_line(idx as u32))
     }
 }

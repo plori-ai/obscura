@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Composed animation on a motion path</title>
+<style>
+  body { margin: 0 }
+  #stage { position: relative; width: 240px; height: 160px; background: #eee }
+  #tile { position: absolute; width: 20px; height: 10px; background-color: rgb(128, 0, 128);
+    offset-path: path("M 20 30 H 100 V 90"); offset-anchor: 0px 0px; }
+</style>
+<div id="stage"><div id="tile"></div></div>
+<script>
+  const effects = [
+    tile.animate({ offsetDistance: ['0%', '100%'] }, { duration: 1000, fill: 'both' }),
+    tile.animate({ backgroundColor: ['rgb(255, 128, 0)', 'rgb(0, 128, 255)'] },
+      { duration: 1000, fill: 'both', composite: 'accumulate' }),
+  ];
+  for (const effect of effects) effect.pause();
+  window.seek = t => { for (const effect of effects) effect.currentTime = t * 1000; };
+  window.DUR = 1;
+  window.FPS = 24;
+  window.READY = Promise.resolve();
+  window.seek(0.5);
+</script>

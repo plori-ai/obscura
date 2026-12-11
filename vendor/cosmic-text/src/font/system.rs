@@ -13,6 +13,9 @@ pub use rustybuzz;
 
 use super::fallback::{Fallback, Fallbacks, MonospaceFallbackInfo, PlatformFallback};
 
+#[cfg(feature = "std")]
+type CharacterFallback = fn(char) -> Option<fontdb::FaceInfo>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FontMatchKey {
     pub(crate) font_weight_diff: u16,
@@ -119,6 +122,16 @@ pub struct FontSystem {
 
     /// List of fallbacks
     pub(crate) fallbacks: Fallbacks,
+
+    #[cfg(feature = "std")]
+    glyph_rendering: Option<Arc<crate::GlyphRenderingFn>>,
+    glyph_rendering_cache: HashMap<(fontdb::ID, u32), crate::GlyphRendering>,
+    #[cfg(feature = "std")]
+    character_fallback: Option<(CharacterFallback, crate::GlyphRendering)>,
+    #[cfg(feature = "std")]
+    character_faces: HashMap<char, Option<fontdb::ID>>,
+    #[cfg(feature = "std")]
+    fallback_faces: HashMap<fontdb::ID, fontdb::ID>,
 }
 
 impl fmt::Debug for FontSystem {
@@ -219,6 +232,75 @@ impl FontSystem {
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
+            #[cfg(feature = "std")]
+            glyph_rendering: None,
+            glyph_rendering_cache: Default::default(),
+            #[cfg(feature = "std")]
+            character_fallback: None,
+            #[cfg(feature = "std")]
+            character_faces: Default::default(),
+            #[cfg(feature = "std")]
+            fallback_faces: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn set_glyph_rendering(&mut self, rendering: Arc<crate::GlyphRenderingFn>) {
+        self.glyph_rendering = Some(rendering);
+        self.glyph_rendering_cache.clear();
+        #[cfg(feature = "shape-run-cache")]
+        {
+            self.shape_run_cache = crate::ShapeRunCache::default();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn set_character_fallback(&mut self, resolve: CharacterFallback, rendering: crate::GlyphRendering) {
+        self.character_fallback = Some((resolve, rendering));
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn character_fallback(&mut self, ch: char) -> Option<(Arc<Font>, crate::GlyphRendering, u16)> {
+        let (resolve, rendering) = self.character_fallback?;
+        if self.character_faces.len() >= 4096 {
+            self.character_faces.clear();
+        }
+        let id = (*self.character_faces.entry(ch).or_insert_with(|| {
+            let face = resolve(ch)?;
+            let id = if let Some(&id) = self.fallback_faces.get(&face.id) {
+                id
+            } else {
+                let id = self.db.load_font_source(face.source).into_iter()
+                    .find(|id| self.db.face(*id).is_some_and(|loaded| loaded.index == face.index))?;
+                self.fallback_faces.insert(face.id, id);
+                id
+            };
+            Some(id)
+        }))?;
+        let weight = self.db.face(id)?.weight.0;
+        Some((self.get_font(id)?, rendering, weight))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn has_character_fallback(&self) -> bool {
+        self.character_fallback.is_some()
+    }
+
+    pub fn glyph_rendering(&mut self, id: fontdb::ID, size: f32) -> crate::GlyphRendering {
+        #[cfg(feature = "std")]
+        {
+            let Some(resolve) = self.glyph_rendering.as_ref() else { return crate::GlyphRendering::default() };
+            if let Some(&rendering) = self.glyph_rendering_cache.get(&(id, size.to_bits())) {
+                return rendering;
+            }
+            let rendering = self.db.face(id).map_or_else(crate::GlyphRendering::default, |face| resolve(face, size));
+            self.glyph_rendering_cache.insert((id, size.to_bits()), rendering);
+            rendering
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (id, size);
+            crate::GlyphRendering::default()
         }
     }
 

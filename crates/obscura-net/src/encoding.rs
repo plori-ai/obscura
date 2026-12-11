@@ -152,6 +152,23 @@ pub fn decode_response_with_name(
     (cow.into_owned(), encoding.name())
 }
 
+pub fn decode_xml_response(bytes: &[u8], content_type: Option<&str>) -> (Option<String>, &'static str) {
+    let encoding = Encoding::for_bom(bytes).map(|(encoding, _)| encoding)
+        .or_else(|| content_type.and_then(charset_from_content_type)
+            .and_then(|label| Encoding::for_label(label.as_bytes())))
+        .or_else(|| {
+            if bytes.starts_with(b"\x00<\x00?") { return Some(encoding_rs::UTF_16BE); }
+            if bytes.starts_with(b"<\x00?\x00") { return Some(encoding_rs::UTF_16LE); }
+            let decl = bytes.strip_prefix(b"<?xml")?;
+            let end = decl.windows(2).position(|pair| pair == b"?>")?;
+            let declaration = std::str::from_utf8(&decl[..end]).ok()?;
+            let value = declaration.split_once("encoding")?.1.trim_start().strip_prefix('=')?.trim_start();
+            let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            Encoding::for_label(value[1..].split_once(quote)?.0.as_bytes())
+        }).unwrap_or(UTF_8);
+    (decode_with_label(encoding.name(), bytes, true, false), encoding.name())
+}
+
 const PCT_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 fn push_pct(out: &mut String, b: u8) {
@@ -160,13 +177,9 @@ fn push_pct(out: &mut String, b: u8) {
     out.push(PCT_HEX[(b & 0x0F) as usize] as char);
 }
 
-/// Append an ASCII `byte` to a URL query string, percent-encoding it when it is
-/// in the WHATWG query percent-encode set (C0 controls, space, `"`, `#`, `<`,
-/// `>`, 0x7F), plus `'` for special schemes (the special-query set). ASCII
-/// delimiters like `=` and `&` are left literal, so structured queries survive.
-fn push_query_ascii(out: &mut String, b: u8, special: bool) {
+fn push_query_byte(out: &mut String, b: u8, special: bool) {
     let must_encode = b <= 0x20
-        || b == 0x7F
+        || b >= 0x7F
         || matches!(b, 0x22 | 0x23 | 0x3C | 0x3E)
         || (special && b == 0x27);
     if must_encode {
@@ -176,21 +189,17 @@ fn push_query_ascii(out: &mut String, b: u8, special: bool) {
     }
 }
 
-/// Encode a run of non-ASCII code points to the target charset and percent-
-/// encode EVERY resulting byte. The bytes serialize a non-ASCII character, so
-/// all of them are escaped (this is what the WPT legacy-mb encode-href tests
-/// expect, e.g. Big5 `一` -> `%A4%40` even though the 0x40 trail byte is ASCII).
-/// Unmappable code points become the literal `%26%23<decimal>%3B` sequence (a
-/// percent-encoded `&#NNN;` numeric character reference), per the URL spec.
-fn encode_run_pct(out: &mut String, run: &str, enc: &'static Encoding) {
+pub fn url_encode_query(query: &str, label: &str, special: bool) -> Option<String> {
+    let enc = Encoding::for_label(label.as_bytes())?;
     let mut encoder = enc.new_encoder();
-    let mut input = run;
+    let mut out = String::with_capacity(query.len());
+    let mut input = query;
     let mut buf = [0u8; 256];
     loop {
         let (result, read, written) =
             encoder.encode_from_utf8_without_replacement(input, &mut buf, true);
         for &b in &buf[..written] {
-            push_pct(out, b);
+            push_query_byte(&mut out, b, special);
         }
         input = &input[read..];
         match result {
@@ -202,31 +211,6 @@ fn encode_run_pct(out: &mut String, run: &str, enc: &'static Encoding) {
                 out.push_str("%3B");
             }
         }
-    }
-}
-
-/// WHATWG URL "percent-encode after encoding" for the query component, using a
-/// non-UTF-8 document encoding override (`label`). `query` is the already
-/// UTF-8-percent-decoded query string. ASCII code points use the (special-)
-/// query percent-encode set so real query delimiters (`=`, `&`) stay literal;
-/// runs of non-ASCII code points are encoded to the target charset with every
-/// byte percent-encoded. Returns None when the label is unknown.
-pub fn url_encode_query(query: &str, label: &str, special: bool) -> Option<String> {
-    let enc = Encoding::for_label(label.as_bytes())?;
-    let mut out = String::with_capacity(query.len() * 3);
-    let mut run_start: Option<usize> = None;
-    for (idx, c) in query.char_indices() {
-        if c.is_ascii() {
-            if let Some(s) = run_start.take() {
-                encode_run_pct(&mut out, &query[s..idx], enc);
-            }
-            push_query_ascii(&mut out, c as u8, special);
-        } else if run_start.is_none() {
-            run_start = Some(idx);
-        }
-    }
-    if let Some(s) = run_start {
-        encode_run_pct(&mut out, &query[s..], enc);
     }
     Some(out)
 }
@@ -709,10 +693,8 @@ mod tests {
     }
 
     #[test]
-    fn url_encode_query_big5_low_trail_byte_is_escaped() {
-        // U+4E00 (一) is Big5 A4 40; the 0x40 trail byte is ASCII '@' but must
-        // still be percent-encoded because it serializes a non-ASCII char.
-        assert_eq!(url_encode_query("\u{4e00}", "big5", true).unwrap(), "%A4%40");
+    fn url_encode_query_keeps_printable_big5_trail_byte() {
+        assert_eq!(url_encode_query("\u{4e00}", "big5", true).unwrap(), "%A4@");
     }
 
     #[test]

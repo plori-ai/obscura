@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: red }
+  html.updated, html.updated body { background: blue }
+  @keyframes dim { from { opacity: .2 } to { opacity: .8 } }
+  ::view-transition-group(*) { animation-duration: 4s; animation-play-state: paused }
+  ::view-transition-old(*) { animation-name: none; opacity: .5 }
+  ::view-transition-new(*) { animation: dim 800ms linear paused both }
+</style>
+<script>
+let transition;
+async function activate() {
+  transition = document.startViewTransition(() => document.documentElement.classList.add('updated'));
+  await transition.ready;
+}
+async function inspect() {
+  await activate();
+  const root = document.documentElement;
+  const named = role => document.getAnimations().filter(animation =>
+    animation.effect?.pseudoElement === '::view-transition-' + role + '(root)');
+  const image = named('new').find(animation => animation.animationName === 'dim');
+  if (!image) return 'missing image animation';
+  image.currentTime = 400;
+  const values = [named('old').length, named('group')[0].effect.getTiming().duration,
+    image.playState, image.effect.getTiming().duration, image.effect.getKeyframes().map(frame => frame.opacity),
+    getComputedStyle(root, image.effect.pseudoElement).opacity];
+  const sheet = document.createElement('style');
+  sheet.textContent = '::view-transition-new(*) { display: none }';
+  document.head.append(sheet);
+  values.push(named('new').length, image.playState);
+  transition.skipTransition();
+  await transition.finished;
+  return values;
+}
+if (location.hash === '#inspect') inspect().then(values => { window.inspected = values; });
+window.DUR = 1;
+window.FPS = 24;
+window.READY = Promise.resolve();
+window.seek = async t => {
+  if (!transition) await activate();
+  const image = document.getAnimations().find(animation => animation.animationName === 'dim');
+  image.currentTime = t * 800;
+};
+</script>

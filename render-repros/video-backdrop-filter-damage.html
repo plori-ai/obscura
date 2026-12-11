@@ -1,0 +1,17 @@
+<style>
+body { margin: 0; background: linear-gradient(140deg, #102030, #304050); color: #eee; font: 13px sans-serif }
+.spacer, #reveal { width: 8px; height: 8px }
+section { filter: url(#tone) hue-rotate(161deg); backdrop-filter: blur(2px) }
+#reveal { position: absolute; top: 27px; opacity: 0 }
+</style><div class="spacer"></div><svg width="0" height="0" style="position:absolute"><filter id="tone"><feGaussianBlur stdDeviation="2"/></filter></svg>
+<section>Wave</section>
+<div id="reveal">shade</div>
+<script>
+window.DUR = 0.8;
+window.FPS = 30;
+window.READY = Promise.resolve();
+const reveal = document.getElementById('reveal');
+window.seek = time => {
+    reveal.style.opacity = time < 0.32 ? '0' : '1';
+};
+</script>

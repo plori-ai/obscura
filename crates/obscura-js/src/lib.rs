@@ -1,3 +1,7 @@
+mod animation_properties;
+mod audio;
+#[cfg(feature = "render")]
+pub use audio::VideoAudio;
 pub mod cdp_watchdog;
 pub mod frame;
 mod import_map;
@@ -6,9 +10,10 @@ pub mod markdown;
 pub mod module_loader;
 pub mod ops;
 pub mod runtime;
-mod svg_path;
 pub mod v8_flags;
 mod write_stream;
+#[cfg(feature = "render")]
+mod view_transition;
 
 #[cfg(test)]
 mod indexed_db_tests;
@@ -18,11 +23,16 @@ mod webcrypto_tests;
 pub use markdown::HTML_TO_MARKDOWN_JS;
 pub use v8_flags::set_v8_flags;
 
+/// The version of the V8 engine the runtime embeds.
+pub fn v8_version() -> &'static str {
+    deno_core::v8::V8::get_version()
+}
+
 // Screenshot rasterization (PNG bytes) from the render layer. Available when the
 // render feature (which enables obscura-render/paint) is compiled in.
 #[cfg(feature = "render")]
 pub use obscura_render::{
-    configure_font_directories, screenshot_png, screenshot_png_scrolled,
+    damage, frame_stats, recording, Pixmap, VideoLayers, configure_font_directories, screenshot_png, screenshot_png_scrolled,
     screenshot_png_scrolled_at_animation_time,
     screenshot_png_scrolled_at_animation_time_with_surface_color,
     screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources,

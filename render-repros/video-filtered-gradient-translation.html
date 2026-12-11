@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8">
+<style>
+* { margin: 0 }
+body { background: white }
+article { width: 91px; height: 57px; background: linear-gradient(#123, #456); filter: brightness(1.4) }
+</style>
+<article></article>
+<script>
+const card = document.querySelector('article');
+window.FPS = 30;
+window.DUR = 6 / FPS;
+window.READY = Promise.resolve();
+window.seek = t => {
+  card.style.transform = Math.round(t * FPS) % 2 ? 'translate(2px, 3px)' : 'rotate(8deg)';
+};
+</script>

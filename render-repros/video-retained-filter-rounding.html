@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8">
+<style>
+body { margin: 0; background: linear-gradient(140deg, #102030, #304050) }
+article {
+  margin-top: 24px;
+  height: 46.25px;
+  background: radial-gradient(circle at 30% 40%, #e63, transparent 61%);
+  opacity: .67;
+}
+</style>
+<article></article>
+<script>
+const card = document.querySelector('article');
+window.FPS = 30;
+window.DUR = 3 / FPS;
+window.READY = Promise.resolve();
+window.seek = t => {
+  card.style.filter = t === 0
+    ? 'invert(.125) hue-rotate(230deg) invert(.875)'
+    : 'invert(1) hue-rotate(0deg) invert(.625)';
+};
+</script>

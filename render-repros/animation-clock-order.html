@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Animation samples on a seekable document timeline</title>
+<style>
+html, body { margin: 0; background: white }
+div { width: 16px; height: 12px; background: black }
+@keyframes travel { from { transform: translateX(4px) } to { transform: translateX(56px) } }
+#css { animation: travel 1s steps(5, end) 0.25s 2 alternate-reverse both }
+#transition { transition: transform 1.5s cubic-bezier(.2,.4,.6,.8) .125s }
+</style>
+<div id="css"></div><div id="scripted"></div><div id="transition"></div>
+<script>
+window.DUR = 3;
+window.FPS = 32;
+const movement = scripted.animate({ transform: ['translateX(8px)', 'translateX(48px)'] },
+  { duration: 750, iterations: 2.5, direction: 'alternate', delay: 375,
+    fill: 'forwards', easing: 'cubic-bezier(.3,.1,.7,.9)' });
+getComputedStyle(transition).transform;
+transition.style.transform = 'translateX(52px)';
+getComputedStyle(transition).transform;
+window.READY = movement.ready;
+window.seek = () => {};
+</script>

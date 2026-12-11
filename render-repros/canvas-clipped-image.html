@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Clipped transformed image drawn from a second canvas</title>
+<style>html, body { margin: 0; background: #17273a } canvas { display: block }</style>
+<canvas width="320" height="180"></canvas>
+<script>
+const ctx = document.querySelector("canvas").getContext("2d");
+const stamp = document.createElement("canvas");
+stamp.width = 64;
+stamp.height = 48;
+const brush = stamp.getContext("2d");
+brush.fillStyle = "#39a394";
+brush.fillRect(0, 0, 64, 48);
+brush.fillStyle = "#e8be68";
+for (let x = 0; x < 64; x += 16) brush.fillRect(x, 0, 8, 48);
+brush.fillStyle = "#d6576f";
+brush.fillRect(24, 14, 20, 20);
+window.DUR = 5;
+window.FPS = 30;
+window.seek = t => {
+  ctx.save();
+  ctx.fillStyle = "#17273a";
+  ctx.fillRect(0, 0, 320, 180);
+  ctx.beginPath();
+  ctx.arc(160, 90, 63, 0, 2 * Math.PI);
+  ctx.clip();
+  ctx.translate(160, 90);
+  ctx.rotate(0.20 + t * 0.17);
+  ctx.drawImage(stamp, 4, 0, 60, 48, -84, -60, 168, 120);
+  ctx.restore();
+};
+window.READY = document.fonts.ready.then(() => window.seek(0));
+</script>

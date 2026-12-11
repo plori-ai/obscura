@@ -2,6 +2,8 @@
 
 - Current stable Rust ([rustup.rs](https://rustup.rs))
 - C compiler (gcc or clang)
+- Git, tar, Python 3, Ninja, Clang with libclang, and the platform C++ toolchain for the default native raster build
+- Fontconfig development files for the default Linux build
 - ~5 GB free disk space (V8 compiles from source on first build)
 
 Build time depends on the machine and cache state. Cargo reuses unchanged
@@ -14,23 +16,26 @@ and linking. For the scoped incremental runtime workflow, see
 ```bash
 git clone https://github.com/h4ckf0r0day/obscura.git
 cd obscura
-cargo build --release -p obscura-cli --bins --features render
+python3 scripts/ci/provision_skia.py "$PWD/target/native" -- \
+  cargo build --locked --release -p obscura-cli --bins
 ```
 
 Binary is at `./target/release/obscura`.
 
 This produces the release binary with geometry, screenshots, screencasting,
-and PDF export.
+and PDF export. See [Skia build and licences](Skia-build-and-licences.md) for
+target tooling, local archives, and fully offline builds. The rendering build
+without Skia uses `--no-default-features --features render`.
 
 ## Rendering and stealth
 
 ```bash
-cargo build --release -p obscura-cli --bins --features render,stealth
+python3 scripts/ci/provision_skia.py "$PWD/target/native" -- \
+  cargo build --locked --release -p obscura-cli --bins --features stealth
 ```
 
-This is the complete rendering build with the stealth wreq/BoringSSL transport,
-a consistent browser TLS fingerprint, browser-identity protections, and tracker
-blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
+This is the complete rendering build with the stealth wreq/BoringSSL transport
+(a Chrome TLS and HTTP/2 profile) and the tracker blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
 
 ## Without rendering
 
