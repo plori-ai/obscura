@@ -90,6 +90,14 @@ jobs:
           if (!$installation) { throw 'Visual Studio C++ build tools were not found' }
           "VCINSTALLDIR=$(Join-Path $installation 'VC')" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # With VCINSTALLDIR set, rustc takes link.exe from PATH, where Git's
+          # link.exe comes first. Name the MSVC linker explicitly.
+          $tools = (Get-Content (Join-Path $installation 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+          $linker = Join-Path $installation "VC\Tools\MSVC\$tools\bin\Hostx64\x64\link.exe"
+          if (!(Test-Path $linker)) { throw "MSVC linker not found at $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # Some Skia dependency checkouts have paths longer than 260 characters.
+          git config --global core.longpaths true
 
       - name: Provision pinned raster source
         shell: bash
