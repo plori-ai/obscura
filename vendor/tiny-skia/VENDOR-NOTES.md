@@ -5,6 +5,7 @@ The crates.io package SHA-256 is `47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c
 - `src/lib.rs` provides the shared Bayer dither table and exports the gradient span entry points.
 - `src/pipeline/gradient_span.rs` provides eight-lane gradient arithmetic and packs quantized premultiplied pixels.
 - `src/pipeline/highp.rs` applies device-space noise to RGB after premultiplication.
+- `src/pipeline/highp.rs` tiles and clamps each bilinear and bicubic tap row and column once instead of once per tap (port of linebender/tiny-skia#177).
 - `src/pipeline/lowp.rs` marks the dither stage as requiring high precision.
 - `src/pipeline/lowp.rs` loads and stores pixels and mask bytes through the `u16x16` AVX2 8888 and byte helpers when AVX2 is enabled (port of linebender/tiny-skia#175).
 - `src/pipeline/mod.rs` registers the dither stage and the gradient span module.
