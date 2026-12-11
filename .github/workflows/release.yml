@@ -88,6 +88,12 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$installation) { throw 'Visual Studio C++ build tools were not found' }
+          # The Visual Studio 18 C++ library accepts only Clang 22 or newer;
+          # Skia is compiled with clang-cl from this LLVM.
+          choco upgrade llvm -y --no-progress | Out-Null
+          $clang = & 'C:\Program Files\LLVM\bin\clang-cl.exe' --version | Select-Object -First 1
+          Write-Host $clang
+          if (!($clang -match 'version (\d+)\.') -or [int]$Matches[1] -lt 22) { throw "clang-cl is older than 22: $clang" }
           "VCINSTALLDIR=$(Join-Path $installation 'VC')" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           # With VCINSTALLDIR set, rustc expects a developer prompt: it takes
