@@ -659,7 +659,7 @@
       if (!image.width || !image.height) return;
       return snapshot(image) || image.getContext('2d')?.getImageData(0,0,image.width,image.height);
     }
-    if (image instanceof ImageData) return image;
+    if (image instanceof ImageData) return image.data.buffer.detached ? undefined : image;
     if (image instanceof HTMLImageElement && image.naturalWidth && image.naturalHeight) {
       imageCanvas ??= document.createElement('canvas');
       imageCanvas.width = image.naturalWidth;
@@ -668,6 +668,12 @@
       return source(imageCanvas);
     }
   }
+
+  const packedChannels = new Map([
+    [+values.UNSIGNED_SHORT_5_6_5, [5,6,5]],
+    [+values.UNSIGNED_SHORT_4_4_4_4, [4,4,4,4]],
+    [+values.UNSIGNED_SHORT_5_5_5_1, [5,5,5,1]]
+  ]);
 
   function upload(state, key, args) {
     const sub = key === 'texSubImage2D', index = sub ? 4 : 3;
@@ -695,22 +701,31 @@
       format === +values.RG ? [0,1] : format === +values.ALPHA ? [3] :
       format === +values.LUMINANCE_ALPHA ? [0,3] :
       format === +values.RED || format === +values.LUMINANCE ? [0] : null;
-    const View = type === +values.UNSIGNED_BYTE ? Uint8Array : type === +values.FLOAT ? Float32Array :
+    const bits = packedChannels.get(type);
+    if (bits && format !== (bits.length === 3 ? +values.RGB : +values.RGBA))
+      return fail(state, +values.INVALID_OPERATION);
+    const View = bits ? Uint16Array : type === +values.UNSIGNED_BYTE ? Uint8Array : type === +values.FLOAT ? Float32Array :
       type === +values.HALF_FLOAT ? Float16Array : null;
     if (!channels || !View) return fail(state, +values.INVALID_ENUM);
+    const convertAlpha = premultiply && (bits !== undefined || channels.length < 4);
     let data = image.data;
     if (width !== image.width || height !== image.height || channels.length !== 4 || View !== Uint8Array) {
-      const size = width * height * channels.length;
+      const size = width * height * (bits ? 1 : channels.length);
       if (size * View.BYTES_PER_ELEMENT > surfaceLimit) return fail(state, +values.OUT_OF_MEMORY);
-      const packed = new View(size);
+      let packed;
+      try { packed = new View(size); } catch { return fail(state, +values.OUT_OF_MEMORY); }
       let j = 0;
       for (let row = 0; row < height; row++) {
         let start = ((row + (flip ? image.height - height - y : y)) * image.width + x) * 4;
         for (let col = 0; col < width; col++, start += 4) {
+          let word = 0;
           for (const channel of channels) {
-            const value = data[start + channel];
-            packed[j++] = View === Uint8Array ? value : value / 255;
+            let value = data[start + channel];
+            if (convertAlpha && channel !== 3) value = Math.round(value * data[start + 3] / 255);
+            if (bits) word = (word << bits[channel]) | (value >> (8 - bits[channel]));
+            else packed[j++] = View === Uint8Array ? value : value / 255;
           }
+          if (bits) packed[j++] = word;
         }
       }
       data = View === Float16Array ? new Uint16Array(packed.buffer) : packed;
@@ -730,7 +745,7 @@
         set('UNPACK_SKIP_PIXELS', 0);
       }
       set('UNPACK_FLIP_Y_WEBGL', +flip);
-      set('UNPACK_PREMULTIPLY_ALPHA_WEBGL', +premultiply);
+      set('UNPACK_PREMULTIPLY_ALPHA_WEBGL', +(premultiply && !convertAlpha));
       args[8] = data;
       return raw(state, key, args);
     } finally {
@@ -793,7 +808,8 @@
     }
     if (args.length > max) args.length = max;
     for (let i = 0; i < args.length; ++i) {
-      const value = args[i], spec = expected?.[i];
+      let value = args[i];
+      const spec = expected?.[i];
       const wrong = type => argumentError(state, key, "parameter " + (i+1) + " is not of type '" + type + "'.");
       if (spec) {
         if (value == null && spec.endsWith('?')) args[i] = null;
@@ -807,6 +823,10 @@
         if (typeof value === 'symbol') argumentError(state, key, 'Cannot convert a Symbol value to a string');
         args[i] = String(value);
         continue;
+      }
+      if (ArrayBuffer.isView(value) && value.buffer.detached) {
+        const View = views.find(type => value instanceof type);
+        value = args[i] = View ? new View(0) : empty;
       }
       if (i === list) {
         if (value === null || !['object','function'].includes(typeof value))
@@ -829,7 +849,7 @@
         if (ArrayBuffer.isView(value)) continue;
         if (args.length > required || key === 'getBufferSubData') wrong('ArrayBufferView');
         if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
-          args[i] = new Uint8Array(value);
+          args[i] = value.detached ? empty : new Uint8Array(value);
           continue;
         }
         if (key !== 'bufferData') wrong('ArrayBuffer');

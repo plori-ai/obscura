@@ -73,6 +73,29 @@ window.READY = (async () => {
     check(gl.getParameter(gl.UNPACK_SKIP_PIXELS) === 1, 'unpack state');
     gl.pixelStorei(gl.UNPACK_SKIP_PIXELS,0);
   }
+  const translucent = new ImageData(new Uint8ClampedArray([255,31,15,127]), 1, 1);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  for (const [format, type, expected] of [
+    [gl.RGB, U, '127,15,7,255'],
+    [gl.RGB, gl.UNSIGNED_SHORT_5_6_5, '123,12,0,255'],
+    [F, gl.UNSIGNED_SHORT_4_4_4_4, '119,0,0,119'],
+    [F, gl.UNSIGNED_SHORT_5_5_5_1, '123,8,0,0']
+  ]) {
+    gl.texImage2D(T,0,format,format,type,translucent);
+    pixel(0,0,expected);
+    check(gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL), 'premultiply state');
+  }
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texImage2D(T,0,F,F,gl.UNSIGNED_SHORT_5_6_5,id);
+  check(gl.getError() === gl.INVALID_OPERATION, 'invalid packed layout');
+  const detached = new Uint8Array(translucent.data.buffer);
+  detached.buffer.transfer();
+  gl.bufferData(gl.ARRAY_BUFFER, detached, gl.STATIC_DRAW);
+  check(!gl.getError() && gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) === 0, 'detached buffer');
+  gl.texImage2D(T,0,F,1,1,0,F,U,detached);
+  check(gl.getError() === gl.INVALID_OPERATION, 'detached view');
+  gl.texImage2D(T,0,F,F,U,translucent);
+  check(gl.getError() === gl.INVALID_VALUE, 'detached source');
   bitmap.close();
   gl.texImage2D(T,0,F,F,U,bitmap);
   check(gl.getError() === gl.INVALID_VALUE, 'closed bitmap');
