@@ -22,10 +22,44 @@ struct Driver {
     _library: Library,
 }
 
+#[cfg(target_os = "linux")]
+fn software_driver(directory: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::symlink;
+    let Some(work) = std::env::var_os("OBSCURA_VIDEO_WORK_DIR") else {
+        return Ok(directory.join("libwebgl.so"));
+    };
+    let job = std::path::PathBuf::from(work).join("webgl");
+    std::fs::create_dir(&job)?;
+    for file in ["libwebgl.so", "libEGL.so", "libGLESv2.so", "libvk_swiftshader.so", "vk_swiftshader_icd.json"] {
+        symlink(directory.join(file), job.join(file))?;
+    }
+    let threads = std::env::var("OBSCURA_WEBGL_THREADS").ok()
+        .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
+        .or_else(|| std::thread::available_parallelism().ok())
+        .map_or(1, |n| n.get());
+    let mut config = format!("[Processor]\nThreadCount={threads}\n");
+    if let Ok(status) = std::fs::read_to_string("/proc/thread-self/status") {
+        if let Some(mask) = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed:")) {
+            if let Ok(bits) = u64::from_str_radix(&mask.trim().replace(',', ""), 16) {
+                config.push_str(&format!("AffinityMask={bits}\n"));
+            }
+        }
+    }
+    std::fs::write(job.join("SwiftShader.ini"), config)?;
+    Ok(job.join("libwebgl.so"))
+}
+
 impl Driver {
     fn load() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
-        let path = exe.parent()?.join("webgl/libwebgl.so");
+        let directory = exe.parent()?.join("webgl");
+        let path = directory.join("libwebgl.so");
+        #[cfg(target_os = "linux")]
+        let path = if std::env::var_os("VK_DRIVER_FILES").is_none() && std::env::var_os("VK_ICD_FILENAMES").is_none() {
+            software_driver(&directory).ok()?
+        } else {
+            path
+        };
         unsafe {
             let library = Library::new(path).ok()?;
             Some(Self {
