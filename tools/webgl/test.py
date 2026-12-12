@@ -84,6 +84,17 @@ window.READY = (async () => {
   check(b instanceof WebGLBuffer && b instanceof WebGLObject && !Reflect.ownKeys(b).length, 'buffer');
   gl.bindBuffer(gl.ARRAY_BUFFER,b);
   check(gl.getParameter(gl.ARRAY_BUFFER_BINDING) === b, 'identity');
+  for (const dimension of ['2D','CUBE_MAP','3D','2D_ARRAY']) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl['TEXTURE_' + dimension],texture);
+    check(gl.getParameter(gl['TEXTURE_BINDING_' + dimension]) === texture, 'texture binding');
+    gl.deleteTexture(texture);
+    check(gl.getParameter(gl['TEXTURE_BINDING_' + dimension]) === null, 'texture deletion');
+  }
+  const feedback = gl.createBuffer();
+  gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,feedback);
+  check(gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === feedback, 'feedback binding');
+  check(gl.getIndexedParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING,0) === feedback, 'indexed binding');
   other.bindBuffer(other.ARRAY_BUFFER,b);
   check(other.getError() === other.INVALID_OPERATION, 'ownership');
   second.width = 11;

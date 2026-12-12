@@ -457,13 +457,14 @@
   const bindings = new Map();
   for (const [type, names] of Object.entries({
     Buffer: 'ARRAY_BUFFER ELEMENT_ARRAY_BUFFER COPY_READ_BUFFER COPY_WRITE_BUFFER PIXEL_PACK_BUFFER PIXEL_UNPACK_BUFFER TRANSFORM_FEEDBACK_BUFFER UNIFORM_BUFFER',
-    Texture: 'TEXTURE_2D TEXTURE_CUBE_MAP TEXTURE_3D TEXTURE_2D_ARRAY',
     Framebuffer: 'FRAMEBUFFER DRAW_FRAMEBUFFER READ_FRAMEBUFFER',
     Renderbuffer: 'RENDERBUFFER', VertexArrayObject: 'VERTEX_ARRAY', Sampler: 'SAMPLER',
     TransformFeedback: 'TRANSFORM_FEEDBACK'
   })) {
     for (const name of names.split(' ')) bindings.set(+values[name + '_BINDING'], type);
   }
+  for (const dimension of ['2D', 'CUBE_MAP', '3D', '2D_ARRAY'])
+    bindings.set(+values['TEXTURE_BINDING_' + dimension], 'Texture');
   bindings.set(+values.CURRENT_PROGRAM, 'Program');
 
   function instance(type, state, data) {

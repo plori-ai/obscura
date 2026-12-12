@@ -2,7 +2,7 @@ This distribution includes modified node-gles-webgl2 0.5.2.
 Copyright 2018 Google Inc. All Rights Reserved.
 https://github.com/dsafdsaf132/node-gles-webgl2
 See NODE_GLES_LICENSE.txt for the Apache License, Version 2.0.
-The adapter changes display selection, context creation and drawing buffer initialization.
+The adapter changes display selection, context creation, drawing buffer initialization and buffer queries.
 
 ANGLE is distributed under the license in ANGLE_LICENSE.txt.
 SwiftShader is distributed under the license in SWIFTSHADER_LICENSE.txt.
