@@ -5479,11 +5479,12 @@ async fn fetch_url_inner(
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {
         #[cfg(feature = "render")]
-        Ok(target) if target.scheme() == "file" && network_offline && destination == "XHR"
+        Ok(target) if target.scheme() == "file" && network_offline
+            && matches!(destination.as_str(), "XHR" | "Fetch")
             && method == "GET" && intercept_tx.is_none() => {
             let document = state.borrow().try_borrow::<VideoDocument>().map(|doc| doc.0.clone());
             if let (Some(document), Some(client)) = (document, &http_client) {
-                let mut request = ResourceRequest::subresource(ResourceType::Xhr, &document);
+                let mut request = ResourceRequest::subresource(resource_type, &document);
                 request.offline = true;
                 request.max_response_bytes = request.max_response_bytes.min(fetch_max_body_bytes());
                 if let Ok(response) = client.fetch_resource_request(&target, request, "GET", None, None, None).await {
