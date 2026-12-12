@@ -17,6 +17,14 @@ obscura render --stills video.mp4 --out sheet.jpg
 
 `--from S` includes the first frame with a page timestamp at or after S. `--to S` excludes S and later times. The default captures the whole page. Output duration is the number of captured frames divided by FPS. Draft keeps the CSS viewport and halves each output dimension, rounding up. Use repeatable `--font-dir DIR` to register additional fonts.
 
+## Local assets
+
+Keep the page and its assets together in a directory containing only files the page may read. During offline `obscura render`, including `--check`, a trusted page can use `fetch()` or asynchronous `XMLHttpRequest` to GET local files. Use a relative path such as `assets/model.glb` or an absolute `file:` URL. The target must be a regular file in the original document directory or a subdirectory after resolving symlinks. Missing files, paths that leave that directory and other methods fail.
+
+Wait for loads in `window.READY` before drawing. For example, inside an async setup function, use `const model = await new GLTFLoader().loadAsync('./assets/model.gltf')`. Keep any external buffers and textures alongside the model at the paths it references. Local fetch responses support the usual body readers, including `response.body.getReader()`. The loader buffers the file and does not provide a total length for progress events.
+
+This file access is specific to offline video. Chrome and ordinary Obscura browsing, including `obscura fetch` and CDP, reject `fetch()` of `file:` URLs.
+
 ## Typed CSS values
 
 A seek function can update inline style through `attributeStyleMap`. For example, `tile.attributeStyleMap.set("margin-left", CSS.px(24 * t))` sets a position for the requested time. Read the declared unit with `tile.attributeStyleMap.get("margin-left").unit`. A stylesheet rule exposes the same declaration interface through `rule.styleMap`. Use `tile.computedStyleMap().get("margin-left")` to read the result of the cascade.
@@ -50,14 +58,15 @@ On Debian 13 slim the tested runtime package set is `libstdc++6 libxext6 ffmpeg 
 
 ### Three.js video fixtures
 
-Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive. The resulting pages use local ES modules and addons.
+Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive and the Helvetiker font JSON from the matching r187 examples. The font includes its Magenta licence. The resulting pages use local ES modules and addons.
 
 ```sh
 python3 render-repros/webgl/prepare.py /tmp/webgl-scenes
+target/release/obscura render --check /tmp/webgl-scenes/gltf.html --width 320 --height 180
 target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 --height 180
 ```
 
-For a local binary asset, use an asynchronous GET with `XMLHttpRequest` and `responseType = "arraybuffer"`. The [model example](../render-repros/webgl/scene.js) passes those bytes to `GLTFLoader.parseAsync`. The offline video loader restricts reads to regular files under the original document directory, including after resolving symlinks. Direct `fetch(file:)`, used by Three.js FileLoader, remains unavailable.
+The [loader examples](../render-repros/webgl/scene.js) use `GLTFLoader.load` for a binary model (`model.html`) and a glTF with an external buffer and PNG texture (`gltf.html`). Try `hdr.html` for `HDRLoader`, `font.html` for `FontLoader` with `TextGeometry`, and `files.html` for JSON and text through `FileLoader`.
 
 On Linux, run `python3 tools/webgl/lifecycle.py` to sample renderer RSS across 600 frames of texture, buffer and framebuffer churn. The fixture also loses and restores the context during initialization. A buffer over 256 MiB or texture or renderbuffer storage estimated above that size reports `OUT_OF_MEMORY`. This limit applies per request. Keep total allocations within the job’s memory budget.
 

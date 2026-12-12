@@ -1,6 +1,9 @@
 import * as T from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { FontLoader } from 'three/addons/loaders/FontLoader.js';
+import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -126,16 +129,28 @@ export async function setup(name) {
     gold.metalness = 1;
     gold.roughness = .18;
     subject.geometry = new T.TorusKnotGeometry(.85,.26,100,16);
-  } else if (name === 'model') {
-    const bytes = await new Promise((resolve, reject) => {
-      const request = new XMLHttpRequest();
-      request.open('GET', './triangle.glb');
-      request.responseType = 'arraybuffer';
-      request.onload = () => resolve(request.response);
-      request.onerror = () => reject(Error('Local model request failed'));
-      request.send();
+  } else if (name === 'model' || name === 'gltf') {
+    const url = name === 'model' ? './triangle.glb' : './triangle.gltf';
+    let loaded = 0;
+    const model = await new Promise((resolve, reject) => {
+      new GLTFLoader().load(url, resolve, event => { loaded = event.loaded; }, reject);
     });
-    subject = (await new GLTFLoader().parseAsync(bytes, './')).scene;
+    if (!loaded) throw Error('Missing model progress');
+    subject = model.scene;
+    if (name === 'gltf' && !subject.children[0].material.map) throw Error('Missing model texture');
+  } else if (name === 'hdr') {
+    const map = await new HDRLoader().loadAsync('./colors.hdr');
+    subject.material = new T.MeshBasicMaterial({map});
+  } else if (name === 'font') {
+    const font = await new FontLoader().loadAsync('./helvetiker_regular.typeface.json');
+    subject.geometry = new TextGeometry('Video', {font, size:.95, depth:.24}).center();
+  } else if (name === 'files') {
+    const [shape, color] = await Promise.all([
+      new T.FileLoader().setResponseType('json').loadAsync('./shape.json'),
+      new T.FileLoader().setResponseType('text').loadAsync('./color.txt')
+    ]);
+    subject.geometry = new T.TorusGeometry(shape.radius, shape.tube, 24, 64);
+    gold.color.set(color);
   } else if (name === 'resize') {
     draw = t => {
       renderer.setSize(t < .5 ? 320 : 160, t < .5 ? 180 : 90, false);
