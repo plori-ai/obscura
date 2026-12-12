@@ -27,7 +27,7 @@ patch -d src/binding -p0 < "$root/surface.patch"
 cp angle/{libEGL.so,libGLESv2.so,libvk_swiftshader.so,vk_swiftshader_icd.json,SWIFTSHADER_LICENSE.txt,angle-build.json} "$out"
 cp angle/LICENSE "$out/ANGLE_LICENSE.txt"
 cp src/LICENSE "$out/NODE_GLES_LICENSE.txt"
-cp "$root/NOTICE" "$out/"
+cp "$root/NOTICE" "$root/SwiftShader.ini" "$out/"
 "${CXX:-c++}" -std=c++17 -fPIC -shared -O2 -s -Wl,-z,defs,-Bsymbolic \
     -I"$NODE_INCLUDE" -Isrc/deps -Isrc/deps/angle/include -Isrc/binding \
     src/binding/{webgl_rendering_context,webgl_extensions,webgl_sync,egl_context_wrapper}.cc \
