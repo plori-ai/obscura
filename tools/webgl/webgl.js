@@ -502,7 +502,12 @@
 
   function install(type, entries, parent) {
     const name = 'WebGL' + type;
-    const ctor = native({[name]: class { constructor() { throw new TypeError('Illegal constructor'); } }}[name]);
+    const target = {[name]: class {
+      constructor() { throw new TypeError("Failed to construct '" + name + "': Illegal constructor"); }
+    }}[name];
+    const ctor = native(new Proxy(target, {
+      apply() { throw new TypeError('Illegal constructor'); }
+    }));
     const proto = ctor.prototype;
     if (parent) {
       Object.setPrototypeOf(proto, parent.prototype);
@@ -551,7 +556,9 @@
       slots.set(this, {type:'ContextEvent', data:{statusMessage:String(init?.statusMessage ?? '')}});
     }
   });
+  delete WebGLContextEvent.prototype.constructor;
   attribute(WebGLContextEvent.prototype, 'ContextEvent', 'statusMessage', false);
+  define(WebGLContextEvent.prototype, 'constructor', {value:WebGLContextEvent, writable:true, configurable:true});
   tag(WebGLContextEvent.prototype, 'WebGLContextEvent');
   define(globalThis, 'WebGLContextEvent', {value:WebGLContextEvent, writable:true, configurable:true});
 
@@ -569,20 +576,22 @@
       else if (typeof arg === 'boolean') { kind = 2; number = +arg; }
       else if (typeof arg === 'number') { kind = 3; number = arg; }
       else if (typeof arg === 'string') { kind = 4; bytes = encoder.encode(arg); }
-      else if (slots.has(arg)) {
+      else if (i === 1 && (key === 'getUniformIndices' || key === 'transformFeedbackVaryings')) {
+        kind = 6;
+        bytes = encoder.encode(Array.from(arg, value => String(value).split('\0')[0] + '\0').join(''));
+      } else if (slots.has(arg)) {
         const {data, type} = slots.get(arg);
         kind = type === 'UniformLocation' || type === 'Sync' ? 5 : 3;
         number = data;
       } else {
-        if (Array.isArray(arg)) {
-          const List = key.endsWith('uiv') || key === 'drawBuffers' || key.startsWith('invalidate') ?
-            Uint32Array : key.endsWith('iv') ? Int32Array : Float32Array;
-          arg = new List(arg);
-        }
+        const List = key.endsWith('uiv') || key === 'drawBuffers' || key === 'getActiveUniforms' ||
+          key.startsWith('invalidate') ? Uint32Array : key.endsWith('iv') ? Int32Array :
+          key.endsWith('fv') ? Float32Array : null;
+        if (List && !(arg instanceof List)) arg = List.from(arg);
         if (arg instanceof ArrayBuffer) arg = new Uint8Array(arg);
         if (!ArrayBuffer.isView(arg)) throw new TypeError('Expected a buffer source');
-        kind = 8 + Math.max(1, views.findIndex(View => arg instanceof View));
-        if (arg instanceof Int8Array) kind = 8;
+        const index = views.findIndex(View => arg instanceof View);
+        kind = 8 + (index < 0 ? 1 : index);
         bytes = new Uint8Array(arg.buffer, arg.byteOffset, arg.byteLength);
       }
       meta[2*i] = kind;

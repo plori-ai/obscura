@@ -474,7 +474,7 @@ extern "C" const char* webgl_call(napi_env env, const char* name, const double* 
     napi_callback_info__ info;
     info.args.reserve(count / 2);
     for (size_t i = 0; i < count; i += 2) {
-      if (!(args[i] >= 0 && args[i] <= 18)) return nullptr;
+      if (!(args[i] >= 0 && args[i] <= 16)) return nullptr;
       int kind = static_cast<int>(args[i]);
       double n = args[i + 1];
       napi_value v;
@@ -485,6 +485,17 @@ extern "C" const char* webgl_call(napi_env env, const char* name, const double* 
       } else if (kind == 5) {
         if (!(n >= 0 && n < env->handles.size())) return nullptr;
         v = &env->handles[static_cast<size_t>(n)];
+      } else if (kind == 6) {
+        napi_create_array(env, &v);
+        size_t start = 0;
+        for (size_t j = 0; j < len; j++) {
+          if (bytes[j]) continue;
+          napi_value entry;
+          napi_create_string_utf8(env, reinterpret_cast<char*>(bytes + start), j - start, &entry);
+          v->elements.push_back(entry);
+          start = j + 1;
+        }
+        if (start != len) return nullptr;
       } else if (kind >= 8 && kind <= 16) {
         constexpr size_t sizes[] = {1, 1, 1, 2, 2, 4, 4, 4, 8};
         v = env->make(napi_object);
