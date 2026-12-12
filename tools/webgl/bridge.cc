@@ -33,7 +33,8 @@ struct napi_callback_info__ {
 struct napi_env__ {
   napi_value__ receiver;
   std::deque<napi_value__> values;
-  std::deque<napi_value__> handles;
+  std::map<uint64_t, napi_value__> handles;
+  uint64_t next_handle = 1;
   std::string result;
   bool failed = false;
   bool es3 = false, alpha = false, preserve = false, premultiplied = false, dirty = false;
@@ -46,7 +47,7 @@ struct napi_env__ {
   }
 
   ~napi_env__() {
-    for (auto& v : handles) {
+    for (auto& [id, v] : handles) {
       if (v.finalize) v.finalize(this, v.data, nullptr);
     }
     if (receiver.finalize) receiver.finalize(this, receiver.data, nullptr);
@@ -483,8 +484,10 @@ extern "C" const char* webgl_call(napi_env env, const char* name, const double* 
       } else if (kind == napi_string) {
         napi_create_string_utf8(env, reinterpret_cast<char*>(bytes), len, &v);
       } else if (kind == 5) {
-        if (!(n >= 0 && n < env->handles.size())) return nullptr;
-        v = &env->handles[static_cast<size_t>(n)];
+        if (!(n >= 1 && n < env->next_handle)) return nullptr;
+        auto handle = env->handles.find(static_cast<uint64_t>(n));
+        if (handle == env->handles.end()) return nullptr;
+        v = &handle->second;
       } else if (kind == 6) {
         napi_create_array(env, &v);
         size_t start = 0;
@@ -521,6 +524,11 @@ extern "C" const char* webgl_call(napi_env env, const char* name, const double* 
       return "true";
     }
     const auto& method = it->first;
+    if (method == "deleteSync" && count == 2 && args[0] == 5) {
+      auto sync = info.args[0];
+      sync->finalize(env, sync->data, nullptr);
+      env->handles.erase(static_cast<uint64_t>(args[1]));
+    }
     if (method == "drawingBufferStorage") {
       discard(env->es3);
       env->dirty = true;
@@ -530,12 +538,20 @@ extern "C" const char* webgl_call(napi_env env, const char* name, const double* 
     }
     if (!value) return "";
     if (value->finalize) {
-      env->handles.emplace_back(std::move(*value));
-      env->result = std::to_string(env->handles.size() - 1);
+      auto id = env->next_handle++;
+      try {
+        env->handles.emplace(id, std::move(*value));
+      } catch (...) {
+        value->finalize(env, value->data, nullptr);
+        throw;
+      }
+      env->result = std::to_string(id);
     } else {
       encode(env->result, value);
     }
     return env->result.c_str();
+  } catch (const std::bad_alloc&) {
+    return "oom";
   } catch (...) {
     return nullptr;
   }

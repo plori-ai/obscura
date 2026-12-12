@@ -196,3 +196,7 @@
 -        GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 @@ -6985,0 +6962 @@
 +    case GL_TRANSFORM_FEEDBACK_BUFFER_BINDING:
+@@ -9035,2 +9012 @@
+-    nstatus = WrapWebGLUniformLocation(env, location, program, context,
+-                                       &location_value);
++    nstatus = napi_create_int32(env, location, &location_value);

@@ -83,6 +83,10 @@ window.READY = (async () => {
   const b = gl.createBuffer();
   check(b instanceof WebGLBuffer && b instanceof WebGLObject && !Reflect.ownKeys(b).length, 'buffer');
   gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER, 2 ** 40, gl.STATIC_DRAW);
+  check(gl.getError() === gl.OUT_OF_MEMORY, 'oversized allocation');
+  gl.bufferData(gl.ARRAY_BUFFER, 32, gl.STATIC_DRAW);
+  check(gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) === 32, 'allocation recovery');
   check(gl.getParameter(gl.ARRAY_BUFFER_BINDING) === b, 'identity');
   for (const dimension of ['2D','CUBE_MAP','3D','2D_ARRAY']) {
     const texture = gl.createTexture();

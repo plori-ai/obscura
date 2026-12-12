@@ -16,7 +16,7 @@ Two bounding-box assertions pass in test order but have different decoded names 
 
 ## WebGL video
 
-The [WebGL fixture](../render-repros/video-webgl.html) draws through the [Linux x86-64 video runtime](Video-rendering.md#webgl-for-local-video). The same page gets a null context in browsing mode and on installations without that runtime. The packaged [surface checks](../tools/webgl/test.py) exercise both versions. Extension coverage is limited to selected driver-backed capabilities. Query `getSupportedExtensions()` before use. Wide-gamut drawing buffers, context restoration, XR and some WebGL overloads and error cases remain incomplete. A stencil buffer may include a depth buffer even when depth was disabled in the request. The context reports the allocated bits.
+The [WebGL fixture](../render-repros/video-webgl.html) draws through the [Linux x86-64 video runtime](Video-rendering.md#webgl-for-local-video). The same page gets a null context in browsing mode and on installations without that runtime. The packaged [surface checks](../tools/webgl/test.py) exercise both versions. Extension coverage is limited to selected driver-backed capabilities. Query `getSupportedExtensions()` before use. Wide-gamut drawing buffers, XR and some WebGL overloads and error cases remain incomplete. The [lifecycle fixture](../render-repros/webgl/lifecycle.html) exercises explicit loss and restoration. Automatic recovery from device failures is incomplete. A stencil buffer may include a depth buffer even when depth was disabled in the request. The context reports the allocated bits.
 
 ## Drawing surfaces and geometry APIs
 

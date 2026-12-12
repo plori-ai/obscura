@@ -469,7 +469,7 @@
 
   function instance(type, state, data) {
     const object = Object.create(types.get(type).prototype);
-    slots.set(object, {type, state, data});
+    slots.set(object, {type, state, data, generation:state.generation});
     return object;
   }
 
@@ -582,7 +582,7 @@
         bytes = encoder.encode(Array.from(arg, value => String(value).split('\0')[0] + '\0').join(''));
       } else if (slots.has(arg)) {
         const {data, type} = slots.get(arg);
-        kind = type === 'UniformLocation' || type === 'Sync' ? 5 : 3;
+        kind = type === 'Sync' ? 5 : 3;
         number = data;
       } else {
         const List = key.endsWith('uiv') || key === 'drawBuffers' || key === 'getActiveUniforms' ||
@@ -599,6 +599,7 @@
       meta[2*i+1] = number;
     }
     const result = invoke(state.nid, key, meta, bytes);
+    if (result === 'oom') return fail(state, +values.OUT_OF_MEMORY);
     if (result == null) return fail(state, +values.INVALID_OPERATION);
     return result === '' ? undefined : JSON.parse(result);
   }
@@ -635,6 +636,7 @@
   }
 
   const extensionTypes = {
+    WEBGL_lose_context: 'WebGLLoseContext',
     WEBGL_debug_renderer_info: 'WebGLDebugRendererInfo',
     EXT_color_buffer_float: 'EXTColorBufferFloat',
     EXT_float_blend: 'EXTFloatBlend',
@@ -644,12 +646,24 @@
   };
 
   function dispatch(state, key, args) {
-    if (key === 'getContextAttributes') return {...state.attributes};
+    if (key === 'getContextAttributes') return state.lost ? null : {...state.attributes};
     if (key === 'isContextLost') return state.lost;
     if (key === 'getError' && state.error) {
       const error = state.error;
       state.error = 0;
       return error;
+    }
+    if (state.lost) {
+      if (key === 'getError') return 0;
+      if (key === 'checkFramebufferStatus') return +values.FRAMEBUFFER_UNSUPPORTED;
+      if (key === 'getAttribLocation' || key === 'getFragDataLocation') return -1;
+      if (key.startsWith('is')) return false;
+      if (key.startsWith('create')) {
+        const type = key === 'createVertexArray' ? 'VertexArrayObject' : key.slice(6);
+        return instance(type, state, 0);
+      }
+      if (key.startsWith('get') || key === 'fenceSync') return null;
+      return;
     }
     if (key === 'getParameter') return parameter(state, +args[0]);
     if (key === 'getSupportedExtensions') return state.extensions.slice();
@@ -658,13 +672,20 @@
       if (!name) return null;
       if (state.enabled.has(name)) return state.enabled.get(name);
       const proto = {};
-      if (name === 'WEBGL_debug_renderer_info') {
+      if (name === 'WEBGL_lose_context') {
+        const methods = {
+          loseContext() { lose(receiver(this, name).state); },
+          restoreContext() { restore(receiver(this, name).state); }
+        };
+        for (const key of Object.keys(methods)) member(proto, key, native(methods[key]));
+      } else if (name === 'WEBGL_debug_renderer_info') {
         constant(proto, 'UNMASKED_VENDOR_WEBGL', 0x9245);
         constant(proto, 'UNMASKED_RENDERER_WEBGL', 0x9246);
       } else if (!raw(state, 'getExtension', [name])) return null;
       if (name === 'OES_standard_derivatives') constant(proto, 'FRAGMENT_SHADER_DERIVATIVE_HINT_OES', 0x8b8b);
       tag(proto, extensionTypes[name]);
       const extension = Object.create(proto);
+      slots.set(extension, {type:name, state});
       state.enabled.set(name, extension);
       return extension;
     }
@@ -686,11 +707,23 @@
         throw new TypeError("Failed to execute '" + key + "' on 'WebGL" + state.type +
           "': parameter " + (+index + 1) + " is not of type 'WebGL" + spec.replace(/\?$/, '') + "'.");
       }
-      if (slot.state !== state || slot.deleted) {
+      if (slot.state !== state || slot.generation !== state.generation || slot.deleted) {
         if (key.startsWith('is')) return false;
         if (slot.deleted && key.startsWith('delete')) return;
         return fail(state, +values.INVALID_OPERATION);
       }
+    }
+    if (uniform || key === 'getUniform') {
+      const location = slots.get(args[uniform ? 0 : 1]);
+      const program = uniform ? state.current : args[0];
+      if (program !== location.program || location.link !== slots.get(program).link) {
+        fail(state, +values.INVALID_OPERATION);
+        return uniform ? undefined : null;
+      }
+    }
+    if (key === 'bufferData' && (typeof args[1] === 'number' ? args[1] : args[1]?.byteLength) > 256 * 1024 * 1024) {
+      fail(state, +values.OUT_OF_MEMORY);
+      return;
     }
     if (key === 'texImage2D' || key === 'texSubImage2D') {
       const image = source(args.at(-1));
@@ -702,6 +735,13 @@
     }
     if (key === 'drawingBufferStorage') return resizeBuffer(state, +args[1], +args[2], +args[0]);
     const result = raw(state, key, args);
+    if (key === 'linkProgram') slots.get(args[0]).link = {};
+    if (key === 'useProgram') {
+      const id = raw(state, 'getParameter', [+values.CURRENT_PROGRAM]);
+      if (state.current && slots.get(state.current).deleted && slots.get(state.current).data !== id)
+        state.resources.delete('Program' + slots.get(state.current).data);
+      state.current = state.resources.get('Program' + id) ?? null;
+    }
     if (key.startsWith('create')) {
       if (!result) return null;
       const type = key === 'createVertexArray' ? 'VertexArrayObject' : key.slice(6);
@@ -712,14 +752,18 @@
     if (key.startsWith('delete')) {
       const slot = slots.get(args[0]);
       slot.deleted = true;
-      state.resources.delete(slot.type + slot.data);
+      if (state.current !== args[0]) state.resources.delete(slot.type + slot.data);
       return;
     }
     if (key === 'getShaderPrecisionFormat') return result ? instance('ShaderPrecisionFormat', state, result) : null;
     if (key === 'getActiveUniform' || key === 'getActiveAttrib' || key === 'getTransformFeedbackVarying')
       return result ? instance('ActiveInfo', state, result) : null;
-    if (key === 'getUniformLocation' || key === 'fenceSync')
-      return result == null ? null : instance(key === 'fenceSync' ? 'Sync' : 'UniformLocation', state, result);
+    if (key === 'getUniformLocation' && result != null) {
+      const location = instance('UniformLocation', state, result);
+      Object.assign(slots.get(location), {program:args[0], link:slots.get(args[0]).link});
+      return location;
+    }
+    if (key === 'fenceSync') return result == null ? null : instance('Sync', state, result);
     if (key === 'getAttachedShaders') return result?.map(id => state.resources.get('Shader' + id)) ?? null;
     if (key === 'getQuery') return state.resources.get('Query' + result) ?? null;
     if (key === 'getIndexedParameter' && bindings.has(args[0])) return state.resources.get('Buffer' + result) ?? null;
@@ -732,10 +776,46 @@
     return result;
   }
 
+  function initialize(state) {
+    const width = Math.max(1, state.canvas.width), height = Math.max(1, state.canvas.height);
+    if (width > 32767 || height > 32767 || width * height > 67108864) return false;
+    if (!raw(state, 'create', [width, height, state.version+1, 0, true, state.flags])) return false;
+    if (allocate(state)) return true;
+    raw(state, 'release', []);
+    return false;
+  }
+
+  function lose(state) {
+    if (state.lost) return fail(state, +values.INVALID_OPERATION);
+    raw(state, 'release', []);
+    state.resources.clear();
+    for (const name of state.enabled.keys()) if (name !== 'WEBGL_lose_context') state.enabled.delete(name);
+    Object.assign(state, {lost:true, allowed:false, current:null, pixels:empty, width:0, height:0,
+      error:+values.CONTEXT_LOST_WEBGL});
+    setTimeout(() => {
+      const event = new WebGLContextEvent('webglcontextlost', {cancelable:true});
+      state.canvas.dispatchEvent(event);
+      state.allowed = event.defaultPrevented;
+    }, 0);
+  }
+
+  function restore(state) {
+    if (!state.lost || !state.allowed) return fail(state, +values.INVALID_OPERATION);
+    if (state.restoring) return;
+    state.restoring = true;
+    setTimeout(() => {
+      state.restoring = false;
+      if (!initialize(state)) return;
+      Object.assign(state, {lost:false, error:0, generation:{}});
+      state.canvas.dispatchEvent(new WebGLContextEvent('webglcontextrestored', {cancelable:true}));
+    }, 0);
+  }
+
   function allocate(state) {
     const width = raw(state, 'drawingBufferWidth', []), height = raw(state, 'drawingBufferHeight', []);
     if (!width || !height || width * height > 67108864) return false;
-    const pixels = new Uint8Array(width * height * 4);
+    let pixels;
+    try { pixels = new Uint8Array(width * height * 4); } catch { return false; }
     if (!register(state.nid, width, height, pixels, 0)) return false;
     Object.assign(state, {width, height, pixels});
     return true;
@@ -745,13 +825,13 @@
     if (format !== +values.RGBA8) return fail(state, +values.INVALID_ENUM);
     if (width < 0 || height < 0 || width > state.max || height > state.max || width * height > 67108864)
       return fail(state, +values.INVALID_VALUE);
-    if (raw(state, 'drawingBufferStorage', [format, width, height]) !== null && !allocate(state))
-      state.lost = true;
+    if (raw(state, 'drawingBufferStorage', [format, Math.max(1,width), Math.max(1,height)]) === null ||
+        !allocate(state)) lose(state);
   }
 
   function snapshot(canvas) {
     const state = contexts.get(canvas);
-    if (!state) return;
+    if (!state || state.lost) return;
     const {width, height} = state, data = new Uint8ClampedArray(state.pixels.length);
     if (!raw(state, 'copy', [data])) return;
     for (let i = 0; i < data.length; i += 4) {
@@ -765,11 +845,11 @@
     image: snapshot,
     copy(canvas) {
       const state = contexts.get(canvas);
-      return state && raw(state, 'copy', [state.pixels]);
+      return state && !state.lost && raw(state, 'copy', [state.pixels]);
     },
     resize(canvas) {
       const state = contexts.get(canvas);
-      if (state) resizeBuffer(state, canvas.width, canvas.height, +values.RGBA8);
+      if (state && !state.lost) resizeBuffer(state, canvas.width, canvas.height, +values.RGBA8);
     },
     context(canvas, name, options) {
       const version = name === 'webgl2' ? 2 : name === 'webgl' || name === 'experimental-webgl' ? 1 : 0;
@@ -781,11 +861,10 @@
       if (failIfMajorPerformanceCaveat) return null;
       const flags = +!!alpha | !!depth << 1 | !!stencil << 2 | !!antialias << 3 |
         !!premultipliedAlpha << 4 | !!preserveDrawingBuffer << 5;
-      const width = Math.max(1, canvas.width), height = Math.max(1, canvas.height);
-      if (width > 32767 || height > 32767 || width * height > 67108864) return null;
       const type = version === 2 ? '2RenderingContext' : 'RenderingContext';
-      const state = {type, canvas, version, nid:canvas._nid, resources:new Map(), error:0, lost:false};
-      if (!raw(state, 'create', [width, height, version+1, 0, true, flags]) || !allocate(state)) return null;
+      const state = {type, canvas, version, flags, nid:canvas._nid, resources:new Map(), error:0,
+        lost:false, generation:{}, current:null};
+      if (!initialize(state)) return null;
       const query = name => parameter(state, +values[name]);
       state.max = query('MAX_RENDERBUFFER_SIZE');
       state.attributes = {
@@ -797,6 +876,7 @@
       state.enabled = new Map();
       state.extensions = raw(state, 'getSupportedExtensions', []).filter(x => Object.hasOwn(extensionTypes, x) &&
         (version === 2 ? !['OES_standard_derivatives','OES_element_index_uint'].includes(x) : x !== 'EXT_color_buffer_float'));
+      state.extensions.push('WEBGL_lose_context');
       state.gl = instance(type, state);
       contexts.set(canvas, state);
       return state.gl;

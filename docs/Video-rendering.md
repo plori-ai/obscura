@@ -128,3 +128,5 @@ target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 -
 ```
 
 For a local binary asset, use an asynchronous GET with `XMLHttpRequest` and `responseType = "arraybuffer"`. The [model example](../render-repros/webgl/scene.js) passes those bytes to `GLTFLoader.parseAsync`. The offline video loader restricts reads to regular files under the original document directory, including after resolving symlinks. Direct `fetch(file:)`, used by Three.js FileLoader, remains unavailable.
+
+On Linux, run `python3 tools/webgl/lifecycle.py` to sample renderer RSS across 600 frames of texture, buffer and framebuffer churn. The fixture also loses and restores the context during initialization. A single buffer allocation above 256 MiB reports `OUT_OF_MEMORY`.

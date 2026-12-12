@@ -93,6 +93,13 @@ pub(crate) fn op_video_webgl(
 ) -> Option<String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let contexts = &mut state.try_borrow_mut::<VideoContexts>()?.0;
+        if name == "release" {
+            contexts.remove(&nid);
+            let shared = state.borrow::<SharedState>().clone();
+            canvas_paint_damage(state, nid, 0);
+            shared.borrow_mut().canvas_surfaces.remove(&NodeId::new(nid));
+            return Some(String::new());
+        }
         if name == "create" {
             let mut context = Context::new()?;
             if context.call(c"create", args, bytes)? != "true" { return None; }
