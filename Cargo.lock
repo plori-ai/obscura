@@ -1042,9 +1042,9 @@ dependencies = [
 
 [[package]]
 name = "fft-convolver"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb4fbed063c755ecaa4cd1356cd82cc48e9d5c7edd5c30cd144656833fc0661"
+checksum = "1dc2475d152b174858819508db05e86ae8df4542aeb1b2b21ef5a0dda3e64bf6"
 dependencies = [
  "realfft",
  "rtsan-standalone",

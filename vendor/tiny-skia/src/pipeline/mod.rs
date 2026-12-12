@@ -754,3 +754,32 @@ mod blend_tests {
     test_blend_highp!(color_highp,            BlendMode::Color,               139, 100,  60, 239);
     test_blend_highp!(luminosity_highp,       BlendMode::Luminosity,          100, 149, 157, 239);
 }
+
+#[cfg(test)]
+mod load_store_tests {
+    use super::*;
+    use crate::Pixmap;
+
+    #[test]
+    fn load_and_store_keep_every_byte_at_every_width() {
+        let src = Pixmap::new(1, 1).unwrap();
+        for highp in [false, true] {
+            for width in 1..=40 {
+                let mut pixmap = Pixmap::new(width + 3, 4).unwrap();
+                for (i, byte) in pixmap.data_mut().iter_mut().enumerate() {
+                    *byte = (i * 37 + width as usize) as u8;
+                }
+                let expected = pixmap.data().to_vec();
+                let mut p = RasterPipelineBuilder::new();
+                p.set_force_hq_pipeline(highp);
+                p.push(Stage::LoadDestination);
+                p.push(Stage::MoveDestinationToSource);
+                p.push(Stage::Store);
+                let rect = ScreenIntRect::from_xywh(1, 0, width, 4).unwrap();
+                p.compile().run(&rect, AAMaskCtx::default(), MaskCtx::default(), src.as_ref(),
+                    &mut pixmap.as_mut().as_subpixmap());
+                assert_eq!(pixmap.data(), expected, "highp {highp}, width {width}");
+            }
+        }
+    }
+}

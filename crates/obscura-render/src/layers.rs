@@ -646,22 +646,100 @@ fn blend_opacity(
     for i in 0..rect.height() as usize {
         let src_start = (src_top + i) * src_stride + src_left;
         let dst_start = (dst_top + i) * dst_stride + dst_left;
-        let src_row = &source[src_start..src_start + width];
-        let dst_row = &mut target[dst_start..dst_start + width];
-        for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            if src[3] == 0 { continue; }
-            if let Some((_, color)) = solid.filter(|(a, _)| src[3] == *a) {
-                let scale = 256 - color[3];
-                for (d, s) in dst.iter_mut().zip(color) {
-                    *d = (s + ((u32::from(*d) * scale) >> 8)).min(255) as u8;
-                }
-            } else {
-                let inv = 65_535 - u32::from(src[3]) * src_scale;
-                let dst_scale = (inv + (inv >> 8)) >> 8;
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d = ((u32::from(s) * src_scale + u32::from(*d) * dst_scale) >> 8) as u8;
-                }
+        blend_opacity_row(&mut target[dst_start..dst_start + width], &source[src_start..src_start + width], src_scale, solid);
+    }
+}
+
+fn blend_opacity_row(dst: &mut [u8], src: &[u8], src_scale: u32, solid: Option<(u8, [u32; 4])>) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: this build enables AVX2 for the whole program.
+    let done = unsafe {
+        match solid {
+            Some(solid) => opacity_avx2::blend::<true>(dst, src, src_scale, solid),
+            None => opacity_avx2::blend::<false>(dst, src, src_scale, (0, [0; 4])),
+        }
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let done = 0;
+    for (dst, src) in dst[done..].as_chunks_mut::<4>().0.iter_mut().zip(src[done..].as_chunks::<4>().0) {
+        blend_opacity_pixel(dst, src, src_scale, solid);
+    }
+}
+
+fn blend_opacity_pixel(dst: &mut [u8; 4], src: &[u8; 4], src_scale: u32, solid: Option<(u8, [u32; 4])>) {
+    if src[3] == 0 { return; }
+    if let Some((_, color)) = solid.filter(|(a, _)| src[3] == *a) {
+        let scale = 256 - color[3];
+        for (d, s) in dst.iter_mut().zip(color) {
+            *d = (s + ((u32::from(*d) * scale) >> 8)).min(255) as u8;
+        }
+    } else {
+        let inv = 65_535 - u32::from(src[3]) * src_scale;
+        let dst_scale = (inv + (inv >> 8)) >> 8;
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = ((u32::from(s) * src_scale + u32::from(*d) * dst_scale) >> 8) as u8;
+        }
+    }
+}
+
+// 16-bit sums wrap before `>> 8`, which keeps the same bits as the scalar `as u8` of the 32-bit sum.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod opacity_avx2 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend<const SOLID: bool>(dst: &mut [u8], src: &[u8], src_scale: u32, solid: (u8, [u32; 4])) -> usize {
+        let len = dst.len().min(src.len()) / 32 * 32;
+        let (solid_alpha, [r, g, b, a]) = solid;
+        let lanes = Lanes {
+            alpha: _mm256_setr_epi8(6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15,
+                6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15),
+            src_scale: _mm256_set1_epi16(src_scale as i16),
+            solid_alpha: _mm256_set1_epi16(i16::from(solid_alpha)),
+            solid_color: _mm256_setr_epi16(r as i16, g as i16, b as i16, a as i16, r as i16, g as i16, b as i16, a as i16,
+                r as i16, g as i16, b as i16, a as i16, r as i16, g as i16, b as i16, a as i16),
+            solid_scale: _mm256_set1_epi16(256_i16.wrapping_sub(a as i16)),
+        };
+        let zero = _mm256_setzero_si256();
+        for (dst, src) in dst[..len].as_chunks_mut::<32>().0.iter_mut().zip(src[..len].as_chunks::<32>().0) {
+            // SAFETY: both arrays hold 32 bytes, and the loads and the store are unaligned.
+            unsafe {
+                let s = _mm256_loadu_si256(src.as_ptr().cast());
+                let d = _mm256_loadu_si256(dst.as_ptr().cast());
+                let low = lanes.blend::<SOLID>(_mm256_unpacklo_epi8(s, zero), _mm256_unpacklo_epi8(d, zero));
+                let high = lanes.blend::<SOLID>(_mm256_unpackhi_epi8(s, zero), _mm256_unpackhi_epi8(d, zero));
+                _mm256_storeu_si256(dst.as_mut_ptr().cast(), _mm256_packus_epi16(low, high));
             }
+        }
+        len
+    }
+
+    struct Lanes {
+        alpha: __m256i,
+        src_scale: __m256i,
+        solid_alpha: __m256i,
+        solid_color: __m256i,
+        solid_scale: __m256i,
+    }
+
+    impl Lanes {
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn blend<const SOLID: bool>(&self, s: __m256i, d: __m256i) -> __m256i {
+            let alpha = _mm256_shuffle_epi8(s, self.alpha);
+            let transparent = _mm256_cmpeq_epi16(alpha, _mm256_setzero_si256());
+            let inv = _mm256_sub_epi16(_mm256_set1_epi16(-1), _mm256_mullo_epi16(alpha, self.src_scale));
+            let high = _mm256_srli_epi16::<8>(inv);
+            let low_sum = _mm256_add_epi16(_mm256_and_si256(inv, _mm256_set1_epi16(255)), high);
+            let dst_scale = _mm256_add_epi16(high, _mm256_srli_epi16::<8>(low_sum));
+            let src_scale = _mm256_andnot_si256(transparent, self.src_scale);
+            let blended = _mm256_srli_epi16::<8>(_mm256_add_epi16(
+                _mm256_mullo_epi16(s, src_scale), _mm256_mullo_epi16(d, dst_scale)));
+            if !SOLID { return blended; }
+            let scaled = _mm256_srli_epi16::<8>(_mm256_mullo_epi16(d, self.solid_scale));
+            let fill = _mm256_min_epu16(_mm256_add_epi16(self.solid_color, scaled), _mm256_set1_epi16(255));
+            let solid = _mm256_andnot_si256(transparent, _mm256_cmpeq_epi16(alpha, self.solid_alpha));
+            _mm256_blendv_epi8(blended, fill, solid)
         }
     }
 }
@@ -1120,6 +1198,57 @@ mod tests {
     }
     use super::*;
     use crate::frame_change::FrameChange;
+
+    #[test]
+    fn opacity_rows_match_the_scalar_formula_for_every_alpha_and_opacity() {
+        fn reference(dst: &mut [u8], src: &[u8], src_scale: u32, solid: Option<(u8, [u32; 4])>) {
+            for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                if src[3] == 0 { continue; }
+                if let Some((_, color)) = solid.filter(|(a, _)| src[3] == *a) {
+                    let scale = 256 - color[3];
+                    for (d, s) in dst.iter_mut().zip(color) {
+                        *d = (s + ((u32::from(*d) * scale) >> 8)).min(255) as u8;
+                    }
+                } else {
+                    let inv = 65_535 - u32::from(src[3]) * src_scale;
+                    let dst_scale = (inv + (inv >> 8)) >> 8;
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = ((u32::from(s) * src_scale + u32::from(*d) * dst_scale) >> 8) as u8;
+                    }
+                }
+            }
+        }
+        let mut seed = 0x2545_f491_u32;
+        let mut byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let pixels = 256 * 8;
+        for opacity in 0..=255_u32 {
+            let src: Vec<u8> = (0..pixels).flat_map(|i| {
+                let alpha = (i % 256) as u8;
+                let rgb = |b: u8| if i % 61 == 0 { b } else { (u16::from(b) % (u16::from(alpha) + 1)) as u8 };
+                [rgb(byte()), rgb(byte()), rgb(byte()), alpha]
+            }).collect();
+            let dst: Vec<u8> = (0..pixels * 4).map(|_| byte()).collect();
+            let solid_alpha = byte();
+            let effective = (f32::from(solid_alpha) * opacity as f32 / 255.).round() as u32;
+            let premultiplied = [byte(), byte(), byte()].map(|v| (u32::from(v) * effective + 127) / 255);
+            let solid = (solid_alpha, [premultiplied[0], premultiplied[1], premultiplied[2], effective]);
+            for solid in [None, Some(solid), Some((0, [0; 4]))] {
+                for (start, len) in [(0, pixels), (5, 1), (9, 7), (3, 8), (17, 9), (1, 31), (40, 33), (64, 255)] {
+                    let range = start * 4..(start + len) * 4;
+                    let mut expected = dst.clone();
+                    reference(&mut expected[range.clone()], &src[range.clone()], opacity + 1, solid);
+                    let mut actual = dst.clone();
+                    blend_opacity_row(&mut actual[range.clone()], &src[range], opacity + 1, solid);
+                    assert_eq!(actual, expected, "opacity {opacity}, solid {solid:?}, start {start}, len {len}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn clipped_group_draws_use_the_same_samples_in_frame_coordinates() {

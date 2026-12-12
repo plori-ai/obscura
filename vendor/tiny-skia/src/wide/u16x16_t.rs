@@ -3,19 +3,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// No need to use explicit 256bit AVX2 SIMD.
+// The arithmetic needs no explicit 256bit AVX2 SIMD.
 // `-C target-cpu=native` will autovectorize it better than us.
 // Not even sure why explicit instructions are so slow...
+// Only the 8888 loads and stores, which move bytes across lanes, use AVX2 directly.
 //
 // On ARM AArch64 we can actually get up to 2x performance boost by using SIMD.
 //
 // We also have to inline all the methods. They are pretty large,
 // but without the inlining the performance is plummeting.
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(feature = "simd", any(all(target_arch = "aarch64", target_feature = "neon"), target_feature = "avx2")))]
 use bytemuck::cast;
 #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 use core::arch::aarch64::uint16x8_t;
+#[cfg(all(feature = "simd", target_feature = "avx2", target_arch = "x86"))]
+use core::arch::x86::*;
+#[cfg(all(feature = "simd", target_feature = "avx2", target_arch = "x86_64"))]
+use core::arch::x86_64::*;
 
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, PartialEq, Default, Debug)]
@@ -127,6 +132,55 @@ impl u16x16 {
     pub fn split(self) -> (uint16x8_t, uint16x8_t) {
         let pair: [uint16x8_t; 2] = cast(self.0);
         (pair[0], pair[1])
+    }
+
+    /// Loads 16 RGBA8888 pixels and widens each channel into a u16x16.
+    #[inline(always)]
+    #[cfg(all(feature = "simd", target_feature = "avx2"))]
+    pub fn load_8888(data: &[u8; 64]) -> [Self; 4] {
+        unsafe {
+            let lo = _mm256_loadu_si256(data.as_ptr() as *const __m256i);
+            let hi = _mm256_loadu_si256(data.as_ptr().add(32) as *const __m256i);
+            let mask = _mm256_set1_epi32(0xFF);
+            // packus works within 128-bit lanes; 0xD8 restores pixel order.
+            let pack = |lo, hi| _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(lo, hi));
+            let rgba: [[u16; 16]; 4] = cast([
+                pack(_mm256_and_si256(lo, mask), _mm256_and_si256(hi, mask)),
+                pack(
+                    _mm256_and_si256(_mm256_srli_epi32::<8>(lo), mask),
+                    _mm256_and_si256(_mm256_srli_epi32::<8>(hi), mask),
+                ),
+                pack(
+                    _mm256_and_si256(_mm256_srli_epi32::<16>(lo), mask),
+                    _mm256_and_si256(_mm256_srli_epi32::<16>(hi), mask),
+                ),
+                pack(_mm256_srli_epi32::<24>(lo), _mm256_srli_epi32::<24>(hi)),
+            ]);
+            rgba.map(Self)
+        }
+    }
+
+    /// Stores 16 RGBA8888 pixels, keeping the low byte of each channel.
+    #[inline(always)]
+    #[cfg(all(feature = "simd", target_feature = "avx2"))]
+    pub fn store_8888(rgba: &[Self; 4], data: &mut [u8; 64]) {
+        unsafe {
+            let [r, g, b, a]: [__m256i; 4] = cast(rgba.map(|channel| channel.0));
+            let low = _mm256_set1_epi16(0xFF);
+            let rg = _mm256_or_si256(_mm256_and_si256(r, low), _mm256_slli_epi16::<8>(g));
+            let ba = _mm256_or_si256(_mm256_and_si256(b, low), _mm256_slli_epi16::<8>(a));
+            let lo = _mm256_unpacklo_epi16(rg, ba);
+            let hi = _mm256_unpackhi_epi16(rg, ba);
+            _mm256_storeu_si256(data.as_mut_ptr() as *mut __m256i, _mm256_permute2x128_si256::<0x20>(lo, hi));
+            _mm256_storeu_si256(data.as_mut_ptr().add(32) as *mut __m256i, _mm256_permute2x128_si256::<0x31>(lo, hi));
+        }
+    }
+
+    /// Widens 16 bytes into a u16x16.
+    #[inline(always)]
+    #[cfg(all(feature = "simd", target_feature = "avx2"))]
+    pub fn load_u8(data: &[u8; 16]) -> Self {
+        Self(cast(unsafe { _mm256_cvtepu8_epi16(_mm_loadu_si128(data.as_ptr() as *const __m128i)) }))
     }
 }
 
@@ -246,5 +300,47 @@ impl core::ops::Shr for u16x16 {
     #[inline]
     fn shr(self, rhs: Self) -> Self::Output {
         impl_u16x16_op!(self, shr, rhs)
+    }
+}
+
+#[cfg(all(test, feature = "simd", target_feature = "avx2"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_8888_widens_every_byte_in_every_lane() {
+        for round in 0..256 {
+            let data: [u8; 64] = core::array::from_fn(|i| (i * 67 + round) as u8);
+            let rgba = u16x16::load_8888(&data);
+            for (channel, values) in rgba.iter().enumerate() {
+                for lane in 0..16 {
+                    assert_eq!(values.0[lane], u16::from(data[lane * 4 + channel]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_8888_keeps_the_low_byte_of_every_value() {
+        for round in 0..=u16::MAX as usize {
+            let rgba: [u16x16; 4] = core::array::from_fn(|channel| {
+                u16x16(core::array::from_fn(|lane| (round + lane * 4099 + channel * 16411) as u16))
+            });
+            let mut data = [0; 64];
+            u16x16::store_8888(&rgba, &mut data);
+            for lane in 0..16 {
+                for channel in 0..4 {
+                    assert_eq!(data[lane * 4 + channel], rgba[channel].0[lane] as u8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_u8_widens_every_byte_in_every_lane() {
+        for round in 0..256 {
+            let data: [u8; 16] = core::array::from_fn(|i| (i * 17 + round) as u8);
+            assert_eq!(u16x16::load_u8(&data).0, data.map(u16::from));
+        }
     }
 }

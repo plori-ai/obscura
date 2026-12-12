@@ -91,7 +91,7 @@ optional = true
 version = "0.11"
 
 [dependencies.fft-convolver]
-version = "0.3"
+version = "0.4"
 
 [dependencies.float_eq]
 version = "1.0"

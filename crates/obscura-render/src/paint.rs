@@ -9974,46 +9974,100 @@ fn paint_box_shadow(
 
 fn rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crate::ResolvedBorderRadii) -> Option<tiny_skia::Mask> {
     let size = tiny_skia::IntSize::from_wh(width, height)?;
-    let bounds = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)
-        .and_then(|r| r.intersect(&size.to_int_rect(0, 0).to_rect())).and_then(|r| r.round_out());
-    let Some(bounds) = bounds else { return tiny_skia::Mask::new(width, height) };
+    let Some(bounds) = rounded_rect_bounds(size, rect) else { return tiny_skia::Mask::new(width, height) };
     let mut data = vec![0; bounds.width() as usize * bounds.height() as usize];
-    let corner_inset = |y: f32, top: (f32, f32), bottom: (f32, f32)| {
-        let (rx, ry, distance) = if y < top.1 {
-            (top.0, top.1, y)
-        } else if rect.height - y < bottom.1 {
-            (bottom.0, bottom.1, rect.height - y)
-        } else { return 0.0 };
-        let t = 1.0 - distance / ry;
-        rx * (1.0 - (1.0 - t * t).max(0.0).sqrt())
-    };
-    let index = |x: f32| x.clamp(bounds.left() as f32, bounds.right() as f32) as usize;
+    let origin = bounds.left() as usize;
     for (dy, row) in data.chunks_exact_mut(bounds.width() as usize).enumerate() {
-        let y = bounds.top() as usize + dy;
+        let Some(span) = RoundedRectRow::new(rect, radii, bounds, bounds.top() as usize + dy) else { continue };
+        row[span.inner.start - origin..span.inner.end - origin].fill(span.inner_coverage());
+        for x in span.edges() {
+            row[x - origin] = span.edge_coverage(x);
+        }
+    }
+    tiny_skia::Mask::from_region(data, size, bounds)
+}
+
+fn rounded_rect_bounds(size: tiny_skia::IntSize, rect: crate::Rect) -> Option<tiny_skia::IntRect> {
+    Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)
+        .and_then(|r| r.intersect(&size.to_int_rect(0, 0).to_rect())).and_then(|r| r.round_out())
+}
+
+struct RoundedRectRow {
+    outer: std::ops::Range<usize>,
+    inner: std::ops::Range<usize>,
+    height: f32,
+    spans: [(f32, f32); 4],
+}
+
+impl RoundedRectRow {
+    fn new(rect: crate::Rect, radii: crate::ResolvedBorderRadii, bounds: tiny_skia::IntRect, y: usize) -> Option<Self> {
+        let corner_inset = |y: f32, top: (f32, f32), bottom: (f32, f32)| {
+            let (rx, ry, distance) = if y < top.1 {
+                (top.0, top.1, y)
+            } else if rect.height - y < bottom.1 {
+                (bottom.0, bottom.1, rect.height - y)
+            } else { return 0.0 };
+            let t = 1.0 - distance / ry;
+            rx * (1.0 - (1.0 - t * t).max(0.0).sqrt())
+        };
+        let index = |x: f32| x.clamp(bounds.left() as f32, bounds.right() as f32) as usize;
         let top = (y as f32).max(rect.y);
         let bottom = (y as f32 + 1.0).min(rect.y + rect.height);
-        if bottom <= top { continue; }
-        let dy = bottom - top;
+        if bottom <= top { return None; }
+        let height = bottom - top;
         let spans: [_; 4] = std::array::from_fn(|i| {
-            let y = top - rect.y + dy * (i as f32 + 0.5) / 4.0;
+            let y = top - rect.y + height * (i as f32 + 0.5) / 4.0;
             let x0 = rect.x + corner_inset(y, radii.top_left, radii.bottom_left);
             let x1 = rect.x + rect.width - corner_inset(y, radii.top_right, radii.bottom_right);
             (x0, x1)
         });
         let left = index(spans.iter().map(|s| s.0).fold(f32::INFINITY, f32::min).floor());
         let right = index(spans.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max).ceil());
-        if left >= right { continue; }
+        if left >= right { return None; }
         let inner_left = index(spans.iter().map(|s| s.0).fold(f32::NEG_INFINITY, f32::max).ceil()).min(right);
         let inner_right = index(spans.iter().map(|s| s.1).fold(f32::INFINITY, f32::min).floor()).max(inner_left);
-        row[inner_left - bounds.left() as usize..inner_right - bounds.left() as usize].fill((255.0 * dy).round() as u8);
-        for x in (left..inner_left).chain(inner_right..right) {
-            let area: f32 = spans.iter().map(|&(l, r)| {
-                ((x as f32 + 1.0).min(r) - (x as f32).max(l)).max(0.0)
-            }).sum();
-            row[x - bounds.left() as usize] = (area * dy * (255.0 / 4.0)).round() as u8;
-        }
+        Some(Self { outer: left..right, inner: inner_left..inner_right, height, spans })
     }
-    tiny_skia::Mask::from_region(data, size, bounds)
+
+    fn inner_coverage(&self) -> u8 {
+        (255.0 * self.height).round() as u8
+    }
+
+    fn edges(&self) -> impl Iterator<Item = usize> {
+        (self.outer.start..self.inner.start).chain(self.inner.end..self.outer.end)
+    }
+
+    fn edge_coverage(&self, x: usize) -> u8 {
+        let area: f32 = self.spans.iter().map(|&(l, r)| {
+            ((x as f32 + 1.0).min(r) - (x as f32).max(l)).max(0.0)
+        }).sum();
+        (area * self.height * (255.0 / 4.0)).round() as u8
+    }
+}
+
+/// The clip is zero outside the returned ranges, where a shadow leaves the pixels unchanged.
+fn box_shadow_clip_row(
+    clip: &mut [u8], origin: usize, row: Option<RoundedRectRow>, inset: bool,
+) -> [std::ops::Range<usize>; 2] {
+    let flip = |coverage: u8| if inset { coverage } else { 255 - coverage };
+    let end = origin + clip.len();
+    let local = |x: usize| x.clamp(origin, end) - origin;
+    clip.fill(flip(0));
+    let Some(row) = row else {
+        return if inset { [0..0, 0..0] } else { [0..clip.len(), 0..0] };
+    };
+    let inner = local(row.inner.start)..local(row.inner.end);
+    clip[inner.clone()].fill(flip(row.inner_coverage()));
+    for x in row.edges().filter(|x| (origin..end).contains(x)) {
+        clip[x - origin] = flip(row.edge_coverage(x));
+    }
+    if inset {
+        [local(row.outer.start)..local(row.outer.end), 0..0]
+    } else if row.inner_coverage() == 255 {
+        [0..inner.start, inner.end..clip.len()]
+    } else {
+        [0..clip.len(), 0..0]
+    }
 }
 
 fn raster_box_shadow(
@@ -10098,8 +10152,7 @@ fn raster_box_shadow(
         Some(cache) => cache.coverage(key),
         None => key.raster().map(Arc::new),
     }) else { return };
-    let Some(mut clip) = rounded_rect_coverage(width, height, local, radii) else { return };
-    if !shadow.inset { clip.invert(); }
+    let clip_bounds = tiny_skia::IntSize::from_wh(width, height).and_then(|size| rounded_rect_bounds(size, local));
     let stride = pixmap.width() as usize;
     let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
     let mut sharp = if sigma == 0.0 {
@@ -10112,18 +10165,23 @@ fn raster_box_shadow(
         Some((mask, row, paint))
     } else { None };
     let coverage = coverage.data();
-    let clip = clip.data();
+    let invert = if shadow.inset { 255 } else { 0 };
+    let local_x0 = (x0 as i32 - left as i32) as usize;
+    let mut clip = vec![0; x1 - x0];
     for y in y0..y1 {
         let ancestor_row = ancestor_clip.map(|mask| {
             let (origin, row) = mask.coverage_row(y as i32);
             &row[x0 - origin..x1 - origin]
         });
-        let start = (y as i32 - top as i32) as usize * width as usize + (x0 as i32 - left as i32) as usize;
+        let local_y = (y as i32 - top as i32) as usize;
+        let start = local_y * width as usize + local_x0;
+        let box_row = clip_bounds.filter(|b| (b.top()..b.bottom()).contains(&(local_y as i32)))
+            .and_then(|b| RoundedRectRow::new(local, radii, b, local_y));
+        let spans = box_shadow_clip_row(&mut clip, local_x0, box_row, shadow.inset);
         let dst = &mut pixmap.data_mut()[(y * stride + x0) * 4..(y * stride + x1) * 4];
         if let Some((mask, row, paint)) = &mut sharp {
             for (i, alpha) in mask.data_mut().iter_mut().enumerate() {
-                let c = coverage[start + i];
-                let a = mul(if shadow.inset { 255 - c } else { c }, clip[start + i]);
+                let a = mul(coverage[start + i] ^ invert, clip[i]);
                 *alpha = ancestor_row.map_or(a, |row| mul(a, row[i]));
             }
             if let Some(mut pixels) = tiny_skia::PixmapMut::from_bytes(dst, mask.width(), 1) {
@@ -10131,9 +10189,10 @@ fn raster_box_shadow(
             }
             continue;
         }
-        let row = start..start + (x1 - x0);
-        blend_box_shadow_row(dst, &coverage[row.clone()], &clip[row], ancestor_row,
-            [r, g, b, opacity], shadow.inset);
+        for span in spans.into_iter().filter(|span| !span.is_empty()) {
+            blend_box_shadow_row(&mut dst[span.start * 4..span.end * 4], &coverage[start + span.start..start + span.end],
+                &clip[span.clone()], ancestor_row.map(|row| &row[span.clone()]), [r, g, b, opacity], shadow.inset);
+        }
     }
 }
 
@@ -10142,10 +10201,15 @@ fn blend_box_shadow_row(
     row: &mut [u8], coverage: &[u8], clip: &[u8], ancestor_clip: Option<&[u8]>,
     color: [u8; 4], inset: bool,
 ) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: this build enables AVX2 for the whole program.
+    let done = unsafe { box_shadow_avx2::blend(row, coverage, clip, ancestor_clip, color, inset) };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let done = 0;
     let [r, g, b, opacity] = color;
     let invert = if inset { 255 } else { 0 };
     let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
-    for (i, ((pixel, &coverage), &clip)) in row.as_chunks_mut::<4>().0.iter_mut().zip(coverage).zip(clip).enumerate() {
+    for (i, ((pixel, &coverage), &clip)) in row.as_chunks_mut::<4>().0.iter_mut().zip(coverage).zip(clip).enumerate().skip(done) {
         let a = mul(coverage ^ invert, clip);
         if a == 0 { continue; }
         let mut alpha = mul(a, opacity);
@@ -10155,6 +10219,62 @@ fn blend_box_shadow_row(
         pixel[1] = mul(g, alpha) + mul(pixel[1], inv);
         pixel[2] = mul(b, alpha) + mul(pixel[2], inv);
         pixel[3] = alpha + mul(pixel[3], inv);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod box_shadow_avx2 {
+    use std::arch::x86_64::*;
+
+    // `(x + 128) * 257 >> 16` equals `(x + 127) / 255` for every product x of two bytes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn mul(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(a, b), _mm256_set1_epi16(128)), _mm256_set1_epi16(257))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn widen(bytes: &[u8; 16]) -> __m256i {
+        // SAFETY: the array holds 16 bytes, and the load is unaligned.
+        _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend(
+        row: &mut [u8], coverage: &[u8], clip: &[u8], ancestor_clip: Option<&[u8]>, [r, g, b, opacity]: [u8; 4], inset: bool,
+    ) -> usize {
+        let pixels = (row.len() / 4).min(coverage.len()).min(clip.len()) / 16 * 16;
+        let (r, g, b) = (i16::from(r), i16::from(g), i16::from(b));
+        let color = _mm256_setr_epi16(r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255);
+        let invert = _mm256_set1_epi16(if inset { 255 } else { 0 });
+        let opacity = _mm256_set1_epi16(i16::from(opacity));
+        let spread = [0, 1, 2, 3].map(|group| {
+            let first = 4 * group as i8;
+            _mm_setr_epi8(first, first, first, first, first + 1, first + 1, first + 1, first + 1,
+                first + 2, first + 2, first + 2, first + 2, first + 3, first + 3, first + 3, first + 3)
+        });
+        let pixel_rows = row[..pixels * 4].as_chunks_mut::<64>().0;
+        for (block, dst) in pixel_rows.iter_mut().enumerate() {
+            let at = |bytes: &[u8]| widen(bytes[block * 16..block * 16 + 16].try_into().unwrap());
+            let shape = mul(_mm256_xor_si256(at(coverage), invert), at(clip));
+            let mut alpha = mul(shape, opacity);
+            if let Some(mask) = ancestor_clip { alpha = mul(alpha, at(mask)); }
+            let alpha = _mm_packus_epi16(_mm256_castsi256_si128(alpha), _mm256_extracti128_si256::<1>(alpha));
+            let out = std::array::from_fn::<_, 4, _>(|group| {
+                let alpha = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(alpha, spread[group]));
+                let back = widen(dst[group * 16..group * 16 + 16].try_into().unwrap());
+                _mm256_add_epi16(mul(color, alpha), mul(back, _mm256_sub_epi16(_mm256_set1_epi16(255), alpha)))
+            });
+            let low = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(out[0], out[1]));
+            let high = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(out[2], out[3]));
+            // SAFETY: the block holds 64 bytes, and the stores are unaligned.
+            unsafe {
+                _mm256_storeu_si256(dst.as_mut_ptr().cast(), low);
+                _mm256_storeu_si256(dst[32..].as_mut_ptr().cast(), high);
+            }
+        }
+        pixels
     }
 }
 
@@ -16640,6 +16760,140 @@ mod tests {
         assert!(edge.red() > center.red(), "outside={outside:?} edge={edge:?} center={center:?}");
         assert_eq!(pixmap.pixel(78, 35).unwrap().red(), 255);
         assert_eq!(pixmap.pixel(80, 35).unwrap().red(), 0);
+    }
+
+    fn scalar_rounded_rect_coverage(width: u32, height: u32, rect: crate::Rect, radii: crate::ResolvedBorderRadii) -> Vec<u8> {
+        let mut data = vec![0; width as usize * height as usize];
+        let Some(bounds) = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)
+            .and_then(|r| r.intersect(&Rect::from_xywh(0., 0., width as f32, height as f32).unwrap()))
+            .and_then(|r| r.round_out()) else { return data };
+        let corner_inset = |y: f32, top: (f32, f32), bottom: (f32, f32)| {
+            let (rx, ry, distance) = if y < top.1 {
+                (top.0, top.1, y)
+            } else if rect.height - y < bottom.1 {
+                (bottom.0, bottom.1, rect.height - y)
+            } else { return 0.0 };
+            let t = 1.0 - distance / ry;
+            rx * (1.0 - (1.0 - t * t).max(0.0).sqrt())
+        };
+        let index = |x: f32| x.clamp(bounds.left() as f32, bounds.right() as f32) as usize;
+        for y in bounds.top() as usize..bounds.bottom() as usize {
+            let row = &mut data[y * width as usize..(y + 1) * width as usize];
+            let top = (y as f32).max(rect.y);
+            let bottom = (y as f32 + 1.0).min(rect.y + rect.height);
+            if bottom <= top { continue; }
+            let dy = bottom - top;
+            let spans: [_; 4] = std::array::from_fn(|i| {
+                let y = top - rect.y + dy * (i as f32 + 0.5) / 4.0;
+                (rect.x + corner_inset(y, radii.top_left, radii.bottom_left),
+                    rect.x + rect.width - corner_inset(y, radii.top_right, radii.bottom_right))
+            });
+            let left = index(spans.iter().map(|s| s.0).fold(f32::INFINITY, f32::min).floor());
+            let right = index(spans.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max).ceil());
+            if left >= right { continue; }
+            let inner_left = index(spans.iter().map(|s| s.0).fold(f32::NEG_INFINITY, f32::max).ceil()).min(right);
+            let inner_right = index(spans.iter().map(|s| s.1).fold(f32::INFINITY, f32::min).floor()).max(inner_left);
+            row[inner_left..inner_right].fill((255.0 * dy).round() as u8);
+            for x in (left..inner_left).chain(inner_right..right) {
+                let area: f32 = spans.iter().map(|&(l, r)| ((x as f32 + 1.0).min(r) - (x as f32).max(l)).max(0.0)).sum();
+                row[x] = (area * dy * (255.0 / 4.0)).round() as u8;
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn box_shadow_clip_rows_equal_the_rounded_rect_mask_and_skip_only_zero_clip() {
+        let radii = |tl: (f32, f32), tr: (f32, f32), br: (f32, f32), bl: (f32, f32)| crate::ResolvedBorderRadii {
+            top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl,
+        };
+        let rect = |x, y, width, height| crate::Rect { x, y, width, height };
+        let cases = [
+            (rect(3.25, 4.6, 20.5, 13.3), radii((0., 0.), (0., 0.), (0., 0.), (0., 0.))),
+            (rect(2.5, 1.75, 27.375, 22.125), radii((6.3, 4.1), (9.75, 9.75), (2.2, 7.9), (11., 3.5))),
+            (rect(-5.4, -3.2, 30.1, 18.7), radii((13.6, 8.2), (0.4, 0.6), (13.6, 8.2), (5., 5.))),
+            (rect(12.9, 20.05, 40., 0.35), radii((0.2, 0.1), (0.2, 0.1), (0.2, 0.1), (0.2, 0.1))),
+            (rect(0., 0., 37., 29.), radii((18.5, 14.5), (18.5, 14.5), (18.5, 14.5), (18.5, 14.5))),
+            (rect(8.875, 6.125, 0.5, 9.25), radii((0.25, 3.), (0.25, 3.), (0.25, 3.), (0.25, 3.))),
+            (rect(50., 40., 5., 5.), radii((1., 1.), (1., 1.), (1., 1.), (1., 1.))),
+        ];
+        let (width, height) = (37_u32, 29_u32);
+        let size = tiny_skia::IntSize::from_wh(width, height).unwrap();
+        for (rect, radii) in cases {
+            let expected = scalar_rounded_rect_coverage(width, height, rect, radii);
+            let mask = rounded_rect_coverage(width, height, rect, radii).unwrap();
+            assert_eq!(mask.data(), expected.as_slice(), "{rect:?}");
+            let bounds = rounded_rect_bounds(size, rect);
+            for inset in [false, true] {
+                for (origin, len) in [(0, 37), (3, 30), (11, 1), (5, 16), (20, 17)] {
+                    let mut clip = vec![7; len];
+                    for y in 0..height as usize {
+                        let row = bounds.filter(|b| (b.top()..b.bottom()).contains(&(y as i32)))
+                            .and_then(|b| RoundedRectRow::new(rect, radii, b, y));
+                        let spans = box_shadow_clip_row(&mut clip, origin, row, inset);
+                        let start = y * width as usize + origin;
+                        let reference: Vec<u8> = expected[start..start + len].iter()
+                            .map(|&c| if inset { c } else { 255 - c }).collect();
+                        assert_eq!(clip, reference, "{rect:?} inset {inset} row {y} origin {origin}");
+                        for (x, &c) in reference.iter().enumerate() {
+                            assert!(c == 0 || spans.iter().any(|s| s.contains(&x)),
+                                "{rect:?} inset {inset} row {y} column {x} has clip {c} outside {spans:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_shadow_rows_match_the_scalar_blend_for_every_coverage_and_clip() {
+        fn reference(row: &mut [u8], coverage: &[u8], clip: &[u8], ancestor_clip: Option<&[u8]>, color: [u8; 4], inset: bool) {
+            let [r, g, b, opacity] = color;
+            let invert = if inset { 255 } else { 0 };
+            let mul = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+            for (i, ((pixel, &coverage), &clip)) in row.chunks_exact_mut(4).zip(coverage).zip(clip).enumerate() {
+                let a = mul(coverage ^ invert, clip);
+                if a == 0 { continue; }
+                let mut alpha = mul(a, opacity);
+                if let Some(mask) = ancestor_clip { alpha = mul(alpha, mask[i]); }
+                let inv = 255 - alpha;
+                pixel[0] = mul(r, alpha) + mul(pixel[0], inv);
+                pixel[1] = mul(g, alpha) + mul(pixel[1], inv);
+                pixel[2] = mul(b, alpha) + mul(pixel[2], inv);
+                pixel[3] = alpha + mul(pixel[3], inv);
+            }
+        }
+        let mut seed = 0x9e37_79b9_u32;
+        let mut byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let pixels = 256 * 256;
+        let coverage: Vec<u8> = (0..pixels).map(|i| i as u8).collect();
+        let clip: Vec<u8> = (0..pixels).map(|i| (i >> 8) as u8).collect();
+        let ancestor: Vec<u8> = (0..pixels).map(|_| byte()).collect();
+        let dst: Vec<u8> = (0..pixels).flat_map(|_| {
+            let alpha = byte();
+            [byte().min(alpha), byte().min(alpha), byte().min(alpha), alpha]
+        }).collect();
+        for opacity in (0..=255).step_by(17).chain([1, 127, 128, 254]) {
+            let color = [byte(), byte(), byte(), opacity];
+            for inset in [false, true] {
+                for ancestor in [None, Some(ancestor.as_slice())] {
+                    for (start, len) in [(0, pixels), (3, 1), (9, 15), (40, 16), (17, 17), (1, 47), (200, 255)] {
+                        let range = start..start + len;
+                        let ancestor = ancestor.map(|mask| &mask[range.clone()]);
+                        let mut expected = dst[start * 4..(start + len) * 4].to_vec();
+                        reference(&mut expected, &coverage[range.clone()], &clip[range.clone()], ancestor, color, inset);
+                        let mut actual = dst[start * 4..(start + len) * 4].to_vec();
+                        blend_box_shadow_row(&mut actual, &coverage[range.clone()], &clip[range], ancestor, color, inset);
+                        assert_eq!(actual, expected, "color {color:?} inset {inset} start {start} len {len}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

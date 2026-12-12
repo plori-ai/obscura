@@ -835,7 +835,7 @@ fn bilinear_samples(p: &mut Pipeline, gather: impl Fn(PixmapRef, u32x8) -> u32x8
     let wx = [one - fx, fx];
     let wy = [one - fy, fy];
 
-    sampler_2x2(p.pixmap_src, &p.ctx.sampler, x, y, &wx, &wy, &mut p.r, &mut p.g, &mut p.b, &mut p.a, gather);
+    sampler(p.pixmap_src, &p.ctx.sampler, x, y, &wx, &wy, &mut p.r, &mut p.g, &mut p.b, &mut p.a, gather);
 }
 
 fn bicubic(p: &mut Pipeline) {
@@ -847,7 +847,8 @@ fn bicubic(p: &mut Pipeline) {
     let wx = [bicubic_far(one - fx), bicubic_near(one - fx), bicubic_near(fx), bicubic_far(fx)];
     let wy = [bicubic_far(one - fy), bicubic_near(one - fy), bicubic_near(fy), bicubic_far(fy)];
 
-    sampler_4x4(p.pixmap_src, &p.ctx.sampler, x, y, &wx, &wy, &mut p.r, &mut p.g, &mut p.b, &mut p.a);
+    sampler(p.pixmap_src, &p.ctx.sampler, x, y, &wx, &wy, &mut p.r, &mut p.g, &mut p.b, &mut p.a,
+        |pixmap, indices| packed_8888(&pixmap.gather(indices)));
 
     p.next_stage();
 }
@@ -881,11 +882,11 @@ fn bicubic_far(t: f32x8) -> f32x8 {
 }
 
 #[inline(always)]
-fn sampler_2x2(
+fn sampler<const N: usize>(
     pixmap: PixmapRef,
     ctx: &super::SamplerCtx,
     cx: f32x8, cy: f32x8,
-    wx: &[f32x8; 2], wy: &[f32x8; 2],
+    wx: &[f32x8; N], wy: &[f32x8; N],
     r: &mut f32x8, g: &mut f32x8, b: &mut f32x8, a: &mut f32x8,
     gather: impl Fn(PixmapRef, u32x8) -> u32x8,
 ) {
@@ -894,19 +895,9 @@ fn sampler_2x2(
     *b = f32x8::default();
     *a = f32x8::default();
 
-    let indices = |center: f32x8, size: u32, inverse: f32| {
-        let first = center - f32x8::splat(0.5);
-        let limit = f32x8::splat(ulp_sub(size as f32));
-        let index = |coord| {
-            tile(coord, ctx.spread_mode, size as f32, inverse)
-                .max(f32x8::default()).min(limit).trunc_int()
-        };
-        [index(first), index(first + f32x8::splat(1.0))]
-    };
-    let columns = indices(cx, pixmap.width(), ctx.inv_width);
-    let [top, bottom] = indices(cy, pixmap.height(), ctx.inv_height);
+    let columns = sample_indices::<N>(cx, pixmap.width(), ctx.spread_mode, ctx.inv_width);
     let stride = i32x8::splat(pixmap.width() as i32);
-    let rows = [top * stride, bottom * stride];
+    let rows = sample_indices::<N>(cy, pixmap.height(), ctx.spread_mode, ctx.inv_height).map(|row| row * stride);
     for (row, wy) in rows.into_iter().zip(wy) {
         for (column, wx) in columns.into_iter().zip(wx) {
             let pixels = gather(pixmap, (row + column).to_u32x8_bitcast());
@@ -926,53 +917,15 @@ fn sampler_2x2(
 }
 
 #[inline(always)]
-fn sampler_4x4(
-    pixmap: PixmapRef,
-    ctx: &super::SamplerCtx,
-    cx: f32x8, cy: f32x8,
-    wx: &[f32x8; 4], wy: &[f32x8; 4],
-    r: &mut f32x8, g: &mut f32x8, b: &mut f32x8, a: &mut f32x8,
-) {
-    *r = f32x8::default();
-    *g = f32x8::default();
-    *b = f32x8::default();
-    *a = f32x8::default();
-
-    let one = f32x8::splat(1.0);
-    let start = -1.5;
-    let mut y = cy + f32x8::splat(start);
-    for j in 0..4 {
-        let mut x = cx + f32x8::splat(start);
-        for i in 0..4 {
-            let mut rr = f32x8::default();
-            let mut gg = f32x8::default();
-            let mut bb = f32x8::default();
-            let mut aa = f32x8::default();
-            sample(pixmap, ctx, x,y, &mut rr, &mut gg, &mut bb, &mut aa);
-
-            let w = wx[i] * wy[j];
-            *r = mad(w, rr, *r);
-            *g = mad(w, gg, *g);
-            *b = mad(w, bb, *b);
-            *a = mad(w, aa, *a);
-
-            x += one;
-        }
-
-        y += one;
+fn sample_indices<const N: usize>(center: f32x8, size: u32, mode: SpreadMode, inverse: f32) -> [i32x8; N] {
+    let limit = f32x8::splat(ulp_sub(size as f32));
+    let mut coord = center + f32x8::splat(-((N - 1) as f32) / 2.0);
+    let mut indices = [i32x8::default(); N];
+    for index in &mut indices {
+        *index = tile(coord, mode, size as f32, inverse).max(f32x8::default()).min(limit).trunc_int();
+        coord += f32x8::splat(1.0);
     }
-}
-
-#[inline(always)]
-fn sample(
-    pixmap: PixmapRef, ctx: &super::SamplerCtx, mut x: f32x8, mut y: f32x8,
-    r: &mut f32x8, g: &mut f32x8, b: &mut f32x8, a: &mut f32x8,
-) {
-    x = tile(x, ctx.spread_mode, pixmap.width() as f32, ctx.inv_width);
-    y = tile(y, ctx.spread_mode, pixmap.height() as f32, ctx.inv_height);
-
-    let ix = gather_ix(pixmap, x, y);
-    load_8888(&pixmap.gather(ix), r, g, b, a);
+    indices
 }
 
 #[inline(always)]
@@ -1443,4 +1396,70 @@ fn mad(f: f32x8, m: f32x8, a: f32x8) -> f32x8 {
 #[inline(always)]
 fn lerp(from: f32x8, to: f32x8, t: f32x8) -> f32x8 {
     mad(to - from, t, from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_each_tap<const N: usize>(
+        pixmap: PixmapRef, ctx: &super::super::SamplerCtx, cx: f32x8, cy: f32x8,
+        wx: &[f32x8; N], wy: &[f32x8; N],
+    ) -> [f32x8; 4] {
+        let mut out = [f32x8::default(); 4];
+        let mut y = cy + f32x8::splat(-((N - 1) as f32) / 2.0);
+        for wy in wy {
+            let mut x = cx + f32x8::splat(-((N - 1) as f32) / 2.0);
+            for wx in wx {
+                let tx = tile(x, ctx.spread_mode, pixmap.width() as f32, ctx.inv_width);
+                let ty = tile(y, ctx.spread_mode, pixmap.height() as f32, ctx.inv_height);
+                let mut c = [f32x8::default(); 4];
+                let [r, g, b, a] = &mut c;
+                load_8888(&pixmap.gather(gather_ix(pixmap, tx, ty)), r, g, b, a);
+                for (out, c) in out.iter_mut().zip(c) {
+                    *out = mad(*wx * *wy, c, *out);
+                }
+                x += f32x8::splat(1.0);
+            }
+            y += f32x8::splat(1.0);
+        }
+        out
+    }
+
+    fn check_sampler<const N: usize>(pixmap: PixmapRef, ctx: &super::super::SamplerCtx, cx: f32x8, cy: f32x8) {
+        let wx: [f32x8; N] = core::array::from_fn(|i| f32x8::splat(0.1 + i as f32 * 0.3));
+        let wy: [f32x8; N] = core::array::from_fn(|i| f32x8::splat(0.7 - i as f32 * 0.15));
+        let mut actual = [f32x8::default(); 4];
+        let [r, g, b, a] = &mut actual;
+        sampler(pixmap, ctx, cx, cy, &wx, &wy, r, g, b, a, |pixmap, indices| packed_8888(&pixmap.gather(indices)));
+        let bits = |v: [f32x8; 4]| v.map(|c| <[f32; 8]>::from(c).map(f32::to_bits));
+        assert_eq!(bits(actual), bits(sample_each_tap(pixmap, ctx, cx, cy, &wx, &wy)));
+    }
+
+    #[test]
+    fn sampler_matches_tiling_each_tap() {
+        for (width, height) in [(1, 1), (5, 3), (17, 9)] {
+            let mut pixmap = crate::Pixmap::new(width, height).unwrap();
+            for (i, byte) in pixmap.data_mut().iter_mut().enumerate() {
+                *byte = (i * 37 + 11) as u8;
+            }
+            let pixmap = pixmap.as_ref();
+            for spread_mode in [SpreadMode::Pad, SpreadMode::Repeat, SpreadMode::Reflect] {
+                let ctx = super::super::SamplerCtx {
+                    spread_mode, inv_width: 1.0 / width as f32, inv_height: 1.0 / height as f32,
+                };
+                for step in 0..64 {
+                    let coord = |scale: f32, offset: f32| f32x8::from(core::array::from_fn(|lane| {
+                        (step as f32 * 8.0 + lane as f32) * scale - offset
+                    }));
+                    let (cx, cy) = (coord(0.37, 20.3), coord(-0.29, -7.9));
+                    check_sampler::<2>(pixmap, &ctx, cx, cy);
+                    check_sampler::<4>(pixmap, &ctx, cx, cy);
+                }
+                let nan = f32x8::splat(f32::NAN);
+                check_sampler::<2>(pixmap, &ctx, nan, nan);
+                check_sampler::<4>(pixmap, &ctx, nan, nan);
+            }
+        }
+    }
 }

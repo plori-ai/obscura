@@ -363,30 +363,6 @@ fn sweep_turn(x: f32, y: f32) -> f32 {
     }
 }
 
-#[inline]
-fn quantize_byte(value: f32) -> u8 {
-    // Nonnegative byte-valued samples round to even at binary32's unit spacing.
-    let integer_spacing = 1. / f32::EPSILON;
-    ((value + integer_spacing) - integer_spacing) as u8
-}
-
-fn pixel(source: [f32; 4], dst: tiny_skia::PremultipliedColorU8, noise: f32, coverage: f32)
-    -> tiny_skia::PremultipliedColorU8
-{
-    let alpha = source[3];
-    let back = (1. - alpha * coverage) / 255.;
-    let channel = |s: f32, d: u8| {
-        quantize_byte(((s + noise).clamp(0., alpha) * coverage + f32::from(d) * back) * 255.)
-    };
-    let opacity = quantize_byte(alpha * coverage * 255. + f32::from(dst.alpha()) * (1. - alpha * coverage));
-    tiny_skia::PremultipliedColorU8::from_rgba(
-        channel(source[0], dst.red()).min(opacity),
-        channel(source[1], dst.green()).min(opacity),
-        channel(source[2], dst.blue()).min(opacity),
-        opacity,
-    ).unwrap()
-}
-
 pub(super) fn paint(
     image: &mut Pixmap,
     g: &GradientImage,
@@ -407,20 +383,9 @@ pub(super) fn paint(
     }
     let pixel_width = rect.width / image.width() as f32;
     let pixel_height = rect.height / image.height() as f32;
-    let w = image.width() as usize;
-    let columns = matches!(ramp.axis, Axis::Horizontal).then(|| {
-        (0..w).map(|x| ramp.sample((x as f32 + 0.5) * pixel_width, 0.)).collect::<Vec<_>>()
-    });
-    for (y, row) in image.pixels_mut().chunks_exact_mut(w).enumerate() {
-        let point_y = (y as f32 + 0.5) * pixel_height;
-        let row_color = matches!(ramp.axis, Axis::Vertical).then(|| ramp.sample(0., point_y));
-        for (x, p) in row.iter_mut().enumerate() {
-            let color = row_color.or_else(|| columns.as_ref().map(|v| v[x]))
-                .unwrap_or_else(|| ramp.sample((x as f32 + 0.5) * pixel_width, point_y));
-            let noise = if ramp.constant { 0. } else { tiny_skia::ordered_dither(x, y) };
-            *p = pixel(color, tiny_skia::PremultipliedColorU8::TRANSPARENT, noise, 1.);
-        }
-    }
+    let Some(bounds) = tiny_skia::IntRect::from_xywh(0, 0, image.width(), image.height()) else { return true };
+    composite_samples(image, g, &ramp, bounds, None, (0, 0), 1.,
+        |x| Some((x as f32 + 0.5) * pixel_width), |y| Some((y as f32 + 0.5) * pixel_height));
     true
 }
 
@@ -518,10 +483,10 @@ fn composite_samples(
     let top = bounds.y() as usize;
     let bottom = bounds.bottom() as usize;
     let columns: Vec<_> = (left..right).map(x_at).collect();
-    let (spans, tail_columns) = columns.as_chunks::<8>();
-    let positions: Vec<_> = spans.iter().map(|xs| {
-        let positions = Lanes::from(xs.map(|x| x.unwrap_or(0.)));
-        ramp.span_x(positions)
+    let positions: Vec<_> = columns.chunks(8).map(|xs| {
+        let mut positions = [0.; 8];
+        for (position, x) in positions.iter_mut().zip(xs) { *position = x.unwrap_or(0.); }
+        ramp.span_x(Lanes::from(positions))
     }).collect();
     let horizontal = matches!(ramp.axis, Axis::Horizontal).then(|| {
         let y = ramp.span_y(0.);
@@ -538,41 +503,38 @@ fn composite_samples(
         let row = mask.map(|mask| mask.coverage_row(y as i32));
         let alpha = |col: usize| row.map_or(255, |(start, data)| data.get((left + col).wrapping_sub(start)).copied().unwrap_or(0));
         let span_y = ramp.span_y(point_y);
-        let row_color = matches!(ramp.axis, Axis::Vertical).then(|| ramp.sample(0., point_y));
-        let row_span = row_color.map(|c| c.map(Lanes::splat));
+        let row_span = matches!(ramp.axis, Axis::Vertical).then(|| ramp.sample(0., point_y).map(Lanes::splat));
         let offset = y * width + left;
         let dither_y = y.wrapping_sub(dither_offset.1 as usize);
         let dither = if ramp.constant { Lanes::default() } else { tiny_skia::ordered_dither_span(dither_x, dither_y) };
+        let source = |i: usize| row_span.or_else(|| horizontal.as_ref().map(|colors| colors[i]))
+            .unwrap_or_else(|| ramp.sample_span(positions[i], span_y));
+        let covered = |col: usize| columns.get(col).is_some_and(Option::is_some);
+        let coverage = |i: usize| {
+            if mask.is_none() && !columns_have_gaps { return full; }
+            let col = i * 8;
+            let bytes = row.filter(|_| !columns_have_gaps).and_then(|(start, data)| {
+                data.get((left + col).checked_sub(start)?..)?.first_chunk::<8>().copied()
+            });
+            Lanes::from(match bytes {
+                Some(bytes) => bytes.map(|alpha| f32::from(alpha) / 255.),
+                None => std::array::from_fn(|lane| if covered(col + lane) { f32::from(alpha(col + lane)) / 255. } else { 0. }),
+            })
+        };
         let (dst_spans, dst_tail) = target[offset..offset + columns.len()].as_chunks_mut::<8>();
-        for (i, (dst, &x)) in dst_spans.iter_mut().zip(&positions).enumerate() {
-            let source = row_span.or_else(|| horizontal.as_ref().map(|colors| colors[i]))
-                .unwrap_or_else(|| ramp.sample_span(x, span_y));
+        for (i, dst) in dst_spans.iter_mut().enumerate() {
             if opaque && !columns_have_gaps {
-                tiny_skia::store_opaque_gradient_span(dst, source, dither);
+                tiny_skia::store_opaque_gradient_span(dst, source(i), dither);
             } else {
-                let coverage = if mask.is_some() {
-                    Lanes::from(std::array::from_fn(|lane| {
-                        let col = i * 8 + lane;
-                        if !columns_have_gaps || columns[col].is_some() { f32::from(alpha(col)) / 255. } else { 0. }
-                    }))
-                } else if !columns_have_gaps {
-                    full
-                } else {
-                    Lanes::from(std::array::from_fn(|lane| u8::from(columns[i * 8 + lane].is_some()) as f32))
-                };
-                tiny_skia::blend_gradient_span(dst, source, dither, coverage, opacity);
+                tiny_skia::blend_gradient_span(dst, source(i), dither, coverage(i), opacity);
             }
         }
-        let tail_start = positions.len() * 8;
-        for (lane, (dst, &point_x)) in dst_tail.iter_mut().zip(tail_columns).enumerate() {
-            let Some(point_x) = point_x else { continue };
-            let i = tail_start + lane;
-            let coverage = alpha(i);
-            if coverage == 0 { continue; }
-            let sy = if matches!(ramp.axis, Axis::Horizontal) { 0. } else { point_y };
-            let color = row_color.unwrap_or_else(|| ramp.sample(point_x, sy));
-            let noise = if ramp.constant { 0. } else { tiny_skia::ordered_dither(dither_x.wrapping_add(i), dither_y) };
-            *dst = pixel(color.map(|channel| channel * opacity), *dst, noise, f32::from(coverage) / 255.);
+        if !dst_tail.is_empty() {
+            let i = dst_spans.len();
+            let mut span = [tiny_skia::PremultipliedColorU8::TRANSPARENT; 8];
+            span[..dst_tail.len()].copy_from_slice(dst_tail);
+            tiny_skia::blend_gradient_span(&mut span, source(i), dither, coverage(i), opacity);
+            dst_tail.copy_from_slice(&span[..dst_tail.len()]);
         }
     }
 }
@@ -580,6 +542,29 @@ fn composite_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quantize_byte(value: f32) -> u8 {
+        // Nonnegative byte-valued samples round to even at binary32's unit spacing.
+        let integer_spacing = 1. / f32::EPSILON;
+        ((value + integer_spacing) - integer_spacing) as u8
+    }
+
+    fn pixel(source: [f32; 4], dst: tiny_skia::PremultipliedColorU8, noise: f32, coverage: f32)
+        -> tiny_skia::PremultipliedColorU8
+    {
+        let alpha = source[3];
+        let back = (1. - alpha * coverage) / 255.;
+        let channel = |s: f32, d: u8| {
+            quantize_byte(((s + noise).clamp(0., alpha) * coverage + f32::from(d) * back) * 255.)
+        };
+        let opacity = quantize_byte(alpha * coverage * 255. + f32::from(dst.alpha()) * (1. - alpha * coverage));
+        tiny_skia::PremultipliedColorU8::from_rgba(
+            channel(source[0], dst.red()).min(opacity),
+            channel(source[1], dst.green()).min(opacity),
+            channel(source[2], dst.blue()).min(opacity),
+            opacity,
+        ).unwrap()
+    }
 
     #[test]
     fn gradient_colour_compositing_spans_match_scalar_samples_and_partial_coverage() {
@@ -636,6 +621,79 @@ mod tests {
                     }
                 }
                 assert_eq!(got.data(), expected.data(), "{css}, opacity {opacity}, clip {clip}");
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_tiles_and_span_tails_match_scalar_pixels_at_every_tail_length() {
+        let style = crate::LayoutStyle::default();
+        let cases = [
+            "linear-gradient(90deg, #38234e, #132839)",
+            "linear-gradient(0deg, rgb(60 45 30 / .28), rgb(8 10 14 / .9))",
+            "linear-gradient(160deg, red, 30%, rgb(0 0 255 / .5))",
+            "radial-gradient(ellipse 23px 16px at 0 50%, transparent 27%, rgb(0 0 0 / .47), white)",
+            "repeating-conic-gradient(white 0% .0001%, black 0% .0002%)",
+            "linear-gradient(125deg in oklab, transparent, #829a39 54%, #34c54a)",
+        ];
+        let height = 4;
+        for css in cases {
+            let crate::style::image_values::ImageSource::Gradient(g) =
+                crate::style::image_values::source(css, &style).unwrap() else { panic!("{css}") };
+            for width in 1..=19_u32 {
+                let rect = crate::Rect { x: 0., y: 0., width: width as f32 * 1.37, height: 5.5 };
+                let center = (rect.width * 0.5, rect.height * 0.5);
+                let ramp = prepare(&g, &rect, center, 16., 16., (320., 180.)).unwrap();
+                let (pixel_width, pixel_height) = (rect.width / width as f32, rect.height / height as f32);
+                let mut tile = Pixmap::new(width, height).unwrap();
+                assert!(paint(&mut tile, &g, &rect, center, 16., 16., (320., 180.)));
+                let mut expected = Pixmap::new(width, height).unwrap();
+                for (i, dst) in expected.pixels_mut().iter_mut().enumerate() {
+                    let (x, y) = (i % width as usize, i / width as usize);
+                    let (px, py) = ((x as f32 + 0.5) * pixel_width, (y as f32 + 0.5) * pixel_height);
+                    let color = match ramp.axis {
+                        Axis::Horizontal => ramp.sample(px, 0.),
+                        Axis::Vertical => ramp.sample(0., py),
+                        Axis::Both => ramp.sample(px, py),
+                    };
+                    let noise = if ramp.constant { 0. } else { tiny_skia::ordered_dither(x, y) };
+                    *dst = pixel(color, tiny_skia::PremultipliedColorU8::TRANSPARENT, noise, 1.);
+                }
+                assert_eq!(tile.data(), expected.data(), "tile {css}, width {width}");
+
+                let full = width + 14;
+                let mut backdrop = Pixmap::new(full, height).unwrap();
+                for (i, dst) in backdrop.pixels_mut().iter_mut().enumerate() {
+                    let a = (i * 89) as u8;
+                    *dst = tiny_skia::PremultipliedColorU8::from_rgba(((i * 37) as u8).min(a), ((i * 11) as u8).min(a), a / 2, a).unwrap();
+                }
+                let mut coverage = Mask::new(full, height).unwrap();
+                for (i, alpha) in coverage.data_mut().iter_mut().enumerate() { *alpha = [0, 255, 91, 1, 254, 160][i % 6]; }
+                let region = tiny_skia::IntRect::from_xywh(12, 1, width + 1, height - 1).unwrap();
+                let region_data = (0..region.width() * region.height()).map(|i| (i * 53 + 7) as u8).collect();
+                let sparse = Mask::from_region(region_data, tiny_skia::IntSize::from_wh(full, height).unwrap(), region).unwrap();
+                let bounds = tiny_skia::IntRect::from_xywh(9, 0, width, height).unwrap();
+                for (mask, opacity, gap) in [(None, 1., None), (None, 0.5, Some(10)), (Some(&coverage), 1., None),
+                    (Some(&coverage), 0.3, Some(9 + width as usize - 1)), (Some(&sparse), 0.8, None)]
+                {
+                    let x_at = |x: usize| (Some(x) != gap).then_some(x as f32 * 0.81 - 6.);
+                    let y_at = |y: usize| Some(y as f32 * 1.3 + 0.2);
+                    let mut got = backdrop.clone();
+                    composite_samples(&mut got, &g, &ramp, bounds, mask, (2, -5), opacity, x_at, y_at);
+                    let mut expected = backdrop.clone();
+                    for y in 0..height as usize {
+                        for x in 9..9 + width as usize {
+                            let hit = mask.map_or(255, |m| m.data()[y * full as usize + x]);
+                            let (Some(sx), Some(sy), 1..=255) = (x_at(x), y_at(y), hit) else { continue };
+                            let sy = if ramp.axis == Axis::Horizontal { 0. } else { sy };
+                            let source = ramp.sample(sx, sy).map(|c| c * opacity);
+                            let dither = if ramp.constant { 0. } else { tiny_skia::ordered_dither(x.wrapping_sub(2), y.wrapping_add(5)) };
+                            let dst = &mut expected.pixels_mut()[y * full as usize + x];
+                            *dst = pixel(source, *dst, dither, f32::from(hit) / 255.);
+                        }
+                    }
+                    assert_eq!(got.data(), expected.data(), "composite {css}, width {width}, opacity {opacity}, gap {gap:?}");
+                }
             }
         }
     }

@@ -386,11 +386,26 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
 /// V8 parses flags left-to-right and later wins, so anything the user
 /// passes via `--v8-flags` overrides these.
 ///
+/// There are two defaults.
+///
+/// Every subcommand except `render` uses `DEFAULT_V8_FLAGS`.
 /// `--max-semi-space-size=4` caps V8's young generation (default 16 MB per
 /// semi-space) so a parse/JS allocation burst does not inflate RSS, and
 /// `--optimize-for-size` trades memory-heavy codegen choices for a smaller
 /// footprint. Together they cut RSS ~18% on heavy pages (ycombinator.com
 /// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
+/// `--optimize-for-size` also implies `--max-semi-space-size=1`, which takes
+/// effect over the 4 MB above, so the young generation is 1 MB per
+/// semi-space (`--trace-gc` shows four to five times as many scavenges as with 4 MB).
+///
+/// `render` uses `RENDER_V8_FLAGS`. A video export calls into JS once per
+/// frame on one thread and runs for tens of seconds, so garbage collection
+/// is paid for in every frame. With `--no-optimize-for-size` and a 16 MB
+/// semi-space, three sample films on 2 CPUs (median of 3 runs, identical video
+/// bytes) took 4% to 8% less wall time and 8% to 10% less CPU time than with
+/// `DEFAULT_V8_FLAGS`. The seek stage fell by 26% to 33% and mark-compact
+/// collections fell from 225-665 to 13-36 per film. The cost is 16 to 47 MB
+/// more peak RSS of the engine process (7% to 15%).
 #[cfg(target_pointer_width = "64")]
 const DEFAULT_V8_FLAGS: &str =
     "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size";
@@ -398,10 +413,27 @@ const DEFAULT_V8_FLAGS: &str =
 const DEFAULT_V8_FLAGS: &str =
     "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size";
 
-fn effective_v8_flags(user: Option<&str>) -> String {
+/// Defaults for `render`; see the comment on `DEFAULT_V8_FLAGS`.
+#[cfg(all(feature = "render", target_pointer_width = "64"))]
+const RENDER_V8_FLAGS: &str =
+    "--max-old-space-size=4096 --no-optimize-for-size --max-semi-space-size=16";
+#[cfg(all(feature = "render", not(target_pointer_width = "64")))]
+const RENDER_V8_FLAGS: &str =
+    "--max-old-space-size=1024 --no-optimize-for-size --max-semi-space-size=16";
+
+/// The default V8 flags for the subcommand being run.
+fn default_v8_flags(command: &Option<Command>) -> &'static str {
+    match command {
+        #[cfg(feature = "render")]
+        Some(Command::Render(_)) => RENDER_V8_FLAGS,
+        _ => DEFAULT_V8_FLAGS,
+    }
+}
+
+fn effective_v8_flags(defaults: &str, user: Option<&str>) -> String {
     match normalize_v8_flags(user) {
-        Some(u) => format!("{} {}", DEFAULT_V8_FLAGS, u),
-        None => DEFAULT_V8_FLAGS.to_string(),
+        Some(u) => format!("{} {}", defaults, u),
+        None => defaults.to_string(),
     }
 }
 
@@ -476,7 +508,10 @@ async fn run_cli() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    let v8_flags = effective_v8_flags(
+        default_v8_flags(&args.command),
+        args.v8_flags.as_deref(),
+    );
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
 
@@ -2498,7 +2533,7 @@ fn dump_assets(page: &Page) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
+        configure_fetch_navigation_timeout, default_v8_flags, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_user_agent, normalize_v8_flags, read_urls_from_file, resolve_asset_url,
         select_log_filter, write_or_print, write_or_print_bytes, Args, Command, DumpFormat,
@@ -2967,9 +3002,15 @@ mod tests {
 
     #[test]
     fn effective_v8_flags_returns_default_when_unset() {
-        assert_eq!(effective_v8_flags(None), DEFAULT_V8_FLAGS);
-        assert_eq!(effective_v8_flags(Some("")), DEFAULT_V8_FLAGS);
-        assert_eq!(effective_v8_flags(Some("   ")), DEFAULT_V8_FLAGS);
+        assert_eq!(effective_v8_flags(DEFAULT_V8_FLAGS, None), DEFAULT_V8_FLAGS);
+        assert_eq!(
+            effective_v8_flags(DEFAULT_V8_FLAGS, Some("")),
+            DEFAULT_V8_FLAGS
+        );
+        assert_eq!(
+            effective_v8_flags(DEFAULT_V8_FLAGS, Some("   ")),
+            DEFAULT_V8_FLAGS
+        );
     }
 
     #[test]
@@ -2977,16 +3018,46 @@ mod tests {
         // V8 parses left-to-right and later wins, so the user value must
         // come after the default in the merged string.
         let user = "--max-old-space-size=8192";
-        let merged = effective_v8_flags(Some(user));
+        let merged = effective_v8_flags(DEFAULT_V8_FLAGS, Some(user));
         assert!(merged.starts_with(DEFAULT_V8_FLAGS));
         assert!(merged.ends_with(user));
     }
 
     #[test]
     fn effective_v8_flags_appends_user_extras() {
-        let merged = effective_v8_flags(Some("--expose-gc"));
+        let merged = effective_v8_flags(DEFAULT_V8_FLAGS, Some("--expose-gc"));
         assert!(merged.contains(DEFAULT_V8_FLAGS));
         assert!(merged.contains("--expose-gc"));
+    }
+
+    #[test]
+    #[cfg(feature = "render")]
+    fn render_uses_its_own_v8_defaults_and_user_flags_still_come_last() {
+        use super::RENDER_V8_FLAGS;
+        let render = Args::try_parse_from(["obscura", "render", "page.html", "out.mp4"]).unwrap();
+        assert_eq!(default_v8_flags(&render.command), RENDER_V8_FLAGS);
+        assert!(RENDER_V8_FLAGS.contains("--no-optimize-for-size"));
+        assert!(RENDER_V8_FLAGS.contains("--max-semi-space-size=16"));
+
+        let user = "--max-semi-space-size=64";
+        let merged = effective_v8_flags(RENDER_V8_FLAGS, Some(user));
+        assert!(merged.starts_with(RENDER_V8_FLAGS));
+        assert!(merged.ends_with(user));
+    }
+
+    #[test]
+    fn other_subcommands_keep_the_memory_saving_v8_defaults() {
+        for argv in [
+            vec!["obscura", "serve"],
+            vec!["obscura", "fetch", "https://example.com"],
+        ] {
+            let args = Args::try_parse_from(argv).unwrap();
+            assert_eq!(default_v8_flags(&args.command), DEFAULT_V8_FLAGS);
+        }
+        let none = Args::try_parse_from(["obscura"]).unwrap();
+        assert_eq!(default_v8_flags(&none.command), DEFAULT_V8_FLAGS);
+        assert!(DEFAULT_V8_FLAGS.contains("--optimize-for-size"));
+        assert!(DEFAULT_V8_FLAGS.contains("--max-semi-space-size=4"));
     }
 
     #[test]
