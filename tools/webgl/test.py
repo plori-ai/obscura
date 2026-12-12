@@ -24,6 +24,7 @@ def render(page, width, height):
 
 scene = root / "render-repros/video-webgl.html"
 frames = render(scene, 320, 180)
+assert len(set(render(root / "render-repros/webgl/uploads.html", 64, 64))) == 2
 assert len(set(frames)) > 6 and frames == render(scene, 320, 180)
 
 checks = """<!doctype html>
@@ -95,6 +96,13 @@ window.READY = (async () => {
     gl.deleteTexture(texture);
     check(gl.getParameter(gl['TEXTURE_BINDING_' + dimension]) === null, 'texture deletion');
   }
+  const volume = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, volume);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 1024, 1024, 1024);
+  check(gl.getError() === gl.OUT_OF_MEMORY, 'oversized volume');
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 8, 8, 8);
+  check(!gl.getError(), 'volume recovery');
+  gl.deleteTexture(volume);
   const feedback = gl.createBuffer();
   gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,feedback);
   check(gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === feedback, 'feedback binding');

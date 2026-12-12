@@ -527,7 +527,7 @@
             throw new TypeError("Failed to execute '" + key + "' on '" + name + "': " + length +
               " argument" + (length === '1' ? '' : 's') + " required, but only " + args.length + " present.");
           }
-          return dispatch(state, key, args);
+          if (convert(state, key, args, +length)) return dispatch(state, key, args);
         }}[key];
         define(fn, 'length', {value:+length});
         member(proto, key, native(fn));
@@ -585,10 +585,6 @@
         kind = type === 'Sync' ? 5 : 3;
         number = data;
       } else {
-        const List = key.endsWith('uiv') || key === 'drawBuffers' || key === 'getActiveUniforms' ||
-          key.startsWith('invalidate') ? Uint32Array : key.endsWith('iv') ? Int32Array :
-          key.endsWith('fv') ? Float32Array : null;
-        if (List && !(arg instanceof List)) arg = List.from(arg);
         if (arg instanceof ArrayBuffer) arg = new Uint8Array(arg);
         if (!ArrayBuffer.isView(arg)) throw new TypeError('Expected a buffer source');
         const index = views.findIndex(View => arg instanceof View);
@@ -600,7 +596,11 @@
     }
     const result = invoke(state.nid, key, meta, bytes);
     if (result === 'oom') return fail(state, +values.OUT_OF_MEMORY);
-    if (result == null) return fail(state, +values.INVALID_OPERATION);
+    if (result == null) {
+      fail(state, +values.INVALID_OPERATION);
+      if (key.startsWith('get') || key.startsWith('create') || key === 'drawingBufferStorage') return null;
+      return;
+    }
     return result === '' ? undefined : JSON.parse(result);
   }
 
@@ -621,17 +621,120 @@
     return result ?? null;
   }
 
+  const surfaceLimit = 256 * 1024 * 1024;
+  const texelSize = new Map();
+  for (const [size, names] of [
+    [1, 'R8 R8I R8UI R8_SNORM STENCIL_INDEX8'],
+    [2, 'R16F R16I R16UI RG8 RG8I RG8UI RG8_SNORM DEPTH_COMPONENT16'],
+    [8, 'RG32F RG32I RG32UI RGB16F RGB16I RGB16UI RGBA16F RGBA16I RGBA16UI DEPTH32F_STENCIL8'],
+    [16, 'RGB32F RGB32I RGB32UI RGBA32F RGBA32I RGBA32UI']
+  ]) for (const name of names.split(' ')) texelSize.set(+values[name], size);
+
+  function storageError(key, args) {
+    const multi = key === 'renderbufferStorageMultisample';
+    const renderbuffer = multi || key === 'renderbufferStorage';
+    const format = renderbuffer && !multi ? 1 : 2;
+    const width = args[format+1] | 0, height = args[format+2] | 0;
+    const volume = key === 'texStorage3D' || key === 'texImage3D';
+    const depth = volume ? args[5] | 0 : 1;
+    const samples = multi ? args[1] | 0 : 0;
+    const levels = key.startsWith('texStorage') ? args[1] | 0 : 1;
+    if (width < 0 || height < 0 || depth < 0 || samples < 0 || levels < 1) return +values.INVALID_VALUE;
+    const maxDimension = Math.max(width, height, args[0] === +values.TEXTURE_3D ? depth : 1);
+    if (levels > 1 + Math.floor(Math.log2(Math.max(1, maxDimension)))) return +values.INVALID_OPERATION;
+    const faces = args[0] === +values.TEXTURE_CUBE_MAP ? 6 : 1;
+    let pixels = 0;
+    for (let i = 0; i < levels; ++i) {
+      const layers = args[0] === +values.TEXTURE_3D ? Math.max(1, depth >> i) : depth;
+      pixels += Math.max(1, width >> i) * Math.max(1, height >> i) * layers;
+    }
+    const bytes = pixels * faces * Math.max(1, samples) * (texelSize.get(args[format]) || 4);
+    return bytes > surfaceLimit ? +values.OUT_OF_MEMORY : 0;
+  }
+
+  let imageCanvas;
   function source(image) {
+    if (image instanceof ImageBitmap || image instanceof OffscreenCanvas) image = image._canvas;
     if (image instanceof HTMLCanvasElement) {
+      if (!image.width || !image.height) return;
       return snapshot(image) || image.getContext('2d')?.getImageData(0,0,image.width,image.height);
     }
     if (image instanceof ImageData) return image;
-    if (image instanceof HTMLImageElement) {
-      const canvas = document.createElement('canvas');
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
-      canvas.getContext('2d').drawImage(image,0,0);
-      return source(canvas);
+    if (image instanceof HTMLImageElement && image.naturalWidth && image.naturalHeight) {
+      imageCanvas ??= document.createElement('canvas');
+      imageCanvas.width = image.naturalWidth;
+      imageCanvas.height = image.naturalHeight;
+      imageCanvas.getContext('2d').drawImage(image,0,0);
+      return source(imageCanvas);
+    }
+  }
+
+  function upload(state, key, args) {
+    const sub = key === 'texSubImage2D', index = sub ? 4 : 3;
+    const input = args.length < 9 ? args.at(-1) : args[8];
+    if (!domPixels(input)) {
+      if (input == null && sub) return fail(state, +values.INVALID_VALUE);
+      return raw(state, key, args);
+    }
+    const image = source(input);
+    if (!image) return fail(state, +values.INVALID_VALUE);
+    if (args.length < 9) {
+      args.splice(index, 0, image.width, image.height);
+      if (!sub) args.splice(5, 0, 0);
+    }
+    const width = args[index] | 0, height = args[index+1] | 0;
+    const x = state.version === 2 ? parameter(state, +values.UNPACK_SKIP_PIXELS) : 0;
+    const y = state.version === 2 ? parameter(state, +values.UNPACK_SKIP_ROWS) : 0;
+    if (width < 0 || height < 0 || x + width > image.width || y + height > image.height)
+      return fail(state, +values.INVALID_OPERATION);
+    const bitmap = input instanceof ImageBitmap;
+    const flip = !bitmap && parameter(state, +values.UNPACK_FLIP_Y_WEBGL);
+    const premultiply = bitmap || parameter(state, +values.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+    const format = args[6], type = args[7];
+    const channels = format === +values.RGBA ? [0,1,2,3] : format === +values.RGB ? [0,1,2] :
+      format === +values.RG ? [0,1] : format === +values.ALPHA ? [3] :
+      format === +values.LUMINANCE_ALPHA ? [0,3] :
+      format === +values.RED || format === +values.LUMINANCE ? [0] : null;
+    const View = type === +values.UNSIGNED_BYTE ? Uint8Array : type === +values.FLOAT ? Float32Array :
+      type === +values.HALF_FLOAT ? Float16Array : null;
+    if (!channels || !View) return fail(state, +values.INVALID_ENUM);
+    let data = image.data;
+    if (width !== image.width || height !== image.height || channels.length !== 4 || View !== Uint8Array) {
+      const size = width * height * channels.length;
+      if (size * View.BYTES_PER_ELEMENT > surfaceLimit) return fail(state, +values.OUT_OF_MEMORY);
+      const packed = new View(size);
+      let j = 0;
+      for (let row = 0; row < height; row++) {
+        let start = ((row + (flip ? image.height - height - y : y)) * image.width + x) * 4;
+        for (let col = 0; col < width; col++, start += 4) {
+          for (const channel of channels) {
+            const value = data[start + channel];
+            packed[j++] = View === Uint8Array ? value : value / 255;
+          }
+        }
+      }
+      data = View === Float16Array ? new Uint16Array(packed.buffer) : packed;
+    }
+    const saved = [];
+    function set(name, value) {
+      const key = +values[name], old = parameter(state, key);
+      if (+old === value) return;
+      saved.push([key, +old]);
+      raw(state, 'pixelStorei', [key, value]);
+    }
+    try {
+      set('UNPACK_ALIGNMENT', 1);
+      if (state.version === 2) {
+        set('UNPACK_ROW_LENGTH', 0);
+        set('UNPACK_SKIP_ROWS', 0);
+        set('UNPACK_SKIP_PIXELS', 0);
+      }
+      set('UNPACK_FLIP_Y_WEBGL', +flip);
+      set('UNPACK_PREMULTIPLY_ALPHA_WEBGL', +premultiply);
+      args[8] = data;
+      return raw(state, key, args);
+    } finally {
+      for (const entry of saved) raw(state, 'pixelStorei', entry);
     }
   }
 
@@ -644,6 +747,135 @@
     OES_standard_derivatives: 'OESStandardDerivatives',
     OES_element_index_uint: 'OESElementIndexUint'
   };
+
+  const textArguments = {
+    getExtension:0, shaderSource:1, bindAttribLocation:2, getAttribLocation:1,
+    getUniformLocation:1, getFragDataLocation:1, getUniformBlockIndex:1
+  };
+  const flags = {depthMask:0, sampleCoverage:1, vertexAttribPointer:3};
+  const pixelViews = new Map();
+  for (const [View, names] of [
+    [Int8Array, 'BYTE'], [Uint8Array, 'UNSIGNED_BYTE'], [Int16Array, 'SHORT'],
+    [Uint16Array, 'UNSIGNED_SHORT HALF_FLOAT UNSIGNED_SHORT_5_6_5 UNSIGNED_SHORT_4_4_4_4 UNSIGNED_SHORT_5_5_5_1'],
+    [Int32Array, 'INT'], [Float32Array, 'FLOAT'],
+    [Uint32Array, 'UNSIGNED_INT UNSIGNED_INT_24_8 UNSIGNED_INT_2_10_10_10_REV UNSIGNED_INT_10F_11F_11F_REV UNSIGNED_INT_5_9_9_9_REV']
+  ]) for (const name of names.split(' ')) pixelViews.set(+values[name], View);
+
+  function argumentError(state, key, reason) {
+    throw new TypeError("Failed to execute '" + key + "' on 'WebGL" + state.type + "': " + reason);
+  }
+
+  function domPixels(value) {
+    return value instanceof ImageData || value instanceof HTMLImageElement ||
+      value instanceof HTMLCanvasElement || value instanceof ImageBitmap ||
+      value instanceof OffscreenCanvas || value instanceof HTMLVideoElement;
+  }
+
+  function convert(state, key, args, required) {
+    const two = state.version === 2;
+    const uniform = /^uniform[1234M]/.test(key);
+    const expected = uniform ? {0:'UniformLocation?'} : parameters[key];
+    const texture = key === 'texImage2D' || key === 'texSubImage2D';
+    const buffer = key === 'bufferData' || key === 'bufferSubData' || key === 'getBufferSubData';
+    const strings = key === 'getUniformIndices' || key === 'transformFeedbackVaryings';
+    const vector = /^(uniform|clearBuffer|vertexAttrib).*v$/.test(key);
+    const list = vector ? required - 1 : key === 'drawBuffers' ? 0 :
+      key === 'getActiveUniforms' || key.startsWith('invalidate') || strings ? 1 : -1;
+    let max = required;
+    if (texture) {
+      max = two ? 10 : 9;
+      if (args.length < 9 && (args.length !== required || !domPixels(args[required - 1])))
+        argumentError(state, key, 'Overload resolution failed.');
+    } else if (two) {
+      if (buffer || (uniform && vector) || key.startsWith('compressedTex')) max += 2;
+      else if (key === 'readPixels' || key === 'texImage3D' || key === 'texSubImage3D' ||
+               key.startsWith('clearBuffer') && vector) max++;
+    }
+    if (args.length > max) args.length = max;
+    for (let i = 0; i < args.length; ++i) {
+      const value = args[i], spec = expected?.[i];
+      const wrong = type => argumentError(state, key, "parameter " + (i+1) + " is not of type '" + type + "'.");
+      if (spec) {
+        if (value == null && spec.endsWith('?')) args[i] = null;
+        else {
+          const type = spec.replace(/\?$/, '');
+          if (slots.get(value)?.type !== type) wrong('WebGL' + type);
+        }
+        continue;
+      }
+      if (textArguments[key] === i) {
+        if (typeof value === 'symbol') argumentError(state, key, 'Cannot convert a Symbol value to a string');
+        args[i] = String(value);
+        continue;
+      }
+      if (i === list) {
+        if (value === null || !['object','function'].includes(typeof value))
+          argumentError(state, key, 'The provided value cannot be converted to a sequence.');
+        if (typeof value[Symbol.iterator] !== 'function')
+          argumentError(state, key, 'The object must have a callable @@iterator property.');
+        if (strings) args[i] = Array.from(value, String);
+        else {
+          const View = key.endsWith('fv') ? Float32Array :
+            key.endsWith('iv') && !key.endsWith('uiv') ? Int32Array : Uint32Array;
+          if (!(value instanceof View)) args[i] = View.from(value);
+        }
+        continue;
+      }
+      if (key === 'colorMask' || flags[key] === i || (key.startsWith('uniformMatrix') && i === 1)) {
+        args[i] = !!value;
+        continue;
+      }
+      if (buffer && i === (key === 'bufferData' ? 1 : 2)) {
+        if (ArrayBuffer.isView(value)) continue;
+        if (args.length > required || key === 'getBufferSubData') wrong('ArrayBufferView');
+        if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
+          args[i] = new Uint8Array(value);
+          continue;
+        }
+        if (key !== 'bufferData') wrong('ArrayBuffer');
+        if (value == null) continue;
+      }
+      if (texture && args.length < 9 && i === required - 1) continue;
+      if ((texture && i === 8) || (key === 'readPixels' && i === 6) ||
+          ((key === 'texImage3D' || key === 'texSubImage3D' || key.startsWith('compressedTex')) && i === required - 1)) {
+        if (ArrayBuffer.isView(value)) continue;
+        if (args.length === i+1 && (value == null || (texture && two && domPixels(value)))) continue;
+        if (!two || args.length > i+1 && !key.startsWith('compressedTex')) wrong('ArrayBufferView');
+      }
+      if (typeof value === 'symbol' || typeof value === 'bigint')
+        argumentError(state, key, 'Cannot convert a ' + (typeof value === 'symbol' ? 'Symbol' : 'BigInt') + ' value to a number');
+      const number = +value;
+      if ((i >= required && !texture) || (texture && i === 9) || i === 0 && (texture || buffer || key === 'getParameter'))
+        args[i] = number >>> 0;
+      else if ((buffer && i === 1) || (key === 'readPixels' && i === 6) || (texture && i === 8))
+        args[i] = Number.isFinite(number) ? Math.trunc(number) : 0;
+      else args[i] = number;
+    }
+    if (uniform && args[0] == null) return false;
+    if (two && args.length > required && (buffer || vector)) {
+      const i = buffer ? (key === 'bufferData' ? 1 : 2) : list;
+      const data = args[i], offset = args[required], length = args[required+1] || 0;
+      const size = data.BYTES_PER_ELEMENT || 1, count = data.byteLength / size;
+      if (offset + length > count) {
+        fail(state, +values.INVALID_VALUE);
+        return false;
+      }
+      args[i] = data instanceof DataView ?
+        new Uint8Array(data.buffer, data.byteOffset + offset, length || count - offset) :
+        data.subarray(offset, length ? offset + length : count);
+      args.length = required;
+    }
+    if (vector) {
+      const shape = key.match(/(\d)(?:x(\d))?[fui]+v$/);
+      const n = key.startsWith('clearBuffer') ? (args[0] === +values.COLOR ? 4 : 1) :
+        key.startsWith('uniformMatrix') ? +shape[1] * +(shape[2] || shape[1]) : +shape[1];
+      if (args[list].length < n || uniform && args[list].length % n !== 0) {
+        fail(state, +values.INVALID_VALUE);
+        return false;
+      }
+    }
+    return true;
+  }
 
   function dispatch(state, key, args) {
     if (key === 'getContextAttributes') return state.lost ? null : {...state.attributes};
@@ -692,7 +924,6 @@
     if (key === 'makeXRCompatible')
       return Promise.reject(new DOMException('XR is unavailable', 'InvalidStateError'));
     const uniform = /^uniform[1234M]/.test(key);
-    if (uniform && args[0] == null) return;
     const expected = uniform ? {0:'UniformLocation'} : parameters[key];
     for (const index in expected) {
       const spec = expected[index], value = args[index];
@@ -703,10 +934,6 @@
         continue;
       }
       const slot = slots.get(value);
-      if (!slot || slot.type !== spec.replace(/\?$/, '')) {
-        throw new TypeError("Failed to execute '" + key + "' on 'WebGL" + state.type +
-          "': parameter " + (+index + 1) + " is not of type 'WebGL" + spec.replace(/\?$/, '') + "'.");
-      }
       if (slot.state !== state || slot.generation !== state.generation || slot.deleted) {
         if (key.startsWith('is')) return false;
         if (slot.deleted && key.startsWith('delete')) return;
@@ -721,16 +948,50 @@
         return uniform ? undefined : null;
       }
     }
-    if (key === 'bufferData' && (typeof args[1] === 'number' ? args[1] : args[1]?.byteLength) > 256 * 1024 * 1024) {
+    if (key === 'texStorage2D' || key === 'texStorage3D' || key === 'renderbufferStorage' ||
+        key === 'renderbufferStorageMultisample' || key === 'texImage3D' || key === 'texImage2D' && args.length >= 9) {
+      const error = storageError(key, args);
+      if (error) {
+        fail(state, error);
+        return;
+      }
+    }
+    if (key === 'bufferData' && (typeof args[1] === 'number' ? args[1] : args[1]?.byteLength) > surfaceLimit) {
       fail(state, +values.OUT_OF_MEMORY);
       return;
     }
-    if (key === 'texImage2D' || key === 'texSubImage2D') {
-      const image = source(args.at(-1));
-      if (image) {
-        if (args.length < 9) args.splice(key === 'texImage2D' ? 3 : 4, 0, image.width, image.height);
-        if (args.length === 8) args.splice(5, 0, 0);
-        args[8] = image.data;
+    if (key === 'bufferData' && (args[1] == null || typeof args[1] === 'number' && args[1] < 0)) {
+      fail(state, +values.INVALID_VALUE);
+      return;
+    }
+    if (key === 'readPixels' || key === 'texImage2D' || key === 'texSubImage2D') {
+      const i = key === 'readPixels' ? 6 : 8;
+      if (i === 8 && args[0] !== +values.TEXTURE_2D &&
+          (args[0] < +values.TEXTURE_CUBE_MAP_POSITIVE_X || args[0] > +values.TEXTURE_CUBE_MAP_NEGATIVE_Z)) {
+        fail(state, +values.INVALID_ENUM);
+        return;
+      }
+      if (state.version === 2 && i === 8) {
+        const pbo = parameter(state, +values.PIXEL_UNPACK_BUFFER_BINDING);
+        if (!!pbo !== (typeof args[i] === 'number') || pbo &&
+            (parameter(state, +values.UNPACK_FLIP_Y_WEBGL) || parameter(state, +values.UNPACK_PREMULTIPLY_ALPHA_WEBGL))) {
+          fail(state, +values.INVALID_OPERATION);
+          return;
+        }
+      }
+      const View = pixelViews.get(args[i-1]);
+      if (View && ArrayBuffer.isView(args[i]) && !(args[i] instanceof View) &&
+          !(View === Uint8Array && args[i] instanceof Uint8ClampedArray)) {
+        fail(state, +values.INVALID_OPERATION);
+        return;
+      }
+      if (key !== 'readPixels') {
+        upload(state, key, args);
+        return;
+      }
+      if (args[i] == null) {
+        fail(state, +values.INVALID_VALUE);
+        return;
       }
     }
     if (key === 'drawingBufferStorage') return resizeBuffer(state, +args[1], +args[2], +args[0]);

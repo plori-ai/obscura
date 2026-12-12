@@ -46,6 +46,19 @@ Request `canvas.getContext("webgl2")` or `canvas.getContext("webgl")` in the mai
 
 ANGLE uses the bundled SwiftShader Vulkan device by default. On Linux each render job writes its own temporary SwiftShader configuration. The worker count comes from Rust’s available parallelism, accounting for CPU affinity and cgroup quota. Set a positive integer such as `OBSCURA_WEBGL_THREADS=2` to override it. The installation can be read-only. On a host with at least eight available CPUs, `python3 tools/webgl/threads.py` checks the worker counts. To evaluate another installed Vulkan implementation, set `VK_ICD_FILENAMES` to its absolute ICD manifest path at startup. Check the driver with `gl.getParameter(gl.RENDERER)`. See [rendering differences](Rendering-differences.md#webgl-video) for the supported scope.
 
+### Three.js video fixtures
+
+Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive. The resulting pages use local ES modules and addons.
+
+```sh
+python3 render-repros/webgl/prepare.py /tmp/webgl-scenes
+target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 --height 180
+```
+
+For a local binary asset, use an asynchronous GET with `XMLHttpRequest` and `responseType = "arraybuffer"`. The [model example](../render-repros/webgl/scene.js) passes those bytes to `GLTFLoader.parseAsync`. The offline video loader restricts reads to regular files under the original document directory, including after resolving symlinks. Direct `fetch(file:)`, used by Three.js FileLoader, remains unavailable.
+
+On Linux, run `python3 tools/webgl/lifecycle.py` to sample renderer RSS across 600 frames of texture, buffer and framebuffer churn. The fixture also loses and restores the context during initialization. A buffer over 256 MiB or texture or renderbuffer storage estimated above that size reports `OUT_OF_MEMORY`. This limit applies per request. Keep total allocations within the job’s memory budget.
+
 ## Clips and audio
 
 ```html
@@ -117,16 +130,3 @@ Clip pixels enter the renderer directly from the decoder. Each decoded picture b
 During a clip, the image's `src` is an internal page-relative name for the current decoded frame. Scripts should use `data-clip` to identify the source media file. Local images outside the clip path use the engine's ordinary image loader.
 
 The checker records blocked image and font requests when the resource loader handles them, including requests from detached images.
-
-### Three.js video fixtures
-
-Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive. The resulting pages use local ES modules and addons.
-
-```sh
-python3 render-repros/webgl/prepare.py /tmp/webgl-scenes
-target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 --height 180
-```
-
-For a local binary asset, use an asynchronous GET with `XMLHttpRequest` and `responseType = "arraybuffer"`. The [model example](../render-repros/webgl/scene.js) passes those bytes to `GLTFLoader.parseAsync`. The offline video loader restricts reads to regular files under the original document directory, including after resolving symlinks. Direct `fetch(file:)`, used by Three.js FileLoader, remains unavailable.
-
-On Linux, run `python3 tools/webgl/lifecycle.py` to sample renderer RSS across 600 frames of texture, buffer and framebuffer churn. The fixture also loses and restores the context during initialization. A single buffer allocation above 256 MiB reports `OUT_OF_MEMORY`.
