@@ -431,6 +431,8 @@ pub struct Page {
     pub intercept_enabled: bool,
     pub handle_auth_requests: bool,
     pub network_reporting_enabled: bool,
+    #[cfg(feature = "render")]
+    video_webgl: bool,
     pub network_offline: Arc<std::sync::atomic::AtomicBool>,
     pub network_cache_disabled: Arc<std::sync::atomic::AtomicBool>,
     pub navigator_offline: bool,
@@ -1274,6 +1276,8 @@ impl Page {
             intercept_enabled: false,
             handle_auth_requests: false,
             network_reporting_enabled: false,
+            #[cfg(feature = "render")]
+            video_webgl: false,
             network_offline: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             network_cache_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             navigator_offline: false,
@@ -2210,6 +2214,11 @@ impl Page {
         );
         rt.set_watchdog_scope(&self.id);
         rt.set_url(&self.url_string());
+        #[cfg(feature = "render")]
+        if self.video_webgl && self.url.as_ref().is_some_and(|url| url.scheme() == "file")
+            && self.network_offline.load(std::sync::atomic::Ordering::Relaxed) {
+            rt.enable_video_webgl();
+        }
         rt.set_encoding(&self.encoding);
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
@@ -5719,6 +5728,11 @@ impl Page {
     pub fn set_network_reporting_enabled(&mut self, enabled: bool) {
         self.network_reporting_enabled = enabled;
         if let Some(js) = &self.js { js.set_network_reporting_enabled(enabled); }
+    }
+
+    #[cfg(feature = "render")]
+    pub fn enable_video_webgl(&mut self) {
+        self.video_webgl = true;
     }
 
     pub fn set_network_offline(&mut self, offline: bool) {

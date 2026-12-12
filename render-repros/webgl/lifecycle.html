@@ -1,0 +1,87 @@
+<!doctype html>
+<style>body{margin:0}canvas{display:block}</style>
+<canvas width="128" height="128"></canvas>
+<script>
+window.DUR = 10;
+window.FPS = 60;
+const canvas = document.querySelector('canvas');
+const gl = canvas.getContext('webgl2', {antialias:false});
+function check(ok, message) { if (!ok) throw Error(message); }
+function program() {
+  const p = gl.createProgram();
+  function attach(type, code) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, code);
+    gl.compileShader(shader);
+    gl.attachShader(p, shader);
+    gl.deleteShader(shader);
+  }
+  attach(gl.VERTEX_SHADER, 'uniform float t;void main(){gl_Position=vec4(t,0.,0.,1.);gl_PointSize=12.;}');
+  attach(gl.FRAGMENT_SHADER, 'precision mediump float;void main(){gl_FragColor=vec4(1.);}');
+  gl.linkProgram(p);
+  gl.useProgram(p);
+  return p;
+}
+window.READY = (async () => {
+  const p = program();
+  const old = gl.getUniformLocation(p, 't');
+  gl.linkProgram(p);
+  gl.uniform1f(old, .5);
+  check(gl.getError() === gl.INVALID_OPERATION, 'stale uniform');
+  gl.deleteProgram(p);
+  gl.useProgram(null);
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  const ext = gl.getExtension('WEBGL_lose_context');
+  const lost = new Promise(resolve => canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    resolve();
+  }, {once:true}));
+  const restored = new Promise(resolve => canvas.addEventListener('webglcontextrestored', resolve, {once:true}));
+  ext.loseContext();
+  check(gl.isContextLost() && !gl.drawingBufferWidth, 'loss');
+  check(gl.getError() === gl.CONTEXT_LOST_WEBGL && !gl.getError(), 'loss error');
+  await lost;
+  await new Promise(resolve => document.createElement("canvas").toBlob(resolve));
+  ext.restoreContext();
+  await restored;
+  check(!gl.isContextLost() && canvas.getContext('webgl2') === gl, 'restore');
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  check(gl.getError() === gl.INVALID_OPERATION, 'stale buffer');
+  const active = program();
+  window.seek = t => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, 262144, gl.STREAM_DRAW);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 256);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 256, 256);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    check(gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE, 'target');
+    gl.clearColor(.1, t / 10, .6, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    for (let i = 0; i < 32; i++) {
+      const loc = gl.getUniformLocation(active, 't');
+      gl.uniform1f(loc, Math.sin(t));
+    }
+    gl.drawArrays(gl.POINTS, 0, 1);
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.deleteSync(fence);
+    gl.deleteFramebuffer(fbo);
+    gl.deleteRenderbuffer(depth);
+    gl.deleteTexture(texture);
+    gl.deleteBuffer(b);
+    check(!gl.isSync(fence) && !gl.isBuffer(b) && !gl.isTexture(texture) &&
+          !gl.isRenderbuffer(depth) && !gl.isFramebuffer(fbo), 'deleted');
+    check(!gl.getError(), 'frame error');
+  };
+})();
+</script>

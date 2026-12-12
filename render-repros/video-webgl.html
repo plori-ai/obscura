@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL drawing buffer under a clipped overlay</title>
+<style>
+html,body { margin:0; width:320px; height:180px; background:#152135 }
+main { position:absolute; left:40px; top:20px; width:240px; height:140px; overflow:hidden; border-radius:16px }
+canvas { display:block; width:280px; height:140px; margin-left:-20px }
+aside { position:absolute; left:24px; top:116px; width:272px; height:6px; background:#fdd477 }
+</style>
+<main><canvas width="140" height="70"></canvas></main>
+<aside></aside>
+<script>
+window.DUR = 2;
+window.FPS = 12;
+window.READY = (async () => {
+  const canvas = document.querySelector('canvas');
+  const gl = canvas.getContext('webgl2', {antialias:false, depth:false});
+  if (!gl) throw new Error('WebGL 2 unavailable');
+  const program = gl.createProgram();
+  function attach(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  attach(gl.VERTEX_SHADER, `#version 300 es
+    uniform float offset;
+    void main() {
+      vec2 p[3] = vec2[3](vec2(-0.45,-0.8),vec2(0.45,-0.8),vec2(0,0.8));
+      gl_Position = vec4(p[gl_VertexID] + vec2(offset,0),0,1);
+    }`);
+  attach(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float;
+    out vec4 color;
+    void main() { color = vec4(0.1,0.7,0.6,0.75); }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const offset = gl.getUniformLocation(program, 'offset');
+  window.seek = t => {
+    gl.clearColor(0.1,0.2,0.4,0.5);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform1f(offset, 0.55 * Math.cos(Math.PI*t));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (gl.getError() !== gl.NO_ERROR) throw new Error('draw failed');
+  };
+  seek(0);
+})();
+</script>

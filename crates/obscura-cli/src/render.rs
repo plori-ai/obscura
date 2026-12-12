@@ -232,6 +232,7 @@ async fn page_command(
         page.set_device_scale_factor(0.5);
     }
     page.set_network_offline(true);
+    page.enable_video_webgl();
     page.set_network_reporting_enabled(args.check);
     page.navigate(url.as_str())
         .await

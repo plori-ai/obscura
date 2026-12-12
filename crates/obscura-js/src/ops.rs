@@ -5362,6 +5362,9 @@ enum FetchOptions {
     Cancelable { cancel_rid: u32, destination: String },
 }
 
+#[cfg(feature = "render")]
+pub(crate) struct VideoDocument(pub url::Url);
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5475,6 +5478,25 @@ async fn fetch_url_inner(
     // Same rule as the rewrite below: a URL the gate cannot parse is one it
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {
+        #[cfg(feature = "render")]
+        Ok(target) if target.scheme() == "file" && network_offline
+            && matches!(destination.as_str(), "XHR" | "Fetch")
+            && method == "GET" && intercept_tx.is_none() => {
+            let document = state.borrow().try_borrow::<VideoDocument>().map(|doc| doc.0.clone());
+            if let (Some(document), Some(client)) = (document, &http_client) {
+                let mut request = ResourceRequest::subresource(resource_type, &document);
+                request.offline = true;
+                request.max_response_bytes = request.max_response_bytes.min(fetch_max_body_bytes());
+                if let Ok(response) = client.fetch_resource_request(&target, request, "GET", None, None, None).await {
+                    let metadata = serde_json::json!({
+                        "status": response.status, "headers": response.headers, "url": url,
+                    });
+                    return fetch_body_result(&state, metadata, Box::pin(async move { Ok(response.body) }),
+                        false, cancel).await;
+                }
+            }
+            Some("Local request blocked".to_string())
+        }
         Ok(parsed_url) => validate_fetch_url(&parsed_url, allow_private_network).err(),
         Err(err) => Some(format!("Unparsable URL blocked: {}", err)),
     };
@@ -10142,7 +10164,7 @@ fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
 }
 
 #[cfg(feature = "render")]
-fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
+pub(crate) fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let Some(shared) = canvas_frame_state(state, frame_id) else { return false };
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
@@ -10630,6 +10652,8 @@ pub fn build_extension() -> Extension {
         ops.push(op_load_linked_font());
         ops.push(op_document_text_fonts());
         ops.push(op_font_x_height());
+        ops.push(crate::webgl::op_video_webgl_factory());
+        ops.push(crate::webgl::op_video_webgl());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_canvas_draw());

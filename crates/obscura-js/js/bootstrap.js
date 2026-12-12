@@ -21653,25 +21653,32 @@ class _Canvas2D {
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
 }
 
+let _videoGL = null;
 class HTMLCanvasElement extends Element {
   setAttribute(name, value) {
     super.setAttribute(name, value);
     const normalized = String(name).toLowerCase();
-    if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+    if (normalized === 'width' || normalized === 'height') {
+      this._ctx?._resizeFromCanvas();
+      _videoGL?.resize(this);
     }
   }
   removeAttribute(name) {
     super.removeAttribute(name);
     const normalized = String(name).toLowerCase();
-    if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+    if (normalized === 'width' || normalized === 'height') {
+      this._ctx?._resizeFromCanvas();
+      _videoGL?.resize(this);
     }
   }
 }
 globalThis.HTMLCanvasElement = HTMLCanvasElement;
 
 HTMLCanvasElement.prototype.getContext = function getContext(type) {
+  if (_videoGL && !this._ctx) {
+    const result = _videoGL.context(this, type, arguments[1]);
+    if (result !== undefined) return result;
+  }
   if (type === '2d') {
     if (!this._ctx) {
       try { this._ctx = typeof __obscuraCore.ops.op_canvas_draw === "function" ? new _RasterCanvas2D(this) : new _Canvas2D(this); }
@@ -21679,17 +21686,11 @@ HTMLCanvasElement.prototype.getContext = function getContext(type) {
     }
     return this._ctx;
   }
-  if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
-    // Context creation is allowed to fail, and that is the only truthful
-    // behavior until the renderer has a real WebGL backend. The former shim
-    // reported successful shader/program creation while every draw call was a
-    // no-op. Feature-detecting applications consequently selected their WebGL
-    // path, hid their HTML/image fallback, and produced a blank canvas.
-    return null;
-  }
   return null;
 };
 HTMLCanvasElement.prototype.toDataURL = function(type) {
+  const image = _videoGL?.image(this);
+  if (image) return _encodePNG(image.width, image.height, image.data);
   const ctx = this._ctx || this.getContext('2d');
   if (ctx && ctx._buf) {
     if (ctx._w === 0 || ctx._h === 0) return 'data:,';
@@ -24587,6 +24588,11 @@ globalThis.__obscura_init = (function(skipFrames) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  if (!_realmFrameId && !_videoGL) {
+    const factory = __obscuraCore.ops.op_video_webgl_factory?.();
+    if (factory) _videoGL = factory(__obscuraCore.ops.op_video_webgl,
+      __obscuraCore.ops.op_canvas_register_surface, _markNative);
+  }
   _formCacheEpoch = null;
   _formOwnerSnapshots = new WeakMap();
   _formControlSnapshots = new WeakMap();

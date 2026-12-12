@@ -17,6 +17,14 @@ obscura render --stills video.mp4 --out sheet.jpg
 
 `--from S` includes the first frame with a page timestamp at or after S. `--to S` excludes S and later times. The default captures the whole page. Output duration is the number of captured frames divided by FPS. Draft keeps the CSS viewport and halves each output dimension, rounding up. Use repeatable `--font-dir DIR` to register additional fonts.
 
+## Local assets
+
+Keep the page and its assets together in a directory containing only files the page may read. During offline `obscura render`, including `--check`, a trusted page can use `fetch()` or asynchronous `XMLHttpRequest` to GET local files. Use a relative path such as `assets/model.glb` or an absolute `file:` URL. The target must be a regular file in the original document directory or a subdirectory after resolving symlinks. Missing files, paths that leave that directory and other methods fail.
+
+Wait for loads in `window.READY` before drawing. For example, inside an async setup function, use `const model = await new GLTFLoader().loadAsync('./assets/model.gltf')`. Keep any external buffers and textures alongside the model at the paths it references. Local fetch responses support the usual body readers, including `response.body.getReader()`. The loader buffers the file and does not provide a total length for progress events.
+
+This file access is specific to offline video. Chrome and ordinary Obscura browsing, including `obscura fetch` and CDP, reject `fetch()` of `file:` URLs.
+
 ## Typed CSS values
 
 A seek function can update inline style through `attributeStyleMap`. For example, `tile.attributeStyleMap.set("margin-left", CSS.px(24 * t))` sets a position for the requested time. Read the declared unit with `tile.attributeStyleMap.get("margin-left").unit`. A stylesheet rule exposes the same declaration interface through `rule.styleMap`. Use `tile.computedStyleMap().get("margin-left")` to read the result of the cascade.
@@ -28,6 +36,39 @@ Use `CSS.registerProperty({name: "--size", syntax: "<length>", inherits: false, 
 Draw each canvas frame in `window.seek(t)`. The 2D context supports saved drawing state, transforms, paths and dashes, clipping, gradients, patterns, blending, shaped text and image drawing. Read a pixel with `getImageData()` or export the canvas with `toDataURL("image/png")`. Await image decoding and font readiness before measuring text or drawing the first frame. The [line chart](../render-repros/canvas-line-chart.html), [particles](../render-repros/canvas-particles.html) and [clipped image](../render-repros/canvas-clipped-image.html) each implement a repeatable seek.
 
 Inline SVG accepts presentation attributes and author CSS. Inspect the geometry with `getBBox()`, `getCTM()`, `getTotalLength()` and `getPointAtLength()`. The [SVG paint example](../render-repros/svg-paint-cascade.html) shows a stylesheet overriding a presentation attribute. See the [rendering differences](Rendering-differences.md) for the tested limits.
+
+## WebGL for local video
+
+Use only trusted pages and shaders. The Linux x86-64 render archives include a `webgl/` directory next to the executable. Keep them together in a location writable only by the installer. The offline `render` child runs native graphics code and a shader JIT in the same process as the page. It has no security sandbox for shaders. Browsing, including screenshots taken through CDP or `fetch`, returns null for WebGL.
+
+To add the directory to a local release build, run these commands from the repository root. The script needs a C++17 compiler, Node-API headers (tested with Node 24), curl, patch, tar and sha256sum. Set `NODE_INCLUDE` to the absolute directory containing `node_api.h` if the headers are separate from Node. The script verifies the two pinned npm archives and builds the adapter. On Ubuntu 22.04, install `g++ curl ca-certificates patch libnode-dev` for the adapter build.
+
+```sh
+cargo build --release -p obscura-cli --bins --features render
+tools/webgl/build.sh target/release/webgl
+target/release/obscura render render-repros/video-webgl.html triangle.mp4 --width 320 --height 180
+python3 tools/webgl/test.py
+```
+
+Request `canvas.getContext("webgl2")` or `canvas.getContext("webgl")` in the main document. Check for null if the runtime is absent or surface creation fails. Initialize programs once, then draw the default framebuffer in each `seek`. Presentation copies the drawing buffer to the canvas surface before paint. With `preserveDrawingBuffer: false`, the GL buffer is cleared after presentation and the canvas retains the last presented picture. The [triangle fixture](../render-repros/video-webgl.html) demonstrates CSS scaling, clipping and a foreground layer.
+
+ANGLE uses the bundled SwiftShader Vulkan device by default. On Linux each render job writes its own temporary SwiftShader configuration. The worker count comes from Rust’s available parallelism, accounting for CPU affinity and cgroup quota. Set a positive integer such as `OBSCURA_WEBGL_THREADS=2` to override it. The installation can be read-only. On a host with at least eight available CPUs, `python3 tools/webgl/threads.py` checks the worker counts. To evaluate another installed Vulkan implementation, set `VK_ICD_FILENAMES` to its absolute ICD manifest path at startup. Check the driver with `gl.getParameter(gl.RENDERER)`. See [rendering differences](Rendering-differences.md#webgl-video) for the supported scope.
+
+On Debian 13 slim the tested runtime package set is `libstdc++6 libxext6 ffmpeg fontconfig fonts-dejavu-core`. The driver links X11 client libraries even for surfaceless rendering. It runs without a display or a Node process.
+
+### Three.js video fixtures
+
+Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive and the Helvetiker font JSON from the matching r187 examples. The font includes its Magenta licence. The resulting pages use local ES modules and addons.
+
+```sh
+python3 render-repros/webgl/prepare.py /tmp/webgl-scenes
+target/release/obscura render --check /tmp/webgl-scenes/gltf.html --width 320 --height 180
+target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 --height 180
+```
+
+The [loader examples](../render-repros/webgl/scene.js) use `GLTFLoader.load` for a binary model (`model.html`) and a glTF with an external buffer and PNG texture (`gltf.html`). Try `hdr.html` for `HDRLoader`, `font.html` for `FontLoader` with `TextGeometry`, and `files.html` for JSON and text through `FileLoader`.
+
+On Linux, run `python3 tools/webgl/lifecycle.py` to sample renderer RSS across 600 frames of texture, buffer and framebuffer churn. The fixture also loses and restores the context during initialization. A buffer over 256 MiB or texture or renderbuffer storage estimated above that size reports `OUT_OF_MEMORY`. This limit applies per request. Keep total allocations within the job’s memory budget.
 
 ## Clips and audio
 
