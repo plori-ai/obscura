@@ -14,6 +14,10 @@ The counts below cover 60 classic testharness files per directory from SVG, CSSO
 
 Two bounding-box assertions pass in test order but have different decoded names in Chromium and Obscura. Exact-name comparison therefore records two missing assertions. The coordinate values agree. [Bounding boxes for transformed graphics](https://github.com/web-platform-tests/wpt/blob/03f14d4780c4d981bc84c65679b18e9327a1affe/svg/types/scripted/SVGGraphicsElement.getBBox-08.html)
 
+## WebGL video
+
+The [WebGL fixture](../render-repros/video-webgl.html) draws through the [Linux x86-64 video runtime](Video-rendering.md#webgl-for-local-video). The same page gets a null context in browsing mode and on installations without that runtime. The packaged [surface checks](../tools/webgl/test.py) exercise both versions. Extension coverage is limited to selected driver-backed capabilities. Query `getSupportedExtensions()` before use. Wide-gamut drawing buffers, context restoration, XR and some WebGL overloads and error cases remain incomplete. A stencil buffer may include a depth buffer even when depth was disabled in the request. The context reports the allocated bits.
+
 ## Drawing surfaces and geometry APIs
 
 A dashed shape with a declared pathLength can paint a different dash length under CSS zoom. A non-scaling stroke can change thickness under nested or CSS viewport transforms. These properties occur on 0 of the 34 corpus pages. The SVG paint path needs to map authored path distances to measured path lengths and construct the stroke in viewport coordinates before clipping, roughly 150–350 lines. [Zoomed path length](https://github.com/web-platform-tests/wpt/blob/03f14d4780c4d981bc84c65679b18e9327a1affe/svg/shapes/reftests/pathlength-005.html) · [Viewport transform](https://github.com/web-platform-tests/wpt/blob/03f14d4780c4d981bc84c65679b18e9327a1affe/svg/painting/reftests/non-scaling-stroke-003.html) · [Nested transform](https://github.com/web-platform-tests/wpt/blob/03f14d4780c4d981bc84c65679b18e9327a1affe/svg/painting/reftests/non-scaling-stroke-004.html)

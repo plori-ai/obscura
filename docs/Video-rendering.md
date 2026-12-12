@@ -29,6 +29,23 @@ Draw each canvas frame in `window.seek(t)`. The 2D context supports saved drawin
 
 Inline SVG accepts presentation attributes and author CSS. Inspect the geometry with `getBBox()`, `getCTM()`, `getTotalLength()` and `getPointAtLength()`. The [SVG paint example](../render-repros/svg-paint-cascade.html) shows a stylesheet overriding a presentation attribute. See the [rendering differences](Rendering-differences.md) for the tested limits.
 
+## WebGL for local video
+
+Use only trusted pages and shaders. The Linux x86-64 render archives include a `webgl/` directory next to the executable. Keep them together in a location writable only by the installer. The offline `render` child runs native graphics code and a shader JIT in the same process as the page. It has no security sandbox for shaders. Browsing, including screenshots taken through CDP or `fetch`, returns null for WebGL.
+
+To add the directory to a local release build, run these commands from the repository root. The script needs a C++17 compiler, Node-API headers (tested with Node 24), curl, patch, tar and sha256sum. Set `NODE_INCLUDE` to the absolute directory containing `node_api.h` if the headers are separate from Node. The script verifies the two pinned npm archives and builds the adapter. The resulting runtime needs the system C and C++ runtimes and the X11 and Xext libraries. It works without a display or Node process.
+
+```sh
+cargo build --release -p obscura-cli --bins --features render
+tools/webgl/build.sh target/release/webgl
+target/release/obscura render render-repros/video-webgl.html triangle.mp4 --width 320 --height 180
+python3 tools/webgl/test.py
+```
+
+Request `canvas.getContext("webgl2")` or `canvas.getContext("webgl")` in the main document. Check for null if the runtime is absent or surface creation fails. Initialize programs once, then draw the default framebuffer in each `seek`. Presentation copies the drawing buffer to the canvas surface before paint. With `preserveDrawingBuffer: false`, the GL buffer is cleared after presentation and the canvas retains the last presented picture. The [triangle fixture](../render-repros/video-webgl.html) demonstrates CSS scaling, clipping and a foreground layer.
+
+ANGLE uses the bundled SwiftShader Vulkan device by default. To evaluate another installed Vulkan implementation, set `VK_ICD_FILENAMES` to its absolute ICD manifest path at startup. Check the driver with `gl.getParameter(gl.RENDERER)`. See [rendering differences](Rendering-differences.md#webgl-video) for the supported scope.
+
 ## Clips and audio
 
 ```html

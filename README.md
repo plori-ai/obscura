@@ -5,7 +5,7 @@ It is developed independently of upstream. Plori uses it as the browser for its 
 
 Changes in this fork, compared with upstream v0.2.6 (see the git history for every change):
 
-- `obscura render` records local HTML timelines to H.264 MP4, mixes audio, checks seek order, and extracts contact sheets. `--frame-rate variable` omits a frame identical to the one before, so the earlier frame is shown longer; the default encodes every frame. [Video rendering](docs/Video-rendering.md)
+- `obscura render` records local HTML timelines to H.264 MP4, mixes audio, checks seek order, and extracts contact sheets. `--frame-rate variable` omits a frame identical to the one before, so the earlier frame is shown longer; the default encodes every frame. Linux x86-64 render archives include WebGL for trusted local video pages. [Video rendering](docs/Video-rendering.md)
 - Scripts that pages insert into iframes run, and parsed frame scripts run once.
 - `document.readyState` changes fire `readystatechange`; CSS animations fire `animationstart`/`animationend`/`animationiteration`.
 - Canvas 2D `rect()` adds to the path; child-frame canvases work; CSS `filter` (blur and color filters) and `text-shadow` are painted, as are the brightness, contrast, grayscale and opacity filters; glyphs missing from bundled fonts fall back to installed system fonts.

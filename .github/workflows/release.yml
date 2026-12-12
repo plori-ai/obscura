@@ -214,6 +214,13 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cp target-v3/${{ matrix.target }}/release-dist/obscura dist/stealth/obscura-v3
 
+      - name: Stage WebGL for Linux x86-64 video rendering
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          tools/webgl/build.sh dist/default/webgl
+          cp -R dist/default/webgl dist/stealth/
+          dist/default/obscura render --check render-repros/video-webgl.html --width 320 --height 180
+
       - name: Stage licence notices
         # Every archive carries LICENSE, NOTICE and THIRD-PARTY-LICENSES next
         # to the executables. The notice file covers all features of the
@@ -266,8 +273,10 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           FILES="obscura obscura-worker LICENSE NOTICE THIRD-PARTY-LICENSES"
-          tar czf ${{ matrix.name }}.tar.gz -C dist/default $FILES $(cd dist/default && ls obscura-v3 2>/dev/null)
-          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth $FILES $(cd dist/stealth && ls obscura-v3 2>/dev/null)
+          RENDER_FILES="$FILES"
+          if [[ -d dist/default/webgl ]]; then RENDER_FILES="$FILES webgl"; fi
+          tar czf ${{ matrix.name }}.tar.gz -C dist/default $RENDER_FILES $(cd dist/default && ls obscura-v3 2>/dev/null)
+          tar czf ${{ matrix.name }}-stealth.tar.gz -C dist/stealth $RENDER_FILES $(cd dist/stealth && ls obscura-v3 2>/dev/null)
           tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render $FILES
           tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth $FILES
 
