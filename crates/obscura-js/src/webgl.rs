@@ -1,0 +1,122 @@
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::ptr::NonNull;
+use std::sync::OnceLock;
+
+use deno_core::{op2, v8, OpState};
+use libloading::Library;
+use obscura_dom::NodeId;
+
+use crate::ops::{canvas_paint_damage, SharedState};
+
+type Open = unsafe extern "C" fn() -> *mut c_void;
+type Close = unsafe extern "C" fn(*mut c_void);
+type Call = unsafe extern "C" fn(
+    *mut c_void, *const c_char, *const f64, usize, *mut u8, usize,
+) -> *const c_char;
+
+struct Driver {
+    open: Open,
+    close: Close,
+    call: Call,
+    _library: Library,
+}
+
+impl Driver {
+    fn load() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let path = exe.parent()?.join("webgl/libwebgl.so");
+        unsafe {
+            let library = Library::new(path).ok()?;
+            Some(Self {
+                open: *library.get(b"webgl_open\0").ok()?,
+                close: *library.get(b"webgl_close\0").ok()?,
+                call: *library.get(b"webgl_call\0").ok()?,
+                _library: library,
+            })
+        }
+    }
+}
+
+struct Context {
+    driver: &'static Driver,
+    raw: NonNull<c_void>,
+}
+
+impl Context {
+    fn new() -> Option<Self> {
+        static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
+        let driver = DRIVER.get_or_init(Driver::load).as_ref()?;
+        let raw = NonNull::new(unsafe { (driver.open)() })?;
+        Some(Self { driver, raw })
+    }
+
+    fn call(&mut self, name: &CStr, args: &[f64], bytes: &mut [u8]) -> Option<&str> {
+        unsafe {
+            let result = (self.driver.call)(
+                self.raw.as_ptr(), name.as_ptr(), args.as_ptr(), args.len(),
+                bytes.as_mut_ptr(), bytes.len(),
+            );
+            if result.is_null() { return None; }
+            // The adapter owns the result until the next call on this context.
+            CStr::from_ptr(result).to_str().ok()
+        }
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe { (self.driver.close)(self.raw.as_ptr()); }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct VideoContexts(HashMap<u32, Context>);
+
+#[op2]
+pub(crate) fn op_video_webgl_factory<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>, state: &OpState,
+) -> Option<v8::Local<'s, v8::Function>> {
+    if !state.has::<VideoContexts>() { return None; }
+    let exe = std::env::current_exe().ok()?;
+    let source = std::fs::read_to_string(exe.parent()?.join("webgl/webgl.js")).ok()?;
+    let source = v8::String::new(scope, &source)?;
+    let script = v8::Script::compile(scope, source, None)?;
+    script.run(scope)?.try_into().ok()
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_video_webgl(
+    state: &mut OpState, nid: u32, #[string] name: &str,
+    #[buffer] args: &[f64], #[buffer] bytes: &mut [u8],
+) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let contexts = &mut state.try_borrow_mut::<VideoContexts>()?.0;
+        if name == "create" {
+            let mut context = Context::new()?;
+            if context.call(c"create", args, bytes)? != "true" { return None; }
+            contexts.insert(nid, context);
+            return Some("true".to_owned());
+        }
+        let name = CString::new(name).ok()?;
+        contexts.get_mut(&nid)?.call(&name, args, bytes).map(str::to_owned)
+    })).ok().flatten()
+}
+
+pub(crate) fn present(state: &mut OpState) -> Result<(), String> {
+    if !state.has::<VideoContexts>() { return Ok(()); }
+    let shared = state.borrow::<SharedState>().clone();
+    let mut damaged = Vec::new();
+    for (&nid, context) in &mut state.borrow_mut::<VideoContexts>().0 {
+        let mut page = shared.borrow_mut();
+        let Some(surface) = page.canvas_surfaces.get_mut(&NodeId::new(nid)) else { continue };
+        match context.call(c"present", &[], &mut surface.pixels) {
+            Some("true") => damaged.push(nid),
+            Some("false") => {}
+            _ => return Err("WebGL drawing buffer readback failed".into()),
+        }
+    }
+    for nid in damaged { canvas_paint_damage(state, nid, 0); }
+    Ok(())
+}

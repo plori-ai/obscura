@@ -324,7 +324,7 @@ class _RasterCanvas2D extends _Canvas2D {
     if (dw<0) {dx+=dw; dw=-dw;} if (dh<0) {dy+=dh; dh=-dh;}
     const rx=dw/sw, ry=dh/sh, left=Math.max(0,sx), top=Math.max(0,sy);
     const width=Math.min(iw,sx+sw)-left, height=Math.min(ih,sy+sh)-top;
-    if (width<=0 || height<=0 || (canvas && !image.getContext("2d"))) return;
+    if (width<=0 || height<=0 || (canvas && !image.getContext("2d") && !_videoGL?.copy(image))) return;
     const matrix=this._state.matrix.translate(dx-sx*rx,dy-sy*ry).scale(rx,ry);
     const rect=this._rectangle(dx+(left-sx)*rx,dy+(top-sy)*ry,width*rx,height*ry);
     this._paint(rect,{kind:"Image",matrix:_canvasMatrix(matrix),smooth:this.imageSmoothingEnabled,repeat:false},false,false,false,image._nid);

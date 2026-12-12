@@ -261,6 +261,8 @@ impl RenderSession {
                 self.page.js.as_mut().context("page has no execution context")?
                     .settle_video_images().await.map_err(anyhow::Error::msg)?;
                 self.page.prepare_screenshot_resources(30_000).await;
+                self.page.js.as_mut().context("page has no execution context")?
+                    .present_video_webgl().map_err(anyhow::Error::msg)?;
                 ensure!(!self.page.has_pending_render_resources(), "frame resources did not settle before the deadline");
                 Ok::<_, anyhow::Error>(())
             },

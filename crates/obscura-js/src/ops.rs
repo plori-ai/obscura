@@ -10142,7 +10142,7 @@ fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
 }
 
 #[cfg(feature = "render")]
-fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
+pub(crate) fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let Some(shared) = canvas_frame_state(state, frame_id) else { return false };
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
@@ -10630,6 +10630,8 @@ pub fn build_extension() -> Extension {
         ops.push(op_load_linked_font());
         ops.push(op_document_text_fonts());
         ops.push(op_font_x_height());
+        ops.push(crate::webgl::op_video_webgl_factory());
+        ops.push(crate::webgl::op_video_webgl());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_canvas_draw());

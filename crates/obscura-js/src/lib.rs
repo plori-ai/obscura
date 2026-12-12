@@ -14,6 +14,8 @@ pub mod v8_flags;
 mod write_stream;
 #[cfg(feature = "render")]
 mod view_transition;
+#[cfg(feature = "render")]
+mod webgl;
 
 #[cfg(test)]
 mod indexed_db_tests;

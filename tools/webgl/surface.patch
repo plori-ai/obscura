@@ -1,0 +1,196 @@
+--- egl_context_wrapper.cc
++++ egl_context_wrapper.cc
+@@ -156,101 +156,9 @@
+-  bool had_display = false;
+-
+-  const char* platform_env = std::getenv("ANGLE_DEFAULT_PLATFORM");
+-  std::string requested_platform = platform_env ? platform_env : "";
+-  std::transform(requested_platform.begin(), requested_platform.end(),
+-                 requested_platform.begin(), [](unsigned char character) {
+-                   return static_cast<char>(std::tolower(character));
+-                 });
+-
+-#if defined(__linux__)
+-  // With neither an X11 nor a Wayland display, ANGLE's default display cannot
+-  // open. Mesa's surfaceless platform needs no display, and ANGLE's OpenGL ES
+-  // backend on it reaches the GPU, so a headless process tries that first.
+-  auto unset = [](const char* name) {
+-    const char* value = std::getenv(name);
+-    return value == nullptr || value[0] == '\0';
+-  };
+-  const bool headless = unset("DISPLAY") && unset("WAYLAND_DISPLAY");
+-  // Termux's proot environments can expose the Android Mesa driver without
+-  // its required host kernel interfaces. Probing it may terminate the process
+-  // inside libpciaccess instead of returning an EGL error. Keep the automatic
+-  // headless GLES probe for Linux hosts such as Raspberry Pi, while requiring
+-  // an explicit ANGLE_DEFAULT_PLATFORM=gl opt-in in Termux.
+-  const bool termux_host =
+-      access("/data/data/com.termux/files/usr", F_OK) == 0;
+-#endif
+-
+-  std::vector<EGLAttrib> platform_types;
+-#if defined(__linux__) && defined(EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE)
+-  if (headless && !termux_host && requested_platform.empty()) {
+-    platform_types.push_back(EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE);
+-  }
+-#endif
+-#if defined(__APPLE__) && defined(EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE)
+-  if (requested_platform.empty()) {
+-    platform_types.push_back(EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE);
+-  }
+-#endif
+-  platform_types.push_back(EGL_PLATFORM_ANGLE_TYPE_DEFAULT_ANGLE);
+-#if defined(__arm__) && defined(EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE)
+-  // Most NVIDIA drivers will not work properly with
+-  // EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE, only enable this option on ARM
+-  // devices for now:
+-  if (requested_platform.empty()) {
+-    platform_types.push_back(EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE);
+-  }
+-#endif
+-#if defined(__APPLE__) && defined(EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE)
+-  if (requested_platform.empty()) {
+-    platform_types.push_back(EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE);
+-  }
+-#endif
+-
+-  for (EGLAttrib platform_type : platform_types) {
+-    std::vector<EGLAttrib> display_attributes;
+-    display_attributes.push_back(EGL_PLATFORM_ANGLE_TYPE_ANGLE);
+-    display_attributes.push_back(platform_type);
+-#if defined(__linux__)
+-    // SwiftShader renders pbuffers without X11/Wayland surface extensions, and
+-    // a headless process has no X11 or Wayland display to open.
+-    if (requested_platform == "swiftshader" ||
+-        (headless && (!termux_host || requested_platform == "gl"))) {
+-      display_attributes.push_back(EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE);
+-      display_attributes.push_back(EGL_PLATFORM_SURFACELESS_MESA);
+-    }
+-#endif
+-    display_attributes.push_back(EGL_NONE);
+-
+-    EGLDisplay candidate = eglGetPlatformDisplay(
+-        EGL_PLATFORM_ANGLE_ANGLE, nullptr, display_attributes.data());
+-    if (candidate == EGL_NO_DISPLAY) {
+-      eglGetError();
+-      continue;
+-    }
+-    had_display = true;
+-    if (eglInitialize(candidate, &major, &minor)) {
+-      display = candidate;
+-      break;
+-    }
+-    eglGetError();
+-  }
+-
+-  if (display == EGL_NO_DISPLAY) {
+-    // TODO(kreeger): This is the default path for Mac OS. Determine why egl has
+-    // to be initialized this way on Mac OS.
+-    EGLDisplay candidate = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+-    if (candidate != EGL_NO_DISPLAY) {
+-      had_display = true;
+-      if (eglInitialize(candidate, &major, &minor)) {
+-        display = candidate;
+-      } else {
+-        eglGetError();
+-      }
+-    }
+-  }
+-
+-  if (display == EGL_NO_DISPLAY) {
+-    NAPI_THROW_ERROR(
+-        env, had_display ? "Could not initialize display" : "No display");
+-    return false;
+-  }
++  const bool software = !std::getenv("VK_ICD_FILENAMES") && !std::getenv("VK_DRIVER_FILES");
++  EGLAttrib attributes[] = {
++      EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
++      EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE,
++      software ? EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE : EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE,
++      EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
++      EGL_NONE};
++  display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes);
++  if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) return false;
+@@ -267,0 +176 @@
++  const auto& options = context_options;
+@@ -272,3 +181,5 @@
+-                          EGL_ALPHA_SIZE,   8,
+-                          EGL_DEPTH_SIZE,   24,
+-                          EGL_STENCIL_SIZE, 8,
++                          EGL_ALPHA_SIZE,   options.alpha ? 8 : 0,
++                          EGL_DEPTH_SIZE,   options.depth ? 24 : 0,
++                          EGL_STENCIL_SIZE, options.stencil ? 8 : 0,
++                          EGL_SAMPLE_BUFFERS, options.antialias ? 1 : 0,
++                          EGL_SAMPLES, options.antialias ? 4 : 0,
+@@ -278 +189 @@
+-  if (!eglChooseConfig(display, attrib_list, &config, 1, &num_config)) {
++  if (!eglChooseConfig(display, attrib_list, &config, 1, &num_config) || num_config != 1) {
+@@ -296,9 +207,3 @@
+-  // If the requested context is ES3 but the config cannot support ES3, request
+-  // ES2 instead.
+-  EGLint major_version = context_options.client_major_es_version;
+-  EGLint minor_version = context_options.client_minor_es_version;
+-  if ((config_renderable_type & EGL_OPENGL_ES3_BIT) == 0 &&
+-      major_version >= 3) {
+-    major_version = 2;
+-    minor_version = 0;
+-  }
++  EGLint major_version = options.client_major_es_version;
++  EGLint minor_version = options.client_minor_es_version;
++  if (major_version == 3 && !(config_renderable_type & EGL_OPENGL_ES3_BIT)) return false;
+@@ -320,5 +225,3 @@
+-  // TODO(kreeger): This is only needed to avoid validation.
+-  // This is needed for OES_TEXTURE_HALF_FLOAT textures uploading as FLOAT
+-  context_attributes.push_back(EGL_CONTEXT_OPENGL_NO_ERROR_KHR);
+-  context_attributes.push_back(EGL_TRUE);
+-
++  context_attributes.insert(context_attributes.end(), {
++      EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, EGL_TRUE,
++      EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE, EGL_FALSE});
+@@ -1045 +948 @@
+-  if (!wrapper->IsInitialized()) {
++  if (!wrapper->IsInitialized() || wrapper->client_major_es_version != context_options.client_major_es_version) {
+--- egl_context_wrapper.h
++++ egl_context_wrapper.h
+@@ -39,0 +40 @@
++  bool alpha, depth, stencil, antialias;
+--- webgl_rendering_context.cc
++++ webgl_rendering_context.cc
+@@ -3470,17 +3470,6 @@
+-  if (argc > 5) {
+-    napi_valuetype value_type;
+-    nstatus = napi_typeof(env, args[5], &value_type);
+-    ENSURE_NAPI_OK_RETVAL(env, nstatus, nullptr);
+-    opts.has_enabled_extensions_filter =
+-        value_type != napi_undefined && value_type != napi_null;
+-    nstatus = GetOptionalStringArrayParam(env, args[5], "enabledExtensions",
+-                                          &opts.enabled_extensions);
+-    ENSURE_NAPI_OK_RETVAL(env, nstatus, nullptr);
+-  }
+-
+-  if (argc > 6) {
+-    nstatus = GetOptionalStringArrayParam(env, args[6], "disabledExtensions",
+-                                          &opts.disabled_extensions);
+-    ENSURE_NAPI_OK_RETVAL(env, nstatus, nullptr);
+-  }
+-
++  uint32_t flags = 0;
++  if (argc != 6 || napi_get_value_uint32(env, args[5], &flags) != napi_ok) return nullptr;
++  opts.alpha = flags & 1;
++  opts.depth = flags & 2;
++  opts.stencil = flags & 4;
++  opts.antialias = flags & 8;
+@@ -5791,13 +5779,0 @@
+-  }
+-
+-  if (context->eglContextWrapper_->glClearBufferfv &&
+-      context->eglContextWrapper_->glClearBufferfi) {
+-    GLfloat color[4] = {0, 0, 0, 0};
+-    context->eglContextWrapper_->glClearBufferfv(GL_COLOR, 0, color);
+-    context->eglContextWrapper_->glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+-  } else {
+-    context->eglContextWrapper_->glClearColor(0, 0, 0, 0);
+-    context->eglContextWrapper_->glClearDepthf(1.0f);
+-    context->eglContextWrapper_->glClearStencil(0);
+-    context->eglContextWrapper_->glClear(
+-        GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);

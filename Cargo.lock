@@ -2265,6 +2265,7 @@ dependencies = [
  "hmac",
  "html5ever",
  "kurbo",
+ "libloading",
  "obscura-dom",
  "obscura-net",
  "obscura-render",

@@ -2198,6 +2198,16 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
+    pub fn enable_video_webgl(&mut self) {
+        self.js_runtime.op_state().borrow_mut().put(crate::webgl::VideoContexts::default());
+    }
+
+    #[cfg(feature = "render")]
+    pub fn present_video_webgl(&mut self) -> Result<(), String> {
+        crate::webgl::present(&mut self.js_runtime.op_state().borrow_mut())
+    }
+
+    #[cfg(feature = "render")]
     pub fn measure_video_changes(&self, enabled: bool) {
         let mut state = self.state.borrow_mut();
         state.measure_video = enabled;
