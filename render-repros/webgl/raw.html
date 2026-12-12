@@ -1,0 +1,35 @@
+<!doctype html>
+<style>body{margin:0}canvas{display:block}</style>
+<canvas width="320" height="180"></canvas>
+<script>
+window.DUR = 1;
+window.FPS = 6;
+window.READY = (async () => {
+  const gl = document.querySelector('canvas').getContext('webgl');
+  const program = gl.createProgram();
+  function attach(type, code) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, code);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  }
+  attach(gl.VERTEX_SHADER, 'attribute vec2 p; uniform float t; void main(){gl_Position=vec4(p.x+t,p.y,0.,1.);}');
+  attach(gl.FRAGMENT_SHADER, 'precision mediump float; void main(){gl_FragColor=vec4(.3,1.,.7,1.);}');
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.4,-.8,.4,-.8,0,.8]), gl.STATIC_DRAW);
+  const p = gl.getAttribLocation(program, 'p');
+  gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+  gl.enableVertexAttribArray(p);
+  gl.clearColor(.1,.1,.25,1);
+  window.seek = t => {
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform1f(gl.getUniformLocation(program, 't'), t - .5);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (gl.getError()) throw Error('Draw failed');
+  };
+})();
+</script>

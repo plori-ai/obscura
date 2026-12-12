@@ -117,3 +117,14 @@ Clip pixels enter the renderer directly from the decoder. Each decoded picture b
 During a clip, the image's `src` is an internal page-relative name for the current decoded frame. Scripts should use `data-clip` to identify the source media file. Local images outside the clip path use the engine's ordinary image loader.
 
 The checker records blocked image and font requests when the resource loader handles them, including requests from detached images.
+
+### Three.js video fixtures
+
+Generate the offline pages in a new directory using Python 3.12 or newer. Preparation downloads and verifies the MIT-licensed Three.js 0.187.0 archive. The resulting pages use local ES modules and addons.
+
+```sh
+python3 render-repros/webgl/prepare.py /tmp/webgl-scenes
+target/release/obscura render /tmp/webgl-scenes/room.html room.mp4 --width 320 --height 180
+```
+
+For a local binary asset, use an asynchronous GET with `XMLHttpRequest` and `responseType = "arraybuffer"`. The [model example](../render-repros/webgl/scene.js) passes those bytes to `GLTFLoader.parseAsync`. The offline video loader restricts reads to regular files under the original document directory, including after resolving symlinks. Direct `fetch(file:)`, used by Three.js FileLoader, remains unavailable.

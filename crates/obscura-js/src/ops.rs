@@ -5362,6 +5362,9 @@ enum FetchOptions {
     Cancelable { cancel_rid: u32, destination: String },
 }
 
+#[cfg(feature = "render")]
+pub(crate) struct VideoDocument(pub url::Url);
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5475,6 +5478,24 @@ async fn fetch_url_inner(
     // Same rule as the rewrite below: a URL the gate cannot parse is one it
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {
+        #[cfg(feature = "render")]
+        Ok(target) if target.scheme() == "file" && network_offline && destination == "XHR"
+            && method == "GET" && intercept_tx.is_none() => {
+            let document = state.borrow().try_borrow::<VideoDocument>().map(|doc| doc.0.clone());
+            if let (Some(document), Some(client)) = (document, &http_client) {
+                let mut request = ResourceRequest::subresource(ResourceType::Xhr, &document);
+                request.offline = true;
+                request.max_response_bytes = request.max_response_bytes.min(fetch_max_body_bytes());
+                if let Ok(response) = client.fetch_resource_request(&target, request, "GET", None, None, None).await {
+                    let metadata = serde_json::json!({
+                        "status": response.status, "headers": response.headers, "url": url,
+                    });
+                    return fetch_body_result(&state, metadata, Box::pin(async move { Ok(response.body) }),
+                        false, cancel).await;
+                }
+            }
+            Some("Local request blocked".to_string())
+        }
         Ok(parsed_url) => validate_fetch_url(&parsed_url, allow_private_network).err(),
         Err(err) => Some(format!("Unparsable URL blocked: {}", err)),
     };

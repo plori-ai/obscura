@@ -2212,13 +2212,13 @@ impl Page {
             &self.url_string(),
             self.context.proxy_url.clone(),
         );
+        rt.set_watchdog_scope(&self.id);
+        rt.set_url(&self.url_string());
         #[cfg(feature = "render")]
         if self.video_webgl && self.url.as_ref().is_some_and(|url| url.scheme() == "file")
             && self.network_offline.load(std::sync::atomic::Ordering::Relaxed) {
             rt.enable_video_webgl();
         }
-        rt.set_watchdog_scope(&self.id);
-        rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
