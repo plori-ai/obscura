@@ -6,6 +6,9 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
     echo 'The pinned WebGL runtime requires Linux x86-64.' >&2
     exit 1
 fi
+if [[ -z ${NODE_INCLUDE:-} && -r /usr/include/node/node_api.h ]]; then
+    NODE_INCLUDE=/usr/include/node
+fi
 if [[ -z ${NODE_INCLUDE:-} ]]; then
     NODE_INCLUDE=$(node -p "require('path').resolve(process.execPath,'../../include/node')")
 fi

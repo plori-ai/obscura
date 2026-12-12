@@ -217,9 +217,14 @@ jobs:
       - name: Stage WebGL for Linux x86-64 video rendering
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          tools/webgl/build.sh dist/default/webgl
+          sudo apt-get install -y --no-install-recommends libxext6
+          headers=$(mktemp -d)
+          (cd "$headers" && apt-get download libnode-dev && dpkg-deb -x libnode-dev_*.deb .)
+          NODE_INCLUDE="$headers/usr/include/node" tools/webgl/build.sh dist/default/webgl
           cp -R dist/default/webgl dist/stealth/
           dist/default/obscura render --check render-repros/video-webgl.html --width 320 --height 180
+          dist/default/obscura render --check render-repros/webgl/uploads.html --width 64 --height 64
+          dist/stealth/obscura render --check render-repros/webgl/lifecycle.html --width 128 --height 128
 
       - name: Stage licence notices
         # Every archive carries LICENSE, NOTICE and THIRD-PARTY-LICENSES next

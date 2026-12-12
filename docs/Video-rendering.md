@@ -33,7 +33,7 @@ Inline SVG accepts presentation attributes and author CSS. Inspect the geometry 
 
 Use only trusted pages and shaders. The Linux x86-64 render archives include a `webgl/` directory next to the executable. Keep them together in a location writable only by the installer. The offline `render` child runs native graphics code and a shader JIT in the same process as the page. It has no security sandbox for shaders. Browsing, including screenshots taken through CDP or `fetch`, returns null for WebGL.
 
-To add the directory to a local release build, run these commands from the repository root. The script needs a C++17 compiler, Node-API headers (tested with Node 24), curl, patch, tar and sha256sum. Set `NODE_INCLUDE` to the absolute directory containing `node_api.h` if the headers are separate from Node. The script verifies the two pinned npm archives and builds the adapter. The resulting runtime needs the system C and C++ runtimes and the X11 and Xext libraries. It works without a display or Node process.
+To add the directory to a local release build, run these commands from the repository root. The script needs a C++17 compiler, Node-API headers (tested with Node 24), curl, patch, tar and sha256sum. Set `NODE_INCLUDE` to the absolute directory containing `node_api.h` if the headers are separate from Node. The script verifies the two pinned npm archives and builds the adapter. On Ubuntu 22.04, install `g++ curl ca-certificates patch libnode-dev` for the adapter build.
 
 ```sh
 cargo build --release -p obscura-cli --bins --features render
@@ -45,6 +45,8 @@ python3 tools/webgl/test.py
 Request `canvas.getContext("webgl2")` or `canvas.getContext("webgl")` in the main document. Check for null if the runtime is absent or surface creation fails. Initialize programs once, then draw the default framebuffer in each `seek`. Presentation copies the drawing buffer to the canvas surface before paint. With `preserveDrawingBuffer: false`, the GL buffer is cleared after presentation and the canvas retains the last presented picture. The [triangle fixture](../render-repros/video-webgl.html) demonstrates CSS scaling, clipping and a foreground layer.
 
 ANGLE uses the bundled SwiftShader Vulkan device by default. On Linux each render job writes its own temporary SwiftShader configuration. The worker count comes from Rust’s available parallelism, accounting for CPU affinity and cgroup quota. Set a positive integer such as `OBSCURA_WEBGL_THREADS=2` to override it. The installation can be read-only. On a host with at least eight available CPUs, `python3 tools/webgl/threads.py` checks the worker counts. To evaluate another installed Vulkan implementation, set `VK_ICD_FILENAMES` to its absolute ICD manifest path at startup. Check the driver with `gl.getParameter(gl.RENDERER)`. See [rendering differences](Rendering-differences.md#webgl-video) for the supported scope.
+
+On Debian 13 slim the tested runtime package set is `libstdc++6 libxext6 ffmpeg fontconfig fonts-dejavu-core`. The driver links X11 client libraries even for surfaceless rendering. It runs without a display or a Node process.
 
 ### Three.js video fixtures
 
