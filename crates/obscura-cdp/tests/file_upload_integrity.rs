@@ -182,9 +182,23 @@ async fn file_uploads_validate_before_reading_and_preserve_frame_identity() {
         }), sid).await;
         assert_eq!(state["result"]["result"]["value"], json!([name, [0,128,255,13,10]]), "{state}");
 
-        call(&mut ws, 22, "Runtime.evaluate", json!({
-            "expression":"(() => {const original=__obscura_setInputFiles;globalThis.__obscura_setInputFiles=(el,specs,dry)=>dry ? original(el,specs,true) : false})()",
+        let private = call(&mut ws, 22, "Runtime.evaluate", json!({
+            "expression":r#"(() => {
+                const el = document.getElementById('f');
+                const original = el.getAttribute.bind(el);
+                let validated = false;
+                el.getAttribute = name => {
+                    if (name === 'type') {
+                        if (validated) return 'text';
+                        validated = true;
+                    }
+                    return original(name);
+                };
+                return typeof globalThis.__obscura_setInputFiles;
+            })()"#,
+            "returnByValue":true,
         }), sid).await;
+        assert_eq!(private["result"]["result"]["value"], "undefined");
         let rejected = call(&mut ws, 23, "DOM.setFileInputFiles",
             json!({"nodeId":nodes[0], "files":[path]}), sid).await;
         assert!(rejected["error"]["message"].as_str().unwrap().contains("Could not set files"), "{rejected}");

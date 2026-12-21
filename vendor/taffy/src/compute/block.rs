@@ -1280,6 +1280,9 @@ fn perform_absolute_layout_on_absolute_children(
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
 
         let alignment = child_style.absolute_alignment();
+        let shrink_to_fit = child_style.size().width.is_auto()
+            && !child_style.is_compressible_replaced() && !item.is_table && !item.vertical
+            && child_style.inset().left.is_auto() != child_style.inset().right.is_auto();
         drop(child_style);
 
         // Fill in width from left/right and reapply aspect ratio if:
@@ -1298,6 +1301,21 @@ fn perform_absolute_layout_on_absolute_children(
             let new_height_raw = area_height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
             known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
             known_dimensions = known_dimensions.transfer_ratio(aspect_ratio, aspect_ratio_adjustment).maybe_clamp(min_size, max_size);
+        }
+
+        // CSS 2.1 §10.3.7: with one horizontal inset, fit the auto width
+        // into the remaining space, respecting the min-content floor.
+        if shrink_to_fit && known_dimensions.width.is_none() {
+            let available = area_width.maybe_sub(left).maybe_sub(right)
+                .maybe_sub(margin.left).maybe_sub(margin.right);
+            let mut intrinsic = |width| tree.measure_child_size(
+                item.node_id, known_dimensions, area_size.map(Some),
+                Size { width, height: AvailableSpace::MaxContent },
+                SizingMode::ContentSize, crate::AbsoluteAxis::Horizontal, Line::FALSE,
+            );
+            let maximum = intrinsic(AvailableSpace::MaxContent);
+            let width = if maximum <= available { maximum } else { f32_max(intrinsic(AvailableSpace::MinContent), available) };
+            known_dimensions.width = Some(width.maybe_clamp(min_size.width, max_size.width));
         }
 
         let measured_size = tree.measure_child_size_both(

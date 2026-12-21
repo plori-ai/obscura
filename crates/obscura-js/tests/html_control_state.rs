@@ -1,12 +1,21 @@
 use obscura_dom::parse_html;
 use obscura_js::runtime::ObscuraJsRuntime;
 
-fn check(script: &str) {
+fn page() -> ObscuraJsRuntime {
     let mut runtime = ObscuraJsRuntime::new();
     runtime.set_dom(parse_html("<body></body>"));
     runtime.set_url("https://example.org/");
     runtime.run_page_init();
-    assert_eq!(runtime.evaluate(script).unwrap(), serde_json::json!(true));
+    runtime
+}
+
+fn check(script: &str) {
+    assert_eq!(page().evaluate(script).unwrap(), serde_json::json!(true));
+}
+
+// Only these fixtures simulate user edits via the private input helper.
+fn check_user_edit(script: &str) {
+    assert_eq!(page().evaluate_host(script).unwrap(), serde_json::json!(true));
 }
 
 #[test]
@@ -26,7 +35,7 @@ fn adopted_controls_keep_live_validity_and_custom_errors() {
 
 #[test]
 fn control_validity_distinguishes_user_edits_from_assignments() {
-    check(include_str!("fixtures/control-validity-distinguishes-user-edits-from-assignments.js"));
+    check_user_edit(include_str!("fixtures/control-validity-distinguishes-user-edits-from-assignments.js"));
 }
 
 #[test]
@@ -51,7 +60,7 @@ fn input_values_follow_the_sanitization_rule_of_each_type() {
 
 #[test]
 fn form_reset_clears_dirty_values_and_checkedness() {
-    check(include_str!("fixtures/form-reset-clears-dirty-values-and-checkedness.js"));
+    check_user_edit(include_str!("fixtures/form-reset-clears-dirty-values-and-checkedness.js"));
 }
 
 #[test]
@@ -86,7 +95,7 @@ fn input_type_changes_move_the_value_between_modes() {
 
 #[test]
 fn user_text_in_single_line_fields_turns_line_breaks_into_spaces() {
-    check(include_str!("fixtures/user-text-in-single-line-fields-turns-line-breaks-into-spaces.js"));
+    check_user_edit(include_str!("fixtures/user-text-in-single-line-fields-turns-line-breaks-into-spaces.js"));
 }
 
 #[cfg(feature = "render")]

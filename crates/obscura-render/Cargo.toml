@@ -7,12 +7,13 @@ repository.workspace = true
 description = "Optional scoped render layer for Obscura: layout (taffy) and, with the paint feature, text and raster output for screenshots."
 
 [features]
-default = []
+default = ["network"]
+network = ["dep:ureq", "dep:obscura-ssrf"]
 skia = ["paint", "dep:skia-safe", "tiny-skia/shader-inputs"]
 # Rasterize the laid-out tree to a pixmap (tiny-skia) with text (cosmic-text
 # shaping + line breaking, ab_glyph fallback) and images.
 # Off by default; the layout core (getBoundingClientRect etc.) works without it.
-paint = ["dep:lru-slab", "dep:fontconfig", "dep:fontconfig-sys", "dep:libc", "dep:serde", "dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:unicode-vo", "dep:swash", "dep:image", "dep:gif", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
+paint = ["dep:lru-slab", "dep:fontconfig", "dep:fontconfig-sys", "dep:libc", "dep:serde", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:unicode-vo", "dep:swash", "dep:image", "dep:gif", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
 
 [dependencies]
 lru-slab = { version = "0.1.2", optional = true }

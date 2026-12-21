@@ -13,7 +13,7 @@ render = ["obscura-js/render", "dep:image"]
 [dependencies]
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
-obscura-js = { workspace = true }
+obscura-js = { workspace = true, features = ["browser"] }
 tokio = { workspace = true }
 futures = "0.3"
 url = { workspace = true }

@@ -6,24 +6,29 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["browser"]
+browser = [
+    "dep:obscura-net", "dep:reqwest", "dep:rcgen", "dep:web-audio-api",
+    "dep:bytemuck", "dep:libloading", "dep:async-trait", "obscura-render?/network",
+]
+isolated = ["dep:encoding_rs"]
 # Builds obscura-net with its stealth (wreq) HTTP client and lets scripted
 # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
 # TLS fingerprint and client hints as stealth navigation.
-stealth = ["obscura-net/stealth"]
+stealth = ["browser", "obscura-net/stealth"]
 # Builds the obscura-render layout layer and exposes real box geometry to JS
 # (getBoundingClientRect, elementFromPoint, offset*), and with paint enabled,
 # rasterizes screenshots. Off by default so the scraping build stays lean.
-render = ["dep:libloading", "dep:obscura-render", "obscura-render/paint"]
+render = ["dep:obscura-render", "obscura-render/paint"]
 
 [build-dependencies]
 deno_core = "0.412"
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
-async-trait = "0.1"
+async-trait = { version = "0.1", optional = true }
 obscura-dom = { workspace = true }
-obscura-net = { workspace = true }
+obscura-net = { workspace = true, optional = true }
 deno_core = "0.412"
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -36,7 +41,7 @@ psl = "2"
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 html5ever = { workspace = true }
 deno_error = "0.7"
 base64 = { workspace = true }
@@ -45,7 +50,7 @@ kurbo = "0.13.1"
 svgtypes = "0.16.1"
 sha1 = "0.10"
 sha2 = "0.10"
-rcgen = "0.13"
+rcgen = { version = "0.13", optional = true }
 # WebCrypto (crypto.subtle) primitives. RustCrypto, pure Rust, no CMake/OpenSSL,
 # and they unify on the digest 0.10 / cipher 0.4 stack already in the tree.
 hmac = "0.12"
@@ -58,6 +63,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hkdf = "0.12"
 # CSPRNG for getRandomValues / randomUUID (replaces Math.random).
 getrandom = "0.2"
-obscura-render = { workspace = true, optional = true }
-web-audio-api = { version = "=1.8.0", path = "../../vendor/web-audio-api", default-features = false }
-bytemuck = "1"
+obscura-render = { workspace = true, default-features = false, optional = true }
+web-audio-api = { version = "=1.8.0", path = "../../vendor/web-audio-api", default-features = false, optional = true }
+bytemuck = { version = "1", optional = true }
+encoding_rs = { version = "0.8", optional = true }

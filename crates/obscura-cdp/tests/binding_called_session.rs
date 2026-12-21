@@ -103,6 +103,14 @@ async fn every_session_that_added_the_binding_is_called() {
         assert_eq!(params["name"], "obscuraProbe");
         assert_eq!(params["payload"], "HELLO");
     }
+
+    ctx.pending_events.clear();
+    cdp(&mut ctx, 4, "Runtime.removeBinding", json!({"name":"obscuraProbe"}), Some(&first)).await;
+    cdp(&mut ctx, 5, "Runtime.evaluate", json!({"expression":"obscuraProbe(42)"}), Some(&second)).await;
+    let calls = binding_calls(&ctx);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, second.as_str());
+    assert_eq!(calls[0].1["payload"], "42");
 }
 
 /// A session that never asked for the binding is not told about it, so a client
@@ -178,4 +186,24 @@ async fn a_removed_binding_is_not_called() {
         binding_calls(&ctx).is_empty(),
         "a removed binding still delivered a call"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bindings_precede_author_preloads_and_stay_on_their_page() {
+    let mut ctx = CdpContext::new();
+    let (_, owner) = created_and_attached(&mut ctx).await;
+    let (_, other) = created_and_attached(&mut ctx).await;
+    cdp(&mut ctx, 1, "Runtime.addBinding", json!({"name":"probe"}), Some(&owner)).await;
+    cdp(&mut ctx, 2, "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source":"globalThis.preload = [typeof probe, typeof _host, typeof globalThis.__obscura_binding_called]"}),
+        Some(&owner)).await;
+    for session in [&owner, &other] {
+        cdp(&mut ctx, 3, "Page.navigate", json!({"url":"data:text/html,<p>ready</p>"}), Some(session)).await;
+    }
+    let owner_state = cdp(&mut ctx, 4, "Runtime.evaluate",
+        json!({"expression":"preload", "returnByValue":true}), Some(&owner)).await;
+    assert_eq!(owner_state["result"]["value"], json!(["function", "undefined", "undefined"]));
+    let other_state = cdp(&mut ctx, 5, "Runtime.evaluate",
+        json!({"expression":"typeof probe", "returnByValue":true}), Some(&other)).await;
+    assert_eq!(other_state["result"]["value"], "undefined");
 }

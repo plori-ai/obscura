@@ -178,36 +178,30 @@ pub struct Element<'p> {
 impl Element<'_> {
     /// Get text content of this element.
     pub fn text(&self) -> String {
-        let val = self.page.evaluate(&format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); return el ? el.textContent : ''; }})()",
-            self.node_id
+        let val = self.page.inner.borrow_mut().evaluate_host(&format!(
+            "_host._wrap({})?.textContent", self.node_id
         ));
         val.as_str().unwrap_or("").to_string()
     }
 
     /// Get an attribute value.
     pub fn attribute(&self, name: &str) -> Option<String> {
-        // Escape the name like query_selector escapes its selector, so a name
-        // containing a quote/backslash cannot break out of the JS string literal
-        // and inject code into the page.
-        let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
-        let val = self.page.evaluate(&format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); return el ? el.getAttribute('{}') : null; }})()",
-            self.node_id, escaped
+        let val = self.page.inner.borrow_mut().evaluate_host(&format!(
+            "_host._wrap({})?.getAttribute({})", self.node_id, serde_json::json!(name)
         ));
-        if val.is_null() { None } else { Some(val.as_str().unwrap_or("").to_string()) }
+        val.as_str().map(str::to_owned)
     }
 
     /// Click this element.
     pub fn click(&self) -> Result<(), Error> {
-        // Scroll into view
-        self.page.evaluate(&format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) el.scrollIntoView({{block:'center'}}); }})()",
-            self.node_id
-        ));
-        // Click
-        let result = self.page.evaluate(&format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) {{ el.click(); return true; }} return false; }})()",
+        let result = self.page.inner.borrow_mut().evaluate_host(&format!(
+            "(() => {{
+                const el = _host._wrap({});
+                if (!el) return false;
+                el.scrollIntoView({{block:'center'}});
+                el.click();
+                return true;
+            }})()",
             self.node_id
         ));
         if result.as_bool().unwrap_or(false) {

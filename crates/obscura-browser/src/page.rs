@@ -445,9 +445,10 @@ pub struct Page {
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
     // own scripts run — the CDP `Page.addScriptToEvaluateOnNewDocument`
-    // contract. Includes `Runtime.addBinding` shims so puppeteer's
-    // `exposeFunction` bindings exist before inline `<script>` tags execute.
+    // contract.
     preload_scripts: Vec<String>,
+    // Runtime.addBinding names are registered before any preload scripts.
+    binding_names: Vec<String>,
     /// Whether at least one attached CDP session enabled the Runtime domain.
     /// Page-owned so the subscription survives replacement of the JS runtime
     /// during navigation.
@@ -1154,7 +1155,7 @@ fn register_linked_stylesheet_script(link_nid: usize, response_url: &str) -> Str
             }}
 
             syncSheet();
-            globalThis.__obscura_registerLinkedStylesheet(link, {response_url});
+            _host.__obscura_registerLinkedStylesheet(link, {response_url});
             try {{ link.dispatchEvent(new Event('load')); }}
             finally {{ syncSheet(); }}
         }})()"#
@@ -1289,6 +1290,7 @@ impl Page {
             blocked_url_patterns: Vec::new(),
             intercept_tx: None,
             preload_scripts: Vec::new(),
+            binding_names: Vec::new(),
             runtime_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
             pending_frame_work: std::collections::VecDeque::new(),
@@ -1418,7 +1420,7 @@ impl Page {
                     }
                     if !self.preload_scripts.is_empty() {
                         let watchdog = js.arm_watchdog(std::time::Duration::from_secs(5));
-                        let result = realm.execute_script(js, "globalThis.__obscura_init_frames();");
+                        let result = realm.execute_host_script(js, "_host.__obscura_init_frames();");
                         js.disarm_watchdog(watchdog);
                         if let Err(error) = result { tracing::debug!("frame initialization failed: {error}"); }
                     }
@@ -1518,7 +1520,7 @@ impl Page {
                 }
             }
             self.execute_frame_owner_script(parent_frame_id, &format!(
-                "(function(){{ const frame = globalThis.__obscura_frameElements[{frame_id}]; \
+                "(function(){{ const frame = _host.__obscura_frameElements[{frame_id}]; \
                  if (frame && frame.isConnected && frame._frameId === {frame_id}) \
                    frame.dispatchEvent(new Event('load')); }})()"
             ));
@@ -1549,11 +1551,11 @@ impl Page {
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
                 let script = format!(
-                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {});",
+                    "_host.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {});",
                     message.source_frame_id,
                     message.source_context_id.map_or(-1i64, i64::from),
                 );
-                if let Err(error) = js.execute_script("<frame-message>", &script) {
+                if let Err(error) = js.execute_host_script("<frame-message>", &script) {
                     tracing::debug!("message to the page failed: {error}");
                 }
                 continue;
@@ -1584,24 +1586,24 @@ impl Page {
             js.forget_frame_state(frame_id);
         }
         let script = format!(
-            "if (globalThis.__obscura_frameElements[{frame_id}] &&\
-             globalThis.__obscura_frameElements[{frame_id}]._frameId === {frame_id}) {{\
-               globalThis.__obscura_frameElements[{frame_id}]._frameId = 0;\
-               if (globalThis.__obscura_frameElements[{frame_id}]._iframeWin &&\
-                   !globalThis.__obscura_frameElements[{frame_id}]._iframeOpaque)\
-                 globalThis.__obscura_frameElements[{frame_id}]._iframeWin._frameId = 0;\
+            "if (_host.__obscura_frameElements[{frame_id}] &&\
+             _host.__obscura_frameElements[{frame_id}]._frameId === {frame_id}) {{\
+               _host.__obscura_frameElements[{frame_id}]._frameId = 0;\
+               if (_host.__obscura_frameElements[{frame_id}]._iframeWin &&\
+                   !_host.__obscura_frameElements[{frame_id}]._iframeOpaque)\
+                 _host.__obscura_frameElements[{frame_id}]._iframeWin._frameId = 0;\
              }}\
-             delete globalThis.__obscura_frameObjects[{frame_id}];\
-             delete globalThis.__obscura_frameWindows[{frame_id}];\
-             delete globalThis.__obscura_frameElements[{frame_id}];"
+             delete _host.__obscura_frameObjects[{frame_id}];\
+             delete _host.__obscura_frameWindows[{frame_id}];\
+             delete _host.__obscura_frameElements[{frame_id}];"
         );
         self.execute_frame_owner_script(parent_frame_id, &script);
         if parent_frame_id != 0 {
             let page_script = format!(
-                "delete globalThis.__obscura_frameObjects[{frame_id}];"
+                "delete _host.__obscura_frameObjects[{frame_id}];"
             );
             if let Some(js) = self.js.as_mut() {
-                if let Err(error) = js.execute_script("<frame-detach>", &page_script) {
+                if let Err(error) = js.execute_host_script("<frame-detach>", &page_script) {
                     tracing::debug!("releasing page frame reference failed: {error}");
                 }
             }
@@ -1613,7 +1615,7 @@ impl Page {
     fn execute_frame_owner_script(&mut self, parent_frame_id: u32, script: &str) {
         if parent_frame_id == 0 {
             if let Some(js) = self.js.as_mut() {
-                if let Err(error) = js.execute_script("<frame-owner>", script) {
+                if let Err(error) = js.execute_host_script("<frame-owner>", script) {
                     tracing::debug!("frame owner script failed: {error}");
                 }
             }
@@ -1628,7 +1630,7 @@ impl Page {
             return;
         };
         let Some(js) = self.js.as_mut() else { return };
-        if let Err(error) = self.frames[index].execute_script(js, script) {
+        if let Err(error) = self.frames[index].execute_host_script(js, script) {
             tracing::debug!("nested frame owner script failed: {error}");
         }
     }
@@ -1653,11 +1655,11 @@ impl Page {
         // because an iframe inside a shadow root is absent from
         // `document.querySelectorAll('iframe')` — the shape a challenge widget
         // uses — and treating it as detached tears down a live frame.
-        const LIVE_FRAME_IDS: &str = "__obscura_liveFrameIds()";
+        const LIVE_FRAME_IDS: &str = "_host.__obscura_liveFrameIds()";
 
         let mut live: Vec<u32> = Vec::new();
         let Some(js) = self.js.as_mut() else { return };
-        match js.evaluate(LIVE_FRAME_IDS) {
+        match js.evaluate_host(LIVE_FRAME_IDS) {
             Ok(value) => live.extend(serde_json::from_value::<Vec<u32>>(value).unwrap_or_default()),
             // A query that did not run says nothing about which frames are
             // gone, and an empty answer here reads as "all of them". Holding
@@ -1671,7 +1673,7 @@ impl Page {
         // A frame's own children are in that frame's document, not the page's.
         for index in 0..self.frames.len() {
             let Some(js) = self.js.as_mut() else { return };
-            match self.frames[index].evaluate(js, LIVE_FRAME_IDS) {
+            match self.frames[index].evaluate_host(js, LIVE_FRAME_IDS) {
                 Ok(value) => {
                     live.extend(serde_json::from_value::<Vec<u32>>(value).unwrap_or_default())
                 }
@@ -1789,7 +1791,7 @@ impl Page {
         for (id, url, method, body) in pending {
             let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue; };
             let owner = frame.parent_frame_id();
-            let script = format!("(function(){{const frame=globalThis.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
+            let script = format!("(function(){{const frame=_host.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
                 serde_json::to_string(&url).unwrap(), serde_json::to_string(&method).unwrap(), serde_json::to_string(&body).unwrap());
             self.execute_frame_owner_script(owner, &script);
         }
@@ -2286,6 +2288,12 @@ impl Page {
 
         rt.set_navigation_timing(self.navigation_timing.clone());
         rt.set_frame_preload_scripts(&self.preload_scripts);
+        if !self.binding_names.is_empty() {
+            let source = format!("_host.syncBindings({})", serde_json::json!(self.binding_names));
+            if let Err(error) = rt.execute_host_script("<bindings>", &source) {
+                tracing::debug!("Could not install CDP bindings: {error}");
+            }
+        }
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         if self.navigator_offline {
             let _ = rt.execute_script("<network-offline>", "navigator.onLine = false;");
@@ -2835,9 +2843,9 @@ impl Page {
                 .map(|script| script.nid.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            let _ = js.execute_script(
+            let _ = js.execute_host_script(
                 "<parser-scripts>",
-                &format!("globalThis.__markParserScripts([{}]);", ids),
+                &format!("_host.__markParserScripts([{}]);", ids),
             );
         }
 
@@ -3035,9 +3043,9 @@ impl Page {
         // Scripts that check readyState === 'loading' will register DOMContentLoaded
         // listeners instead of calling their callback immediately.
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
+            let _ = js.execute_host_script(
                 "<ready-state>",
-                "globalThis.__documentReadyState__ = 'loading';",
+                "_host.__documentReadyState__ = 'loading';",
             );
         }
 
@@ -3054,7 +3062,7 @@ impl Page {
                 }
             }
             if !preload_sources.is_empty() {
-                let _ = js.execute_script_with_timeout("<frame-init>", "globalThis.__obscura_init_frames();",
+                let _ = js.execute_host_with_timeout("<frame-init>", "_host.__obscura_init_frames();",
                     std::time::Duration::from_secs(5));
             }
         }
@@ -3161,24 +3169,24 @@ impl Page {
                             false,
                         ); }
                         if let Some(js) = &mut page.js {
-                            let _ = js.execute_script(
+                            let _ = js.execute_host_script(
                                 "<current-script>",
-                                &format!("globalThis.__currentScriptNid={};", script.nid),
+                                &format!("_host.__currentScriptNid={};", script.nid),
                             );
                             if let Err(error) = js.execute_script(&execution_url, &code) {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
-                            let _ = js.execute_script(
+                            let _ = js.execute_host_script(
                                 "<current-script>",
-                                "globalThis.__currentScriptNid=0;",
+                                "_host.__currentScriptNid=0;",
                             );
                         }
                     }
                 } else if !script.inline.is_empty() {
                     if let Some(js) = &mut page.js {
-                        let _ = js.execute_script(
+                        let _ = js.execute_host_script(
                             "<current-script>",
-                            &format!("globalThis.__currentScriptNid={};", script.nid),
+                            &format!("_host.__currentScriptNid={};", script.nid),
                         );
                         if let Err(error) =
                             js.execute_script(&script.base_url, &script.inline)
@@ -3186,7 +3194,7 @@ impl Page {
                             tracing::warn!("Inline script error: {}", error);
                         }
                         let _ = js
-                            .execute_script("<current-script>", "globalThis.__currentScriptNid=0;");
+                            .execute_host_script("<current-script>", "_host.__currentScriptNid=0;");
                     }
                 }
             };
@@ -3381,10 +3389,10 @@ impl Page {
         // `interactive` readyState while they execute.
         if let Some(js) = &mut self.js {
             js.record_navigation_timing("domInteractive");
-            let _ = js.execute_script(
+            let _ = js.execute_host_script(
                 "<ready-state-interactive>",
-                "globalThis.__documentReadyState__ = 'interactive';\n\
-                 try { globalThis.__obscura_dispatchDomEvent(document, globalThis.__obscura_markTrusted(new Event('readystatechange'))); } catch(e) {}",
+                "_host.__documentReadyState__ = 'interactive';\n\
+                 try { _host.__obscura_dispatchDomEvent(document, _host.__obscura_markTrusted(new Event('readystatechange'))); } catch(e) {}",
             );
         }
 
@@ -3490,7 +3498,7 @@ impl Page {
             // readyState becomes complete before the load event. A script
             // inserted by an onload handler is therefore post-load work and
             // remains pending until an explicit caller settle/wait.
-            let _ = js.execute_script("<load-event>", "globalThis.__obscura_finishDocumentLoad()");
+            let _ = js.execute_host_script("<load-event>", "_host.__obscura_finishDocumentLoad()");
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3833,9 +3841,9 @@ impl Page {
     pub fn traverse_same_document_history(&mut self, index: usize) -> bool {
         self.sync_history_updates();
         let Some(url) = self.history.get(index) else { return false; };
-        let expression = format!("globalThis.__obscuraHistory.traverse({}, {})", index,
+        let expression = format!("_host.__obscuraHistory.traverse({}, {})", index,
             serde_json::to_string(url).unwrap_or_default());
-        if self.evaluate(&expression) != serde_json::json!(true) { return false; }
+        if self.evaluate_host(&expression) != serde_json::json!(true) { return false; }
         self.sync_virtual_url();
         true
     }
@@ -3875,8 +3883,8 @@ impl Page {
         if self.history.is_empty() {
             let url = self.url_string();
             if let Some(js) = self.js.as_mut() {
-                let _ = js.execute_script("<reset-history>", &format!(
-                    "globalThis.__obscuraHistory.reset({})", serde_json::to_string(&url).unwrap_or_default()));
+                let _ = js.execute_host_script("<reset-history>", &format!(
+                    "_host.__obscuraHistory.reset({})", serde_json::to_string(&url).unwrap_or_default()));
             }
         }
         self.sync_js_session_history();
@@ -4082,7 +4090,7 @@ impl Page {
                     }
                 }
                 if !preload_sources.is_empty() {
-                    let _ = js.execute_script_with_timeout("<frame-init>", "globalThis.__obscura_init_frames();",
+                    let _ = js.execute_host_with_timeout("<frame-init>", "_host.__obscura_init_frames();",
                         std::time::Duration::from_secs(5));
                 }
             }
@@ -4217,7 +4225,7 @@ impl Page {
                 });
                 for (target, _, _, response_url) in &author_stylesheets {
                     if let AuthorStylesheetTarget::Linked(link_index) = target {
-                        let _ = js.execute_script(
+                        let _ = js.execute_host_script(
                             "<fetch_stylesheets>",
                             &register_linked_stylesheet_script(*link_index, response_url),
                         );
@@ -4229,9 +4237,9 @@ impl Page {
         // temporary host bridge even when the document had no initial sheets;
         // dynamic loads use the closure-private function directly.
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
+            let _ = js.execute_host_script(
                 "<fetch_stylesheets-cleanup>",
-                "delete globalThis.__obscura_registerLinkedStylesheet",
+                "delete _host.__obscura_registerLinkedStylesheet",
             );
         }
         self.document_timeline_origin = std::time::Instant::now();
@@ -5035,6 +5043,12 @@ impl Page {
         self.js.as_mut().ok_or("JavaScript runtime unavailable")?.evaluate_script(script)
     }
 
+    /// Evaluate an engine-owned snippet in the private realm state.
+    #[doc(hidden)]
+    pub fn evaluate_host(&mut self, source: &str) -> serde_json::Value {
+        self.js.as_mut().and_then(|js| js.evaluate_host(source).ok()).unwrap_or_default()
+    }
+
     pub fn evaluate(&mut self, expression: &str) -> serde_json::Value {
         if let Some(js) = &mut self.js {
             match js.evaluate(expression) {
@@ -5591,6 +5605,23 @@ impl Page {
         if let Some(js) = &self.js {
             js.set_console_messages_enabled(enabled);
         }
+    }
+
+    /// Bindings are installed by the engine before author scripts run.
+    #[doc(hidden)]
+    pub fn set_binding_names(&mut self, names: Vec<String>) -> Result<(), String> {
+        self.binding_names = names;
+        let Some(js) = &mut self.js else { return Ok(()); };
+        let source = format!("_host.syncBindings({})", serde_json::json!(self.binding_names));
+        let watchdog = js.arm_watchdog(std::time::Duration::from_secs(5));
+        let result = js.execute_host_script("<bindings>", &source).and_then(|_| {
+            for frame in &self.frames {
+                frame.execute_host_script(js, &source)?;
+            }
+            Ok(())
+        });
+        if js.disarm_watchdog(watchdog) { return Err("Binding installation timed out".into()); }
+        result
     }
 
     pub fn set_preload_scripts(&mut self, scripts: Vec<String>) {
@@ -6534,7 +6565,7 @@ mod tests {
             })
             .expect("live DOM");
         runtime
-            .execute_script(
+            .execute_host_script(
                 "<linked-sheet>",
                 &register_linked_stylesheet_script(link_nid, response_url),
             )
@@ -6574,7 +6605,7 @@ mod tests {
             "node id must exceed the two-element query index for this test to be meaningful",
         );
 
-        rt.execute_script(
+        rt.execute_host_script(
             "<linked-sheet>",
             &register_linked_stylesheet_script(b_nid, "http://example.com/b.css"),
         )
@@ -9893,7 +9924,7 @@ mod tests {
             .js
             .as_mut()
             .unwrap()
-            .evaluate("Object.keys(globalThis.__obscura_frameObjects).length")
+            .evaluate_host("Object.keys(_host.__obscura_frameObjects).length")
             .unwrap();
         assert_eq!(published.as_f64(), Some(1.0), "the page cannot reach the frame");
     }
@@ -9912,7 +9943,7 @@ mod tests {
         page.js
             .as_mut()
             .unwrap()
-            .evaluate("(document.querySelector('iframe').remove(), 1)")
+            .evaluate_host("(document.querySelector('iframe').remove(), 1)")
             .unwrap();
         page.release_detached_frames();
 
@@ -9921,10 +9952,10 @@ mod tests {
             .js
             .as_mut()
             .unwrap()
-            .evaluate(
-                "Object.keys(globalThis.__obscura_frameObjects).length\
-                 + Object.keys(globalThis.__obscura_frameWindows).length\
-                 + Object.keys(globalThis.__obscura_frameElements).length",
+            .evaluate_host(
+                "Object.keys(_host.__obscura_frameObjects).length\
+                 + Object.keys(_host.__obscura_frameWindows).length\
+                 + Object.keys(_host.__obscura_frameElements).length",
             )
             .unwrap();
         assert_eq!(
@@ -10096,8 +10127,8 @@ mod tests {
         page.js
             .as_mut()
             .unwrap()
-            .evaluate(
-                "var setup = true; const old = document.getElementById('old'); globalThis.__markParserScripts([old._nid]); return old._nid;",
+            .evaluate_host(
+                "var setup = true; const old = document.getElementById('old'); _host.__markParserScripts([old._nid]); return old._nid;",
             )
             .unwrap();
         page.suspend_js();
@@ -10936,10 +10967,10 @@ mod tests {
         page.js
             .as_mut()
             .unwrap()
-            .execute_script(
+            .execute_host_script(
                 "install-load-delayer",
                 &format!(
-                    "globalThis.__documentReadyState__ = 'loading'; \
+                    "_host.__documentReadyState__ = 'loading'; \
                      const script = document.createElement('script'); \
                      script.src = '{base}/slow-dynamic.js'; \
                      document.head.appendChild(script);",
@@ -11006,10 +11037,10 @@ mod tests {
         page.js
             .as_mut()
             .unwrap()
-            .execute_script(
+            .execute_host_script(
                 "install-load-delayer",
                 &format!(
-                    "globalThis.__documentReadyState__ = 'loading'; \
+                    "_host.__documentReadyState__ = 'loading'; \
                      const script = document.createElement('script'); \
                      script.src = '{base}/slow-dynamic.js'; \
                      document.head.appendChild(script); \
@@ -11076,10 +11107,10 @@ mod tests {
             page.js
                 .as_mut()
                 .unwrap()
-                .evaluate(
+                .evaluate_host(
                     "[document.readyState, globalThis.__postLoadDynamicRan === true, \
-                     globalThis.__obscura_hasPendingDynamicScripts(), \
-                     globalThis.__obscura_hasPendingLoadDelayingScripts()]",
+                     _host.__obscura_hasPendingDynamicScripts(), \
+                     _host.__obscura_hasPendingLoadDelayingScripts()]",
                 )
                 .unwrap(),
             serde_json::json!(["complete", false, true, false]),

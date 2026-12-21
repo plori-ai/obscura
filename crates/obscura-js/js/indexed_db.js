@@ -22,7 +22,7 @@ function _idbNames(names) {
   return values;
 }
 function _idbDispatch(target, type, init = {}) {
-  const event = globalThis.__obscura_markTrusted(new IDBVersionChangeEvent(type, {
+  const event = _host.__obscura_markTrusted(new IDBVersionChangeEvent(type, {
     bubbles: type === 'error' || type === 'abort', cancelable: type === 'error', ...init,
   }));
   event.target = target;
@@ -787,6 +787,6 @@ Object.defineProperty(globalThis,'indexedDB',{get(){
   if (!__obscuraCore.ops.op_storage_access()) throw _idbError('SecurityError');
   return _idbFactory;
 },configurable:true,enumerable:true});
-Object.defineProperty(globalThis,'__obscura_poll_indexeddb',{
+Object.defineProperty(_host,'__obscura_poll_indexeddb',{
   value:notices => _idbTask(() => _idbPollNotices(notices)),configurable:true,
 });

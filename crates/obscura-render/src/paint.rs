@@ -110,7 +110,10 @@ struct HttpResourceLoader;
 
 impl RenderResourceLoader for HttpResourceLoader {
     fn load(&mut self, url: &str) -> Option<Vec<u8>> {
-        http_get_bytes(url)
+        #[cfg(feature = "network")]
+        { http_get_bytes(url) }
+        #[cfg(not(feature = "network"))]
+        { let _ = url; None }
     }
 }
 
@@ -11372,6 +11375,7 @@ fn split_css_top_level(value: &str, separator: char) -> Vec<&str> {
 /// retry the rate-limited images (e.g. an infobox photo montage fetched late in
 /// the burst) came back blank, and the failure was cached permanently. The
 /// backoff both recovers them and paces the burst back under the limit.
+#[cfg(feature = "network")]
 fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
     let mut backoff = std::time::Duration::from_millis(200);
     for attempt in 0..3 {
@@ -11427,6 +11431,7 @@ pub fn set_image_user_agent(user_agent: &str) {
 /// old per-call `ureq::get`) reads as a burst and gets 429'd, whereas reusing
 /// one pooled connection to the same host (as a browser does) both avoids most
 /// throttling and is much faster on an image-heavy page.
+#[cfg(feature = "network")]
 fn image_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
@@ -11450,8 +11455,10 @@ fn image_agent() -> &'static ureq::Agent {
 /// every redirect hop, since ureq resolves each connection through here.
 /// `OBSCURA_ALLOW_PRIVATE_NETWORK` lifts the restriction, as it does for the
 /// transports; the renderer has no per-context flag to consult.
+#[cfg(feature = "network")]
 struct SsrfGuardResolver;
 
+#[cfg(feature = "network")]
 impl ureq::Resolver for SsrfGuardResolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
         use std::net::ToSocketAddrs;
@@ -15155,7 +15162,14 @@ fn serialize_svg_node_with_effects(
                     // cascade.
                     continue;
                 };
-                resolved
+                // usvg does not understand CSS functions such as color-mix().
+                // Keep the converted value at presentation-attribute precedence.
+                if resolved.contains('(') {
+                    style.and_then(|s| svg_paint_color(aname, &resolved, s))
+                        .map(std::borrow::Cow::Owned).unwrap_or(resolved)
+                } else {
+                    resolved
+                }
             } else {
                 std::borrow::Cow::Borrowed(attr.value.as_ref())
             };
@@ -15222,9 +15236,27 @@ fn serialize_svg_node_with_effects(
     if styles.is_some() {
         let mut declarations = String::new();
         if let Some(source) = source_style.as_deref() {
-            declarations.push_str(source.trim());
-            if !declarations.is_empty() && !declarations.ends_with(';') {
-                declarations.push(';');
+            // usvg can stop parsing the entire style at a nested var() fallback.
+            // The cascade winner for these paints is appended as !important below.
+            if let Some(computed) = style.filter(|_| source.contains("var(")) {
+                for declaration in crate::style::split_declarations(source) {
+                    if declaration.trim().is_empty() { continue; }
+                    if crate::style::declaration_parts(declaration).is_some_and(|(name, value)| {
+                        value.contains("var(") && (
+                            name.eq_ignore_ascii_case("fill") && computed.svg_fill.is_some()
+                            || name.eq_ignore_ascii_case("stroke") && computed.svg_stroke.is_some()
+                        )
+                    }) {
+                        continue;
+                    }
+                    declarations.push_str(declaration);
+                    declarations.push(';');
+                }
+            } else {
+                declarations.push_str(source.trim());
+                if !declarations.is_empty() && !declarations.ends_with(';') {
+                    declarations.push(';');
+                }
             }
         }
         let mut append = |name: &str, value: &str| {
@@ -15246,13 +15278,9 @@ fn serialize_svg_node_with_effects(
                 append("transform-origin", "0 0");
             }
             let mut paint_value = |name: &str, value: &str| {
-                if matches!(name, "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color") {
-                    if let Some(color) = crate::color::CssColor::parse(value, computed.color_scheme_dark, computed.color.unwrap_or(crate::color::BLACK)) {
-                        let [r, g, b, a] = color.to_rgba8();
-                        let hex = if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") };
-                        append(name, &hex);
-                        return;
-                    }
+                if let Some(hex) = svg_paint_color(name, value, computed) {
+                    append(name, &hex);
+                    return;
                 }
                 append(name, value);
             };
@@ -15288,6 +15316,19 @@ fn serialize_svg_node_with_effects(
                 }
                 if computed.font_style_italic == Some(true) {
                     append("font-style", "italic");
+                }
+                // Pass the same resolved feature as HTML shaping, including
+                // inherited variants and explicit font-feature-settings overrides.
+                let features = crate::fonts::shaping_features(computed);
+                let tabular = features.as_ref().and_then(|f| f.features.iter().rev()
+                    .find(|feature| feature.tag.as_bytes() == b"tnum"));
+                if tabular.is_some() || computed.font_properties.as_ref()
+                    .is_some_and(|fields| fields.contains_key("font-variant-numeric")) {
+                    append("font-variant-numeric", if tabular.is_some_and(|f| f.value != 0) {
+                        "tabular-nums"
+                    } else {
+                        "normal"
+                    });
                 }
                 for key in ["font-stretch", "font-variant", "font-kerning"] {
                     let property = if key == "font-variant" { "font-variant-caps" } else { key };
@@ -15401,6 +15442,17 @@ fn serialize_svg_node_with_effects(
     buf.push_str("</");
     buf.push_str(tag);
     buf.push('>');
+}
+
+fn svg_paint_color(name: &str, value: &str, style: &crate::LayoutStyle) -> Option<String> {
+    if !matches!(name, "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color") {
+        return None;
+    }
+    let color = crate::color::CssColor::parse(
+        value, style.color_scheme_dark, style.color.unwrap_or(crate::color::BLACK),
+    )?;
+    let [r, g, b, a] = color.to_rgba8();
+    Some(if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") })
 }
 
 /// SVG attributes which participate in the CSS cascade. Blink exposes the
@@ -23000,6 +23052,63 @@ mod tests {
             found,
             "computed color should resolve currentColor in inline svg"
         );
+    }
+
+    #[test]
+    fn nested_inline_svg_paint_fallback_keeps_computed_text_style() {
+        let render = |fill: &str| {
+            let tree = parse_html(&format!(r#"
+                <style>text {{ font: bold 20px sans-serif; fill:red }}</style>
+                <body style="margin:0"><svg width="120" height="40">
+                  <text x="60" y="24" style="fill:{fill}!important;text-anchor:middle!important">Label</text>
+                </svg></body>"#));
+            paint_dom(&tree, (120., 40.), None).unwrap()
+        };
+        let plain = render("#00bb55");
+        let nested = render("var(--accent, var(--brand, #00bb55))");
+        assert!(plain.pixels().iter().any(|p| p.green() > 150 && p.red() < 80));
+        assert!(nested.data() == plain.data());
+    }
+
+    #[test]
+    fn inline_svg_preserves_inherited_tabular_digits_and_span_overrides() {
+        let tree = parse_html(r#"
+            <style>body { font-variant-numeric: tabular-nums }
+                   tspan { font-feature-settings: "tnum" 0 }</style>
+            <body><svg width="160" height="40">
+              <text y="20">11<tspan>11</tspan></text>
+            </svg></body>"#);
+        let svg = tree.query_selector("svg").unwrap().unwrap();
+        let laid = crate::dom::layout_dom(&tree, (160.0, 40.0));
+        let markup = serialize_svg_styled(&tree, svg, &laid.styles, &laid.custom_properties, None, &mut Vec::new());
+        let text = markup.split_once("<text ").unwrap().1;
+        let (first, second) = text.split_once("<tspan ").unwrap();
+        assert!(first.contains("font-variant-numeric:tabular-nums!important"), "{markup}");
+        assert!(second.contains("font-variant-numeric:normal!important"), "{markup}");
+    }
+
+    #[test]
+    fn inline_svg_mixes_presentation_colors_after_var_substitution() {
+        let tree = parse_html(r##"
+            <style>#winner { fill:#a030c0 }</style>
+            <body style="margin:0;background:white">
+              <svg width="30" height="10" style="display:block;--fg:#000">
+                <rect width="10" height="10"
+                      fill="color-mix(in srgb, var(--brand, #16734b) 52%, var(--border, #dce2dc))"/>
+                <path d="M10 5H20" stroke-width="4"
+                      stroke="color-mix(in srgb, var(--fg) 14%, transparent)"/>
+                <rect id="winner" x="20" width="10" height="10"
+                      fill="color-mix(in srgb, var(--fg) 14%, transparent)"/>
+              </svg>
+            </body>"##);
+        let pixmap = paint_dom(&tree, (30.0, 10.0), None).unwrap();
+        let rgb = |x| {
+            let pixel = pixmap.pixel(x, 5).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(rgb(5), (117, 168, 145), "fallback color mix");
+        assert_eq!(rgb(15), (219, 219, 219), "14% black over white");
+        assert_eq!(rgb(25), (160, 48, 192), "author rule wins");
     }
 
     #[test]

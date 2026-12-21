@@ -322,9 +322,9 @@ async fn rejected_frame_keeps_metadata_without_aliasing_root_or_retaining_realm_
         r#"<!doctype html><iframe name="a" src="{foreign}/a"></iframe>
         <iframe name="b" src="{foreign}/b"></iframe>"#,
     )).await;
-    let browser = Browser::new().unwrap();
-    let mut page = browser.new_page().await.unwrap();
-    page.goto(&parent).await.unwrap();
+    let context = obscura_browser::BrowserContext::new("api".into());
+    let mut page = obscura_browser::Page::new("page".into(), std::sync::Arc::new(context));
+    page.navigate(&parent).await.unwrap();
     page.settle(500).await;
     assert_eq!(page.frame_urls().len(), 1);
     assert_eq!(page.evaluate(r#"(() => {
@@ -339,8 +339,9 @@ async fn rejected_frame_keeps_metadata_without_aliasing_root_or_retaining_realm_
         catch (error) {cloneError = error.name === 'DataCloneError';}
         return [frames.length, pending.contentWindow !== window,
             pending._iframeWin !== window,
-            Object.keys(__obscura_frameWindows).length,
-            Object.keys(__obscura_frameElements).length, conversions, cloneError,
+            typeof globalThis.__obscura_frameWindows, typeof globalThis.__obscura_frameElements,
+            conversions, cloneError,
             pending.contentWindow === frames[owners.indexOf(pending)]];
-    })()"#), json!([2, true, true, 1, 1, 2, true, true]));
+    })()"#), json!([2, true, true, "undefined", "undefined", 2, true, true]));
+    assert_eq!(page.evaluate_host("[Object.keys(_host.__obscura_frameWindows).length, Object.keys(_host.__obscura_frameElements).length]"), json!([1, 1]));
 }

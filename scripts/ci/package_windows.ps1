@@ -1,6 +1,7 @@
 param(
     [string]$StageDirectory,
-    [string]$ArchivePath
+    [string]$ArchivePath,
+    [switch]$Isolated
 )
 
 Set-StrictMode -Version Latest
@@ -56,8 +57,13 @@ function Test-WindowsSystemDll([string]$Name) {
     )
 }
 
-function Resolve-WindowsDependencies([string]$Directory, [string]$Dumpbin, [string]$Redist = '') {
-    foreach ($name in @('obscura.exe', 'obscura-worker.exe')) {
+function Get-PackageExecutables([switch]$Isolated) {
+    if ($Isolated) { return 'obscura-isolated.exe' }
+    return 'obscura.exe', 'obscura-worker.exe'
+}
+
+function Resolve-WindowsDependencies([string]$Directory, [string]$Dumpbin, [string]$Redist = '', [switch]$Isolated) {
+    foreach ($name in (Get-PackageExecutables -Isolated:$Isolated)) {
         if (!(Test-Path -LiteralPath (Join-Path $Directory $name) -PathType Leaf)) {
             throw "Missing packaged executable: $name"
         }
@@ -90,9 +96,9 @@ function Resolve-WindowsDependencies([string]$Directory, [string]$Dumpbin, [stri
     }
 }
 
-function Test-WindowsPackageStartup([string]$Directory) {
+function Test-WindowsPackageStartup([string]$Directory, [switch]$Isolated) {
     # These are runner smoke tests, not evidence of a clean Windows installation.
-    foreach ($name in @('obscura.exe', 'obscura-worker.exe')) {
+    foreach ($name in (Get-PackageExecutables -Isolated:$Isolated)) {
         $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory $name))
         $info.UseShellExecute = $false
         $info.RedirectStandardInput = $true
@@ -107,14 +113,19 @@ function Test-WindowsPackageStartup([string]$Directory) {
         }
         $process = [Diagnostics.Process]::Start($info)
         $stderr = $process.StandardError.ReadToEndAsync()
-        if ($name -eq 'obscura-worker.exe') {
-            $process.StandardInput.WriteLine('{"cmd":"navigate","url":"data:text/html,<title>runtime</title>"}')
-            $process.StandardInput.WriteLine('{"cmd":"evaluate","expression":"1+1"}')
+        if ($Isolated -or $name -eq 'obscura-worker.exe') {
+            if ($Isolated) {
+                $process.StandardInput.WriteLine('{"op":"load","html":"<body>ok","width":64,"height":32,"scale":1}')
+                $process.StandardInput.WriteLine('{"op":"capture"}')
+            } else {
+                $process.StandardInput.WriteLine('{"cmd":"navigate","url":"data:text/html,<title>runtime</title>"}')
+                $process.StandardInput.WriteLine('{"cmd":"evaluate","expression":"1+1"}')
+            }
             $responses = @(foreach ($index in 0..1) {
                 $line = $process.StandardOutput.ReadLineAsync()
                 if (!$line.Wait(60000)) {
                     $process.Kill($true)
-                    throw 'Worker response timed out'
+                    throw "$name response timed out"
                 }
                 $line.GetAwaiter().GetResult() | ConvertFrom-Json
             })
@@ -124,7 +135,7 @@ function Test-WindowsPackageStartup([string]$Directory) {
             foreach ($dll in Get-ChildItem -LiteralPath $Directory -Filter '*.dll') {
                 $loaded = @($modules | Where-Object ModuleName -eq $dll.Name)
                 if ($loaded.Count -ne 1 -or $loaded[0].FileName -ne $dll.FullName) {
-                    throw "Worker did not load app-local $($dll.Name)"
+                    throw "$name did not load app-local $($dll.Name)"
                 }
                 Write-Host "LOADED APP-LOCAL $($loaded[0].FileName)"
             }
@@ -138,7 +149,12 @@ function Test-WindowsPackageStartup([string]$Directory) {
         $out = $stdout.GetAwaiter().GetResult()
         $err = $stderr.GetAwaiter().GetResult()
         if ($process.ExitCode -ne 0) { throw "$name exited $($process.ExitCode): $err" }
-        if ($name -eq 'obscura-worker.exe') {
+        if ($Isolated) {
+            if ($responses.Count -ne 2 -or $responses[0].ok -ne $true -or
+                $responses[1].ok -ne $true -or $responses[1].png -cnotlike 'iVBORw0KGgo*') {
+                throw "Isolated runtime smoke failed: $err"
+            }
+        } elseif ($name -eq 'obscura-worker.exe') {
             if ($responses.Count -ne 2 -or $responses[0].ok -ne $true -or
                 $responses[1].ok -ne $true -or $responses[1].result -ne 2) {
                 throw "Worker runtime smoke failed: $($responses | ConvertTo-Json -Compress) $err"
@@ -149,18 +165,18 @@ function Test-WindowsPackageStartup([string]$Directory) {
     }
 }
 
-function New-WindowsPackage([string]$Directory, [string]$Archive) {
+function New-WindowsPackage([string]$Directory, [string]$Archive, [switch]$Isolated) {
     $Directory = (Resolve-Path -LiteralPath $Directory).Path
     $tools = Get-WindowsDistributionTools
-    Resolve-WindowsDependencies $Directory $tools.Dumpbin $tools.Redist
+    Resolve-WindowsDependencies $Directory $tools.Dumpbin $tools.Redist -Isolated:$Isolated
     if (Test-Path -LiteralPath $Archive) { throw "Archive already exists: $Archive" }
     Compress-Archive -Path "$Directory\*" -DestinationPath $Archive
     $extract = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
     try {
         Expand-Archive -LiteralPath $Archive -DestinationPath $extract
         # Verification cannot consult the redist directory or the runner's PATH.
-        Resolve-WindowsDependencies $extract $tools.Dumpbin
-        Test-WindowsPackageStartup $extract
+        Resolve-WindowsDependencies $extract $tools.Dumpbin -Isolated:$Isolated
+        Test-WindowsPackageStartup $extract -Isolated:$Isolated
     } finally {
         if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
     }
@@ -168,5 +184,5 @@ function New-WindowsPackage([string]$Directory, [string]$Archive) {
 
 if ($MyInvocation.InvocationName -ne '.') {
     if (!$StageDirectory -or !$ArchivePath) { throw 'StageDirectory and ArchivePath are required' }
-    New-WindowsPackage $StageDirectory $ArchivePath
+    New-WindowsPackage $StageDirectory $ArchivePath -Isolated:$Isolated
 }

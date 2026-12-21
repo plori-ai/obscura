@@ -2245,6 +2245,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "obscura-isolated"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "obscura-dom",
+ "obscura-js",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "obscura-js"
 version = "0.1.0"
 dependencies = [
@@ -2260,6 +2272,7 @@ dependencies = [
  "data-url",
  "deno_core",
  "deno_error",
+ "encoding_rs",
  "getrandom 0.2.17",
  "hkdf",
  "hmac",

@@ -956,7 +956,8 @@ fn process_chunk(
             for same_shape in spans
                 .chunk_by(|a, b| a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
                     && a.font == b.font && a.font_size == b.font_size && a.apply_kerning == b.apply_kerning
-                    && a.small_caps == b.small_caps && a.font_optical_sizing == b.font_optical_sizing)
+                    && a.small_caps == b.small_caps && a.tabular_nums == b.tabular_nums
+                    && a.font_optical_sizing == b.font_optical_sizing)
                 .take_while(|spans| spans[0].start < run.end)
             {
                 let span = &same_shape[0];
@@ -1449,6 +1450,10 @@ fn shape_text_with_font(
         let mut features = Vec::new();
         if span.small_caps {
             features.push(rustybuzz::Feature::new(Tag::from_bytes(b"smcp"), 1, ..));
+        }
+
+        if span.tabular_nums {
+            features.push(rustybuzz::Feature::new(Tag::from_bytes(b"tnum"), 1, ..));
         }
 
         if !span.apply_kerning {

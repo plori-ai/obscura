@@ -31,8 +31,8 @@ obscura-mcp = { workspace = true }
 obscura-cdp = { workspace = true }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
-obscura-render = { workspace = true, optional = true }
-obscura-js = { workspace = true }
+obscura-render = { workspace = true, features = ["network"], optional = true }
+obscura-js = { workspace = true, features = ["browser"] }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }

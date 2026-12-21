@@ -254,12 +254,12 @@ def main():
         report["fixtures"][name] = fixture
         metrics = fixture["metrics"]
         print(
-            f"{name:24} rgb_mae={metrics.get('rgb_mae', 'size-mismatch'):>8} "
-            f"p>50={metrics.get('pixels_gt_50', '-'):>8} "
-            f"edge_bbox={metrics.get('edge_bbox_max_delta', '-'):>3} "
-            f"edge_row={metrics.get('edge_row_projection_delta', '-'):>8} "
-            f"edge_col={metrics.get('edge_column_projection_delta', '-'):>8} "
-            f"edge_2d={metrics.get('edge_bidirectional_mean_distance_px', '-'):>8}"
+            f"{name:24} rgb_mae={metrics.get('rgb_mae', 'size-mismatch')!s:>8} "
+            f"p>50={metrics.get('pixels_gt_50', '-')!s:>8} "
+            f"edge_bbox={metrics.get('edge_bbox_max_delta', '-')!s:>3} "
+            f"edge_row={metrics.get('edge_row_projection_delta', '-')!s:>8} "
+            f"edge_col={metrics.get('edge_column_projection_delta', '-')!s:>8} "
+            f"edge_2d={metrics.get('edge_bidirectional_mean_distance_px', '-')!s:>8}"
         )
 
     report["failures"] = failures

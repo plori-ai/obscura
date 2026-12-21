@@ -50,13 +50,13 @@ const _adoptionView = {
   },
   documentMember(name) { return _documentMembers[name]; },
   observe(observer) {
-    if (!globalThis.__mutationObservers.includes(observer)) globalThis.__mutationObservers.push(observer);
+    if (!_host.__mutationObservers.includes(observer)) _host.__mutationObservers.push(observer);
   },
   noteObservedDocument(node) { _documentsWithObservers.add(_nodeDocumentOf(node)); },
   unobserve(observer) {
     if (observer._targets.some(entry => entry.view === this)) return;
-    const index = globalThis.__mutationObservers.indexOf(observer);
-    if (index >= 0) globalThis.__mutationObservers.splice(index, 1);
+    const index = _host.__mutationObservers.indexOf(observer);
+    if (index >= 0) _host.__mutationObservers.splice(index, 1);
   },
   serializeXML(node) { return _domParse("serialize_xml", node._nid); },
   mutationEpoch() { return _domMutationEpoch; },
@@ -73,7 +73,7 @@ const _adoptionView = {
     const nid = node._nid;
     if (_nodeCacheGet(nid) !== node) throw new TypeError('Not a current DOM node');
     const doc = _nodeDocumentOf(node);
-    const url = doc === document && globalThis.__virtualUrl || _nativeDocumentUrl(doc);
+    const url = doc === document && _host.__virtualUrl || _nativeDocumentUrl(doc);
     return [nid, url, _nativeNodeBaseUri(node), _realmFrameId];
   },
   member(key, receiver, args) {
@@ -140,7 +140,7 @@ const _adoptionView = {
     delete _formValues[id];
     delete _formChecked[id];
     delete _formIndeterminate[id];
-    const observers = globalThis.__mutationObservers.filter(observer => observer._targets.some(entry => entry.target === node));
+    const observers = _host.__mutationObservers.filter(observer => observer._targets.some(entry => entry.target === node));
     return {node, binding, listeners, points, style, observers};
   },
 };

@@ -123,11 +123,11 @@ fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
     }
     if let Some(oid) = params.get("objectId").and_then(|v| v.as_str()) {
         let code = format!(
-            "(function() {{ var o = globalThis.__obscura_objects && globalThis.__obscura_objects[{}]; \
+            "(function() {{ var o = _host.__obscura_objects && _host.__obscura_objects[{}]; \
              return (o && typeof o._nid === 'number') ? o._nid : -1; }})()",
             crate::util::object_id_literal(oid)
         );
-        let result = page.evaluate(&code);
+        let result = page.evaluate_host(&code);
         let nid = result.as_f64().map(|n| n as i64).unwrap_or(-1);
         if nid < 0 {
             return Err(format!("objectId {oid} could not be resolved to a node"));
@@ -137,16 +137,25 @@ fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
     Err("nodeId, backendNodeId, or objectId required".to_string())
 }
 
-async fn run_file_input_command(page: &mut Page, function: &str, object_id: Option<&str>,
-    specs: Value, validate_only: bool) -> Result<(), String> {
-    let specs = serde_json::to_string(&specs).map_err(|error| error.to_string())?;
-    let command = format!("function() {{ return ({function}).call(this, {specs}, {validate_only}); }}");
-    let result = page.call_function_on_for_cdp_with_timeout(&command, object_id,
-        &[], true, false, 30_000).await?;
-    if result.thrown {
-        return Err(format!("Could not set input files: {}", result.description));
-    }
-    match result.value.as_ref().and_then(Value::as_str) {
+fn run_file_input_command(page: &mut Page, receiver: &str, specs: Value, validate_only: bool) -> Result<(), String> {
+    // The receiver is an engine-generated wrapper or validated remote handle.
+    let command = format!(
+        "(() => {{
+            const el = {receiver};
+            if (!el || !el.nodeType) return 'missing';
+            const owner = el.ownerDocument?.defaultView || globalThis;
+            const helper = _host.forWindow(owner)?.__obscura_setInputFiles;
+            if (!helper) throw new Error('File input helper unavailable');
+            return helper(el, {specs}, {validate_only}) === true
+                ? 'ok' : ({validate_only} ? 'invalid' : 'failed');
+        }})()"
+    );
+    let js = page.js.as_mut().ok_or("No JS runtime")?;
+    let watchdog = js.arm_watchdog(std::time::Duration::from_secs(30));
+    let result = js.evaluate_host(&command);
+    if js.disarm_watchdog(watchdog) { return Err("File input command timed out".into()); }
+    let value = result.map_err(|error| format!("Could not set input files: {error}"))?;
+    match value.as_str() {
         Some("ok") => Ok(()),
         Some("missing") => Err("Could not find node with given id".into()),
         Some("invalid") => Err("Node is not a file input element".into()),
@@ -287,11 +296,11 @@ pub async fn handle(
             let oid = params["objectId"].as_str().ok_or("objectId required")?;
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
             let code = format!(
-                "(function() {{ var o = globalThis.__obscura_objects && globalThis.__obscura_objects[{}]; \
+                "(function() {{ var o = _host.__obscura_objects && _host.__obscura_objects[{}]; \
                  return o instanceof Node && (o === document || o.ownerDocument === document) ? o._nid : -1; }})()",
                 crate::util::object_id_literal(oid)
             );
-            let id = page.evaluate(&code).as_f64().filter(|id|
+            let id = page.evaluate_host(&code).as_f64().filter(|id|
                 id.is_finite() && *id >= 0.0 && *id <= u32::MAX as f64 && id.fract() == 0.0)
                 .ok_or("Object id does not reference a Node in this document")? as u32;
             Ok(json!({"nodeId":push_node(ctx, session_id, NodeId::new(id))?}))
@@ -390,10 +399,10 @@ pub async fn handle(
                 nid
             } else if let Some(oid) = params.get("objectId").and_then(|v| v.as_str()) {
                 let code = format!(
-                    "(function() {{ var o = globalThis.__obscura_objects[{}]; if (!o) return -1; return (typeof o._nid === 'number') ? o._nid : -1; }})()",
+                    "(function() {{ var o = _host.__obscura_objects[{}]; if (!o) return -1; return (typeof o._nid === 'number') ? o._nid : -1; }})()",
                     crate::util::object_id_literal(oid)
                 );
-                let result = page.evaluate(&code);
+                let result = page.evaluate_host(&code);
                 // JS returns -1 for an unresolvable object; `-1.0 as u64` would
                 // saturate to 0 (the document root), so check before casting.
                 let nid = result.as_f64().map(|n| n as i64).unwrap_or(-1);
@@ -429,10 +438,10 @@ pub async fn handle(
                 nid
             } else if let Some(oid) = params.get("objectId").and_then(|v| v.as_str()) {
                 let code = format!(
-                    "(function() {{ var o = globalThis.__obscura_objects[{}]; return (o && typeof o._nid === 'number') ? o._nid : -1; }})()",
+                    "(function() {{ var o = _host.__obscura_objects[{}]; return (o && typeof o._nid === 'number') ? o._nid : -1; }})()",
                     crate::util::object_id_literal(oid)
                 );
-                let result = page.evaluate(&code);
+                let result = page.evaluate_host(&code);
                 // JS returns -1 for an unresolvable object; `-1.0 as u64` would
                 // saturate to 0 (the document root), so check before casting.
                 let nid = result.as_f64().map(|n| n as i64).unwrap_or(-1);
@@ -444,7 +453,7 @@ pub async fn handle(
                 return Err("nodeId or objectId required".to_string());
             };
 
-            let js_code = format!("globalThis._wrap({node_id})");
+            let js_code = format!("_host._wrap({node_id})");
 
             let js = page.js.as_mut().ok_or("No JS runtime")?;
             js.set_cdp_context_id(context_id);
@@ -471,11 +480,11 @@ pub async fn handle(
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
             let node_id = resolve_node_id(page, params)?;
             let code = format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({0}); \
+                "(function() {{ var el = _host._wrap && _host._wrap({0}); \
                  if (el && typeof el.focus === 'function') {{ el.focus(); return true; }} return false; }})()",
                 node_id
             );
-            let _ = page.evaluate(&code);
+            let _ = page.evaluate_host(&code);
             Ok(json!({}))
         }
         "scrollIntoViewIfNeeded" => {
@@ -484,12 +493,12 @@ pub async fn handle(
             // Share the DOM shim's nested-scrollport handling. Fully visible
             // boxes stay put; clipped boxes are centered only where needed.
             let code = format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({0}); \
+                "(function() {{ var el = _host._wrap && _host._wrap({0}); \
                  if (!el || typeof el.scrollIntoViewIfNeeded !== 'function') return false; \
                  el.scrollIntoViewIfNeeded(); return true; }})()",
                 node_id
             );
-            let did_scroll = page.evaluate(&code).as_bool().unwrap_or(false);
+            let did_scroll = page.evaluate_host(&code).as_bool().unwrap_or(false);
             if !did_scroll {
                 return Err(format!(
                     "node {node_id} could not be resolved to a scrollable element"
@@ -519,7 +528,7 @@ pub async fn handle(
                 .collect::<Result<_, _>>()?;
             // Keep remote handles intact: a child-frame node's numeric id
             // belongs to its own DOM, not the page's root DOM.
-            let (object_id, receiver) = if params.get("nodeId").is_some()
+            let receiver = if params.get("nodeId").is_some()
                 || params.get("backendNodeId").is_some() {
                 let node_id = params.get("nodeId").or_else(|| params.get("backendNodeId"))
                     .and_then(Value::as_u64).ok_or("valid nodeId or backendNodeId required")?;
@@ -527,24 +536,13 @@ pub async fn handle(
                     page.with_dom(|dom| dom.get_node(NodeId::new(id)).is_some())
                 }).unwrap_or(false);
                 if !exists { return Err("Could not find node with given id".into()); }
-                (None, format!("globalThis._wrap({node_id})"))
+                format!("_host._wrap({node_id})")
             } else {
                 let object_id = params.get("objectId").and_then(Value::as_str)
                     .ok_or("nodeId, backendNodeId, or objectId required")?;
-                (Some(object_id), "this".to_string())
+                page.js.as_mut().ok_or("No JS runtime")?.cdp_object_expression(object_id)?
             };
-            let function = format!(
-                "function(specs, validateOnly) {{\
-                    var el = {receiver};\
-                    if (!el || !el.nodeType) return 'missing';\
-                    var owner = el.ownerDocument && el.ownerDocument.defaultView || globalThis;\
-                    if (typeof owner.__obscura_setInputFiles !== 'function')\
-                        throw new Error('File input helper unavailable');\
-                    return owner.__obscura_setInputFiles(el, specs, validateOnly) === true\
-                        ? 'ok' : (validateOnly ? 'invalid' : 'failed');\
-                }}"
-            );
-            run_file_input_command(page, &function, object_id, json!([]), true).await?;
+            run_file_input_command(page, &receiver, json!([]), true)?;
 
             let mut specs = Vec::with_capacity(paths.len());
             for p in &paths {
@@ -558,7 +556,7 @@ pub async fn handle(
                 specs.push(json!({ "name": name, "type": guess_mime(p), "b64": encode_base64(&bytes) }));
             }
 
-            run_file_input_command(page, &function, object_id, json!(specs), false).await?;
+            run_file_input_command(page, &receiver, json!(specs), false)?;
             Ok(json!({}))
         }
         "getBoxModel" => {
@@ -569,7 +567,7 @@ pub async fn handle(
             };
             let code = format!(
                 "(function() {{\
-                    var el = globalThis._wrap && globalThis._wrap({0});\
+                    var el = _host._wrap && _host._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom,\
@@ -577,7 +575,7 @@ pub async fn handle(
                 }})()",
                 node_id
             );
-            let val = page.evaluate(&code);
+            let val = page.evaluate_host(&code);
             let (quad, w, h) = if let Some(arr) = val.as_array() {
                 let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
                 if nums.len() >= 10 {
@@ -607,14 +605,14 @@ pub async fn handle(
             };
             let code = format!(
                 "(function() {{\
-                    var el = globalThis._wrap && globalThis._wrap({0});\
+                    var el = _host._wrap && _host._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];\
                 }})()",
                 node_id
             );
-            let val = page.evaluate(&code);
+            let val = page.evaluate_host(&code);
             let quad = if let Some(arr) = val.as_array() {
                 let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
                 if nums.len() == 8 { nums.iter().map(|n| coord_value(*n)).collect::<Vec<_>>() }
@@ -958,7 +956,7 @@ mod tests {
             .unwrap();
             let object_id = resolved["object"]["objectId"].as_str().unwrap();
             let expression = format!(
-                "(() => {{ const node = globalThis.__obscura_objects[{}]; return node === document.getElementById({}) && node instanceof {}; }})()",
+                "(() => {{ const node = _host.__obscura_objects[{}]; return node === document.getElementById({}) && node instanceof {}; }})()",
                 serde_json::to_string(object_id).unwrap(),
                 serde_json::to_string(id).unwrap(),
                 constructor
@@ -966,7 +964,7 @@ mod tests {
             assert_eq!(
                 ctx.get_session_page_mut(&session)
                     .unwrap()
-                    .evaluate(&expression),
+                    .evaluate_host(&expression),
                 json!(true)
             );
         }
@@ -984,13 +982,13 @@ mod tests {
         .unwrap();
         let object_id = resolved["object"]["objectId"].as_str().unwrap();
         let expression = format!(
-            "globalThis.__obscura_objects[{}] === document",
+            "_host.__obscura_objects[{}] === document",
             serde_json::to_string(object_id).unwrap()
         );
         assert_eq!(
             ctx.get_session_page_mut(&session)
                 .unwrap()
-                .evaluate(&expression),
+                .evaluate_host(&expression),
             json!(true)
         );
     }
@@ -1044,7 +1042,7 @@ mod tests {
         ] {
             ctx.get_session_page_mut(&session)
                 .unwrap()
-                .evaluate("globalThis.__obscura_click_target = null");
+                .evaluate_host("_host.__obscura_click_target = null");
 
             handle("scrollIntoViewIfNeeded", &params, &mut ctx, &session)
                 .await
@@ -1053,7 +1051,7 @@ mod tests {
             let target_id = ctx
                 .get_session_page_mut(&session)
                 .unwrap()
-                .evaluate("globalThis.__obscura_click_target && globalThis.__obscura_click_target.id");
+                .evaluate_host("_host.__obscura_click_target && _host.__obscura_click_target.id");
             assert_eq!(target_id, json!("target"));
         }
     }

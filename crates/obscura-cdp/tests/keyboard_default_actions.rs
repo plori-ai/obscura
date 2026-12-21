@@ -83,3 +83,66 @@ async fn keyboard_activation_matches_chromium() {
         assert_eq!(eval(&mut ctx, "events.join(', ')").await, json!(expected), "{html}, {cancel}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn tab_traverses_svg_marks_and_respects_cancellation() {
+    let mut ctx = CdpContext::new();
+    let id = ctx.create_page();
+    ctx.sessions.insert("keyboard".into(), id);
+    call(&mut ctx, "Page.navigate", json!({"url": "data:text/html,<!doctype html><body></body>"})).await;
+    eval(&mut ctx, r#"(() => {
+        document.body.innerHTML = '<button disabled>skip</button><div inert><input></div>' +
+            '<div hidden><button>skip</button></div><input type="hidden" tabindex="0">' +
+            '<div style="display:none"><button>skip</button></div>' +
+            '<svg><g tabindex="-1"></g><circle id="a" tabindex="0" r="5"/><rect id="b" tabindex="0" width="5" height="5"/></svg>' +
+            '<button id="second" tabindex="2"></button><input id="first" tabindex="1">';
+        globalThis.events = [];
+        document.addEventListener('keydown', e => {
+            if (globalThis.blockTab) e.preventDefault();
+        });
+        document.addEventListener('keyup', e => events.push([e.target.id,e.shiftKey,e.isTrusted].join('/')));
+    })()"#).await;
+    for (kind, modifiers, expected) in [
+        ("rawKeyDown", 0, "first"), ("keyDown", 0, "second"),
+        ("rawKeyDown", 0, "a"), ("keyDown", 0, "b"), ("keyDown", 8, "a"),
+    ] {
+        for phase in [kind, "keyUp"] {
+            call(&mut ctx, "Input.dispatchKeyEvent", json!({"type":phase,"key":"Tab","code":"Tab","modifiers":modifiers})).await;
+        }
+        assert_eq!(eval(&mut ctx, "document.activeElement.id").await, expected);
+    }
+    assert_eq!(eval(&mut ctx, "events.join(',')").await,
+        "first/false/true,second/false/true,a/false/true,b/false/true,a/true/true");
+    assert_eq!(eval(&mut ctx, "document.activeElement.matches(':focus-visible')").await, true);
+    eval(&mut ctx, "globalThis.blockTab = true").await;
+    call(&mut ctx, "Input.dispatchKeyEvent", json!({"type":"keyDown","key":"Tab"})).await;
+    assert_eq!(eval(&mut ctx, "document.activeElement.id").await, "a");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflected_tabindex_and_named_forms_preserve_tab_order() {
+    let mut ctx = CdpContext::new();
+    let id = ctx.create_page();
+    ctx.sessions.insert("keyboard".into(), id);
+    call(&mut ctx, "Page.navigate", json!({"url":"data:text/html,<!doctype html><body></body>"})).await;
+    let defaults = eval(&mut ctx, r#"(() => {
+        const forms = document.forms;
+        document.body.innerHTML = '<form id="fm"><a>no href</a><svg><a></a></svg>' +
+            '<button id="a">A</button><button id="b" tabindex="invalid">B</button>' +
+            '<button id="c" tabindex="1">C</button><button id="d" tabindex="1">D</button></form>' +
+            '<details><span></span><summary>First</summary><summary>Second</summary></details>';
+        globalThis.focusedIds = [];
+        forms.fm.addEventListener('focus', e => focusedIds.push(e.target.id), true);
+        const link = document.createElement('link');
+        link.href = '/';
+        return [forms.fm === document.forms.namedItem('fm'), ...Array.from(document.querySelectorAll('a,summary'), el => el.tabIndex),
+            link.tabIndex, document.createElement('frame').tabIndex, document.createElement('object').tabIndex];
+    })()"#).await;
+    assert_eq!(defaults, json!([true, 0, 0, 0, -1, -1, 0, 0]));
+    for _ in 0..4 {
+        for phase in ["rawKeyDown", "keyUp"] {
+            call(&mut ctx, "Input.dispatchKeyEvent", json!({"type":phase,"key":"Tab","code":"Tab","windowsVirtualKeyCode":9})).await;
+        }
+    }
+    assert_eq!(eval(&mut ctx, "focusedIds.join(',')").await, "c,d,a,b");
+}

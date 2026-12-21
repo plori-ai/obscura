@@ -370,7 +370,6 @@ impl CdpContext {
         }
     }
 
-    // Runtime binding shims have no target owner; Page scripts do.
     pub(crate) fn preload_sources_for_page(&self, page_id: &str) -> Vec<String> {
         self.preload_scripts.iter()
             .filter(|(id, _)| self.preload_script_pages.get(id).is_none_or(|owner| owner == page_id))

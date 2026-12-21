@@ -324,9 +324,9 @@ async fn a_rejected_child_frame_does_not_leave_js_references() {
     std::env::set_var("OBSCURA_MAX_LIVE_FRAMES", "0");
     let base = spawn_server(STATIC_PARENT_HTML);
 
-    let browser = Browser::new().unwrap();
-    let mut page = browser.new_page().await.unwrap();
-    page.goto(&base).await.unwrap();
+    let context = obscura_browser::BrowserContext::new("api".into());
+    let mut page = obscura_browser::Page::new("page".into(), std::sync::Arc::new(context));
+    page.navigate(&base).await.unwrap();
     page.settle(2000).await;
 
     assert!(page.frame_urls().is_empty(), "the frame cap was not applied");
@@ -336,7 +336,7 @@ async fn a_rejected_child_frame_does_not_leave_js_references() {
         "__obscura_frameElements",
     ] {
         assert_eq!(
-            page.evaluate(&format!("Object.keys(globalThis.{registry}).length"))
+            page.evaluate_host(&format!("Object.keys(_host.{registry}).length"))
                 .as_f64(),
             Some(0.0),
             "rejected frame stayed in {registry}",
@@ -364,15 +364,15 @@ async fn changing_iframe_src_releases_the_previous_realm() {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     let base = spawn_server(RESET_PARENT_HTML);
 
-    let browser = Browser::new().unwrap();
-    let mut page = browser.new_page().await.unwrap();
-    page.goto(&base).await.unwrap();
+    let context = obscura_browser::BrowserContext::new("api".into());
+    let mut page = obscura_browser::Page::new("page".into(), std::sync::Arc::new(context));
+    page.navigate(&base).await.unwrap();
     page.settle(1000).await;
 
     assert!(page.frame_urls().is_empty(), "old src realm survived replacement");
     for registry in ["__obscura_frameWindows", "__obscura_frameElements"] {
         assert_eq!(
-            page.evaluate(&format!("Object.keys(globalThis.{registry}).length"))
+            page.evaluate_host(&format!("Object.keys(_host.{registry}).length"))
                 .as_f64(),
             Some(0.0),
             "old iframe stayed in {registry}",

@@ -2331,7 +2331,7 @@ async fn process_with_interception(
         // both sides coordinate on one page's isolate at a time on this thread.
         // The lock is per-connection, so other connections are unaffected (#430).
         let _v8_guard = nav_v8_lock.lock_owned().await;
-        // Preloads (addBinding shims, addScriptToEvaluateOnNewDocument sources)
+        // Preloads (addScriptToEvaluateOnNewDocument sources)
         // must run BEFORE the page's own scripts (CDP contract). Hand them
         // to the page so navigate_single can inject them at the right point.
         page.set_preload_scripts(preload_scripts);

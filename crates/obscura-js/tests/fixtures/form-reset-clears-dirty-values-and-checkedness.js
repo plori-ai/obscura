@@ -5,7 +5,7 @@
   text.value = 'typed';
   box.checked = false;
   area.value = 'changed';
-  __obscura_setFieldValue(number, 'value', '1e-');
+  _host.__obscura_setFieldValue(number, 'value', '1e-');
   if (!number.validity.badInput) return 'bad input before reset';
   let resets = 0;
   form.addEventListener('reset', () => resets++);

@@ -136,6 +136,29 @@ jobs:
       - name: Install cargo-about
         run: cargo install --locked --features cli cargo-about@0.9.3
 
+      - name: Check isolated runtime dependencies
+        shell: bash
+        run: |
+          cargo tree --locked --target ${{ matrix.target }} -p obscura-isolated --features isolated \
+            --edges normal --prefix none --format '{p}' > isolated-tree.txt
+          if grep -E '^(obscura-(browser|cdp|cli|mcp|net|ssrf)|reqwest|ureq|wreq|hyper|hyper-util|native-tls|openssl|rustls|tokio-rustls|tungstenite|tokio-tungstenite|web-audio-api|skia-safe|skia-bindings) ' isolated-tree.txt; then
+            echo "Unexpected isolated runtime dependency" >&2
+            exit 1
+          fi
+
+      # Build separately to avoid Cargo unifying browser and isolated features.
+      - name: Build isolated release binary
+        run: cargo build --locked --profile release-dist --target ${{ matrix.target }} -p obscura-isolated --features isolated
+
+      - name: Stage isolated release binary
+        shell: bash
+        run: |
+          BIN_DIR=${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release-dist
+          mkdir -p dist/isolated
+          BIN="$BIN_DIR/obscura-isolated"
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          cp "$BIN" dist/isolated/
+
       - name: Build no-render release binary
         run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --no-default-features
 
@@ -229,7 +252,7 @@ jobs:
       - name: Stage licence notices
         # Every archive carries LICENSE, NOTICE and THIRD-PARTY-LICENSES next
         # to the executables. The notice file covers all features of the
-        # target, so the four variants share it.
+        # CLI target. Generate a separate notice for the isolated graph.
         shell: bash
         run: |
           cargo about generate --fail --format json -c scripts/ci/about.toml --all-features --locked \
@@ -237,6 +260,9 @@ jobs:
           PYTHON=$(command -v python3 || command -v python)
           "$PYTHON" scripts/ci/third_party_licenses.py --about-json about.json \
             --stage dist/default dist/stealth dist/no-render dist/no-render-stealth
+          cargo about generate --fail --format json -c scripts/ci/about.toml --all-features --locked \
+            --target ${{ matrix.target }} -m crates/obscura-isolated/Cargo.toml -o isolated-about.json
+          "$PYTHON" scripts/ci/third_party_licenses.py --about-json isolated-about.json --stage dist/isolated
 
       - name: Smoke test release binaries (V8 snapshot)
         # Run the V8 path once so a release never ships a binary that crashes at
@@ -278,6 +304,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           FILES="obscura obscura-worker LICENSE NOTICE THIRD-PARTY-LICENSES"
+          tar czf ${{ matrix.name }}-isolated.tar.gz -C dist/isolated obscura-isolated LICENSE NOTICE THIRD-PARTY-LICENSES
           RENDER_FILES="$FILES"
           if [[ -d dist/default/webgl ]]; then RENDER_FILES="$FILES webgl"; fi
           tar czf ${{ matrix.name }}.tar.gz -C dist/default $RENDER_FILES $(cd dist/default && ls obscura-v3 2>/dev/null)
@@ -294,6 +321,13 @@ jobs:
           ./scripts/ci/package_windows.ps1 dist/stealth '${{ matrix.name }}-stealth.zip'
           ./scripts/ci/package_windows.ps1 dist/no-render '${{ matrix.name }}-no-render.zip'
           ./scripts/ci/package_windows.ps1 dist/no-render-stealth '${{ matrix.name }}-no-render-stealth.zip'
+          ./scripts/ci/package_windows.ps1 dist/isolated '${{ matrix.name }}-isolated.zip' -Isolated
+
+      - name: Smoke test isolated pipe and compare release sizes
+        shell: bash
+        run: |
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" scripts/ci/check_isolated_release.py "${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload packaged binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -304,10 +338,12 @@ jobs:
             ${{ matrix.name }}-stealth.tar.gz
             ${{ matrix.name }}-no-render.tar.gz
             ${{ matrix.name }}-no-render-stealth.tar.gz
+            ${{ matrix.name }}-isolated.tar.gz
             ${{ matrix.name }}.zip
             ${{ matrix.name }}-stealth.zip
             ${{ matrix.name }}-no-render.zip
             ${{ matrix.name }}-no-render-stealth.zip
+            ${{ matrix.name }}-isolated.zip
           if-no-files-found: error
           retention-days: 1
 

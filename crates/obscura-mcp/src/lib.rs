@@ -995,10 +995,28 @@ fn resolve_target(args: &Value, state: &BrowserState) -> Result<String, String> 
 }
 
 fn evaluate_tool_script(page: &mut Page, script: &str) -> Result<Value, String> {
+    with_script_deadline(page, |page| page.evaluate_script(script))
+}
+
+// Only engine-authored input actions use the private DOM helpers. Caller
+// values in those actions are always serialized as JSON literals.
+fn evaluate_input_action(page: &mut Page, script: &str) -> Result<Value, String> {
+    let result = with_script_deadline(page, |page| {
+        page.js.as_mut().expect("evaluation runtime").evaluate_host(script)
+    })?;
+    // Each action returns "ok" or a specific error string. A thrown exception
+    // is represented by null in the expression evaluator.
+    if !result.is_string() {
+        return Err("JavaScript input action failed".into());
+    }
+    Ok(result)
+}
+
+fn with_script_deadline(page: &mut Page, run: impl FnOnce(&mut Page) -> Result<Value, String>) -> Result<Value, String> {
     // Keep the watchdog armed through result serialization, which can run page code.
     let watchdog = page.js.as_mut().ok_or("Navigate before evaluating JavaScript")?
         .arm_watchdog(std::time::Duration::from_secs(5));
-    let result = page.evaluate_script(script);
+    let result = run(page);
     if page.js.as_mut().expect("evaluation runtime").disarm_watchdog(watchdog) {
         return Err("JavaScript execution or serialization exceeded the 5000ms deadline".into());
     }
@@ -1130,16 +1148,16 @@ async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, Str
         r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
-            globalThis.__obscura_setFieldValue(el, "value", {val});
-            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
-            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", {{bubbles:true}})));
+            _host.__obscura_setFieldValue(el, "value", {val});
+            _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
+            _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event("change", {{bubbles:true}})));
             return "ok";
         }})()"#,
         sel = serde_json::to_string(&selector).unwrap(),
         val = serde_json::to_string(value).unwrap()
     );
 
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
+    let result = evaluate_input_action(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
@@ -1161,23 +1179,23 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
             for (var ch of {txt}) {{
                 var vk = ch.toUpperCase().charCodeAt(0);
                 var init = {{key:ch, bubbles:true, cancelable:true, composed:true, keyCode:vk, which:vk}};
-                if (!globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new KeyboardEvent('keydown', init)))) {{
-                    globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new KeyboardEvent('keyup', init)));
+                if (!_host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new KeyboardEvent('keydown', init)))) {{
+                    _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new KeyboardEvent('keyup', init)));
                     continue;
                 }}
                 var cp = ch.codePointAt(0);
                 var press = {{key:ch, bubbles:true, cancelable:true, composed:true, keyCode:cp, which:cp, charCode:cp}};
-                if (globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', press)))) {{
-                    var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ch,inputType:'insertText'}}));
-                    if (!globalThis.__obscura_isDisabled(el) && !el.hasAttribute('readonly') && globalThis.__obscura_dispatchDomEvent(el, before)) {{
-                        var v = globalThis.__obscura_fieldText(el), start = el.selectionStart, end = el.selectionEnd;
+                if (_host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new KeyboardEvent('keypress', press)))) {{
+                    var before = _host.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ch,inputType:'insertText'}}));
+                    if (!_host.__obscura_isDisabled(el) && !el.hasAttribute('readonly') && _host.__obscura_dispatchDomEvent(el, before)) {{
+                        var v = _host.__obscura_fieldText(el), start = el.selectionStart, end = el.selectionEnd;
                         if (start == null) start = end = v.length;
-                        globalThis.__obscura_setFieldValue(el, 'value', v.slice(0,start) + ch + v.slice(end));
+                        _host.__obscura_setFieldValue(el, 'value', v.slice(0,start) + ch + v.slice(end));
                         if (el.setSelectionRange && el.selectionStart != null) el.setSelectionRange(start + ch.length, start + ch.length);
-                        globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ch,inputType:'insertText'}})));
+                        _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ch,inputType:'insertText'}})));
                     }}
                 }}
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new KeyboardEvent('keyup', init)));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new KeyboardEvent('keyup', init)));
             }}
             return "ok";
         }})()"#,
@@ -1185,7 +1203,7 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
         txt = serde_json::to_string(text).unwrap()
     );
 
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
+    let result = evaluate_input_action(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
@@ -1209,39 +1227,44 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
             var t = {target}, key = {key};
             if (!t) return "error:element not found";
             if (t.focus) t.focus();
+            if (key === 'Tab') {{
+                _host.input({{type: 'keyDown', key}});
+                _host.input({{type: 'keyUp', key}});
+                return "ok";
+            }}
             if (key === 'Space' || key === 'Spacebar') key = ' ';
             var vk = key === 'Enter' ? 13 : key === ' ' ? 32 : key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
             var init = {{key:key,bubbles:true,cancelable:true,composed:true,keyCode:vk,which:vk}};
-            if (key === ' ') globalThis.__obscura_spaceActivation = null;
-            var allowed = globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new KeyboardEvent('keydown', init)));
+            if (key === ' ') _host.__obscura_spaceActivation = null;
+            var allowed = _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new KeyboardEvent('keydown', init)));
             var isLink = key === 'Enter' && t.localName === 'a' && t.hasAttribute('href');
-            if (allowed && (isLink || key === ' ')) globalThis.__obscura_keyDefault(t, key, 'down');
+            if (allowed && (isLink || key === ' ')) _host.__obscura_keyDefault(t, key, 'down');
             if (allowed && !isLink && (key === 'Enter' || key.length === 1)) {{
                 var cp = key === 'Enter' ? 13 : key.codePointAt(0);
-                allowed = globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {{key:key,bubbles:true,cancelable:true,composed:true,keyCode:cp,which:cp,charCode:cp}})));
+                allowed = _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new KeyboardEvent('keypress', {{key:key,bubbles:true,cancelable:true,composed:true,keyCode:cp,which:cp,charCode:cp}})));
             }}
-            if (allowed && key === 'Enter' && !isLink) globalThis.__obscura_keyDefault(t, key, 'down');
-            if (allowed && key.length === 1 && (t.localName === 'textarea' || (t.localName === 'input' && ['text','search','tel','url','email','password','number'].includes(globalThis.__obscura_inputType(t)))) && !t.hasAttribute('readonly') && !globalThis.__obscura_isDisabled(t)) {{
-                var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:key,inputType:'insertText'}}));
-                if (globalThis.__obscura_dispatchDomEvent(t, before)) {{
-                    var value = globalThis.__obscura_fieldText(t), start = t.selectionStart, end = t.selectionEnd;
+            if (allowed && key === 'Enter' && !isLink) _host.__obscura_keyDefault(t, key, 'down');
+            if (allowed && key.length === 1 && (t.localName === 'textarea' || (t.localName === 'input' && ['text','search','tel','url','email','password','number'].includes(_host.__obscura_inputType(t)))) && !t.hasAttribute('readonly') && !_host.__obscura_isDisabled(t)) {{
+                var before = _host.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:key,inputType:'insertText'}}));
+                if (_host.__obscura_dispatchDomEvent(t, before)) {{
+                    var value = _host.__obscura_fieldText(t), start = t.selectionStart, end = t.selectionEnd;
                     if (start == null) start = end = value.length;
-                    globalThis.__obscura_setFieldValue(t, 'value', value.slice(0,start) + key + value.slice(end));
+                    _host.__obscura_setFieldValue(t, 'value', value.slice(0,start) + key + value.slice(end));
                     if (t.setSelectionRange && t.selectionStart != null) t.setSelectionRange(start + key.length, start + key.length);
-                    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:key,inputType:'insertText'}})));
+                    _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:key,inputType:'insertText'}})));
                 }}
             }}
             t = document.activeElement || t;
-            var up = globalThis.__obscura_markTrusted(new KeyboardEvent('keyup', init));
-            if (globalThis.__obscura_dispatchDomEvent(t, up)) globalThis.__obscura_keyDefault(t, key, 'up');
-            else globalThis.__obscura_spaceActivation = null;
+            var up = _host.__obscura_markTrusted(new KeyboardEvent('keyup', init));
+            if (_host.__obscura_dispatchDomEvent(t, up)) _host.__obscura_keyDefault(t, key, 'up');
+            else _host.__obscura_spaceActivation = null;
             return "ok";
         }})()"#,
         target = target,
         key = serde_json::to_string(key).unwrap()
     );
 
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
+    let result = evaluate_input_action(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
         return Err("Element not found for key press".into());
     }
@@ -1806,17 +1829,17 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
             "check" => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
-                globalThis.__obscura_setFieldValue(el, 'checked', true);
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                _host.__obscura_setFieldValue(el, 'checked', true);
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap()),
             "uncheck" => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
-                globalThis.__obscura_setFieldValue(el, 'checked', false);
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                _host.__obscura_setFieldValue(el, 'checked', false);
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap()),
             "select" => format!(r#"(function(){{
@@ -1833,20 +1856,20 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
                     }}
                 }}
                 if (!matched) return "error:no matching option";
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap(), val = serde_json::to_string(value).unwrap()),
             _ => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
-                globalThis.__obscura_setFieldValue(el, 'value', {val});
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                _host.__obscura_setFieldValue(el, 'value', {val});
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                _host.__obscura_dispatchDomEvent(el, _host.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap(), val = serde_json::to_string(value).unwrap()),
         };
-        let res = evaluate_tool_script(state.page_mut(), &js)?;
+        let res = evaluate_input_action(state.page_mut(), &js)?;
         match res.as_str() {
             Some("ok") => filled += 1,
             Some(e) => errors.push(format!("{selector}: {e}")),
@@ -2705,9 +2728,9 @@ mod tests {
         let mut results = Vec::new();
         for (tool, arguments, setup) in [
             ("browser_click", json!({"selector":"#action"}), "document.getElementById('action').click = function(){throw new Error('action failed')};"),
-            ("browser_fill", json!({"selector":"#action", "value":"value"}), "globalThis.__obscura_setFieldValue = function(){throw new Error('action failed')};"),
+            ("browser_fill", json!({"selector":"#action", "value":"value"}), "document.querySelector = function(){throw new Error('action failed')};"),
             ("browser_select_option", json!({"selector":"#action", "value":"a"}), "Object.defineProperty(document.getElementById('action'), 'options', {get:function(){throw new Error('action failed')}});"),
-            ("browser_press_key", json!({"selector":"#action", "key":"Enter"}), "globalThis.__obscura_dispatchDomEvent = function(){throw new Error('action failed')};"),
+            ("browser_press_key", json!({"selector":"#action", "key":"Enter"}), "document.getElementById('action').focus = function(){throw new Error('action failed')};"),
             ("browser_scroll", json!({"selector":"#action"}), "document.getElementById('action').scrollIntoView = function(){throw new Error('action failed')};"),
         ] {
             let mut state = BrowserState::new(None, None, false);

@@ -2116,6 +2116,12 @@ fn face_glyph_rendering(
     unnamed: &HashSet<cosmic_text::fontdb::ID>,
 ) -> cosmic_text::GlyphRendering {
     if unnamed.contains(&face.id) {
+        // Chromium on macOS keeps fractional web-font advances. Rounding
+        // each glyph to a pixel can wrap a line that would otherwise fit.
+        #[cfg(target_os = "macos")]
+        if matches!(face.source, cosmic_text::fontdb::Source::Binary(_)) {
+            return render_params::unnamed_face().with_geometric_precision(true);
+        }
         return render_params::unnamed_face();
     }
     let family = face.families.first().map_or("", |(name, _)| name.as_str());
