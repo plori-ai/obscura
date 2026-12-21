@@ -31,6 +31,7 @@ mod svg_retained;
 mod svg_transform;
 mod svg_view;
 mod svg_text;
+mod inspect;
 
 #[path = "clip_mask.rs"]
 mod clip_mask;
@@ -1830,6 +1831,15 @@ impl ResolvedScrollState {
             .get(id.index())
             .copied()
             .unwrap_or((0.0, 0.0))
+    }
+
+    // An inline formatting context can belong directly to the scrollport.
+    // Its lines move with the contents, while its border and clip stay put.
+    fn content_offset(&self, tree: &crate::dom::ScrollTree, id: NodeId) -> (f32, f32) {
+        let Some(sid) = tree.node_container.get(id.index()).copied().flatten() else { return (0., 0.) };
+        let offset = self.container_offsets[sid.index()];
+        let origin = tree.containers[sid.index()].physical_origin;
+        (offset.0 + origin.0, offset.1 + origin.1)
     }
 
     fn inherited_clip_for(
@@ -6745,7 +6755,12 @@ fn paint_laid_dom_scrolled(
             {
                 continue;
             }
-            let off = scroll_state.translation_for(laid, nid);
+            let mut off = scroll_state.translation_for(laid, nid);
+            if let Some(scroll) = resolved_scroll {
+                let (x, y) = scroll.content_offset(scroll_tree, nid);
+                off.0 -= x;
+                off.1 -= y;
+            }
             let overflow_clip = scroll_state.shaped_text_overflow_clip_for(laid, nid);
             let clip = overflow_clip
                 .as_ref()

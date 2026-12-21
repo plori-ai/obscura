@@ -1995,6 +1995,44 @@ impl ObscuraJsRuntime {
         let _ = self.host_script("<set-screen-size>", script);
     }
 
+    /// Resolve a single native snapshot without entering the document realm.
+    #[cfg(all(feature = "isolated", feature = "render"))]
+    pub fn with_document_layout<T>(&self, read: impl FnOnce(
+        &DomTree, &obscura_render::PreparedRender, &obscura_render::ResolvedScrollState,
+    ) -> T) -> Option<T> {
+        self.set_animation_sample(self.live_animation_sample());
+        let mut state = self.state.borrow_mut();
+        ensure_resolved_scroll(&mut state)?;
+        Some(read(state.dom.as_ref()?, state.prepared_render.as_ref()?, &state.resolved_scroll.as_ref()?.1))
+    }
+
+    /// Resolve again after wheel listeners, which can mutate or remove the target.
+    #[cfg(all(feature = "isolated", feature = "render"))]
+    pub fn apply_wheel(&self, target: Option<NodeId>, remaining: &mut (f32, f32),
+        mut moved: impl FnMut(Option<NodeId>, (f32, f32), (f32, f32))) -> Option<()> {
+        let mut changes = Vec::new();
+        self.with_document_layout(|dom, render, scroll| {
+            render.wheel_scroll(dom, scroll, target, remaining, |id, offset, limit| {
+                changes.push((id, offset, limit));
+            });
+        })?;
+        if !changes.is_empty() {
+            let mut state = self.state.borrow_mut();
+            for (id, offset, limit) in changes {
+                match id {
+                    None => state.scroll_offset = offset,
+                    Some(node) if offset == (0., 0.) => { state.element_scroll_offsets.remove(&node); }
+                    Some(node) => { state.element_scroll_offsets.insert(node, offset); }
+                }
+                moved(id, offset, limit);
+            }
+            state.activity_generation = state.activity_generation.wrapping_add(1);
+            state.scroll_generation = state.scroll_generation.wrapping_add(1);
+            state.resolved_scroll = None;
+        }
+        Some(())
+    }
+
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
     #[cfg(feature = "render")]
     pub fn scroll_offset(&self) -> (f32, f32) {

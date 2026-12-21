@@ -8,8 +8,12 @@
     return _host.__obscura_dispatchDomEvent(target, _host.__obscura_markTrusted(event));
   }
 
+  const active = Function.prototype.call.bind(
+    Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get);
+  const queryAll = Function.prototype.call.bind(Document.prototype.querySelectorAll);
+
   function advanceFocus(backward) {
-    const candidates = document.querySelectorAll(
+    const candidates = queryAll(document,
       'a[href],area[href],button,input,select,textarea,iframe,[tabindex],[contenteditable]'
     );
     const stops = [];
@@ -32,13 +36,14 @@
     // Stable sort preserves tree order within a tabindex. Zero follows all positives.
     stops.sort((a, b) => (a.index || Infinity) - (b.index || Infinity));
     if (backward) stops.reverse();
-    const current = stops.findIndex(stop => stop.el === document.activeElement);
+    const focused = active(document);
+    const current = stops.findIndex(stop => stop.el === focused);
     if (stops.length) stops[(current + 1) % stops.length].el.focus();
   }
 
   function keyboard(event, modifiers) {
     const up = event.type === 'keyUp';
-    const target = document.activeElement || document.body;
+    const target = active(document) || document.body;
     const tab = event.key === 'Tab' || event.code === 'Tab' || event.windowsVirtualKeyCode === 9;
     const key = tab ? 'Tab' : event.key ?? '';
     const keyCode = tab ? 9 : event.windowsVirtualKeyCode ?? 0;
@@ -103,7 +108,7 @@
     const press = type === 'mousePressed';
     if (!move && !press && type !== 'mouseReleased') return;
     const target = document.elementFromPoint(x, y) ||
-      (move ? null : _host.__obscura_click_target || document.activeElement || document.body);
+      (move ? null : _host.__obscura_click_target || active(document) || document.body);
     const button = Math.max(0, ['left', 'middle', 'right', 'back', 'forward'].indexOf(event.button));
     const mask = event.button === 'none' ? 0 : [1, 4, 2, 8, 16][button];
     const buttons = event.buttons ?? (move ? held : press ? held | mask : held & ~mask);
@@ -125,7 +130,7 @@
       if (dispatch(target, new MouseEvent('mousedown', {...init, detail: clickCount}))) {
         const focusTarget = _host.__obscura_interactiveHost(target) || target.closest('[tabindex]');
         if (focusTarget && !_host.__obscura_isDisabled(focusTarget)) focusTarget.focus();
-        else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+        else if (active(document) && active(document) !== document.body) active(document).blur();
       }
       return;
     }

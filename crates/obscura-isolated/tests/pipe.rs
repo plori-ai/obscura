@@ -128,6 +128,9 @@ fn rejects_invalid_size_unrecognized_fields_and_second_document() {
         load("another"),
         json!({"op":"input","event":{"type":"mousePressed","x":1,"y":2,"script":"1"}}),
         json!({"op":"scale","scale":0}),
+        json!({"op":"inspect","source":"document.body"}),
+        json!({"op":"input","event":{"type":"wheel","x":1,"y":2,"deltaY":12}}),
+        json!({"op":"input","event":{"type":"wheel","x":1,"y":2,"deltaX":0,"deltaY":12,"script":"1"}}),
     ] {
         let mut pipe = Pipe::new();
         pipe.ok(load("<p>one"));
@@ -200,4 +203,272 @@ fn document_cannot_open_transports_persist_data_or_navigate() {
     ));
     assert_eq!(rgb(&pipe.capture()), [0, 255, 0]);
     pipe.ok(json!({"op":"stop"}));
+}
+
+impl Pipe {
+    fn inspect(&mut self) -> Value {
+        let r = self.send(json!({"op":"inspect"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["version"], 1);
+        r
+    }
+
+    fn wheel(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Value {
+        let r = self.send(json!({"op":"input","event":{"type":"wheel",
+            "x":x,"y":y,"deltaX":dx,"deltaY":dy,"modifiers":8}}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["version"], 1);
+        r
+    }
+}
+
+fn labels(snapshot: &Value) -> Vec<&str> {
+    snapshot["text"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["text"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn inspect_transformed_svg_and_html_at_device_scale() {
+    let mut pipe = Pipe::new();
+    pipe.ok(json!({"op":"load","width":300,"height":160,"scale":2,"html":r#"
+        <!doctype html><body style="margin:0">
+        <div style="position:absolute;left:12px;top:4px">ABC 42</div>
+        <svg style="position:absolute;left:10px;top:40px" width="200" height="100" viewBox="0 0 100 50">
+          <g tabindex="0" aria-label="chart" transform="translate(10 5)">
+            <rect aria-valuenow="13" aria-valuetext="13 USD" x="2" y="7" width="10" height="15"><title>Total</title></rect>
+            <text x="5" y="20" transform="translate(3 1)" aria-label="mark">42.5</text>
+          </g>
+        </svg>"#}));
+    let r = pipe.inspect();
+    assert_eq!(
+        r["viewport"],
+        json!({"width":300.,"height":160.,"scale":2.})
+    );
+    assert_eq!(labels(&r), ["ABC 42", "42.5"]);
+    let html = &r["text"][0]["box"];
+    assert_eq!(html["x"], 12.);
+    assert_eq!(html["y"], 4.);
+    let svg = &r["text"][1]["box"];
+    assert_eq!(svg["x"], 46.);
+    assert!((60.0..68.).contains(&svg["y"].as_f64().unwrap()));
+    assert!((48.0..66.).contains(&svg["width"].as_f64().unwrap()));
+    assert!((30.0..42.).contains(&svg["height"].as_f64().unwrap()));
+    assert_eq!(r["elements"][0]["ariaLabel"], "chart");
+    assert_eq!(
+        r["elements"][1],
+        json!({"tag":"rect","title":"Total","ariaLabel":null,
+        "ariaValueNow":"13","ariaValueText":"13 USD","box":{"x":34.,"y":64.,"width":20.,"height":30.}})
+    );
+    assert_eq!(r["elements"][2]["box"], *svg);
+    pipe.ok(json!({"op":"input","event":{"type":"keyDown","key":"Tab"}}));
+    assert_eq!(
+        pipe.inspect()["focus"],
+        json!({"tag":"g","label":"chart","box":r["elements"][0]["box"]})
+    );
+    let image = pipe.capture();
+    assert!((128..198).any(|y| (112..204).any(|x| image.pixel(x, y).unwrap().red() < 128)));
+}
+
+#[test]
+fn inspect_excludes_hidden_and_clipped_text_and_labels() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><style>body{margin:0}div,svg{position:absolute;top:0}</style>
+        <div style="display:none"><span aria-label="a">hidden</span></div>
+        <div aria-label="b" style="visibility:hidden">hidden</div>
+        <div aria-label="c" style="width:0;height:0;overflow:hidden">clipped</div>
+        <div aria-label="d" style="opacity:0">transparent</div>
+        <div style="top:80px" title="below">offscreen</div>
+        <svg width="80" height="40"><defs><text y="18">template</text></defs>
+          <text y="18" visibility="hidden" aria-label="svg">invisible</text>
+          <rect width="0" height="30"><title>empty</title></rect>
+        </svg>
+        <div style="text-transform:uppercase">ok</div><script>const unpainted=888;</script>"#,
+    ));
+    let r = pipe.inspect();
+    assert_eq!(labels(&r), ["OK"], "{r}");
+    assert_eq!(r["elements"], json!([]));
+    assert_eq!(r["focus"], Value::Null);
+}
+
+#[test]
+fn inspect_and_tab_ignore_author_dom_and_serialization_overrides() {
+    let mut pipe = Pipe::new();
+    let html = r#"<!doctype html><body style="margin:0"><button aria-label="real">42</button>"#;
+    pipe.ok(load(html));
+    let clean = pipe.inspect();
+    let mut hostile = Pipe::new();
+    hostile.ok(load(&format!(
+        "{html}{}",
+        r#"<script>
+        Element.prototype.getBoundingClientRect = () => ({x:999,y:999,width:999,height:999});
+        Element.prototype.getClientRects = () => [];
+        Object.defineProperty(Node.prototype,'textContent',{get(){return 'forged'}});
+        Object.defineProperty(document,'activeElement',{get(){throw Error('poison')}});
+        document.createRange = () => null;
+        document.querySelectorAll = () => [];
+        Object.defineProperty(window,'scrollY',{get(){return 999}});
+        JSON.stringify = () => '"forged"';
+        </script>"#
+    )));
+    assert_eq!(hostile.inspect(), clean);
+    assert_eq!(clean["focus"], Value::Null);
+    for p in [&mut pipe, &mut hostile] {
+        p.ok(json!({"op":"input","event":{"type":"keyDown","key":"Tab"}}));
+    }
+    let focused = hostile.inspect();
+    assert_eq!(focused, pipe.inspect());
+    assert_eq!(
+        focused["focus"],
+        json!({"tag":"button","label":"real","box":focused["elements"][0]["box"]})
+    );
+}
+
+#[test]
+fn wheel_clamps_document_and_reports_unconsumed_axes() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><body style="margin:0"><div style="height:240px">top</div>
+        <div style="position:absolute;top:210px">end</div>"#,
+    ));
+    let r = pipe.wheel(10, 10, 4, 250);
+    assert_eq!(r["scrolled"], true);
+    assert_eq!(r["prevented"], false);
+    assert_eq!(r["remainingDeltaY"], 50.);
+    assert_eq!(r["remainingDeltaX"], 4.);
+    assert_eq!(r["scroll"], json!({"x":0.,"y":200.,"maxX":0.,"maxY":200.}));
+    let s = pipe.inspect();
+    assert_eq!(s["scroll"], r["scroll"]);
+    assert_eq!(labels(&s), ["end"]);
+    assert_eq!(s["text"][0]["box"]["y"], 10.);
+    let r = pipe.wheel(10, 10, 0, 8);
+    assert_eq!(r["scrolled"], false);
+    assert_eq!(r["remainingDeltaY"], 8.);
+    assert_eq!(pipe.wheel(10, 10, 0, -205)["remainingDeltaY"], -5.);
+}
+
+#[test]
+fn wheel_chains_from_hit_scroller_and_moves_its_direct_text() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(r#"<!doctype html><body style="margin:0">
+        <div style="width:60px;height:20px;overflow:auto;line-height:20px">One<br>Two<br>Three<br>Four</div>
+        <div style="height:120px"></div>"#));
+    assert_eq!(labels(&pipe.inspect()), ["One"]);
+    let before = pipe.capture();
+    let r = pipe.wheel(8, 8, 0, 20);
+    assert_eq!(r["scroll"]["y"], 0.);
+    assert_eq!(r["containers"][0]["y"], 20.);
+    assert_eq!(labels(&pipe.inspect()), ["Two"]);
+    assert_ne!(before.data(), pipe.capture().data());
+    let max = r["containers"][0]["maxY"].as_f64().unwrap();
+    let r = pipe.wheel(8, 8, 0, 200);
+    assert_eq!(r["containers"][0]["y"], max);
+    assert_eq!(r["scroll"]["y"], 100.);
+    assert_eq!(r["remainingDeltaY"], 120. - max);
+}
+
+#[test]
+fn trusted_wheel_bubbles_and_cancellation_consumes_the_gesture() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><body style="margin:0">
+        <div style="height:200px" id="hit">before</div><script>
+        const Wheel = WheelEvent;
+        window.addEventListener("wheel", e => {
+            if (e.target === hit && e instanceof Wheel && e.isTrusted && e.cancelable && e.bubbles
+                && e.clientX === 7 && e.clientY === 9 && e.deltaX === -3 && e.deltaY === 51
+                && e.deltaMode === 0 && e.shiftKey) {
+                hit.textContent = "seen";
+                e.preventDefault();
+            }
+        }, {passive:false});
+        document.elementFromPoint = () => null;
+        window.WheelEvent = function(){throw Error('forged')};
+        </script>"#,
+    ));
+    let r = pipe.wheel(7, 9, -3, 51);
+    assert_eq!(r["prevented"], true);
+    assert_eq!(r["scrolled"], false);
+    assert_eq!(r["scroll"]["y"], 0.);
+    assert_eq!(r["remainingDeltaX"], 0.);
+    assert_eq!(r["remainingDeltaY"], 0.);
+    assert_eq!(labels(&pipe.inspect()), ["seen"]);
+}
+
+#[test]
+fn wheel_updates_both_axes_and_notifies_the_nested_scroll_target() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:60px;height:30px;overflow:auto" id="pane">
+          <div style="width:140px;height:120px">hello</div>
+        </div>
+        <script>
+        pane.addEventListener("scroll", e => {
+            if (e.isTrusted && pane.scrollLeft === 80 && pane.scrollTop === 30)
+                pane.setAttribute("aria-label","moved");
+        });
+        </script>"#,
+    ));
+    let r = pipe.wheel(10, 10, 84, 30);
+    assert_eq!(
+        r["containers"],
+        json!([{"x":80.,"y":30.,"maxX":80.,"maxY":90.}])
+    );
+    assert_eq!(r["remainingDeltaX"], 4.);
+    assert_eq!(r["remainingDeltaY"], 0.);
+    assert_eq!(r["scroll"]["y"], 0.);
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = pipe.inspect();
+        if snapshot["elements"][0]["ariaLabel"] == "moved" {
+            break;
+        }
+        assert!(Instant::now() < until, "missing scroll event: {snapshot}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn wheel_does_not_scroll_overflow_hidden_or_clear_offscreen_focus() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><body style="margin:0">
+        <div style="height:30px;overflow:hidden">
+            <button aria-label="keep">keep</button><div style="height:200px"></div>
+        </div><div style="height:150px"></div>"#,
+    ));
+    pipe.ok(json!({"op":"input","event":{"type":"keyDown","key":"Tab"}}));
+    let r = pipe.wheel(5, 6, 0, 65);
+    assert_eq!(r["containers"], json!([]));
+    assert_eq!(r["scroll"]["y"], 65.);
+    let snapshot = pipe.inspect();
+    assert_eq!(snapshot["focus"]["label"], "keep");
+    assert!(snapshot["focus"]["box"]["y"].as_f64().unwrap() < 0.);
+    assert_eq!(snapshot["elements"], json!([]));
+    assert_eq!(labels(&snapshot).len(), 0);
+}
+
+#[test]
+fn inspect_uses_current_line_breaks_and_scrollport_clip() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:50vw;line-height:20px;overflow:hidden;height:40px">1234 5678 9012</div>"#,
+    ));
+    let narrow = pipe.inspect();
+    assert_eq!(labels(&narrow), ["1234", "5678"]);
+    assert_eq!(
+        narrow["text"][1]["box"]["y"].as_f64().unwrap()
+            - narrow["text"][0]["box"]["y"].as_f64().unwrap(),
+        20.
+    );
+    pipe.ok(json!({"op":"resize","width":320,"height":60}));
+    let wide = pipe.inspect();
+    assert_eq!(labels(&wide), ["1234 5678 9012"]);
+    assert_eq!(wide["viewport"]["width"], 320.);
 }
