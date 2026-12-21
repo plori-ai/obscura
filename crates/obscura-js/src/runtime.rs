@@ -7001,10 +7001,12 @@ mod tests {
     }
 
     #[test]
-    fn svg_descriptions_are_preserved_but_excluded_from_rendered_text() {
+    fn svg_descriptions_are_preserved_in_dom_text_and_excluded_from_rendered_text() {
         let mut rt = setup_runtime("<body><svg><title>Latency</title><desc>Network</desc><text>42ms</text></svg></body>");
-        assert_eq!(rt.evaluate("[document.body.innerText,document.querySelector('desc').textContent]").unwrap(),
-            serde_json::json!(["42ms", "Network"]));
+        // Without computed styles, innerText deliberately returns raw textContent.
+        let expected = if cfg!(feature = "render") { "42ms" } else { "LatencyNetwork42ms" };
+        assert_eq!(rt.evaluate("[document.body.innerText, document.body.textContent, document.querySelector('desc').textContent]").unwrap(),
+            serde_json::json!([expected, "LatencyNetwork42ms", "Network"]));
     }
 
     #[test]
