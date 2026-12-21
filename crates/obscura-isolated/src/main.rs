@@ -1,5 +1,7 @@
 //! One document per process. Each newline-terminated JSON command receives
 //! one JSON reply. A protocol error ends the session.
+mod inspect;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use obscura_js::{runtime::ObscuraJsRuntime, validate_capture_region, CaptureRegion};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,7 @@ enum Command {
     Scale {
         scale: f32,
     },
+    Inspect {},
     Capture {},
     Stop {},
 }
@@ -41,12 +44,24 @@ enum Command {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Input {
+    Wheel(Wheel),
     MouseMoved(Mouse),
     MousePressed(Mouse),
     MouseReleased(Mouse),
     KeyDown(Key),
     RawKeyDown(Key),
     KeyUp(Key),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Wheel {
+    x: f32,
+    y: f32,
+    delta_x: f32,
+    delta_y: f32,
+    #[serde(default)]
+    modifiers: u8,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -155,8 +170,10 @@ fn apply(
     js: &mut ObscuraJsRuntime,
     view: &mut CaptureRegion,
     command: Command,
-) -> Result<Option<String>> {
+) -> Result<Value> {
     match command {
+        Command::Inspect {} => return inspect::snapshot(js, *view),
+        Command::Input { event: Input::Wheel(event) } => return inspect::wheel(js, event),
         Command::Input { event } => {
             host(js, &format!("_host.input({});", json!(event)))?;
         }
@@ -179,12 +196,12 @@ fn apply(
             let png = js
                 .screenshot_prepared_region(capture)
                 .map_err(|_| "capture failed")?;
-            return Ok(Some(STANDARD.encode(png)));
+            return Ok(json!({"ok":true,"png":STANDARD.encode(png)}));
         }
         Command::Load { .. } => return Err("document already loaded"),
         Command::Stop {} => unreachable!(),
     }
-    Ok(None)
+    Ok(json!({"ok":true}))
 }
 
 // Bound reads before allocating the next buffer. Keep blocking stdin off
@@ -266,10 +283,7 @@ async fn session() -> Result<()> {
             return Err("command timeout");
         }
         idle = false;
-        match result? {
-            Some(png) => reply(json!({"ok":true,"png":png}))?,
-            None => reply(json!({"ok":true}))?,
-        }
+        reply(result?)?;
     }
 }
 

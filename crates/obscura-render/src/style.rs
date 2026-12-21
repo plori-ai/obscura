@@ -853,6 +853,13 @@ pub(crate) fn computed_overflow_axes(style: &LayoutStyle) -> (u8, u8) {
     (computed_x, computed_y)
 }
 
+pub(crate) fn wheel_axes(style: &LayoutStyle) -> (bool, bool) {
+    let (x, y) = computed_overflow_axes(style);
+    let enabled = |axis| matches!(axis, OVERFLOW_SCROLL | OVERFLOW_AUTO)
+        || (style.overflow_propagated_to_viewport && axis == OVERFLOW_VISIBLE);
+    (enabled(x), enabled(y))
+}
+
 pub(crate) fn recompute_overflow(style: &mut LayoutStyle) {
     // CSS Overflow computed-value coupling: if exactly one axis is scrollable,
     // `visible` on the other computes to `auto` and `clip` computes to

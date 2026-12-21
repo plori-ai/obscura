@@ -12,6 +12,7 @@
 pub(crate) mod fragments;
 pub(crate) mod float_contour;
 mod range;
+mod inspect;
 mod bidi;
 mod initial_letter;
 pub(crate) mod platform_fonts;

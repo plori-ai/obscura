@@ -34,3 +34,31 @@
     configurable: true, enumerable: true, get() { return ''; }, set: denyStorage,
   });
 }
+
+// The host supplies a native hit-test result. Keep the constructors and
+// dispatch path captured before the first document script runs.
+{
+  const Wheel = WheelEvent, Scroll = Event, later = setTimeout;
+  const dispatch = (target, event) =>
+    _host.__obscura_dispatchDomEvent(target, _host.__obscura_markTrusted(event));
+  _host.wheel = (id, x, y, deltaX, deltaY, modifiers) =>
+    dispatch(_wrapEl(id) || document.body || document, new Wheel('wheel', {
+      bubbles: true, cancelable: true, composed: true, view: globalThis,
+      clientX: x, clientY: y, deltaX, deltaY, deltaMode: 0,
+      altKey: !!(modifiers & 1), ctrlKey: !!(modifiers & 2),
+      metaKey: !!(modifiers & 4), shiftKey: !!(modifiers & 8)
+    }));
+  _host.wheelScrolled = ids => {
+    _host.__obscura_recompute_intersections?.();
+    later(() => {
+      for (const id of ids) {
+        if (id === null) {
+          dispatch(document, new Scroll('scroll'));
+          dispatch(globalThis, new Scroll('scroll'));
+        } else {
+          dispatch(_wrapEl(id), new Scroll('scroll'));
+        }
+      }
+    }, 0);
+  };
+}

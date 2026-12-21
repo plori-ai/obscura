@@ -49,6 +49,6 @@ pub use obscura_render::{
     screenshot_png_scrolled_at_animation_time_with_surface_color,
     screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources,
     validate_capture_region, AnimationSample, AnimationSampleMode, AnimationSampleTime,
-    CaptureError, CaptureRegion, CssMediaType, ImageRequestProfile, RenderResourceCache,
+    CaptureError, CaptureRegion, Rect, CssMediaType, ImageRequestProfile, RenderResourceCache,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,
 };
