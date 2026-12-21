@@ -60,7 +60,9 @@ fn author_face_precedes_installed_face_with_matching_descriptors() {
     );
     let prepared = prepare_dom(&tree, (300.0, 100.0), Some("https://example.test/render-repros/test.html"), &mut resources).unwrap();
     let rect = prepared.document_rect(tree.get_element_by_id("run").unwrap()).unwrap();
-    assert!((rect.width - 96.0).abs() < 0.01, "{rect:?}");
+    // Chrome on macOS measures four Liberation Mono advances at 40px.
+    let expected = if cfg!(target_os = "macos") { 96.015625 } else { 96.0 };
+    assert!((rect.width - expected).abs() < 0.01, "{rect:?}");
 }
 
 #[test]

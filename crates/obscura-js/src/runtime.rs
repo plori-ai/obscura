@@ -1414,7 +1414,11 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn execute_host_script(&mut self, _name: &str, source: &str) -> Result<(), String> {
         self.begin_javascript_task();
-        self.host_script("<host>", source.to_owned()).map(|_| ())
+        self.host_script("<host>", source.to_owned())?;
+        // These scripts replace classic script tasks. Deliver their queued
+        // callbacks before the embedder can sample the next animation frame.
+        self.runtime().v8_isolate().perform_microtask_checkpoint();
+        self.finish_heap_checked(Ok(()))
     }
 
     #[doc(hidden)]

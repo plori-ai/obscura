@@ -1001,7 +1001,15 @@ fn evaluate_tool_script(page: &mut Page, script: &str) -> Result<Value, String> 
 // Only engine-authored input actions use the private DOM helpers. Caller
 // values in those actions are always serialized as JSON literals.
 fn evaluate_input_action(page: &mut Page, script: &str) -> Result<Value, String> {
-    with_script_deadline(page, |page| page.js.as_mut().expect("evaluation runtime").evaluate_host(script))
+    let result = with_script_deadline(page, |page| {
+        page.js.as_mut().expect("evaluation runtime").evaluate_host(script)
+    })?;
+    // Each action returns "ok" or a specific error string. A thrown exception
+    // is represented by null in the expression evaluator.
+    if !result.is_string() {
+        return Err("JavaScript input action failed".into());
+    }
+    Ok(result)
 }
 
 fn with_script_deadline(page: &mut Page, run: impl FnOnce(&mut Page) -> Result<Value, String>) -> Result<Value, String> {

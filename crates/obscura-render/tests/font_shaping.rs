@@ -78,6 +78,10 @@ fn geometric_precision_changes_advances_for_an_inherited_web_font() {
         <span id=zeros>00000000</span><span id=ch></span></section>"#));
     let layout = obscura_render::prepare_dom(&tree, (400., 120.), None, &mut Default::default()).unwrap();
     let width = |id| layout.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
+    // macOS Chrome keeps fractional web-font advances for both modes.
+    #[cfg(target_os = "macos")]
+    assert_eq!(width("auto"), 85.578125);
+    #[cfg(not(target_os = "macos"))]
     if !std::env::var_os("FONTCONFIG_FILE").is_some_and(|path| std::path::Path::new(&path).ends_with("antialias-off.conf")) {
         assert_eq!(width("auto"), 87.);
     }

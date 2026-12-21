@@ -707,7 +707,9 @@ async fn clicking_a_hash_link_performs_same_document_navigation() {
     let result = evaluate(
         &mut ctx,
         5,
-        "JSON.stringify({hash: location.hash, changes: hashChanges})",
+        // Fragment navigation updates location synchronously, then queues
+        // hashchange. Observe the count after the queued task has run.
+        "new Promise(resolve => setTimeout(() => resolve(JSON.stringify({hash: location.hash, changes: hashChanges})), 0))",
         &sid,
     ).await;
     assert_eq!(result["result"]["value"], r##"{"hash":"#active","changes":1}"##);
