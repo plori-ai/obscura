@@ -1,12 +1,21 @@
+#[cfg(all(feature = "browser", feature = "isolated"))]
+compile_error!("isolated cannot be combined with the browser or stealth features");
+#[cfg(not(any(feature = "browser", feature = "isolated")))]
+compile_error!("select browser or isolated");
+
 mod animation_properties;
+#[cfg(feature = "browser")]
 mod audio;
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 pub use audio::VideoAudio;
 pub mod cdp_watchdog;
 pub mod frame;
+#[cfg(feature = "browser")]
 mod import_map;
+#[cfg(feature = "browser")]
 pub mod indexed_db;
 pub mod markdown;
+#[cfg(feature = "browser")]
 pub mod module_loader;
 pub mod ops;
 pub mod runtime;
@@ -14,10 +23,11 @@ pub mod v8_flags;
 mod write_stream;
 #[cfg(feature = "render")]
 mod view_transition;
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 mod webgl;
 
 #[cfg(test)]
+#[cfg(feature = "browser")]
 mod indexed_db_tests;
 #[cfg(test)]
 mod webcrypto_tests;

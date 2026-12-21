@@ -4,37 +4,45 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
+#[cfg(feature = "browser")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use deno_core::Extension;
 use deno_core::JsBuffer;
 use deno_core::OpState;
-use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
+#[cfg(feature = "browser")]
+use deno_core::{AsyncResult, Resource};
+use deno_core::{CancelFuture, CancelHandle};
 use deno_core::op2;
 use deno_core::v8;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
+#[cfg(feature = "browser")]
 use obscura_net::{
     CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
     SameSiteContext, same_site,
 };
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 use obscura_net::ResourceRequest;
+#[cfg(feature = "browser")]
 use tokio::sync::Mutex;
 
 #[cfg(feature = "render")]
 use serde::Deserialize;
 
+#[cfg(feature = "browser")]
 use crate::import_map::ImportMap;
 use crate::write_stream::DocumentWriteStream;
 
+#[cfg(feature = "browser")]
 pub type InterceptCallback = Arc<
     Mutex<
         Option<Box<dyn Fn(String, String, String) -> Option<(u16, String, String)> + Send + Sync>>,
     >,
 >;
 
+#[cfg(feature = "browser")]
 #[derive(Debug)]
 pub enum InterceptResolution {
     Continue {
@@ -73,6 +81,7 @@ pub enum InterceptResolution {
     },
 }
 
+#[cfg(feature = "browser")]
 pub struct InterceptedRequest {
     pub request_id: String,
     pub network_id: Option<String>,
@@ -86,6 +95,7 @@ pub struct InterceptedRequest {
     pub resolver: tokio::sync::oneshot::Sender<InterceptResolution>,
 }
 
+#[cfg(feature = "browser")]
 pub struct InterceptedResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
@@ -93,6 +103,7 @@ pub struct InterceptedResponse {
     pub emit_request_event: bool,
 }
 
+#[cfg(feature = "browser")]
 #[derive(Debug, Clone)]
 pub struct AuthenticationChallenge {
     pub source: String,
@@ -101,6 +112,7 @@ pub struct AuthenticationChallenge {
     pub realm: String,
 }
 
+#[cfg(feature = "browser")]
 #[derive(Clone)]
 struct BasicAuthHandler {
     tx: tokio::sync::mpsc::UnboundedSender<InterceptedRequest>,
@@ -109,6 +121,7 @@ struct BasicAuthHandler {
     resource_type: String,
 }
 
+#[cfg(feature = "browser")]
 impl BasicAuthHandler {
     async fn credentials(&self, url: &str, method: &str, headers: &HashMap<String, String>, challenge: &str) -> Option<String> {
         let (scheme, parameters) = challenge.split_once(' ')?;
@@ -126,6 +139,7 @@ impl BasicAuthHandler {
     }
 }
 
+#[cfg(feature = "browser")]
 pub fn next_subresource_interception_id() -> String {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     format!("subresource-{}", NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -138,6 +152,7 @@ pub struct CdpRequestPattern {
     pub resource_type: Option<String>,
 }
 
+#[cfg(feature = "browser")]
 pub fn matches_cdp_request_patterns(patterns: Option<&[CdpRequestPattern]>, url: &str, resource_type: &str) -> bool {
     let Some(patterns) = patterns else { return true; };
     patterns.iter().any(|pattern| {
@@ -147,6 +162,7 @@ pub fn matches_cdp_request_patterns(patterns: Option<&[CdpRequestPattern]>, url:
     })
 }
 
+#[cfg(feature = "browser")]
 #[derive(Clone)]
 pub struct CdpResponseHook {
     pub tx: tokio::sync::mpsc::UnboundedSender<InterceptedRequest>,
@@ -162,6 +178,7 @@ pub struct CdpResponseHook {
     pub sequence: Arc<std::sync::atomic::AtomicU32>,
 }
 
+#[cfg(feature = "browser")]
 #[async_trait::async_trait]
 impl obscura_net::interceptor::ResponseInterceptor for CdpResponseHook {
     async fn authenticate(&self, url: &url::Url, method: &str,
@@ -218,6 +235,7 @@ impl obscura_net::interceptor::ResponseInterceptor for CdpResponseHook {
     }
 }
 
+#[cfg(feature = "browser")]
 #[derive(Debug, Clone)]
 pub struct StoredNetworkResponseBody {
     pub body: String,
@@ -225,6 +243,7 @@ pub struct StoredNetworkResponseBody {
 }
 
 /// Retain transport bytes once; text decoding is only a DevTools presentation.
+#[cfg(feature = "browser")]
 #[derive(Debug, Clone)]
 pub enum CachedNetworkResponseBody {
     Raw { bytes: Vec<u8>, content_type: Option<String> },
@@ -233,6 +252,7 @@ pub enum CachedNetworkResponseBody {
     Encoded(StoredNetworkResponseBody),
 }
 
+#[cfg(feature = "browser")]
 impl CachedNetworkResponseBody {
     pub fn raw(bytes: &[u8], content_type: Option<&str>) -> Self {
         Self::Raw { bytes: bytes.to_vec(), content_type: content_type.map(str::to_string) }
@@ -344,6 +364,7 @@ pub struct NavigationTiming {
     origin: std::time::Instant,
     values: [u64; 10],
     /// The protocol the document arrived over; `None` without an HTTP response.
+    #[cfg(feature = "browser")]
     pub protocol: Option<obscura_net::identity::DocumentProtocol>,
 }
 
@@ -354,7 +375,11 @@ impl Default for NavigationTiming {
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1_000.0;
         let mut values = [0; 10];
         values[0] = time_origin as u64;
-        Self { time_origin, origin, values, protocol: None }
+        Self {
+            time_origin, origin, values,
+            #[cfg(feature = "browser")]
+            protocol: None,
+        }
     }
 }
 
@@ -390,10 +415,14 @@ impl NavigationTiming {
 /// Page so it crosses same-origin navigation without ever leaving the tab.
 ///
 /// This implementation retains insertion order for reproducible enumeration.
+#[cfg(feature = "browser")]
 const LOCAL_STORAGE_ORIGIN_LIMIT: usize = 5 * 1024 * 1024;
+#[cfg(feature = "browser")]
 const LOCAL_STORAGE_TOTAL_LIMIT: usize = 32 * 1024 * 1024;
+#[cfg(feature = "browser")]
 const LOCAL_STORAGE_ORIGIN_COUNT_LIMIT: usize = 256;
 
+#[cfg(feature = "browser")]
 #[derive(Clone, Default)]
 struct OriginStorageEntries {
     items: Vec<Arc<(String, String)>>,
@@ -401,6 +430,7 @@ struct OriginStorageEntries {
     bytes: usize,
 }
 
+#[cfg(feature = "browser")]
 #[derive(Default)]
 struct OriginStorageInner {
     origins: HashMap<String, Arc<OriginStorageEntries>>,
@@ -408,11 +438,13 @@ struct OriginStorageInner {
     changed: HashSet<String>,
 }
 
+#[cfg(feature = "browser")]
 #[derive(Default)]
 pub struct OriginStorage {
     inner: std::sync::Mutex<OriginStorageInner>,
 }
 
+#[cfg(feature = "browser")]
 impl OriginStorage {
     fn lock(&self) -> std::sync::MutexGuard<'_, OriginStorageInner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -676,20 +708,27 @@ pub struct ObscuraState {
     pub(crate) fingerprint_seed: Rc<Cell<Option<i32>>>,
     pub navigation_timing: NavigationTiming,
     pub blocked_urls: Vec<String>,
+    #[cfg(feature = "browser")]
     pub cookie_jar: Option<Arc<CookieJar>>,
     /// BrowserContext-scoped `localStorage`. Shared by every page of one
     /// context and keyed by origin, so a realm rebuild cannot lose it.
+    #[cfg(feature = "browser")]
     pub local_storage: Option<Arc<OriginStorage>>,
     /// Browsing-context-scoped `sessionStorage`. Owned by the Page and keyed by
     /// origin: an entry survives realm teardown on a same-origin navigation but
     /// never leaves the tab (issue #678).
+    #[cfg(feature = "browser")]
     pub session_storage: Option<Arc<OriginStorage>>,
+    #[cfg(feature = "browser")]
     pub indexed_db: Arc<crate::indexed_db::IndexedDbStorage>,
+    #[cfg(feature = "browser")]
     pub(crate) indexed_db_owner: Option<crate::indexed_db::IndexedDbOwner>,
+    #[cfg(feature = "browser")]
     pub http_client: Option<Arc<ObscuraHttpClient>>,
     /// The owning page's passive on_request/on_response callbacks (issue
     /// #408). Page-scoped, so scripted fetch()/XHR observation stays local to
     /// the page that registered it.
+    #[cfg(feature = "browser")]
     pub callbacks: Option<Arc<CallbackRegistry>>,
     /// When set (stealth mode), scripted fetch()/XHR is routed through the wreq
     /// client so the request carries the Chrome TLS fingerprint and client
@@ -706,6 +745,7 @@ pub struct ObscuraState {
     /// travels with `pending_navigation`, which carries the entry's URL, so
     /// the page can move its cursor instead of appending an entry.
     pub pending_history_traversal: Option<usize>,
+    #[cfg(feature = "browser")]
     pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     pub intercept_enabled: bool,
     pub handle_auth_requests: bool,
@@ -716,10 +756,13 @@ pub struct ObscuraState {
     /// `Fetch.enable` URL patterns. Only matching fetch()/XHR requests are
     /// sent to the interception channel; empty means every request.
     pub intercept_url_patterns: Vec<String>,
+    #[cfg(feature = "browser")]
     pub cdp_request_patterns: Option<std::sync::Arc<Vec<CdpRequestPattern>>>,
+    #[cfg(feature = "browser")]
     pub cdp_response_patterns: Option<std::sync::Arc<Vec<CdpRequestPattern>>>,
     pub intercept_page_id: String,
     /// Blob URL bytes and MIME types, shared by the page's realms.
+    #[cfg(feature = "browser")]
     pub blob_urls: HashMap<String, (String, Vec<u8>)>,
     // Queue of (binding_name, payload) calls made by page JS via the
     // `op_binding_called` op. Drained by the CDP layer after each dispatch
@@ -732,7 +775,9 @@ pub struct ObscuraState {
     pub pending_console_messages: VecDeque<String>,
     pub console_messages_enabled: bool,
     pub runtime_exception_counter: u64,
+    #[cfg(feature = "browser")]
     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
+    #[cfg(feature = "browser")]
     pub network_response_body_order: VecDeque<String>,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
@@ -919,6 +964,7 @@ pub struct ObscuraState {
     pub resolved_scroll: Option<(u64, obscura_render::ResolvedScrollState)>,
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
+    #[cfg(feature = "browser")]
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
     /// HTML's per-script "already started" flag.  This is native page state,
     /// rather than wrapper state, because it must survive moves and clones and
@@ -1053,15 +1099,18 @@ impl ObscuraState {
             self.render_media = self.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
             self.canvas_bytes = parent.canvas_bytes.clone();
         }
-        self.cookie_jar = parent.cookie_jar.clone();
-        // A frame shares its page's Web Storage Arcs. The ops key by the frame
-        // realm's own document URL, so a cross-origin frame still lands in its
-        // own bucket instead of the top document's.
-        self.local_storage = parent.local_storage.clone();
-        self.session_storage = parent.session_storage.clone();
-        self.indexed_db = parent.indexed_db.clone();
-        self.http_client = parent.http_client.clone();
-        self.callbacks = parent.callbacks.clone();
+        #[cfg(feature = "browser")]
+        {
+            self.cookie_jar = parent.cookie_jar.clone();
+            // A frame shares its page's Web Storage Arcs. The ops key by the frame
+            // realm's own document URL, so a cross-origin frame still lands in its
+            // own bucket instead of the top document's.
+            self.local_storage = parent.local_storage.clone();
+            self.session_storage = parent.session_storage.clone();
+            self.indexed_db = parent.indexed_db.clone();
+            self.http_client = parent.http_client.clone();
+            self.callbacks = parent.callbacks.clone();
+        }
         self.encoding = parent.encoding.clone();
         self.blocked_urls = parent.blocked_urls.clone();
         self.intercept_enabled = parent.intercept_enabled;
@@ -1099,19 +1148,28 @@ impl ObscuraState {
             fingerprint_seed: Rc::new(Cell::new(None)),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
+            #[cfg(feature = "browser")]
             cookie_jar: None,
+            #[cfg(feature = "browser")]
             local_storage: Some(Arc::new(OriginStorage::default())),
+            #[cfg(feature = "browser")]
             session_storage: Some(Arc::new(OriginStorage::default())),
+            #[cfg(feature = "browser")]
             indexed_db: Arc::new(crate::indexed_db::IndexedDbStorage::default()),
+            #[cfg(feature = "browser")]
             indexed_db_owner: None,
+            #[cfg(feature = "browser")]
             http_client: None,
+            #[cfg(feature = "browser")]
             callbacks: None,
             #[cfg(feature = "stealth")]
             stealth_client: None,
             pending_navigation: None,
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
+            #[cfg(feature = "browser")]
             intercept_tx: None,
+            #[cfg(feature = "browser")]
             blob_urls: HashMap::new(),
             intercept_enabled: false,
             handle_auth_requests: false,
@@ -1120,7 +1178,9 @@ impl ObscuraState {
             network_reporting_enabled: false,
             extra_http_headers: HashMap::new(),
             intercept_url_patterns: Vec::new(),
+            #[cfg(feature = "browser")]
             cdp_request_patterns: None,
+            #[cfg(feature = "browser")]
             cdp_response_patterns: None,
             intercept_page_id: String::new(),
             pending_binding_calls: Vec::new(),
@@ -1129,7 +1189,9 @@ impl ObscuraState {
             pending_console_messages: VecDeque::new(),
             console_messages_enabled: false,
             runtime_exception_counter: 0,
+            #[cfg(feature = "browser")]
             network_response_bodies: HashMap::new(),
+            #[cfg(feature = "browser")]
             network_response_body_order: VecDeque::new(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
@@ -1238,6 +1300,7 @@ impl ObscuraState {
             scroll_generation: 0,
             #[cfg(feature = "render")]
             resolved_scroll: None,
+            #[cfg(feature = "browser")]
             import_map: Rc::new(RefCell::new(ImportMap::default())),
             already_started_scripts: RefCell::new(HashSet::new()),
             write_stream: RefCell::new(None),
@@ -1341,6 +1404,7 @@ fn clone_script_subtree(source: &ObscuraState, destination: &ObscuraState, node:
     cloned
 }
 
+#[cfg(feature = "browser")]
 fn response_body_entry_limit() -> usize {
     std::env::var("OBSCURA_NETWORK_BODY_BUFFER_ENTRIES")
         .ok()
@@ -1348,6 +1412,7 @@ fn response_body_entry_limit() -> usize {
         .unwrap_or(128)
 }
 
+#[cfg(feature = "browser")]
 fn response_body_byte_limit() -> usize {
     std::env::var("OBSCURA_NETWORK_BODY_BUFFER_BYTES")
         .ok()
@@ -1355,6 +1420,7 @@ fn response_body_byte_limit() -> usize {
         .unwrap_or(2 * 1024 * 1024)
 }
 
+#[cfg(feature = "browser")]
 fn record_js_network_completion(
     state: &RefCell<OpState>,
     event: JsNetworkEvent,
@@ -1366,12 +1432,14 @@ fn record_js_network_completion(
     record_network_completion(&mut gs, event, body);
 }
 
+#[cfg(feature = "browser")]
 fn record_js_network_completion_bytes(state: &RefCell<OpState>, event: JsNetworkEvent, body: &[u8]) {
     record_js_network_completion(state, event, |event| CachedNetworkResponseBody::raw(
         body, event.response_headers.get("content-type").map(String::as_str),
     ));
 }
 
+#[cfg(feature = "browser")]
 pub(crate) fn record_network_completion(
     gs: &mut ObscuraState,
     event: JsNetworkEvent,
@@ -1391,6 +1459,7 @@ pub(crate) fn record_network_completion(
     push_js_network_event(gs, event);
 }
 
+#[cfg(feature = "browser")]
 fn push_js_network_event(gs: &mut ObscuraState, event: JsNetworkEvent) {
     gs.js_network_events.push(event);
     const MAX_JS_NETWORK_EVENTS: usize = 4096;
@@ -1400,6 +1469,7 @@ fn push_js_network_event(gs: &mut ObscuraState, event: JsNetworkEvent) {
     }
 }
 
+#[cfg(feature = "browser")]
 #[cfg(test)]
 mod retained_body_tests {
     use super::*;
@@ -1448,6 +1518,7 @@ mod retained_body_tests {
 /// read; it is far larger than `response_body_byte_limit()` (which only decides
 /// whether a body is *cached*) because real page fetches can be large.
 /// Configurable via `OBSCURA_FETCH_MAX_BODY_BYTES`.
+#[cfg(feature = "browser")]
 fn fetch_max_body_bytes() -> usize {
     std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
         .ok()
@@ -1459,6 +1530,7 @@ fn fetch_max_body_bytes() -> usize {
 /// both when the server advertises an oversized `Content-Length` and when the
 /// streamed chunks exceed the cap (a lying or chunked server). Streaming keeps
 /// a multi-GB response from ever being fully allocated.
+#[cfg(feature = "browser")]
 async fn read_body_capped(
     mut response: reqwest::Response,
     max: usize,
@@ -1486,19 +1558,24 @@ async fn read_body_capped(
     Ok(buf)
 }
 
+#[cfg(feature = "browser")]
 struct PageInFlightGuard(Arc<std::sync::atomic::AtomicU32>);
+#[cfg(feature = "browser")]
 impl Drop for PageInFlightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
+#[cfg(feature = "browser")]
 struct FetchCancelResource(Rc<CancelHandle>);
 
+#[cfg(feature = "browser")]
 impl Resource for FetchCancelResource {
     fn close(self: Rc<Self>) { self.0.cancel(); }
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_fetch_cancel_handle(state: &mut OpState) -> u32 {
     state.resource_table.add(FetchCancelResource(CancelHandle::new_rc()))
@@ -1525,12 +1602,14 @@ fn op_abort_signal_state<'s, 'i>(
 
 /// Dropping a request at any await boundary must emit one failure, including
 /// when cancelling the header future or the separately owned response body.
+#[cfg(feature = "browser")]
 pub(crate) struct FetchNetworkGuard {
     pub(crate) state: std::rc::Weak<RefCell<ObscuraState>>,
     pub(crate) event: Option<JsNetworkEvent>,
     pub(crate) cancel: Option<Rc<CancelHandle>>,
 }
 
+#[cfg(feature = "browser")]
 impl FetchNetworkGuard {
     fn fail_with(&mut self, error: &str) {
         let Some(mut event) = self.event.take() else { return; };
@@ -1544,6 +1623,7 @@ impl FetchNetworkGuard {
     }
 }
 
+#[cfg(feature = "browser")]
 impl Drop for FetchNetworkGuard {
     fn drop(&mut self) {
         let Some(mut event) = self.event.take() else { return; };
@@ -1563,12 +1643,14 @@ impl Drop for FetchNetworkGuard {
     }
 }
 
+#[cfg(feature = "browser")]
 struct FetchBodyResource {
     body: RefCell<Option<AsyncResult<Vec<u8>>>>,
     cancel: Rc<CancelHandle>,
     opaque: bool,
 }
 
+#[cfg(feature = "browser")]
 impl Resource for FetchBodyResource {
     fn close(self: Rc<Self>) {
         self.cancel.cancel();
@@ -1576,6 +1658,7 @@ impl Resource for FetchBodyResource {
     }
 }
 
+#[cfg(feature = "browser")]
 #[op2]
 #[buffer]
 async fn op_fetch_body(
@@ -1595,6 +1678,7 @@ async fn op_fetch_body(
     result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
 }
 
+#[cfg(feature = "browser")]
 async fn fetch_body_result(
     state: &RefCell<OpState>,
     mut metadata: serde_json::Value,
@@ -1620,10 +1704,12 @@ async fn fetch_body_result(
 /// `fetch()`/XHR and grow it without bound on the process heap (where V8's
 /// heap-limit guard never sees it). It only feeds the CLI's `--dump assets`
 /// listing, so keeping a bounded most-recent window is enough.
+#[cfg(feature = "browser")]
 const MAX_FETCHED_URLS: usize = 16384;
 
 /// Push `item` onto `list`, evicting the oldest entries so it never holds more
 /// than `max`. Mirrors the front-drain used for `js_network_events`.
+#[cfg(feature = "browser")]
 fn push_capped(list: &mut Vec<String>, item: String, max: usize) {
     list.push(item);
     if list.len() > max {
@@ -2519,7 +2605,7 @@ pub struct RenderResourceLoad {
     pub network_event: Option<Box<JsNetworkEvent>>,
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 #[derive(Clone)]
 pub(crate) struct RenderResourceFetcher {
     report_offline: bool,
@@ -2530,7 +2616,7 @@ pub(crate) struct RenderResourceFetcher {
     interception: Option<Arc<RenderResourceInterception>>,
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 struct RenderResourceInterception {
     tx: tokio::sync::mpsc::UnboundedSender<InterceptedRequest>,
     patterns: Vec<String>,
@@ -2540,7 +2626,7 @@ struct RenderResourceInterception {
     page_id: String,
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 impl RenderResourceFetcher {
     pub(crate) fn from_state(state: &ObscuraState) -> Self {
         Self {
@@ -2738,8 +2824,11 @@ pub struct RenderResourceEvent {
     pub response: RenderResourceResponse,
 }
 
+#[cfg(all(feature = "isolated", feature = "render"))]
+pub(crate) fn has_page_transport(_: &ObscuraState) -> bool { false }
+
 /// Whether this runtime is owned by a page with an asynchronous transport.
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 pub(crate) fn has_page_transport(state: &ObscuraState) -> bool {
     #[cfg(feature = "stealth")]
     {
@@ -2761,7 +2850,7 @@ pub(crate) fn has_page_transport(state: &ObscuraState) -> bool {
 #[cfg(feature = "render")]
 pub(crate) fn fresh_render_resources(state: &ObscuraState) -> obscura_render::RenderResourceCache {
     let mut cache = obscura_render::RenderResourceCache::default();
-    if has_page_transport(state) {
+    if cfg!(feature = "isolated") || has_page_transport(state) {
         cache.set_sync_loading_enabled(false);
         cache.set_document_scoped(true);
     }
@@ -3379,6 +3468,9 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
         return shared.borrow().navigation_timing.time_origin.to_string();
     }
     if cmd == "document_protocol" {
+        #[cfg(feature = "isolated")]
+        return "null".into();
+        #[cfg(feature = "browser")]
         return serde_json::to_string(&shared.borrow().navigation_timing.protocol).unwrap_or_else(|_| "null".into());
     }
     if cmd == "performance_timing" {
@@ -4829,6 +4921,7 @@ fn op_console_msg(
 // Fallback cache for runtimes that have no owning ObscuraHttpClient, such as
 // a standalone module loader. Browser pages use their context-scoped client
 // below so sequential V8 runtimes never share an async network pool (#453).
+#[cfg(feature = "browser")]
 static FETCH_CLIENT_CACHE: std::sync::OnceLock<
     std::sync::RwLock<std::collections::HashMap<String, reqwest::Client>>,
 > = std::sync::OnceLock::new();
@@ -4838,6 +4931,7 @@ static FETCH_CLIENT_CACHE: std::sync::OnceLock<
 /// loader for dynamic imports). Keyed by proxy URL ("" = direct).
 /// One client per distinct proxy, reused for every request, so the
 /// connection pool actually warms up.
+#[cfg(feature = "browser")]
 pub fn cached_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
     let key = proxy_url.unwrap_or("").to_string();
     let cache =
@@ -4854,6 +4948,7 @@ pub fn cached_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client,
     Ok(client)
 }
 
+#[cfg(feature = "browser")]
 fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
     // Redirects are followed manually below so each hop can be re-validated
     // against the same SSRF policy as the initial URL (GHSA-8v6v-g4rh-jmcm).
@@ -4890,6 +4985,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .map_err(|e| format!("failed to build reqwest::Client: {}", e))
 }
 
+#[cfg(feature = "browser")]
 fn fetch_timeout() -> std::time::Duration {
     let timeout_ms = std::env::var("OBSCURA_FETCH_TIMEOUT_MS")
         .ok()
@@ -4909,8 +5005,10 @@ fn fetch_timeout() -> std::time::Duration {
 /// The reqwest default of 10 does not apply here. The redirects are
 /// followed by hand in this file, one hop per loop iteration, so that
 /// each hop can be checked against the SSRF rules again.
+#[cfg(feature = "browser")]
 const FETCH_REDIRECT_LIMIT: usize = 20;
 
+#[cfg(feature = "browser")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FetchCredentials {
     Omit,
@@ -4918,6 +5016,7 @@ enum FetchCredentials {
     Include,
 }
 
+#[cfg(feature = "browser")]
 impl FetchCredentials {
     fn parse(value: &str) -> Self {
         match value {
@@ -4938,6 +5037,7 @@ impl FetchCredentials {
     }
 }
 
+#[cfg(feature = "browser")]
 fn request_origin(request_url: &str) -> Option<String> {
     url::Url::parse(request_url)
         .ok()
@@ -4946,6 +5046,7 @@ fn request_origin(request_url: &str) -> Option<String> {
 
 /// Fetch "append a request `Origin` header": cross-origin requests and any
 /// request whose method is neither GET nor HEAD carry the requester's origin.
+#[cfg(feature = "browser")]
 fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
     cross_origin || !matches!(method, "GET" | "HEAD")
 }
@@ -4956,6 +5057,7 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
 /// origin — matching browsers and the Fetch spec (a cross-origin redirect must
 /// not leak the caller's credentials). When a 301/302/303 downgrades the method
 /// to GET, the request-body headers are removed since the body is dropped.
+#[cfg(feature = "browser")]
 fn sanitize_redirect_headers(
     headers: &mut HashMap<String, String>,
     crosses_origin: bool,
@@ -4983,6 +5085,7 @@ fn sanitize_redirect_headers(
     }
 }
 
+#[cfg(feature = "browser")]
 fn cors_response_allows(
     credentials: FetchCredentials,
     page_origin: &str,
@@ -4996,10 +5099,12 @@ fn cors_response_allows(
     }
 }
 
+#[cfg(feature = "browser")]
 fn is_cors_safelisted_method(method: &reqwest::Method) -> bool {
     matches!(method.as_str(), "GET" | "HEAD" | "POST")
 }
 
+#[cfg(feature = "browser")]
 fn is_cors_unsafe_request_header_byte(byte: u8) -> bool {
     (byte < 0x20 && byte != b'\t')
         || matches!(
@@ -5020,6 +5125,7 @@ fn is_cors_unsafe_request_header_byte(byte: u8) -> bool {
         )
 }
 
+#[cfg(feature = "browser")]
 fn is_http_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -5041,6 +5147,7 @@ fn is_http_token_byte(byte: u8) -> bool {
         )
 }
 
+#[cfg(feature = "browser")]
 fn is_cors_safelisted_content_type(value: &str) -> bool {
     if value.bytes().any(is_cors_unsafe_request_header_byte) {
         return false;
@@ -5069,12 +5176,14 @@ fn is_cors_safelisted_content_type(value: &str) -> bool {
         || essence.eq_ignore_ascii_case("text/plain")
 }
 
+#[cfg(feature = "browser")]
 fn decimal_is_at_most(left: &str, right: &str) -> bool {
     let left = left.trim_start_matches('0');
     let right = right.trim_start_matches('0');
     left.len() < right.len() || (left.len() == right.len() && left <= right)
 }
 
+#[cfg(feature = "browser")]
 fn is_cors_safelisted_range(value: &str) -> bool {
     let Some(range) = value.strip_prefix("bytes=") else {
         return false;
@@ -5091,6 +5200,7 @@ fn is_cors_safelisted_range(value: &str) -> bool {
     end.is_empty() || decimal_is_at_most(start, end)
 }
 
+#[cfg(feature = "browser")]
 fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
     if value.len() > 128 {
         return false;
@@ -5117,6 +5227,7 @@ fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
 /// Return the sorted, lowercase header names that must be authorized by a
 /// CORS preflight. The aggregate safelist cap is observable only on unusual
 /// requests and does not add work to same-origin requests.
+#[cfg(feature = "browser")]
 fn cors_unsafe_request_header_names(headers: &HashMap<String, String>) -> Vec<String> {
     let mut unsafe_names = Vec::new();
     let mut safelist_value_size = 0usize;
@@ -5141,6 +5252,7 @@ fn cors_unsafe_request_header_names(headers: &HashMap<String, String>) -> Vec<St
     unsafe_names
 }
 
+#[cfg(feature = "browser")]
 fn parse_cors_header_list<'a>(
     headers: &'a reqwest::header::HeaderMap,
     name: &'static str,
@@ -5159,6 +5271,7 @@ fn parse_cors_header_list<'a>(
     Some(items)
 }
 
+#[cfg(feature = "browser")]
 fn preflight_allows_method(method: &reqwest::Method, allowed: &[&str], credentialed: bool) -> bool {
     is_cors_safelisted_method(method)
         || allowed
@@ -5166,6 +5279,7 @@ fn preflight_allows_method(method: &reqwest::Method, allowed: &[&str], credentia
             .any(|allowed| *allowed == method.as_str() || (*allowed == "*" && !credentialed))
 }
 
+#[cfg(feature = "browser")]
 fn preflight_allows_header(name: &str, allowed: &[&str], credentialed: bool) -> bool {
     allowed
         .iter()
@@ -5173,6 +5287,7 @@ fn preflight_allows_header(name: &str, allowed: &[&str], credentialed: bool) -> 
         || (!name.eq_ignore_ascii_case("authorization") && !credentialed && allowed.contains(&"*"))
 }
 
+#[cfg(feature = "browser")]
 fn visible_response_headers(
     headers: &HashMap<String, String>,
     cross_origin: bool,
@@ -5226,6 +5341,7 @@ fn visible_response_headers(
 /// Match a CDP `Fetch.enable` / `Network.setBlockedURLs` URL pattern, where
 /// `*` matches any run, `?` matches one character, and backslash escapes.
 /// Shared with the CDP layer so reported pauses match live interception.
+#[cfg(feature = "browser")]
 pub fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -5268,6 +5384,7 @@ pub fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
 
 /// Whether a scripted request is paused for the interception consumer. Like
 /// Chrome, only requests matching a `Fetch.enable` URL pattern pause.
+#[cfg(feature = "browser")]
 pub(crate) fn should_intercept_url(enabled: bool, patterns: &[String], url: &str) -> bool {
     enabled && (patterns.is_empty() || patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url)))
 }
@@ -5278,6 +5395,7 @@ pub(crate) fn should_intercept_url(enabled: bool, patterns: &[String], url: &str
 /// the bootstrap fetch layer prefers (`_base64ToUint8Array`) so a binary
 /// fulfilled body is delivered intact rather than `from_utf8_lossy`-corrupted.
 /// See #912.
+#[cfg(feature = "browser")]
 fn intercept_fulfill_response(
     status: u16,
     headers: HashMap<String, String>,
@@ -5307,11 +5425,13 @@ fn intercept_fulfill_response(
     })
 }
 
+#[cfg(feature = "browser")]
 enum FetchHopResponse {
     Raw(reqwest::Response),
     Intercepted(obscura_net::interceptor::ResponseInterception),
 }
 
+#[cfg(feature = "browser")]
 impl FetchHopResponse {
     fn status(&self) -> u16 {
         match self { Self::Raw(response) => response.status().as_u16(), Self::Intercepted(response) => response.status }
@@ -5324,6 +5444,7 @@ impl FetchHopResponse {
     }
 }
 
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -5355,6 +5476,7 @@ async fn op_fetch_url(
     }
 }
 
+#[cfg(feature = "browser")]
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum FetchOptions {
@@ -5362,9 +5484,10 @@ enum FetchOptions {
     Cancelable { cancel_rid: u32, destination: String },
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 pub(crate) struct VideoDocument(pub url::Url);
 
+#[cfg(feature = "browser")]
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -6211,6 +6334,7 @@ async fn fetch_url_inner(
 /// Assemble a `Response` for the on_response interception callbacks from the
 /// parts op_fetch_url already holds. Navigation gets a Response straight from
 /// the http client, but the JS fetch path builds the pieces itself.
+#[cfg(feature = "browser")]
 fn fetch_response(
     url: &str,
     status: u16,
@@ -6232,6 +6356,7 @@ fn fetch_response(
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
 /// handling lives inside StealthHttpClient::send_single, which shares the
 /// context jar. Request identity and destination survive transport selection.
+#[cfg(feature = "browser")]
 #[cfg(feature = "stealth")]
 async fn stealth_fetch_all(
     state: Rc<RefCell<OpState>>,
@@ -6530,6 +6655,7 @@ pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
     pattern.ends_with('*') || remainder.is_empty()
 }
 
+#[cfg(feature = "browser")]
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8039,6 +8165,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "browser")]
 pub fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(), String> {
     let scheme = url.scheme();
     // file:// is denied by default here, matching Page.navigate /
@@ -8093,6 +8220,7 @@ pub fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result
     Ok(())
 }
 
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_get_cookies(scope: &mut v8::PinScope, state: &OpState) -> String {
@@ -8132,6 +8260,7 @@ fn storage_origin(state: &ObscuraState) -> std::cell::Ref<'_, str> {
     std::cell::Ref::map(state.storage_origin_cache.borrow(), |cache| cache.origin.as_str())
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_storage_access(scope: &mut v8::PinScope, state: &OpState) -> bool {
     let gs = realm_state(scope, state);
@@ -8140,6 +8269,7 @@ fn op_storage_access(scope: &mut v8::PinScope, state: &OpState) -> bool {
     &*origin != "null"
 }
 
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &str, #[string] payload: &str) -> String {
@@ -8158,12 +8288,14 @@ fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &s
     result.to_string()
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 #[number]
 fn op_indexed_db_task(state: &OpState) -> u64 {
     state.borrow::<SharedState>().borrow().animation_task_generation
 }
 
+#[cfg(feature = "browser")]
 fn origin_storage_command(
     storage: &Option<Arc<OriginStorage>>,
     origin: &str,
@@ -8201,6 +8333,7 @@ fn origin_storage_command(
 /// `localStorage` backend. Returns JSON: an array of `[key, value]` pairs for
 /// "snapshot", a string or null for "get", and a boolean for the mutations so
 /// the shim can raise `QuotaExceededError` exactly where a browser would.
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_local_storage(
@@ -8223,6 +8356,7 @@ fn op_local_storage(
 }
 
 /// `sessionStorage` backend, page-scoped in exactly the same way.
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_session_storage(
@@ -8244,6 +8378,7 @@ fn op_session_storage(
     )
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_set_cookie(scope: &mut v8::PinScope, state: &OpState, #[string] cookie_str: &str) {
     let gs = realm_state(scope, state);
@@ -8273,6 +8408,7 @@ fn navigation_state(state: &OpState, frame_id: u32) -> Option<SharedState> {
 
 /// `"documentStart,current,length"` of the session history; length is 0 when
 /// this realm has none.
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_session_history(state: &OpState, frame_id: u32) -> String {
@@ -8284,6 +8420,7 @@ fn op_session_history(state: &OpState, frame_id: u32) -> String {
 
 /// Queue a traversal to another document's session history entry. Returns
 /// false when the index is out of range.
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
     let Some(gs) = navigation_state(state, frame_id) else { return false; };
@@ -8302,6 +8439,7 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
 // that frame, also when another realm calls it: the page can run
 // `iframe.contentWindow.location.replace(url)`, and the running context is
 // then the page's, not the frame's (see `frame_state`).
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_navigate(
     state: &OpState,
@@ -8320,6 +8458,7 @@ fn op_navigate(
     gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string()));
 }
 
+#[cfg(feature = "browser")]
 fn frame_message_queue_entry_limit() -> usize {
     std::env::var("OBSCURA_FRAME_MESSAGE_QUEUE_ENTRIES")
         .ok()
@@ -8327,6 +8466,7 @@ fn frame_message_queue_entry_limit() -> usize {
         .unwrap_or(4096)
 }
 
+#[cfg(feature = "browser")]
 fn frame_message_queue_byte_limit() -> usize {
     std::env::var("OBSCURA_FRAME_MESSAGE_QUEUE_BYTES")
         .ok()
@@ -8344,6 +8484,7 @@ fn frame_message_queue_byte_limit() -> usize {
 // without bound in the one place the heap-limit guard cannot see. Over the cap
 // the newest message is dropped, keeping the earlier traffic that a widget
 // handshake actually depends on.
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_post_frame_message(
     scope: &mut v8::PinScope,
@@ -8417,12 +8558,15 @@ async fn op_sleep(state: Rc<RefCell<OpState>>, #[number] millis: u64, frame_id: 
     sleep.or_cancel(cancel).await.is_ok()
 }
 
+#[cfg(feature = "browser")]
 const MAX_PENDING_FRAME_DOCUMENTS: usize = 64;
+#[cfg(feature = "browser")]
 const MAX_PENDING_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 // Hands a fetched frame document to the host and returns the id the frame will
 // have. The realm itself is built later, by whoever owns the runtime. A zero
 // id means the bounded native queue refused the document.
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_frame_document_ready(
     scope: &mut v8::PinScope,
@@ -8674,6 +8818,7 @@ pub fn max_live_frames() -> usize {
 /// reentrant: the initialize callback synchronously bootstraps the child
 /// frame and invokes other ops (e.g. op_dom); without this flag deno_core's
 /// re-entrancy check aborts the whole process.
+#[cfg(feature = "browser")]
 #[op2(reentrant)]
 fn op_initial_frame(
     scope: &mut v8::PinScope,
@@ -8749,6 +8894,15 @@ fn op_initial_frame(
         registry.borrow_mut().own_frame(frame_id, &parent_state, NodeId::new(owner_node));
         registry.borrow_mut().register(handle.clone(), frame_id, Rc::new(RefCell::new(child)));
         let window = context.global(scope);
+        {
+            // A nested sandbox may have a different token from the main
+            // context that owns this op. Read the handoff in the new realm.
+            let scope = &mut v8::ContextScope::new(scope, context);
+            if crate::runtime::retain_host(scope, window).is_none() {
+                registry.borrow_mut().forget(&handle);
+                return 0;
+            }
+        }
         let id = v8::Integer::new_from_unsigned(scope, frame_id);
         let receiver = v8::undefined(scope);
         let opaque_value = v8::Boolean::new(scope, opaque);
@@ -8889,6 +9043,7 @@ fn posted_task_owner(state: &OpState, frame_id: u32) -> Option<SharedState> {
 // Records a binding call from page JS. The CDP layer drains this queue
 // after every dispatch and emits one `Runtime.bindingCalled` event per
 // entry, that's how puppeteer's `page.exposeFunction` callbacks fire.
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_binding_called(state: &OpState, #[string] name: &str, #[string] payload: &str) {
     let gs = state.borrow::<SharedState>().clone();
@@ -8920,12 +9075,14 @@ fn op_subtle_digest(#[string] algorithm: &str, #[buffer] data: &[u8]) -> Vec<u8>
 
 /// Lazily mint an ECDSA certificate for a peer connection. Keep this op
 /// panic-safe because it runs inside V8's FFI frame.
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_rtc_certificate() -> String {
     std::panic::catch_unwind(generate_rtc_certificate).ok().flatten().unwrap_or_default()
 }
 
+#[cfg(feature = "browser")]
 fn generate_rtc_certificate() -> Option<String> {
     use sha2::Digest as _;
     let generated = rcgen::generate_simple_self_signed(Vec::<String>::new()).ok()?;
@@ -9499,17 +9656,25 @@ fn op_url_parse(#[string] href: &str, #[string] base: &str, #[string] encoding: 
         let parsed = (|| {
             let base = (!base.is_empty()).then(|| url::Url::parse(base)).transpose()?;
             let options = url::Url::options().base_url(base.as_ref());
-            let Some(label) = encoding else { return options.parse(href); };
-            let encode: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> = &|part| std::borrow::Cow::Owned(
-                obscura_net::url_encode_query(part, &label, true)
-                    .unwrap_or_else(|| part.to_string()).into_bytes()
-            );
-            let stripped;
-            let href = if href.contains(['\t', '\r', '\n']) {
-                stripped = href.replace(['\t', '\r', '\n'], "");
-                &stripped
-            } else { href };
-            options.encoding_override(Some(encode)).parse(href)
+            #[cfg(feature = "isolated")]
+            {
+                let _ = encoding;
+                options.parse(href)
+            }
+            #[cfg(feature = "browser")]
+            {
+                let Some(label) = encoding else { return options.parse(href); };
+                let encode: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> = &|part| std::borrow::Cow::Owned(
+                    obscura_net::url_encode_query(part, &label, true)
+                        .unwrap_or_else(|| part.to_string()).into_bytes()
+                );
+                let stripped;
+                let href = if href.contains(['\t', '\r', '\n']) {
+                    stripped = href.replace(['\t', '\r', '\n'], "");
+                    &stripped
+                } else { href };
+                options.encoding_override(Some(encode)).parse(href)
+            }
         })();
         match parsed {
             Ok(u) => url_components(&u).to_string(),
@@ -9684,6 +9849,7 @@ fn op_document_domain_candidate(#[string] current: &str, #[string] input: &str) 
     }
 }
 
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_add_import_map(
@@ -9712,7 +9878,10 @@ fn op_add_import_map(
 #[op2]
 #[string]
 fn op_encoding_for_label(#[string] label: &str) -> String {
-    obscura_net::label_name(label).unwrap_or_default()
+    #[cfg(feature = "isolated")]
+    { encoding_rs::Encoding::for_label(label.as_bytes()).map(|e| e.name().to_ascii_lowercase()).unwrap_or_default() }
+    #[cfg(feature = "browser")]
+    { obscura_net::label_name(label).unwrap_or_default() }
 }
 
 /// Decode bytes with a legacy/explicit encoding via encoding_rs. Returns
@@ -9726,7 +9895,18 @@ fn op_text_decode(
     fatal: bool,
     ignore_bom: bool,
 ) -> String {
-    match obscura_net::decode_with_label(label, bytes, fatal, ignore_bom) {
+    #[cfg(feature = "browser")]
+    let decoded = obscura_net::decode_with_label(label, bytes, fatal, ignore_bom);
+    #[cfg(feature = "isolated")]
+    let decoded = encoding_rs::Encoding::for_label(label.as_bytes()).and_then(|encoding| {
+        let (text, errors) = if ignore_bom {
+            encoding.decode_without_bom_handling(bytes)
+        } else {
+            encoding.decode_with_bom_removal(bytes)
+        };
+        (!(fatal && errors)).then(|| text.into_owned())
+    });
+    match decoded {
         Some(s) => serde_json::json!({ "ok": true, "v": s }).to_string(),
         None => "{\"ok\":false}".to_string(),
     }
@@ -9820,7 +10000,7 @@ fn op_linked_font_faces<'s, 'i>(
     v8::Array::new_with_elements(scope, &entries)
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 #[op2]
 async fn op_load_linked_font(
     state: Rc<RefCell<OpState>>, #[cppgc] sources: &LinkedFontSources, frame_id: u32,
@@ -9831,13 +10011,13 @@ async fn op_load_linked_font(
     false
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 #[op2]
 async fn op_load_font_url(state: Rc<RefCell<OpState>>, #[string] source: String, frame_id: u32) -> bool {
     load_font_source(&state, &source, frame_id).await
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 async fn load_font_source(state: &Rc<RefCell<OpState>>, source: &str, frame_id: u32) -> bool {
     if source.starts_with("data:") {
         if source.len() > 12 * 1024 * 1024 { return false; }
@@ -10103,7 +10283,7 @@ fn op_canvas_measure(state: &OpState, frame_id: u32, #[serde] text: obscura_rend
     })).ok().flatten().unwrap_or_default()
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 pub(crate) fn canvas_response_origin(document: Option<&url::Url>, request: &url::Url, response: &obscura_net::Response) -> Option<String> {
     if request.scheme() == "file" && request == &response.url && response.redirected_from.is_empty() {
         return document.filter(|doc| doc.scheme() == "file").map(|doc| doc.as_str().to_owned());
@@ -10183,8 +10363,16 @@ pub(crate) fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> b
     connected
 }
 
+#[cfg(feature = "isolated")]
+#[op2]
+#[string]
+fn op_identity() -> String {
+    r#"{"userAgent":"Obscura","platform":"","languages":["en-US"],"brands":[],"fullVersionList":[],"uaPlatform":"","uaPlatformVersion":"","uaFullVersion":"","architecture":"","bitness":"","hardwareConcurrency":1,"deviceMemory":1,"onLine":false,"pdfViewer":false}"#.into()
+}
+
 /// The engine identity a page reads (`navigator` and its user-agent data),
 /// with the network state at the time of the call.
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_identity() -> String {
@@ -10237,6 +10425,12 @@ fn op_heap_sizes(scope: &mut v8::PinScope) -> String {
     ]).to_string()
 }
 
+#[cfg(feature = "isolated")]
+#[op2]
+#[string]
+fn op_frame_preload_scripts() -> String { "[]".into() }
+
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 fn op_frame_preload_scripts(state: &OpState) -> String {
@@ -10249,6 +10443,7 @@ fn op_frame_preload_scripts(state: &OpState) -> String {
     })
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_blob_url_register(state: &mut OpState, #[string] url: String, #[string] mime: String, #[buffer] bytes: &[u8]) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10261,6 +10456,7 @@ fn op_blob_url_register(state: &mut OpState, #[string] url: String, #[string] mi
     })).unwrap_or(false)
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_blob_url_revoke(state: &mut OpState, #[string] url: String) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10447,6 +10643,7 @@ fn op_svg_path_metrics(#[string] data: &str, distance: f64) -> Vec<f64> {
     })).unwrap_or_default()
 }
 
+#[cfg(feature = "browser")]
 #[op2(fast)]
 fn op_connect_frame(state: &OpState, parent_frame_id: u32, node_id: u32) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10575,8 +10772,11 @@ pub fn build_extension() -> Extension {
         op_runtime_events_enabled(),
         op_console_msg(),
         op_report_browser_exception(),
+        #[cfg(feature = "browser")]
         op_fetch_url(),
+        #[cfg(feature = "browser")]
         op_blob_url_register(),
+        #[cfg(feature = "browser")]
         op_blob_url_revoke(),
         op_svg_path_metrics(),
         op_canvas_path(),
@@ -10593,34 +10793,52 @@ pub fn build_extension() -> Extension {
         op_matrix_scale(),
         op_matrix_skew(),
         op_matrix_point(),
+        #[cfg(feature = "browser")]
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
+        #[cfg(feature = "browser")]
         op_fetch_body(),
+        #[cfg(feature = "browser")]
         op_get_cookies(),
+        #[cfg(feature = "browser")]
         op_set_cookie(),
+        #[cfg(feature = "browser")]
         op_storage_access(),
+        #[cfg(feature = "browser")]
         op_indexed_db(),
+        #[cfg(feature = "browser")]
         op_indexed_db_task(),
+        #[cfg(feature = "browser")]
         op_local_storage(),
+        #[cfg(feature = "browser")]
         op_session_storage(),
+        #[cfg(feature = "browser")]
         op_navigate(),
+        #[cfg(feature = "browser")]
         op_session_history(),
+        #[cfg(feature = "browser")]
         op_history_traverse(),
+        #[cfg(feature = "browser")]
         op_frame_document_ready(),
         op_fingerprint_seed(),
+        #[cfg(feature = "browser")]
         op_initial_frame(),
+        #[cfg(feature = "browser")]
         op_connect_frame(),
         op_frame_context(),
         op_frame_relation(),
         op_frame_name(),
         op_document_realm_member(),
         op_register_document_realm(),
+        #[cfg(feature = "browser")]
         op_post_frame_message(),
         op_sleep(),
         op_async_runtime_available(),
         op_posted_task(),
         op_posted_task_generation(),
+        #[cfg(feature = "browser")]
         op_binding_called(),
+        #[cfg(feature = "browser")]
         op_rtc_certificate(),
         op_subtle_digest(),
         op_subtle_hmac(),
@@ -10637,6 +10855,7 @@ pub fn build_extension() -> Extension {
         op_url_set(),
         op_url_resolve(),
         op_document_domain_candidate(),
+        #[cfg(feature = "browser")]
         op_add_import_map(),
         op_encoding_for_label(),
         op_text_decode(),
@@ -10647,12 +10866,16 @@ pub fn build_extension() -> Extension {
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
+        #[cfg(feature = "browser")]
         ops.push(op_load_font_url());
         ops.push(op_linked_font_faces());
+        #[cfg(feature = "browser")]
         ops.push(op_load_linked_font());
         ops.push(op_document_text_fonts());
         ops.push(op_font_x_height());
+        #[cfg(feature = "browser")]
         ops.push(crate::webgl::op_video_webgl_factory());
+        #[cfg(feature = "browser")]
         ops.push(crate::webgl::op_video_webgl());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
@@ -10743,6 +10966,7 @@ pub fn build_extension() -> Extension {
     ops.push(op_frame_preload_scripts());
     ops.push(op_identity());
     ops.push(op_heap_sizes());
+    #[cfg(feature = "browser")]
     ops.extend(crate::audio::ops());
     Extension {
         name: "obscura_dom",
@@ -11692,7 +11916,7 @@ fn load_image_metadata_without_page_transport(gs: &mut ObscuraState, node_id: No
     image_metadata_json(current_src, density, true, dimensions).to_string()
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 fn finish_async_image_metadata(
     shared: &SharedState,
     node_id: NodeId,
@@ -11735,11 +11959,20 @@ fn op_image_queue_active(state: &OpState, frame_id: u32, active: bool) -> Result
     Ok(())
 }
 
+#[cfg(all(feature = "isolated", feature = "render"))]
+#[op2]
+#[string]
+async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id: u32) -> String {
+    let shared = frame_state(&state.borrow(), frame_id);
+    let mut state = shared.borrow_mut();
+    load_image_metadata_without_page_transport(&mut state, NodeId::new(nid))
+}
+
 /// Load HTMLImageElement bytes through the owning page's async transport.
 /// Network runs after every RefCell borrow is released, requests for the same
 /// navigation/URL/profile share one fetch, and completion revalidates both the
 /// document identity and responsive candidate before exposing lifecycle state.
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 #[op2]
 #[string]
 async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id: u32) -> String {
@@ -12963,4 +13196,28 @@ fn op_scroll_to(state: &OpState, x: f64, y: f64, frame_id: u32) -> String {
     sample_live_document_animations(&mut gs);
     let (x, y) = clamp_scroll_offset_for_geometry(&mut gs, (x as f32, y as f32));
     format!("{{\"x\":{},\"y\":{}}}", x, y)
+}
+
+#[cfg(all(test, feature = "isolated"))]
+#[test]
+fn isolated_runtime_registers_document_ops_without_browser_transports() {
+    let extension = build_extension();
+    let names: HashSet<_> = extension.ops.iter().map(|op| op.name).collect();
+    for required in ["op_dom", "op_svg_path_metrics", "op_sleep"] {
+        assert!(names.contains(required), "missing {required}");
+    }
+    #[cfg(feature = "render")]
+    assert!(names.contains("op_canvas_draw"));
+    for unavailable in [
+        "op_fetch_url", "op_fetch_cancel_handle", "op_fetch_body", "op_add_import_map",
+        "op_get_cookies", "op_set_cookie", "op_storage_access", "op_local_storage",
+        "op_blob_url_register", "op_blob_url_revoke",
+        "op_session_storage", "op_indexed_db", "op_indexed_db_task", "op_navigate",
+        "op_session_history", "op_history_traverse", "op_frame_document_ready",
+        "op_initial_frame", "op_connect_frame", "op_post_frame_message", "op_binding_called",
+        "op_rtc_certificate", "op_load_font_url", "op_load_linked_font",
+    ] {
+        assert!(!names.contains(unavailable), "unexpected {unavailable}");
+    }
+    assert!(!names.iter().any(|name| name.starts_with("op_audio_") || name.starts_with("op_video_")));
 }

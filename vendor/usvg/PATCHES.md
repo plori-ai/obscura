@@ -1,5 +1,6 @@
 # Downstream patches
 
+- SVG text honors inherited tabular digits and splits shaping runs where the OpenType `tnum` setting changes.
 - SVG text includes trailing CSS tracking in an anchored chunk. Glyph positions, character ranges, and bounding boxes use the tracked advances. Negative tracking retains glyphs and permits backwards pen movement.
 - Text shaping splits at spacing and font changes. Nonzero letter spacing disables optional common and contextual ligatures.
 - SVG text lengths are applied to the character ranges of the owning elements before anchoring. Spacing adjustments change placement. Glyph scaling adjusts advances, outlines, and interior relative offsets.

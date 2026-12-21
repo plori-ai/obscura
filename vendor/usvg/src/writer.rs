@@ -1527,6 +1527,10 @@ fn write_span(
         xml.write_svg_attribute(AId::LengthAdjust, "spacingAndGlyphs");
     }
 
+    if span.tabular_nums {
+        xml.write_svg_attribute(AId::FontVariantNumeric, "tabular-nums");
+    }
+
     if span.small_caps {
         xml.write_svg_attribute(AId::FontVariant, "small-caps");
     }

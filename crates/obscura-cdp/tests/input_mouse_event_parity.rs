@@ -765,3 +765,35 @@ async fn radio_release_selects_only_the_target_in_its_group() {
         "the newly selected radio alone receives activation events"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn moving_between_svg_marks_crosses_only_changed_boundaries() {
+    let (mut ctx, sid) = setup().await;
+    evaluate(&mut ctx, 2, r#"(() => {
+        document.body.innerHTML = '<svg width="200" height="100"><g id="chart"><rect id="a" width="80" height="80"/><rect id="b" x="100" width="80" height="80"/></g></svg>';
+        globalThis.moves = [];
+        for (const node of document.querySelectorAll('g,rect')) {
+            for (const type of ['pointerover','pointerenter','pointermove','pointerout','pointerleave',
+                                'mouseover','mouseenter','mousemove','mouseout','mouseleave','pointerdown','mousedown']) {
+                node.addEventListener(type, e => {
+                    if (e.target !== node) return;
+                    moves.push([type, node.id, e.relatedTarget?.id || '-', e.buttons, e.isTrusted].join('/'));
+                });
+            }
+        }
+    })()"#, &sid).await;
+    for (id, kind, x) in [(3, "mouseMoved", 30), (4, "mouseMoved", 130),
+                          (5, "mouseMoved", 135), (6, "mousePressed", 135)] {
+        cdp(&mut ctx, id, "Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": 30}), &sid).await;
+    }
+    let log = evaluate(&mut ctx, 7, "moves", &sid).await;
+    assert_eq!(log["result"]["value"], json!([
+        "pointerover/a/-/0/true", "pointerenter/chart/-/0/true", "pointerenter/a/-/0/true",
+        "mouseover/a/-/0/true", "mouseenter/chart/-/0/true", "mouseenter/a/-/0/true",
+        "pointermove/a/-/0/true", "mousemove/a/-/0/true",
+        "pointerout/a/b/0/true", "pointerleave/a/b/0/true", "pointerover/b/a/0/true", "pointerenter/b/a/0/true",
+        "mouseout/a/b/0/true", "mouseleave/a/b/0/true", "mouseover/b/a/0/true", "mouseenter/b/a/0/true",
+        "pointermove/b/-/0/true", "mousemove/b/-/0/true", "pointermove/b/-/0/true", "mousemove/b/-/0/true",
+        "pointerdown/b/-/1/true", "mousedown/b/-/1/true"
+    ]));
+}

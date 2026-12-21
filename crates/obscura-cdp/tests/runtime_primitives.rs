@@ -54,6 +54,6 @@ async fn primitive_results_keep_their_types_without_retaining_handles() {
         }
     }
     let page = ctx.get_session_page_mut(&session_id).unwrap();
-    assert_eq!(page.evaluate("Object.keys(globalThis.__obscura_objects).length"), json!(0.0),
+    assert_eq!(page.evaluate_host("Object.keys(_host.__obscura_objects).length"), json!(0.0),
         "primitive results have no client handle to release and must not stay rooted");
 }

@@ -925,9 +925,12 @@ mod tests {
         assert_eq!(before, 4);
         assert!(crate::raster::Class::ColorFilters.backend() == crate::raster::Backend::Skia);
         let after = unsafe { HIGHP_STRIDE };
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let level3 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("f16c") && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let level3 = false;
         assert_eq!(after >= 8, level3);
     }
 

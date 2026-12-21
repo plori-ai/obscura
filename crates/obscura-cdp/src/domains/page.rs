@@ -1413,7 +1413,7 @@ async fn do_navigate(
         let loader_id = format!("loader-{}", uuid::Uuid::new_v4());
         let previous_document = page.with_dom(|dom| dom.form_cache_generation_handle());
 
-        // Preloads (addBinding shims, addScriptToEvaluateOnNewDocument sources)
+        // Preloads (addScriptToEvaluateOnNewDocument sources)
         // must run BEFORE the page's own scripts (CDP contract). Hand them to
         // the page so navigate_single can inject them at the right point.
         page.set_preload_scripts(preload_scripts);
@@ -1557,7 +1557,7 @@ pub async fn handle(
             if ctx.pending_beforeunload_close.contains_key(&target_id) { return Ok(json!({})); }
             let confirmation = if page.has_js() {
                 ctx.get_session_page_mut(session_id).ok_or("No page for session")?
-                    .evaluate("globalThis.__obscura_fireBeforeUnload()")
+                    .evaluate_host("_host.__obscura_fireBeforeUnload()")
                     .as_bool().ok_or("Could not run beforeunload handlers")?
             } else { false };
             if confirmation {

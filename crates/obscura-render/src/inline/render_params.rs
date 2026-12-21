@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn web_font_advances_are_the_hinters_rounded_advances() {
+    fn web_font_advances_match_platform_chrome() {
         let font = super::super::WebFont {
             descriptors: None,
             ranges: None,
@@ -191,8 +191,13 @@ mod tests {
             italic: None,
         };
         let mut engine = super::super::TextEngine::new_with_web_fonts(&[font]);
-        // Widths Chrome 152 reports for this file loaded with @font-face (headless shell, scale factor 1).
-        for (size, chrome) in [(9.0, 140.0), (13.0, 195.0), (16.5, 251.0), (17.0, 251.0), (23.7, 356.0), (28.0, 422.0), (40.0, 591.0), (97.0, 1444.0)] {
+        // Max-content widths with this file loaded through @font-face at scale factor 1.
+        #[cfg(target_os = "macos")]
+        let widths = [(9.0, 133.90625), (13.0, 193.40625), (16.5, 245.484375), (17.0, 252.921875),
+            (23.7, 352.59375), (28.0, 416.5625), (40.0, 595.078125), (97.0, 1443.078125)];
+        #[cfg(not(target_os = "macos"))]
+        let widths = [(9.0, 140.0), (13.0, 195.0), (16.5, 251.0), (17.0, 251.0), (23.7, 356.0), (28.0, 422.0), (40.0, 591.0), (97.0, 1444.0)];
+        for (size, chrome) in widths {
             assert_eq!(shaped_width(&mut engine, "Probe", size), chrome, "{size}px");
             // Chrome shapes across spaces, so wrapping white space gives the same width.
             assert_eq!(shaped_width_with(&mut engine, "Probe", size, crate::WhiteSpace::Normal), chrome, "{size}px, normal white space");

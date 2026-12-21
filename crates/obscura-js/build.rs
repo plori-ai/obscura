@@ -3,6 +3,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
+    println!("cargo:rerun-if-changed=js/input.js");
+    println!("cargo:rerun-if-changed=js/isolated.js");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/audio.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
@@ -29,9 +31,45 @@ fn main() {
     let host = std::env::var("HOST").unwrap_or_default();
     let is_cross = target != host;
 
-    let bootstrap_source = include_str!("js/bootstrap.js")
-        .replace("/* EMBEDDED_MODULES */", concat!(include_str!("js/indexed_db.js"), "\n", include_str!("js/canvas.js"), "\n", include_str!("js/svg_geometry.js"), "\n", include_str!("js/geometry.js"), "\n", include_str!("js/dom_matrix.js"), "\n", include_str!("js/css_typed_om.js"), "\n", include_str!("js/html_reflection.js"), "\n", include_str!("js/form_validation.js"), "\n", include_str!("js/view_transition.js"), "\n", include_str!("js/scroll_timeline.js"), "\n", include_str!("js/timeline_trigger.js"), "\n", include_str!("js/shadow_events.js"), "\n", include_str!("js/adoption.js"), "\n", include_str!("js/audio.js"), "\n", include_str!("js/webidl.js")));
+    let modules = [
+        #[cfg(feature = "browser")]
+        include_str!("js/indexed_db.js"),
+        include_str!("js/canvas.js"),
+        include_str!("js/svg_geometry.js"),
+        include_str!("js/geometry.js"),
+        include_str!("js/dom_matrix.js"),
+        include_str!("js/css_typed_om.js"),
+        include_str!("js/html_reflection.js"),
+        include_str!("js/form_validation.js"),
+        include_str!("js/view_transition.js"),
+        include_str!("js/scroll_timeline.js"),
+        include_str!("js/timeline_trigger.js"),
+        include_str!("js/shadow_events.js"),
+        include_str!("js/adoption.js"),
+        #[cfg(feature = "browser")]
+        include_str!("js/audio.js"),
+        include_str!("js/webidl.js"),
+        include_str!("js/input.js"),
+    ];
+    let mut bootstrap_source = include_str!("js/bootstrap.js")
+        .replace("/* EMBEDDED_MODULES */", &modules.join("\n"));
+    if cfg!(feature = "isolated") {
+        let end = bootstrap_source.rfind("\n})();").expect("bootstrap closure");
+        bootstrap_source.insert_str(end, include_str!("js/isolated.js"));
+        const START: &str = "/* BROWSER_ONLY_START */";
+        const END: &str = "/* BROWSER_ONLY_END */";
+        assert!(bootstrap_source.contains("/* ISOLATED */ false"));
+        bootstrap_source = bootstrap_source.replace("/* ISOLATED */ false", "true");
+        while let Some(start) = bootstrap_source.find(START) {
+            let end = bootstrap_source[start..].find(END).expect("missing BROWSER_ONLY_END") + start;
+            assert!(!bootstrap_source[start + START.len()..end].contains(START));
+            bootstrap_source.replace_range(start..end + END.len(), "");
+        }
+        assert!(!bootstrap_source.contains(END), "unmatched BROWSER_ONLY_END");
+    }
     let bootstrap_js = bootstrap_source.as_str();
+    let bootstrap_path = out_dir.join("bootstrap.js");
+    std::fs::write(&bootstrap_path, bootstrap_js).expect("Failed to write bootstrap.js");
 
     if is_cross {
         // Cross-compilation: the host V8 (linked into this build script) produces
@@ -112,9 +150,6 @@ fn main() {
         // Step 2: Run cross-mksnapshot to generate the target-architecture raw blob.
         eprintln!("[obscura-js build.rs] Running cross-mksnapshot for target architecture...");
         let raw_blob_path = out_dir.join("cross_raw_blob.bin");
-        let bootstrap_path = out_dir.join("bootstrap.js");
-        std::fs::write(&bootstrap_path, bootstrap_js).expect("Failed to write bootstrap.js");
-
         let status = Command::new(&cross_mksnapshot)
             .arg(format!("--startup-blob={}", raw_blob_path.display()))
             .arg("--target_arch=arm64")
@@ -187,8 +222,8 @@ Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
       [Element, ['tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
       [Document, ['documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
       [HTMLImageElement, ['src']],
-      [Response, ['text', 'json']],
-      [Headers, ['get', 'set']],
+      ...(typeof Response === 'function' ? [[Response, ['text', 'json']]] : []),
+      ...(typeof Headers === 'function' ? [[Headers, ['get', 'set']]] : []),
       [URL, ['href', 'toString']],
     ];
     for (const [constructor, names] of targets) {

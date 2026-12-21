@@ -192,6 +192,13 @@ jobs:
       - name: Test render configuration
         run: cargo nextest run --release --features render --no-fail-fast
 
+      # Separate invocations keep the browser features out of the isolated snapshot.
+      - name: Test isolated renderer and runtime
+        run: |
+          cargo nextest run --locked --release -p obscura-isolated --features isolated
+          cargo nextest run --locked --release -p obscura-js --no-default-features \
+            --features isolated,render --lib -E 'test(isolated_runtime_registers)'
+
       - name: Checkout pinned obstacle course
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -217,6 +224,9 @@ jobs:
 
       - name: Build render and stealth release
         run: cargo build --release -p obscura-cli --bins --features render,stealth
+
+      - name: Check host state in the stealth snapshot
+        run: cargo nextest run --release -p obscura-js --features render,stealth --lib host_state_is_unreachable
 
       - name: Test the stealth transport
         run: |

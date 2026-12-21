@@ -292,6 +292,8 @@ fn collect_text_chunks_impl(
             font,
             font_size,
             small_caps: parent.find_attribute::<&str>(AId::FontVariant) == Some("small-caps"),
+            tabular_nums: parent.find_attribute::<&str>(AId::FontVariantNumeric)
+                .is_some_and(|value| value.split_ascii_whitespace().any(|part| part == "tabular-nums")),
             apply_kerning,
             font_optical_sizing,
             decoration: resolve_decoration(parent, state, cache),

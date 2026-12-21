@@ -13,7 +13,7 @@ fn js_str(s: &str) -> String {
 fn keypress_js(key: &str, code: &str, text: &str, alt_key: bool, ctrl_key: bool, meta_key: bool, shift_key: bool) -> String {
     let char_code = text.chars().next().unwrap_or('\0') as u32;
     format!(
-        "(function() {{ var target = document.activeElement || document.body; var evt = globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{char_code},which:{char_code},charCode:{char_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}})); return globalThis.__obscura_dispatchDomEvent(target, evt); }})()",
+        "(function() {{ var target = document.activeElement || document.body; var evt = _host.__obscura_markTrusted(new KeyboardEvent('keypress', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{char_code},which:{char_code},charCode:{char_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}})); return _host.__obscura_dispatchDomEvent(target, evt); }})()",
         key = js_str(key), code = js_str(code),
     )
 }
@@ -35,28 +35,28 @@ fn insert_text_js(text: &str, ime_commit: bool) -> String {
         "(function() {{\
             var t = document.activeElement;\
             if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
-            if (t.localName === 'input' && !['text','search','tel','url','email','password','number'].includes(globalThis.__obscura_inputType(t))) return;\
-            if (globalThis.__obscura_isDisabled(t)) return;\
+            if (t.localName === 'input' && !['text','search','tel','url','email','password','number'].includes(_host.__obscura_inputType(t))) return;\
+            if (_host.__obscura_isDisabled(t)) return;\
             if (!{ime_commit} && t.hasAttribute('readonly')) return;\
             var ins = {text};\
             var commitStart = {ime_commit} ? t.selectionStart : null;\
-            if ({ime_commit} && commitStart == null) commitStart = globalThis.__obscura_fieldText(t).length;\
-            var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
-            if (!globalThis.__obscura_dispatchDomEvent(t, before)) return;\
-            if (t.hasAttribute('readonly') || globalThis.__obscura_isDisabled(t)) return;\
-            var v = globalThis.__obscura_fieldText(t);\
+            if ({ime_commit} && commitStart == null) commitStart = _host.__obscura_fieldText(t).length;\
+            var before = _host.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
+            if (!_host.__obscura_dispatchDomEvent(t, before)) return;\
+            if (t.hasAttribute('readonly') || _host.__obscura_isDisabled(t)) return;\
+            var v = _host.__obscura_fieldText(t);\
             var s = t.selectionStart, e = t.selectionEnd;\
             if (s == null) {{\
-                globalThis.__obscura_setFieldValue(t, 'value', v + ins);\
+                _host.__obscura_setFieldValue(t, 'value', v + ins);\
             }} else {{\
                 s = Math.max(0, Math.min(s, v.length));\
                 e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
                 var lo = Math.min(s, e), hi = Math.max(s, e);\
-                globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + ins + v.slice(hi));\
+                _host.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + ins + v.slice(hi));\
                 var caret = Math.max(0, Math.min((commitStart == null ? lo : commitStart) + ins.length, t.value.length));\
                 t.setSelectionRange(caret, caret);\
             }}\
-            globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
+            _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
         }})()",
         text = literal,
     )
@@ -70,7 +70,7 @@ const BACKSPACE_JS: &str = "(function() {\
     var t = document.activeElement;\
     if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
     if (t.hasAttribute('readonly')) return;\
-    var v = globalThis.__obscura_fieldText(t);\
+    var v = _host.__obscura_fieldText(t);\
     var s = t.selectionStart, e = t.selectionEnd;\
     function backCount(str, p) {\
         if (p >= 2) {\
@@ -81,28 +81,28 @@ const BACKSPACE_JS: &str = "(function() {\
     }\
     if (s == null) {\
         var n = backCount(v, v.length);\
-        globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, v.length - n));\
+        _host.__obscura_setFieldValue(t, 'value', v.slice(0, v.length - n));\
     } else {\
         s = Math.max(0, Math.min(s, v.length));\
         e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
         if (s !== e) {\
             var lo = Math.min(s, e), hi = Math.max(s, e);\
-            globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
+            _host.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
             t.setSelectionRange(lo, lo);\
         } else if (s > 0) {\
             var d = backCount(v, s);\
-            globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, s - d) + v.slice(s));\
+            _host.__obscura_setFieldValue(t, 'value', v.slice(0, s - d) + v.slice(s));\
             t.setSelectionRange(s - d, s - d);\
         }\
     }\
-    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+    _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new Event('input', {bubbles:true})));\
 })()";
 
 const DELETE_JS: &str = "(function() {\
     var t = document.activeElement;\
     if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
     if (t.hasAttribute('readonly')) return;\
-    var v = globalThis.__obscura_fieldText(t);\
+    var v = _host.__obscura_fieldText(t);\
     var s = t.selectionStart, e = t.selectionEnd;\
     if (s == null) return;\
     s = Math.max(0, Math.min(s, v.length));\
@@ -110,31 +110,10 @@ const DELETE_JS: &str = "(function() {\
     var lo = Math.min(s, e), hi = Math.max(s, e);\
     if (lo === hi) hi = Math.min(v.length, hi + 1);\
     if (lo === hi) return;\
-    globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
+    _host.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
     t.setSelectionRange(lo, lo);\
-    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+    _host.__obscura_dispatchDomEvent(t, _host.__obscura_markTrusted(new Event('input', {bubbles:true})));\
 })()";
-
-fn mouse_button_code(button: &str) -> u8 {
-    match button {
-        "middle" => 1,
-        "right" => 2,
-        "back" => 3,
-        "forward" => 4,
-        _ => 0,
-    }
-}
-
-fn mouse_button_mask(button: &str) -> u64 {
-    match button {
-        "right" => 2,
-        "middle" => 4,
-        "back" => 8,
-        "forward" => 16,
-        "none" => 0,
-        _ => 1,
-    }
-}
 
 fn modifier_flags(modifiers: u64) -> (bool, bool, bool, bool) {
     // CDP Input.Modifier: Alt=1, Ctrl=2, Meta=4, Shift=8.
@@ -157,197 +136,12 @@ pub async fn handle(
             let event_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let button = params.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-            let button_code = mouse_button_code(button);
-            let buttons = params
-                .get("buttons")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| mouse_button_mask(button));
-            let click_count = params.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(1);
-            let modifiers = params.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
-            let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
-
-            if event_type == "mouseMoved" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
-                        "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body;\
-                            if (!target) return;\
-                            var old = globalThis.__obscura_hover_target || null;\
-                            globalThis.__obscura_hover_target = target;\
-                            globalThis.__obscura_setHovered(target);\
-                            var init = {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}};\
-                            if (old !== target) {{\
-                                if (old) globalThis.__obscura_dispatchDomEvent(old, globalThis.__obscura_markTrusted(new MouseEvent('mouseout', Object.assign({{}}, init, {{relatedTarget:target}}))));\
-                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
-                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
-                            }}\
-                            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
-                        }})()",
-                        x = x,
-                        y = y,
-                        button_code = button_code,
-                        buttons = buttons,
-                        alt_key = alt_key,
-                        ctrl_key = ctrl_key,
-                        meta_key = meta_key,
-                        shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
-                }
-            } else if event_type == "mousePressed" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
-                        "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || globalThis.__obscura_click_target || document.activeElement || document.body;\
-                            if (!target) return;\
-                            globalThis.__obscura_click_target = target;\
-                            globalThis.__obscura_mouse_down = {{target:target,button:{button_code},clickCount:{click_count}}};\
-                            var previousTarget = globalThis.__obscura_mouse_over_target || null;\
-                            if (previousTarget !== target) {{\
-                                function ancestry(node) {{ var path=[]; while (node) {{ path.push(node); node=node.parentNode || null; }} return path; }}\
-                                function pointerEvent(node,type,bubbles,related) {{ globalThis.__obscura_dispatchDomEvent(node, globalThis.__obscura_markTrusted(new PointerEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
-                                function mouseEvent(node,type,bubbles,related) {{ globalThis.__obscura_dispatchDomEvent(node, globalThis.__obscura_markTrusted(new MouseEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
-                                var oldPath = previousTarget && previousTarget.isConnected ? ancestry(previousTarget) : [];\
-                                var newPath = ancestry(target);\
-                                var common = newPath.find(function(node) {{ return oldPath.includes(node); }}) || null;\
-                                var exited = common ? oldPath.slice(0, oldPath.indexOf(common)) : oldPath;\
-                                var entered = common ? newPath.slice(0, newPath.indexOf(common)) : newPath;\
-                                if (previousTarget && previousTarget.isConnected) pointerEvent(previousTarget,'pointerout',true,target);\
-                                for (var pi=0; pi<exited.length; pi++) pointerEvent(exited[pi],'pointerleave',false,target);\
-                                pointerEvent(target,'pointerover',true,previousTarget);\
-                                for (var pe=entered.length-1; pe>=0; pe--) pointerEvent(entered[pe],'pointerenter',false,previousTarget);\
-                                if (previousTarget && previousTarget.isConnected) mouseEvent(previousTarget,'mouseout',true,target);\
-                                for (var mi=0; mi<exited.length; mi++) mouseEvent(exited[mi],'mouseleave',false,target);\
-                                mouseEvent(target,'mouseover',true,previousTarget);\
-                                for (var me=entered.length-1; me>=0; me--) mouseEvent(entered[me],'mouseenter',false,previousTarget);\
-                                globalThis.__obscura_mouse_over_target = target;\
-                            }}\
-                            var focusTarget = target.closest && target.closest('input,select,textarea,button,a[href],[tabindex],[contenteditable]');\
-                            var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
-                            var evt = globalThis.__obscura_markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, evt);\
-                            if (!evt.defaultPrevented) {{\
-                                var focusTarget = globalThis.__obscura_interactiveHost(target) || (target.closest && target.closest('[tabindex]'));\
-                                if (focusTarget && !globalThis.__obscura_isDisabled(focusTarget)) focusTarget.focus();\
-                                else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();\
-                            }}\
-                        }})()",
-                        x = x,
-                        y = y,
-                        button_code = button_code,
-                        buttons = buttons,
-                        click_count = click_count,
-                        alt_key = alt_key,
-                        ctrl_key = ctrl_key,
-                        meta_key = meta_key,
-                        shift_key = shift_key,
-                        pointer_pressure = if buttons == 0 { 0.0 } else { 0.5 },
-                    );
-                    page.evaluate(&code);
-                }
-            } else if event_type == "mouseReleased" {
+            if matches!(event_type, "mouseMoved" | "mousePressed" | "mouseReleased") {
                 let moved_frame = if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
-                        "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || globalThis.__obscura_click_target || document.activeElement || document.body;\
-                            if (!target) return;\
-                            var down = globalThis.__obscura_mouse_down;\
-                            globalThis.__obscura_mouse_down = null;\
-                            var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
-                            var evt = globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            globalThis.__obscura_dispatchDomEvent(target, evt);\
-                            if (!down || down.button !== {button_code} || {button_code} !== 0) return;\
-                            var clickTarget = down.target;\
-                            while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) {{\
-                                clickTarget = clickTarget.parentElement;\
-                            }}\
-                            if (!clickTarget) return;\
-                            var tag = clickTarget.tagName;\
-                            var type = (clickTarget.getAttribute && clickTarget.getAttribute('type') || '').toLowerCase();\
-                            if (globalThis.__obscura_isDisabled(clickTarget)) return;\
-                            var checkable = tag === 'INPUT' && (type === 'checkbox' || type === 'radio');\
-                            var oldChecked = checkable ? globalThis.__obscura_inputChecked(clickTarget) : false;\
-                            var oldIndeterminate = checkable ? globalThis.__obscura_inputIndeterminate(clickTarget) : false;\
-                            var radioStates = null;\
-                            if (checkable && type === 'radio') {{\
-                                var radioName = clickTarget.getAttribute('name') || '';\
-                                if (radioName) {{\
-                                    var candidates = document.querySelectorAll('input');\
-                                    radioStates = [];\
-                                    for (var ri = 0; ri < candidates.length; ri++) {{\
-                                        var radio = candidates[ri];\
-                                        if ((radio.getAttribute('type') || '').toLowerCase() !== 'radio' || (radio.getAttribute('name') || '') !== radioName || radio.form !== clickTarget.form) continue;\
-                                        radioStates.push([radio, globalThis.__obscura_inputChecked(radio)]);\
-                                        if (radio !== clickTarget) globalThis.__obscura_setInputChecked(radio, false);\
-                                    }}\
-                                }}\
-                                globalThis.__obscura_setInputChecked(clickTarget, true);\
-                            }} else if (checkable) {{\
-                                globalThis.__obscura_setInputChecked(clickTarget, !oldChecked);\
-                                globalThis.__obscura_setInputIndeterminate(clickTarget, false);\
-                            }}\
-                            var click = globalThis.__obscura_markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            var cancelled = !globalThis.__obscura_dispatchDomEvent(clickTarget, click);\
-                            if (cancelled) {{\
-                                if (radioStates) {{\
-                                    for (var rr = 0; rr < radioStates.length; rr++) globalThis.__obscura_setInputChecked(radioStates[rr][0], radioStates[rr][1]);\
-                                }} else if (checkable) {{ globalThis.__obscura_setInputChecked(clickTarget, oldChecked); globalThis.__obscura_setInputIndeterminate(clickTarget, oldIndeterminate); }}\
-                                return;\
-                            }}\
-                            if ({click_count} === 2) {{\
-                                var doubleClick = globalThis.__obscura_markTrusted(new MouseEvent('dblclick', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:2,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                globalThis.__obscura_dispatchDomEvent(clickTarget, doubleClick);\
-                            }}\
-                            if (checkable && globalThis.__obscura_inputChecked(clickTarget) !== oldChecked) {{\
-                                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}}))); }} catch(e) {{}}\
-                                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}}))); }} catch(e) {{}}\
-                                return;\
-                            }}\
-                            var labelHost = tag === 'LABEL' ? clickTarget : (clickTarget.closest ? clickTarget.closest('label') : null);\
-                            var interactiveHost = globalThis.__obscura_interactiveHost(clickTarget);\
-                            if (labelHost && !(interactiveHost && labelHost.contains(interactiveHost))) {{\
-                                var ctl = globalThis.__obscura_labeledControl(labelHost);\
-                                if (ctl && ctl !== clickTarget && globalThis.__obscura_activateLabel(labelHost, ctl, true)) {{ return; }}\
-                            }}\
-                            if (globalThis.__obscura_activateSummary(clickTarget)) return;\
-                            var link = clickTarget.closest ? clickTarget.closest('a[href]') : null;\
-                            if (!link && tag === 'A' && clickTarget.getAttribute('href')) link = clickTarget;\
-                            var submitButton = tag === 'BUTTON' ? clickTarget : (clickTarget.closest ? clickTarget.closest('button') : null);\
-                            var submitButtonType = submitButton ? ((submitButton.getAttribute('type') || '').toLowerCase()) : '';\
-                            if (link) {{\
-                                var href = link.getAttribute('href');\
-                                if (href && !href.startsWith('javascript:')) {{\
-                                    if (href.startsWith('#')) history.pushState(null, '', href);\
-                                    else location.assign(href);\
-                                }}\
-                            }} else if (submitButton && submitButtonType !== 'button' && submitButtonType !== 'reset' && !globalThis.__obscura_isDisabled(submitButton)) {{\
-                                var form = submitButton.form;\
-                                if (form) {{ try {{ if (typeof form.requestSubmit === 'function') {{ form.requestSubmit(submitButton); }} else {{ form.submit(submitButton); }} }} catch(e) {{}} }}\
-                            }} else if (tag === 'INPUT' && (type === 'submit' || type === 'image')) {{\
-                                var form2 = clickTarget.form;\
-                                if (form2) {{ try {{ if (typeof form2.requestSubmit === 'function') {{ form2.requestSubmit(clickTarget); }} else {{ form2.submit(clickTarget); }} }} catch(e) {{}} }}\
-                            }} else if ({click_count} >= 3 && (tag === 'INPUT' || tag === 'TEXTAREA')) {{\
-                                var len = clickTarget.value ? clickTarget.value.length : 0;\
-                                if (clickTarget.setSelectionRange) clickTarget.setSelectionRange(0, len);\
-                                else {{ clickTarget.selectionStart = 0; clickTarget.selectionEnd = len; }}\
-                            }}\
-                        }})()",
-                        x = x,
-                        y = y,
-                        button_code = button_code,
-                        click_count = click_count,
-                        alt_key = alt_key,
-                        ctrl_key = ctrl_key,
-                        meta_key = meta_key,
-                        shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
+                    page.evaluate_host(&format!("_host.input({params})"));
                     // Document navigation runs after the input acknowledgement.
                     // Same-document routing still needs a frame notification.
-                    if !page.has_pending_navigation() && page.sync_virtual_url() {
+                    if event_type == "mouseReleased" && !page.has_pending_navigation() && page.sync_virtual_url() {
                         Some((page.frame_id.clone(), page.url_string()))
                     } else {
                         None
@@ -359,6 +153,8 @@ pub async fn handle(
                     crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
                 }
             } else if event_type == "mouseWheel" {
+                let modifiers = params.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
+                let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
                 let delta_x = params.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let delta_y = params.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 if let Some(page) = ctx.get_session_page_mut(session_id) {
@@ -366,8 +162,8 @@ pub async fn handle(
                         "(function() {{\
                             var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body || document.documentElement;\
                             if (!target) return;\
-                            var wheel = globalThis.__obscura_markTrusted(new WheelEvent('wheel', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},deltaX:{delta_x},deltaY:{delta_y},deltaMode:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            if (!globalThis.__obscura_dispatchDomEvent(target, wheel)) return;\
+                            var wheel = _host.__obscura_markTrusted(new WheelEvent('wheel', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},deltaX:{delta_x},deltaY:{delta_y},deltaMode:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                            if (!_host.__obscura_dispatchDomEvent(target, wheel)) return;\
                             var dx = {delta_x}, dy = {delta_y};\
                             var root = document.scrollingElement || document.documentElement || document.body;\
                             var scrollTarget = null;\
@@ -405,7 +201,7 @@ pub async fn handle(
                         meta_key = meta_key,
                         shift_key = shift_key,
                     );
-                    page.evaluate(&code);
+                    page.evaluate_host(&code);
                 }
             }
 
@@ -418,7 +214,7 @@ pub async fn handle(
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 // IME commits snapshot the final caret before beforeinput.
                 // Keyboard insertion instead follows the handler's selection.
-                page.evaluate(&insert_text_js(text, true));
+                page.evaluate_host(&insert_text_js(text, true));
             }
             Ok(json!({}))
         }
@@ -435,15 +231,21 @@ pub async fn handle(
                 .unwrap_or(0);
 
             if let Some(page) = ctx.get_session_page_mut(session_id) {
+                if matches!(event_type, "keyDown" | "rawKeyDown" | "keyUp")
+                    && (key == "Tab" || code == "Tab" || virtual_key_code == 9)
+                {
+                    page.evaluate_host(&format!("_host.input({params})"));
+                    return Ok(json!({}));
+                }
                 match event_type {
                     "keyDown" | "rawKeyDown" => {
                         let js = format!(
                             "(function() {{\
                                 var target = document.activeElement || document.body;\
-                                if ({key} === ' ') globalThis.__obscura_spaceActivation = null;\
-                                var evt = globalThis.__obscura_markTrusted(new KeyboardEvent('keydown', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                globalThis.__obscura_keyCanceled = !globalThis.__obscura_dispatchDomEvent(target, evt);\
-                                return !globalThis.__obscura_keyCanceled;\
+                                if ({key} === ' ') _host.__obscura_spaceActivation = null;\
+                                var evt = _host.__obscura_markTrusted(new KeyboardEvent('keydown', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                                _host.__obscura_keyCanceled = !_host.__obscura_dispatchDomEvent(target, evt);\
+                                return !_host.__obscura_keyCanceled;\
                             }})()",
                             // Escape backslash BEFORE single-quote (as the text
                             // path below does) so a key like "\" — Chrome's
@@ -453,71 +255,71 @@ pub async fn handle(
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        if page.evaluate(&js).as_bool() == Some(false) {
+                        if page.evaluate_host(&js).as_bool() == Some(false) {
                             return Ok(json!({}));
                         }
 
-                        let is_link_enter = key == "Enter" && page.evaluate("!!(document.activeElement && document.activeElement.localName === 'a' && document.activeElement.hasAttribute('href'))").as_bool() == Some(true);
+                        let is_link_enter = key == "Enter" && page.evaluate_host("!!(document.activeElement && document.activeElement.localName === 'a' && document.activeElement.hasAttribute('href'))").as_bool() == Some(true);
                         // Link Enter and the Space pressed state are keydown
                         // defaults, including for rawKeyDown.
                         if is_link_enter {
-                            page.evaluate("globalThis.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
+                            page.evaluate_host("_host.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
                         } else if key == " " {
-                            page.evaluate("globalThis.__obscura_keyDefault(document.activeElement, ' ', 'down')");
+                            page.evaluate_host("_host.__obscura_keyDefault(document.activeElement, ' ', 'down')");
                         }
                         if event_type == "rawKeyDown" {
-                            if key == "Backspace" { page.evaluate(BACKSPACE_JS); }
-                            if key == "Delete" { page.evaluate(DELETE_JS); }
+                            if key == "Backspace" { page.evaluate_host(BACKSPACE_JS); }
+                            if key == "Delete" { page.evaluate_host(DELETE_JS); }
                             return Ok(json!({}));
                         }
                         let character = text;
                         if !character.is_empty() && !is_link_enter {
                             let js = keypress_js(key, code, character, alt_key, ctrl_key, meta_key, shift_key);
-                            if page.evaluate(&js).as_bool() == Some(false) {
+                            if page.evaluate_host(&js).as_bool() == Some(false) {
                                 return Ok(json!({}));
                             }
                         }
                         if !text.is_empty() && text != "\r" && text != "\n" {
-                            page.evaluate(&insert_text_js(text, false));
+                            page.evaluate_host(&insert_text_js(text, false));
                         }
                         if key == "Enter" && !text.is_empty() && !is_link_enter {
-                            page.evaluate("globalThis.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
+                            page.evaluate_host("_host.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
                         }
 
                         if key == "Backspace" {
-                            page.evaluate(BACKSPACE_JS);
+                            page.evaluate_host(BACKSPACE_JS);
                         }
 
                         if key == "Delete" {
-                            page.evaluate(DELETE_JS);
+                            page.evaluate_host(DELETE_JS);
                         }
                     }
                     "keyUp" => {
                         let js = format!(
                             "(function() {{\
                                 var target = document.activeElement || document.body;\
-                                var evt = globalThis.__obscura_markTrusted(new KeyboardEvent('keyup', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                var allowed = globalThis.__obscura_dispatchDomEvent(target, evt);\
-                                if (allowed) globalThis.__obscura_keyDefault(target, {key}, 'up');\
-                                else globalThis.__obscura_spaceActivation = null;\
-                                globalThis.__obscura_keyCanceled = false;\
+                                var evt = _host.__obscura_markTrusted(new KeyboardEvent('keyup', {{bubbles:true,cancelable:true,composed:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                                var allowed = _host.__obscura_dispatchDomEvent(target, evt);\
+                                if (allowed) _host.__obscura_keyDefault(target, {key}, 'up');\
+                                else _host.__obscura_spaceActivation = null;\
+                                _host.__obscura_keyCanceled = false;\
                             }})()",
                             key = js_str(key),
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        page.evaluate(&js);
+                        page.evaluate_host(&js);
                     }
                     "char" => {
-                        if !text.is_empty() && page.evaluate("!globalThis.__obscura_keyCanceled").as_bool() == Some(true) {
-                            let is_link_enter = (text == "\r" || text == "\n") && page.evaluate("!!(document.activeElement && document.activeElement.localName === 'a' && document.activeElement.hasAttribute('href'))").as_bool() == Some(true);
+                        if !text.is_empty() && page.evaluate_host("!_host.__obscura_keyCanceled").as_bool() == Some(true) {
+                            let is_link_enter = (text == "\r" || text == "\n") && page.evaluate_host("!!(document.activeElement && document.activeElement.localName === 'a' && document.activeElement.hasAttribute('href'))").as_bool() == Some(true);
                             if !is_link_enter {
                                 let js = keypress_js(key, code, text, alt_key, ctrl_key, meta_key, shift_key);
-                                if page.evaluate(&js).as_bool() != Some(false) {
+                                if page.evaluate_host(&js).as_bool() != Some(false) {
                                     if text == "\r" || text == "\n" {
-                                        page.evaluate("globalThis.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
+                                        page.evaluate_host("_host.__obscura_keyDefault(document.activeElement, 'Enter', 'down')");
                                     } else {
-                                        page.evaluate(&insert_text_js(text, false));
+                                        page.evaluate_host(&insert_text_js(text, false));
                                     }
                                 }
                             }

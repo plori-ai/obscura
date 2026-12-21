@@ -10,6 +10,7 @@ members = [
     "crates/obscura-mcp",
     "crates/obscura-render",
     "crates/obscura-cli",
+    "crates/obscura-isolated",
     "crates/obscura",
 ]
 exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util", "vendor/usvg", "vendor/web-audio-api"]
@@ -26,9 +27,9 @@ obscura-ssrf = { path = "crates/obscura-ssrf" }
 obscura-net = { path = "crates/obscura-net" }
 obscura-browser = { path = "crates/obscura-browser" }
 obscura-cdp = { path = "crates/obscura-cdp" }
-obscura-js = { path = "crates/obscura-js" }
+obscura-js = { path = "crates/obscura-js", default-features = false }
 obscura-mcp = { path = "crates/obscura-mcp" }
-obscura-render = { path = "crates/obscura-render" }
+obscura-render = { path = "crates/obscura-render", default-features = false }
 
 html5ever = "0.39"
 markup5ever = "0.39"

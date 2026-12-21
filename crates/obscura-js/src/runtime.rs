@@ -8,19 +8,23 @@ use std::task::{Context, Poll};
 
 use deno_core::{JsRuntime, RuntimeOptions, v8};
 use obscura_dom::{DomTree, NodeId};
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
 
 /// Re-exported so other crates (obscura-browser, obscura-cdp) can name the V8
 /// isolate handle without taking a direct dependency on deno_core.
 pub use deno_core::v8::IsolateHandle;
 
+#[cfg(feature = "browser")]
 use crate::import_map::ImportMap;
+#[cfg(feature = "browser")]
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
 #[cfg(all(test, feature = "render"))]
 use crate::ops::ensure_prepared_render;
+#[cfg(feature = "browser")]
+use crate::ops::{OriginStorage, CachedNetworkResponseBody, StoredNetworkResponseBody};
 use crate::ops::{
-    ObscuraState, OriginStorage, RuntimeEvent, CachedNetworkResponseBody, StoredNetworkResponseBody,
+    ObscuraState, RuntimeEvent,
     begin_animation_task, build_extension, node_is_script,
 };
 #[cfg(feature = "render")]
@@ -278,7 +282,7 @@ struct CdpObjectRecord {
     frame: Option<(u32, v8::Global<v8::Context>)>,
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "browser", feature = "render"))]
 struct VideoBinding {
     forward_only: bool,
     url: String,
@@ -289,17 +293,19 @@ struct VideoBinding {
 }
 
 pub struct ObscuraJsRuntime {
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     video_binding: Option<VideoBinding>,
     state: Rc<RefCell<ObscuraState>>,
     object_store: HashMap<String, CdpObjectRecord>,
     evaluation_recipes: HashMap<String, String>,
     object_namespace: u128,
     cdp_context_id: i64,
+    #[cfg(feature = "browser")]
     import_map: Rc<RefCell<ImportMap>>,
     /// Loader-owned signal for pending dynamic-import graph fetches. This is
     /// intentionally separate from page fetch/XHR activity so analytics does
     /// not hold screenshot readiness open.
+    #[cfg(feature = "browser")]
     module_load_activity: std::sync::Arc<ModuleLoadActivity>,
     /// Thread-safe handle to this runtime's V8 isolate, captured at
     /// construction. Lets a watchdog be armed from `&self` (the CDP dispatcher
@@ -313,14 +319,17 @@ pub struct ObscuraJsRuntime {
     /// Browser module-map evaluation is idempotent. deno_core 0.350 asserts if
     /// the same ModuleId is evaluated twice, so retain the first outcome for
     /// duplicate script tags and roots already seen by Obscura.
+    #[cfg(feature = "browser")]
     module_evaluations: HashMap<deno_core::ModuleId, Result<(), String>>,
     /// Append-only record owned by the module loader. A cursor around each
     /// graph load identifies the dependency specifiers that become evaluated
     /// with its root.
+    #[cfg(feature = "browser")]
     loaded_module_specifiers: Rc<RefCell<Vec<String>>>,
     /// Successful graph evaluation also evaluates every dependency. Remember
     /// those URLs so a dependency later encountered as a top-level script is a
     /// browser-style no-op instead of a second deno_core `mod_evaluate` call.
+    #[cfg(feature = "browser")]
     evaluated_module_specifiers: HashMap<String, Result<(), String>>,
     /// The bound op table, taken from bootstrap at construction and removed from
     /// the global in the same step. Child frame realms are handed this object so
@@ -333,6 +342,35 @@ pub struct ObscuraJsRuntime {
     // V8-backed field above is released before `OwnedIsolate` performs the
     // matching exit and disposes the isolate.
     js_runtime: JsRuntime,
+}
+
+// The bootstrap handoff exists only while a new context is being installed.
+// V8 private keys cannot be enumerated or resolved by JavaScript.
+pub(crate) fn retain_host<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+) -> Option<()> {
+    let handoff = v8::String::new(scope, "__obscura_core_handoff")?;
+    let core = global.get(scope, handoff.into())?.to_object(scope)?;
+    let name = v8::String::new(scope, "host")?;
+    let host = core.get(scope, name.into())?.to_object(scope)?;
+    let key = v8::Private::for_api(scope, Some(name));
+    global.set_private(scope, key, host.into()).filter(|ok| *ok).map(|_| ())
+}
+
+fn realm_host<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Object>> {
+    let name = v8::String::new(scope, "host")?;
+    let key = v8::Private::for_api(scope, Some(name));
+    let global = scope.get_current_context().global(scope);
+    global.get_private(scope, key)?.to_object(scope)
+}
+
+fn run_host<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> Option<v8::Local<'s, v8::Value>> {
+    let host = realm_host(scope)?;
+    let key = v8::String::new(scope, "run")?;
+    let run = v8::Local::<v8::Function>::try_from(host.get(scope, key.into())?).ok()?;
+    let code = v8::String::new(scope, source)?;
+    run.call(scope, host.into(), &[code.into()])
 }
 
 /// Renders a caught V8 exception as a message for realm evaluation errors.
@@ -385,6 +423,7 @@ fn cdp_result_record<'s>(
 
 /// A fetched and instantiated module graph whose evaluation is intentionally
 /// delayed until the HTML script scheduler reaches its post-parse turn.
+#[cfg(feature = "browser")]
 pub struct PreparedModule {
     module_id: deno_core::ModuleId,
     description: String,
@@ -663,9 +702,11 @@ impl ObscuraJsRuntime {
         // caller that triggered it did not need the error value.
         self.recover_heap_limit();
         begin_animation_task(&mut self.state.borrow_mut());
+        #[cfg(feature = "browser")]
         self.poll_indexed_db_notifications();
     }
 
+    #[cfg(feature = "browser")]
     fn poll_indexed_db_notifications(&mut self) {
         if !self.state.borrow().indexed_db.has_pending_notifications() { return; }
         let root_notices = self.state.borrow().indexed_db_owner.as_ref()
@@ -681,8 +722,8 @@ impl ObscuraJsRuntime {
             if !notices.is_empty() { deliveries.push((context, notices)); }
         }
         for (context, notices) in deliveries {
-            let script = format!("globalThis.__obscura_poll_indexeddb({});", serde_json::json!(notices));
-            if let Err(error) = self.eval_in_realm(&context, &script) {
+            let script = format!("_host.__obscura_poll_indexeddb({});", serde_json::json!(notices));
+            if let Err(error) = self.host_in_realm(&context, &script) {
                 tracing::warn!("IndexedDB notification failed: {error}");
             }
         }
@@ -704,12 +745,19 @@ impl ObscuraJsRuntime {
         crate::v8_flags::mark_platform_started();
         let state = Rc::new(RefCell::new(ObscuraState::new()));
         let state_clone = state.clone();
+        #[cfg(feature = "isolated")]
+        let _ = (base_url, proxy_url);
+        #[cfg(feature = "browser")]
         let import_map = state.borrow().import_map.clone();
 
+        #[cfg(feature = "browser")]
         let module_loader =
             ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, import_map.clone());
+        #[cfg(feature = "browser")]
         let module_load_activity = module_loader.activity();
+        #[cfg(feature = "browser")]
         let loaded_module_specifiers = module_loader.loaded_specifiers();
+        #[cfg(feature = "browser")]
         let module_loader = Rc::new(module_loader);
 
         let (runtime, isolate_handle, heap_limit_state) = {
@@ -728,6 +776,7 @@ impl ObscuraJsRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             // ICU's own host-locale rules differ from navigator.language's; process-global.
+            #[cfg(feature = "browser")]
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
                 let identity = obscura_net::identity::identity();
                 deno_core::v8::icu::set_default_locale(&identity.locale);
@@ -744,6 +793,7 @@ impl ObscuraJsRuntime {
                 } else {
                     vec![build_extension()]
                 },
+                #[cfg(feature = "browser")]
                 module_loader: Some(module_loader),
                 startup_snapshot: Some(SNAPSHOT),
                 ..Default::default()
@@ -769,7 +819,7 @@ impl ObscuraJsRuntime {
             runtime
                 .execute_script(
                     "<obscura:init>",
-                    "globalThis.__obscura_objects = {}; globalThis.__obscura_oid = 0; if (typeof _installWasmStreamingFallback === 'function') _installWasmStreamingFallback();".to_string(),
+                    "if (typeof _installWasmStreamingFallback === 'function') _installWasmStreamingFallback();".to_string(),
                 )
                 .expect("init should not fail");
 
@@ -783,16 +833,21 @@ impl ObscuraJsRuntime {
             evaluation_recipes: HashMap::new(),
             object_namespace: (u128::from(std::process::id()) << 64)
                 | u128::from(NEXT_CDP_OBJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-            #[cfg(feature = "render")]
+            #[cfg(all(feature = "browser", feature = "render"))]
             video_binding: None,
             cdp_context_id: 1,
+            #[cfg(feature = "browser")]
             import_map,
+            #[cfg(feature = "browser")]
             module_load_activity,
             isolate_handle,
             watchdog_scope: None,
             heap_limit_state,
+            #[cfg(feature = "browser")]
             module_evaluations: HashMap::new(),
+            #[cfg(feature = "browser")]
             loaded_module_specifiers,
+            #[cfg(feature = "browser")]
             evaluated_module_specifiers: HashMap::new(),
             ops_handoff: None,
             pending_cdp_evaluations: HashMap::new(),
@@ -878,6 +933,7 @@ impl ObscuraJsRuntime {
         let ops_key = v8::String::new(scope, "ops")?;
         let global = context.global(scope);
 
+        retain_host(scope, global)?;
         let core = global.get(scope, handoff_key.into())?;
         let core = core.to_object(scope)?;
         let ops = core.get(scope, ops_key.into())?;
@@ -989,6 +1045,7 @@ impl ObscuraJsRuntime {
             return false;
         };
         let global = context.global(scope);
+        if retain_host(scope, global).is_none() { return false; }
         let Some(core) = global.get(scope, handoff_key.into()) else {
             return false;
         };
@@ -1070,7 +1127,8 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 10] = [
+        const IDENTITY_GLOBALS: [&str; 11] = [
+            "inheritedBindings",
             "__obscura_ua",
             "__obscura_language",
             "__obscura_ua_override",
@@ -1092,9 +1150,10 @@ impl ObscuraJsRuntime {
         let mut carried = Vec::new();
         {
             let scope = &mut v8::ContextScope::new(scope, main_context);
-            let global = main_context.global(scope);
+            let Some(global) = realm_host(scope) else { return };
             for name in IDENTITY_GLOBALS {
-                let Some(key) = v8::String::new(scope, name) else {
+                let source = if name == "inheritedBindings" { "bindings" } else { name };
+                let Some(key) = v8::String::new(scope, source) else {
                     continue;
                 };
                 match global.get(scope, key.into()) {
@@ -1108,7 +1167,7 @@ impl ObscuraJsRuntime {
 
         let realm_context = v8::Local::new(scope, realm);
         let scope = &mut v8::ContextScope::new(scope, realm_context);
-        let global = realm_context.global(scope);
+        let Some(global) = realm_host(scope) else { return };
         for (name, value) in carried {
             let Some(key) = v8::String::new(scope, name) else {
                 continue;
@@ -1197,7 +1256,7 @@ impl ObscuraJsRuntime {
         // Both contexts belong to this isolate, so the handles stay valid
         // across the switch.
         let realm_context = v8::Local::new(scope, realm);
-        let (frame_window, frame_document) = {
+        let (frame_window, frame_document, frame_host) = {
             let scope = &mut v8::ContextScope::new(scope, realm_context);
             let global = realm_context.global(scope);
             let Some(key) = v8::String::new(scope, "document") else {
@@ -1207,12 +1266,13 @@ impl ObscuraJsRuntime {
             (
                 v8::Global::new(scope, global),
                 document.map(|value| v8::Global::new(scope, value)),
+                realm_host(scope).map(|host| v8::Global::new(scope, host)),
             )
         };
 
         let main_context = v8::Local::new(scope, main);
         let scope = &mut v8::ContextScope::new(scope, main_context);
-        let global = main_context.global(scope);
+        let Some(global) = realm_host(scope) else { return false };
         let Some(registry_key) = v8::String::new(scope, "__obscura_frameObjects") else {
             return false;
         };
@@ -1230,6 +1290,13 @@ impl ObscuraJsRuntime {
 
         let entry = v8::Object::new(scope);
         let window = v8::Local::new(scope, frame_window);
+        if let Some(frame_host) = frame_host {
+            let child = v8::Local::new(scope, frame_host);
+            let Some(name) = v8::String::new(scope, "remember") else { return false };
+            let Some(remember) = global.get(scope, name.into())
+                .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok()) else { return false };
+            if remember.call(scope, global.into(), &[window.into(), child.into()]).is_none() { return false; }
+        }
         if let Some(key) = v8::String::new(scope, "window") {
             entry.set(scope, key.into(), window.into());
         }
@@ -1321,6 +1388,51 @@ impl ObscuraJsRuntime {
         }
     }
 
+    /// Host-authored source only. Never pass document scripts or protocol
+    /// evaluation requests through this private entry point.
+    fn host_script(&mut self, _name: &'static str, source: String) -> Result<v8::Global<v8::Value>, String> {
+        let result = {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            v8::tc_scope!(let scope, scope);
+            run_host(scope, &source).map(|value| v8::Global::new(scope, value))
+                .ok_or_else(|| exception_text(scope))
+        };
+        self.finish_heap_checked(result)
+    }
+
+    #[doc(hidden)]
+    pub fn evaluate_host(&mut self, source: &str) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "render")]
+        self.service_render_resources();
+        self.begin_javascript_task();
+        let result = self.host_script("<host>", Self::wrap_expression(source))?;
+        self.v8_to_json(result)
+    }
+
+    #[doc(hidden)]
+    pub fn execute_host_script(&mut self, _name: &str, source: &str) -> Result<(), String> {
+        self.begin_javascript_task();
+        self.host_script("<host>", source.to_owned()).map(|_| ())
+    }
+
+    #[doc(hidden)]
+    pub fn execute_host_with_timeout(&mut self, name: &str, source: &str, timeout: std::time::Duration) -> Result<(), String> {
+        let watchdog = self.arm_watchdog(timeout);
+        let result = self.execute_host_script(name, source);
+        self.disarm_watchdog(watchdog);
+        result
+    }
+
+    pub(crate) fn host_in_realm(&mut self, realm: &v8::Global<v8::Context>, source: &str) -> Result<String, String> {
+        let mut entered = self.runtime();
+        v8::scope_with_context!(scope, entered.v8_isolate(), realm.clone());
+        v8::tc_scope!(let scope, scope);
+        run_host(scope, source).map(|value| value.to_rust_string_lossy(scope))
+            .ok_or_else(|| exception_text(scope))
+    }
+
     fn execute_runtime_script(
         &mut self,
         name: &'static str,
@@ -1336,6 +1448,7 @@ impl ObscuraJsRuntime {
     /// Parse and merge an inline document import map. Rules which would alter
     /// already-observed module resolutions are discarded while unrelated new
     /// rules remain available, matching Chromium's multiple-map model.
+    #[cfg(feature = "browser")]
     pub fn add_import_map(&self, source: &str, base_url: &str) -> Result<(), String> {
         let map = ImportMap::parse(source, base_url)?;
         self.import_map
@@ -1345,6 +1458,7 @@ impl ObscuraJsRuntime {
         Ok(())
     }
 
+    #[cfg(feature = "browser")]
     pub fn set_cookie_jar(&self, jar: std::sync::Arc<obscura_net::CookieJar>) {
         self.state.borrow_mut().cookie_jar = Some(jar);
     }
@@ -1356,10 +1470,12 @@ impl ObscuraJsRuntime {
 
     /// Install the context-scoped `localStorage` backing store. The Arc lives on
     /// the BrowserContext, so entries outlive the V8 realm that wrote them.
+    #[cfg(feature = "browser")]
     pub fn set_local_storage(&self, storage: std::sync::Arc<OriginStorage>) {
         self.state.borrow_mut().local_storage = Some(storage);
     }
 
+    #[cfg(feature = "browser")]
     pub fn set_indexed_db(&self, storage: std::sync::Arc<crate::indexed_db::IndexedDbStorage>) {
         let mut state = self.state.borrow_mut();
         state.indexed_db_owner = None;
@@ -1369,10 +1485,12 @@ impl ObscuraJsRuntime {
     /// Install the page-owned `sessionStorage` backing store, so an entry
     /// survives realm teardown on a same-origin navigation and on CDP target
     /// switching while staying inside the tab (issue #678).
+    #[cfg(feature = "browser")]
     pub fn set_session_storage(&self, storage: std::sync::Arc<OriginStorage>) {
         self.state.borrow_mut().session_storage = Some(storage);
     }
 
+    #[cfg(feature = "browser")]
     pub fn set_http_client(&self, client: std::sync::Arc<obscura_net::ObscuraHttpClient>) {
         let mut state = self.state.borrow_mut();
         state.http_client = Some(client);
@@ -1387,6 +1505,7 @@ impl ObscuraJsRuntime {
 
     /// Install the owning page's passive on_request/on_response callback
     /// registry so scripted fetch()/XHR observation is page-scoped (issue #408).
+    #[cfg(feature = "browser")]
     pub fn set_callbacks(&self, callbacks: std::sync::Arc<obscura_net::CallbackRegistry>) {
         self.state.borrow_mut().callbacks = Some(callbacks);
     }
@@ -1588,7 +1707,7 @@ impl ObscuraJsRuntime {
                 v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
                 v8::tc_scope!(let scope, scope);
                 let key = v8::String::new(scope, "__obscura_objects").ok_or("Console store allocation failed")?;
-                let global = scope.get_current_context().global(scope);
+                let global = realm_host(scope).ok_or("Missing realm state")?;
                 let objects = global.get(scope, key.into()).and_then(|value| value.to_object(scope))
                     .ok_or("Console object store unavailable")?;
                 let key = v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
@@ -1602,7 +1721,7 @@ impl ObscuraJsRuntime {
             v8::scope_with_context!(scope, entered.v8_isolate(), context);
             v8::tc_scope!(let scope, scope);
             let key = v8::String::new(scope, "__obscura_objects").ok_or("Console store allocation failed")?;
-            let global = scope.get_current_context().global(scope);
+            let global = realm_host(scope).ok_or("Missing realm state")?;
             let objects = global.get(scope, key.into()).and_then(|value| value.to_object(scope))
                 .ok_or("Console object store unavailable")?;
             let key = v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
@@ -1610,7 +1729,7 @@ impl ObscuraJsRuntime {
             if objects.set(scope, key.into(), value) != Some(true) { return Err("Cannot retain console object".into()); }
         }
         self.object_store.insert(object_id.to_string(), CdpObjectRecord {
-            retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(object_id)), frame,
+            retrieval: format!("_host.__obscura_objects[{}]", js_string_literal(object_id)), frame,
         });
         Ok(())
     }
@@ -1635,6 +1754,7 @@ impl ObscuraJsRuntime {
         crate::ops::record_uncaught_exception(&mut self.state.borrow_mut(), error, fallback_url);
     }
 
+    #[cfg(feature = "browser")]
     pub fn get_network_response_body(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
         self.state
             .borrow()
@@ -1643,17 +1763,20 @@ impl ObscuraJsRuntime {
             .map(CachedNetworkResponseBody::decoded)
     }
 
+    #[cfg(feature = "browser")]
     pub fn get_network_response_body_raw(&self, request_id: &str) -> Option<(Vec<u8>, bool)> {
         self.state.borrow().network_response_bodies.get(request_id)?.raw_bytes()
     }
 
     /// Move retained bodies in completion order before the runtime is suspended.
+    #[cfg(feature = "browser")]
     pub fn take_network_response_bodies(&self) -> Vec<(String, StoredNetworkResponseBody)> {
         self.take_cached_network_response_bodies().into_iter()
             .map(|(id, body)| (id, body.decoded())).collect()
     }
 
     /// Transfer cached bytes without decoding when the page suspends its realm.
+    #[cfg(feature = "browser")]
     pub fn take_cached_network_response_bodies(&self) -> Vec<(String, CachedNetworkResponseBody)> {
         let mut state = self.state.borrow_mut();
         let order = std::mem::take(&mut state.network_response_body_order);
@@ -1663,6 +1786,7 @@ impl ObscuraJsRuntime {
     }
 
     /// Transfer one response to a CDP stream instead of cloning it in the cache.
+    #[cfg(feature = "browser")]
     pub fn take_network_response_body_raw(&self, request_id: &str) -> Option<Vec<u8>> {
         let mut state = self.state.borrow_mut();
         let body = state.network_response_bodies.remove(request_id)?;
@@ -1670,6 +1794,7 @@ impl ObscuraJsRuntime {
         body.into_bytes()
     }
 
+    #[cfg(feature = "browser")]
     pub fn clear_network_response_bodies(&self) {
         let mut state = self.state.borrow_mut();
         state.network_response_bodies.clear();
@@ -1681,6 +1806,7 @@ impl ObscuraJsRuntime {
     /// and every navigation auto-enabled interception, which made
     /// `fetch()` from page JS hang forever waiting for a CDP client to
     /// answer Fetch.requestPaused events that the client never asked for.
+    #[cfg(feature = "browser")]
     pub fn set_intercept_tx(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<crate::ops::InterceptedRequest>,
@@ -1712,10 +1838,12 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().intercept_url_patterns = patterns;
     }
 
+    #[cfg(feature = "browser")]
     pub fn set_cdp_request_patterns(&self, patterns: Option<std::sync::Arc<Vec<crate::ops::CdpRequestPattern>>>) {
         self.state.borrow_mut().cdp_request_patterns = patterns;
     }
 
+    #[cfg(feature = "browser")]
     pub fn set_cdp_response_patterns(&self, patterns: Option<std::sync::Arc<Vec<crate::ops::CdpRequestPattern>>>) {
         self.state.borrow_mut().cdp_response_patterns = patterns;
     }
@@ -1738,19 +1866,19 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_user_agent(&mut self, ua: &str) {
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-ua>",
-            format!("globalThis.__obscura_ua = {};", js_string_literal(ua)),
+            format!("_host.__obscura_ua = {};", js_string_literal(ua)),
         );
     }
 
     /// Set `navigator.languages`, as a comma-separated list; the first entry is
     /// `navigator.language`.
     pub fn set_locale(&mut self, locale: &str) {
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-locale>",
             format!(
-                "globalThis.__obscura_language = {};",
+                "_host.__obscura_language = {};",
                 js_string_literal(locale)
             ),
         );
@@ -1760,9 +1888,9 @@ impl ObscuraJsRuntime {
     /// `{"metadata": <userAgentMetadata or null>, "platform": <string or null>}`.
     pub fn set_user_agent_override(&mut self, value: Option<&serde_json::Value>) {
         let literal = value.map_or_else(|| "undefined".to_string(), serde_json::Value::to_string);
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-ua-override>",
-            format!("globalThis.__obscura_ua_override={literal};"),
+            format!("_host.__obscura_ua_override={literal};"),
         );
     }
 
@@ -1773,9 +1901,9 @@ impl ObscuraJsRuntime {
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return;
         }
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-window-size>",
-            format!("globalThis.__obscura_window_w={width};globalThis.__obscura_window_h={height};"),
+            format!("_host.__obscura_window_w={width};_host.__obscura_window_h={height};"),
         );
     }
 
@@ -1788,22 +1916,22 @@ impl ObscuraJsRuntime {
         }
         #[cfg(feature = "render")]
         self.state.borrow_mut().set_viewport(width, height);
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-viewport>",
             format!(
-                "globalThis.__obscura_viewport_w={width};\
-                 globalThis.__obscura_viewport_h={height};\
+                "_host.__obscura_viewport_w={width};\
+                 _host.__obscura_viewport_h={height};\
                  globalThis.innerWidth={width};globalThis.innerHeight={height};\
-                 globalThis.__obscura_recompute_media_queries();\
+                 _host.__obscura_recompute_media_queries();\
                  if(globalThis.visualViewport){{\
                    globalThis.visualViewport.width={width};\
                    globalThis.visualViewport.height={height};\
                  }}\
-                 if(typeof globalThis.__obscura_recompute_intersections==='function'){{\
-                   globalThis.__obscura_recompute_intersections();\
+                 if(typeof _host.__obscura_recompute_intersections==='function'){{\
+                   _host.__obscura_recompute_intersections();\
                  }}\
-                 if(typeof globalThis.__obscura_recompute_resizes==='function'){{\
-                   globalThis.__obscura_recompute_resizes();\
+                 if(typeof _host.__obscura_recompute_resizes==='function'){{\
+                   _host.__obscura_recompute_resizes();\
                  }}",
             ),
         );
@@ -1829,10 +1957,10 @@ impl ObscuraJsRuntime {
                 }
             }
         }
-        let script = "globalThis.__obscura_update_media_preferences();";
-        let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        let script = "_host.__obscura_update_media_preferences();";
+        let _ = self.host_script("<media-preferences>", script.into());
         for (context, _) in realms {
-            let _ = self.eval_in_realm(&context, script);
+            let _ = self.host_in_realm(&context, script);
         }
     }
 
@@ -1856,11 +1984,11 @@ impl ObscuraJsRuntime {
             Some((width, height))
                 if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
             {
-                format!("globalThis.__obscura_set_screen_override({width},{height},{emulated});")
+                format!("_host.__obscura_set_screen_override({width},{height},{emulated});")
             }
-            _ => format!("globalThis.__obscura_set_screen_override(null,null,{emulated});"),
+            _ => format!("_host.__obscura_set_screen_override(null,null,{emulated});"),
         };
-        let _ = self.execute_runtime_script("<set-screen-size>", script);
+        let _ = self.host_script("<set-screen-size>", script);
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -2197,7 +2325,7 @@ impl ObscuraJsRuntime {
         render()
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub fn enable_video_webgl(&mut self) {
         let state = self.js_runtime.op_state();
         let mut state = state.borrow_mut();
@@ -2207,7 +2335,7 @@ impl ObscuraJsRuntime {
         state.put(crate::webgl::VideoContexts::default());
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub fn present_video_webgl(&mut self) -> Result<(), String> {
         crate::webgl::present(&mut self.js_runtime.op_state().borrow_mut())
     }
@@ -2725,7 +2853,7 @@ impl ObscuraJsRuntime {
     /// result channel. Outside a Tokio context the requests are kept in a
     /// backlog and started at the next event-loop turn. Returns the number
     /// of requests started now.
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub fn start_render_resource_loads(
         &self,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
@@ -2733,7 +2861,7 @@ impl ObscuraJsRuntime {
         Self::start_resource_loads(&self.state, requests)
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub(crate) fn start_resource_loads(
         shared: &crate::ops::SharedState,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
@@ -2889,7 +3017,7 @@ impl ObscuraJsRuntime {
     /// runtime, so a script that creates a miss while a command is waiting
     /// still gets its bytes without a further protocol round trip. Returns
     /// the number of loads that stored usable bytes.
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub fn service_render_resources(&mut self) -> usize {
         {
             let state = self.state.borrow();
@@ -2906,6 +3034,9 @@ impl ObscuraJsRuntime {
         self.start_render_resource_loads(requests);
         loaded
     }
+
+    #[cfg(all(feature = "isolated", feature = "render"))]
+    fn service_render_resources(&mut self) {}
 
     /// Whether page-transport loads are still running for this document.
     #[cfg(feature = "render")]
@@ -2926,12 +3057,12 @@ impl ObscuraJsRuntime {
     /// around protocol commands, so late bytes reach layout, paint and the
     /// lifecycle getters wherever the runtime is being driven. Returns the
     /// number of loads that stored usable bytes.
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub fn apply_render_resource_results(&mut self) -> usize {
         Self::apply_resource_loads(&mut self.state.borrow_mut())
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub(crate) fn apply_resource_loads(state: &mut ObscuraState) -> usize {
         let mut loaded = 0;
         while let Ok(mut load) = state.render_resource_rx.try_recv() {
@@ -3012,18 +3143,18 @@ impl ObscuraJsRuntime {
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
         self.state.borrow_mut().navigation_timing.record("domLoading");
-        let _ = self.execute_script_with_timeout(
+        let _ = self.execute_host_with_timeout(
             "<obscura:page-init>",
-            "globalThis.__obscura_init();",
+            "_host.__obscura_init();",
             std::time::Duration::from_secs(5),
         );
     }
 
     /// An interrupted document can expose its DOM without starting author frames.
     pub fn run_incomplete_page_init(&mut self) {
-        let _ = self.execute_script_with_timeout(
+        let _ = self.execute_host_with_timeout(
             "<obscura:page-init>",
-            "globalThis.__documentReadyState__='loading';globalThis.__obscura_init(true);",
+            "_host.__documentReadyState__='loading';_host.__obscura_init(true);",
             std::time::Duration::from_secs(5),
         );
     }
@@ -3053,10 +3184,10 @@ impl ObscuraJsRuntime {
     /// values are injected as numeric globals the bootstrap reads; when unset it
     /// keeps the built-in default. Callers validate the range before calling.
     pub fn set_geolocation(&mut self, latitude: f64, longitude: f64) {
-        let _ = self.execute_runtime_script(
+        let _ = self.host_script(
             "<set-geo>",
             format!(
-                "globalThis.__obscura_geo_lat={};globalThis.__obscura_geo_lon={};",
+                "_host.__obscura_geo_lat={};_host.__obscura_geo_lon={};",
                 latitude, longitude
             ),
         );
@@ -3087,8 +3218,8 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
-        let result = self.execute_runtime_script("<history-update>",
-            "(() => { const update = globalThis.__obscuraHistory.take(); if (update) return update; const url = globalThis.__virtualUrl; return typeof url === 'string' ? url : ''; })()".to_owned())?;
+        let result = self.host_script("<history-update>",
+            "(() => { const update = _host.__obscuraHistory.take(); if (update) return update; const url = _host.__virtualUrl; return typeof url === 'string' ? url : ''; })()".to_owned())?;
         let document_start = self.state.borrow().session_history.document_start;
         let mut entered = self.runtime();
         let context = entered.main_context();
@@ -3229,12 +3360,12 @@ impl ObscuraJsRuntime {
         self.await_cdp_evaluation(evaluation, return_by_value, await_timeout_ms, "Runtime.callFunctionOn").await
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub async fn bind_video_page(&mut self) -> Result<(f64, f64), String> {
         self.bind_video_page_with_order(false).await
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub async fn bind_video_page_with_order(&mut self, forward_only: bool) -> Result<(f64, f64), String> {
         self.video_binding = None;
         let budget = std::time::Duration::from_secs(30);
@@ -3299,7 +3430,7 @@ impl ObscuraJsRuntime {
         self.finish_heap_checked(result)
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     fn set_video_clock(&mut self, time: f64, initialize: bool) -> Result<(), String> {
         let forward_only = self.video_binding.as_ref().is_some_and(|binding| binding.forward_only);
         if forward_only && !initialize && self.state.borrow().frame_clock.is_some_and(|now| time < now) {
@@ -3333,7 +3464,7 @@ impl ObscuraJsRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     fn check_video_document(&self) -> Result<(), String> {
         let state = self.state.borrow();
         let binding = self.video_binding.as_ref().ok_or("video execution context is unavailable")?;
@@ -3344,7 +3475,7 @@ impl ObscuraJsRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     async fn await_video_value(
         &mut self,
         value: v8::Global<v8::Value>,
@@ -3392,7 +3523,7 @@ impl ObscuraJsRuntime {
         Ok(v8::Global::new(scope, result))
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub async fn video_audio(&mut self) -> Result<Option<crate::VideoAudio>, String> {
         self.check_video_document()?;
         let budget = std::time::Duration::from_secs(30);
@@ -3428,7 +3559,7 @@ impl ObscuraJsRuntime {
         self.finish_heap_checked(result).map_err(|error| format!("window.AUDIO: {error}"))
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub async fn settle_video_images(&mut self) -> Result<(), String> {
         let realms = self.realm_states();
         if realms.borrow().pending_image_queues.is_empty() { return Ok(()); }
@@ -3441,7 +3572,7 @@ impl ObscuraJsRuntime {
         self.check_video_document()
     }
 
-    #[cfg(feature = "render")]
+    #[cfg(all(feature = "browser", feature = "render"))]
     pub async fn seek_video(&mut self, seconds: f64) -> Result<(), String> {
         self.check_video_document()?;
         let budget = std::time::Duration::from_secs(30);
@@ -3519,7 +3650,7 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let receiver = if object_id.is_some() {
             let this_expr = self.resolve_this(object_id)?;
-            self.execute_runtime_script("<cdp-receiver>", this_expr)
+            self.host_script("<cdp-receiver>", this_expr)
                 .map_err(|error| format!("JS error: {error}"))?
         } else {
             let mut entered = self.runtime();
@@ -3643,7 +3774,7 @@ impl ObscuraJsRuntime {
             let value = record.get(scope, value_key.into()).ok_or("Cannot read evaluation result")?;
             if !return_by_value || rejected {
                 let objects_key = v8::String::new(scope, "__obscura_objects").ok_or("Cannot store evaluation result")?;
-                let global = scope.get_current_context().global(scope);
+                let global = realm_host(scope).ok_or("Missing realm state")?;
                 let objects = global.get(scope, objects_key.into())
                     .and_then(|value| value.to_object(scope)).ok_or("Cannot store evaluation result")?;
                 let key = v8::String::new(scope, &oid).ok_or("Cannot store evaluation result")?;
@@ -3673,8 +3804,8 @@ impl ObscuraJsRuntime {
             })();
             self.finish_heap_checked(result)?
         } else {
-            self.execute_runtime_script(
-                "<readMeta>", Self::meta_extract_js(&format!("globalThis.__obscura_objects[{}]", js_string_literal(&oid))),
+            self.host_script(
+                "<readMeta>", Self::meta_extract_js(&format!("_host.__obscura_objects[{}]", js_string_literal(&oid))),
             ).map_err(|e| format!("JS error: {e}"))?
         };
         let meta = self.v8_to_json(meta)?;
@@ -3734,15 +3865,15 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let oid = self.make_oid(Some(self.cdp_context_id));
         let code = format!(
-            "globalThis.__obscura_objects[{}] = ({});",
+            "_host.__obscura_objects[{}] = ({});",
             js_string_literal(&oid), js_expression,
         );
-        self.execute_runtime_script("<store>", code)
+        self.host_script("<store>", code)
             .map_err(|e| format!("Store error: {}", e))?;
         self.object_store.insert(
             oid.clone(),
             CdpObjectRecord {
-                retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(&oid)),
+                retrieval: format!("_host.__obscura_objects[{}]", js_string_literal(&oid)),
                 frame: None,
             },
         );
@@ -3758,7 +3889,7 @@ impl ObscuraJsRuntime {
         let code = format!(
             "(function() {{\n\
                 var __result = (\n{expr}\n);\n\
-                globalThis.__obscura_objects[{oid}] = __result;\n\
+                _host.__obscura_objects[{oid}] = __result;\n\
                 return {meta_fn};\n\
             }})()",
             expr = js_expression,
@@ -3766,7 +3897,7 @@ impl ObscuraJsRuntime {
             meta_fn = Self::meta_extract_js("__result"),
         );
         let result = self
-            .execute_runtime_script("<store-meta>", code)
+            .host_script("<store-meta>", code)
             .map_err(|e| format!("Store error: {}", e))?;
         let meta_str = self.v8_to_json(result)?;
         let meta_json = if let serde_json::Value::String(s) = &meta_str {
@@ -3806,7 +3937,7 @@ impl ObscuraJsRuntime {
         self.validate_cdp_object_context(parent_id)?;
         let frame = self.object_store.get(parent_id).and_then(|record| record.frame.clone());
         self.object_store.insert(object_id.to_string(), CdpObjectRecord {
-            retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(object_id)),
+            retrieval: format!("_host.__obscura_objects[{}]", js_string_literal(object_id)),
             frame,
         });
         Ok(())
@@ -3816,12 +3947,12 @@ impl ObscuraJsRuntime {
         self.evaluation_recipes.remove(object_id);
         if let Some(record) = self.object_store.remove(object_id) {
             let code = format!("delete ({});", record.retrieval);
-            let _ = self.execute_runtime_script("<release>", code);
+            let _ = self.host_script("<release>", code);
         }
     }
 
     pub fn release_object_group(&mut self) {
-        let _ = self.execute_runtime_script("<releaseGroup>", "globalThis.__obscura_objects = {};".to_string());
+        let _ = self.host_script("<releaseGroup>", "_host.__obscura_objects = {};".to_string());
         self.object_store.clear();
         self.evaluation_recipes.clear();
     }
@@ -3837,6 +3968,7 @@ impl ObscuraJsRuntime {
         if state.object_namespace != 0 { self.object_namespace = state.object_namespace; }
         self.evaluation_recipes = state.evaluation_recipes;
     }
+    #[cfg(feature = "browser")]
     pub async fn load_module(&mut self, url: &str, budget_ms: u64) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(budget_ms);
         let prepared = self.prepare_module(url, budget_ms).await?;
@@ -3849,6 +3981,7 @@ impl ObscuraJsRuntime {
         self.evaluate_prepared_module(prepared, remaining_ms).await
     }
 
+    #[cfg(feature = "browser")]
     pub async fn prepare_module(
         &mut self,
         url: &str,
@@ -3906,6 +4039,7 @@ impl ObscuraJsRuntime {
     /// caller may continue rendering, but must not report a failed module as
     /// successfully loaded. An event-loop error is propagated out of the
     /// select and handled the same way.
+    #[cfg(feature = "browser")]
     async fn drive_module_eval(
         &mut self,
         module_id: deno_core::ModuleId,
@@ -3975,6 +4109,7 @@ impl ObscuraJsRuntime {
         outcome
     }
 
+    #[cfg(feature = "browser")]
     pub async fn load_inline_module(
         &mut self,
         code: &str,
@@ -3994,6 +4129,7 @@ impl ObscuraJsRuntime {
         self.evaluate_prepared_module(prepared, remaining_ms).await
     }
 
+    #[cfg(feature = "browser")]
     pub async fn prepare_inline_module(
         &mut self,
         code: &str,
@@ -4046,6 +4182,7 @@ impl ObscuraJsRuntime {
         })
     }
 
+    #[cfg(feature = "browser")]
     pub async fn evaluate_prepared_module(
         &mut self,
         prepared: PreparedModule,
@@ -4314,7 +4451,7 @@ impl ObscuraJsRuntime {
     /// cannot collide with or overwrite the queue itself.
     pub fn has_pending_dynamic_scripts(&mut self) -> bool {
         let pending_dom_script = self
-            .evaluate("globalThis.__obscura_hasPendingDynamicScripts?.() === true")
+            .evaluate_host("_host.__obscura_hasPendingDynamicScripts?.() === true")
             .ok()
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
@@ -4324,10 +4461,13 @@ impl ObscuraJsRuntime {
         // latency while lazy import graphs remain observable. deno_core's
         // dynamic-module evaluation/TLA counters are private; the event-loop
         // pump itself remains responsible for that non-fetch portion.
-        pending_dom_script
-            || self
-                .module_load_activity
+        #[cfg(feature = "isolated")]
+        { pending_dom_script }
+        #[cfg(feature = "browser")]
+        {
+            pending_dom_script || self.module_load_activity
                 .is_pending_or_recent(std::time::Duration::from_millis(100))
+        }
     }
 
     /// Whether a connected dynamic script prepared before the document load
@@ -4337,7 +4477,7 @@ impl ObscuraJsRuntime {
     /// handler. Those are ordinary post-load enhancement work and should only
     /// be driven when an automation caller explicitly asks the page to settle.
     pub fn has_pending_load_delaying_scripts(&mut self) -> bool {
-        self.evaluate("globalThis.__obscura_hasPendingLoadDelayingScripts?.() === true")
+        self.evaluate_host("_host.__obscura_hasPendingLoadDelayingScripts?.() === true")
             .ok()
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
@@ -4346,7 +4486,7 @@ impl ObscuraJsRuntime {
     /// Whether a parser-blocking script inserted by `document.write()` still
     /// has fetch or evaluation work outstanding.
     pub fn has_pending_parser_blocking_scripts(&mut self) -> bool {
-        self.evaluate("globalThis.__obscura_hasPendingParserBlockingScripts?.() === true")
+        self.evaluate_host("_host.__obscura_hasPendingParserBlockingScripts?.() === true")
         .ok()
         .and_then(|value| value.as_bool())
         .unwrap_or(false)
@@ -4377,7 +4517,7 @@ impl ObscuraJsRuntime {
     }
 
     fn next_pending_timeout_delay_ms(&mut self) -> Option<f64> {
-        self.evaluate("globalThis.__obscura_nextPendingTimeoutDelay?.() ?? -1")
+        self.evaluate_host("_host.__obscura_nextPendingTimeoutDelay?.() ?? -1")
         .ok()
         .and_then(|value| value.as_f64())
         .filter(|delay| *delay >= 0.0)
@@ -4998,7 +5138,7 @@ impl ObscuraJsRuntime {
         inspect: impl FnOnce(&DomTree, NodeId, u32, &str, &str) -> R) -> Result<R, String> {
         self.begin_javascript_task();
         let retrieval = self.cdp_object_expression(object_id)?;
-        let receiver = self.execute_runtime_script("<cdp-dom-node>", retrieval)
+        let receiver = self.host_script("<cdp-dom-node>", retrieval)
             .map_err(|error| format!("Could not resolve remote node: {error}"))?;
         let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
         let reference = (|| {
@@ -5110,7 +5250,7 @@ impl ObscuraJsRuntime {
     /// The CDP layer binds only a context it has validated for this page.
     #[doc(hidden)]
     pub fn set_cdp_context_id(&mut self, context_id: i64) {
-        #[cfg(feature = "render")]
+        #[cfg(all(feature = "render", feature = "browser"))]
         if self.cdp_context_id != context_id { self.video_binding = None; }
         self.cdp_context_id = context_id;
     }
@@ -5215,11 +5355,19 @@ impl ObscuraJsRuntime {
         }
         let expression = self.evaluation_recipes.get(object_id)?.clone();
         let object_id_literal = js_string_literal(object_id);
-        let code =
-            format!("globalThis.__obscura_objects[{object_id_literal}] = (\n{expression}\n);");
-        self.execute_runtime_script("<restore-cdp-object>", code)
-            .ok()?;
-        let retrieval = format!("globalThis.__obscura_objects[{object_id_literal}]");
+        let value = self.execute_runtime_script("<restore-cdp-object>", format!("(\n{expression}\n)")).ok()?;
+        {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            let host = realm_host(scope)?;
+            let name = v8::String::new(scope, "__obscura_objects")?;
+            let store = host.get(scope, name.into())?.to_object(scope)?;
+            let key = v8::String::new(scope, object_id)?;
+            let value = v8::Local::new(scope, value);
+            if store.set(scope, key.into(), value) != Some(true) { return None; }
+        }
+        let retrieval = format!("_host.__obscura_objects[{object_id_literal}]");
         self.object_store.insert(object_id.to_string(), CdpObjectRecord {
             retrieval: retrieval.clone(), frame: None,
         });
@@ -5239,7 +5387,7 @@ impl ObscuraJsRuntime {
                     Ok(format!(
                         "(function() {{ \
                             var nid = {}; \
-                            var cache = globalThis._cache || new Map(); \
+                            var cache = _host._cache || new Map(); \
                             if (cache.has(nid)) return cache.get(nid); \
                             return null; \
                         }})()",
@@ -5270,13 +5418,13 @@ impl ObscuraJsRuntime {
             if &object_context != context {
                 return Err("Object belongs to a different execution context".into());
             }
-            return self.execute_runtime_script("<cdp-argument>", expression)
+            return self.host_script("<cdp-argument>", expression)
                 .map_err(|error| format!("JS error: {error}"));
         }
         if argument.get("value").is_none() {
             if let Some(value) = argument.get("unserializableValue").and_then(|value| value.as_str()) {
                 if is_cdp_unserializable_value(value) {
-                    return self.execute_runtime_script("<cdp-argument>", value.to_string())
+                    return self.host_script("<cdp-argument>", value.to_string())
                         .map_err(|error| format!("JS error: {error}"));
                 }
             }
@@ -5362,7 +5510,7 @@ impl ObscuraJsRuntime {
         self.object_store.insert(
             oid.to_string(),
             CdpObjectRecord {
-                retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(oid)),
+                retrieval: format!("_host.__obscura_objects[{}]", js_string_literal(oid)),
                 frame: None,
             },
         );
@@ -5373,10 +5521,10 @@ impl ObscuraJsRuntime {
         // The client receives no handle to release. Keep the value rooted in
         // V8's returned Global while removing the temporary page reference.
         let oid = js_string_literal(oid);
-        let value = self.execute_runtime_script(
+        let value = self.host_script(
             "<takeResult>",
-            format!("(function() {{ var result = globalThis.__obscura_objects[{oid}]; \
-                delete globalThis.__obscura_objects[{oid}]; return result; }})()"),
+            format!("(function() {{ var result = _host.__obscura_objects[{oid}]; \
+                delete _host.__obscura_objects[{oid}]; return result; }})()"),
         ).map_err(|e| format!("JS error: {}", e))?;
         self.v8_to_cdp_value(value)
     }
@@ -5534,6 +5682,7 @@ impl Default for ObscuraJsRuntime {
     }
 }
 
+#[cfg(feature = "browser")]
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "render")]
@@ -5861,7 +6010,7 @@ mod tests {
     #[test]
     fn file_input_validation_is_nonmutating_and_selection_honors_multiple() {
         let mut rt = setup_runtime("<input id=single type=file><input id=multi type=file multiple><div id=wrong></div>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(rt.evaluate_host(r#"(() => {
             const single = document.getElementById('single');
             const multi = document.getElementById('multi');
             const specs = [{name:'one',b64:'AID/'},{name:'two',b64:'BAU='}];
@@ -5869,15 +6018,15 @@ mod tests {
             for (const type of ['input','change']) {
                 single.addEventListener(type, event => events.push([type,event.isTrusted]));
             }
-            const selected = __obscura_setInputFiles(single, specs);
+            const selected = _host.__obscura_setInputFiles(single, specs);
             const previous = single.files;
-            const validation = __obscura_setInputFiles(single, [], true);
+            const validation = _host.__obscura_setInputFiles(single, [], true);
             const preserved = single.files === previous;
-            __obscura_setInputFiles(multi, specs);
+            _host.__obscura_setInputFiles(multi, specs);
             const counts = [single.files.length, multi.files.length];
-            const invalid = __obscura_setInputFiles(document.getElementById('wrong'), specs);
-            const forged = __obscura_setInputFiles(Object.create(HTMLInputElement.prototype), specs);
-            __obscura_setInputFiles(single, []);
+            const invalid = _host.__obscura_setInputFiles(document.getElementById('wrong'), specs);
+            const forged = _host.__obscura_setInputFiles(Object.create(HTMLInputElement.prototype), specs);
+            _host.__obscura_setInputFiles(single, []);
             return {selected,validation,preserved,counts,invalid,forged,events,empty:single.files.length};
         })()"#).unwrap(), serde_json::json!({
             "selected":true, "validation":true, "preserved":true, "counts":[1,2],
@@ -6137,7 +6286,7 @@ mod tests {
         "#).unwrap();
         let events = rt.take_pending_runtime_events();
         assert!(events.iter().any(|event| matches!(event, RuntimeEvent::Console(_))));
-        assert!(rt.object_store.is_empty());
+        assert_eq!(rt.object_store.len(), 1);
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
         drop(frame);
     }
@@ -6158,10 +6307,10 @@ mod tests {
             "function() { return [document.URL, this.answer]; }", Some(&oid), &[], true, false,
         ).unwrap() else { panic!("expected a value"); };
         assert_eq!(result.value.unwrap(), serde_json::json!(["http://foreign.test/child",42]));
-        assert_eq!(frame.evaluate(&mut rt, "Object.keys(globalThis.__obscura_objects).length").unwrap(),
+        assert_eq!(frame.evaluate_host(&mut rt, "Object.keys(_host.__obscura_objects).length").unwrap(),
             serde_json::json!(0));
         rt.release_object(&oid);
-        assert_eq!(rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(), serde_json::json!(0.0));
+        assert_eq!(rt.evaluate_host("Object.keys(_host.__obscura_objects).length").unwrap(), serde_json::json!(0.0));
         assert!(rt.start_cdp_call("function() { return this; }", Some(&oid), &[], true, false).is_err());
         drop(frame);
     }
@@ -6175,10 +6324,7 @@ mod tests {
         let child = rt.start_cdp_evaluation_in_frame(Some(1), "childObject", false, false).unwrap();
         let CdpEvaluation::Complete(child) = child else { panic!("expected a handle"); };
         let child_id = child.object_id.unwrap();
-        let root = rt.start_cdp_evaluation(
-            "globalThis.__obscura_frameObjects[1].window.childObject", false, false,
-        ).unwrap();
-        let CdpEvaluation::Complete(root) = root else { panic!("expected a handle"); };
+        let root = rt.store_object_with_meta("_host.__obscura_frameObjects[1].window.childObject").unwrap();
         let root_id = root.object_id.unwrap();
         for (id, expected) in [(&root_id, "http://example.com/test"), (&child_id, "http://example.com/child")] {
             let result = rt.start_cdp_call("function() { return document.URL; }", Some(id), &[], true, false).unwrap();
@@ -6366,8 +6512,8 @@ mod tests {
         let mut rt = setup_runtime("<html><body><table><tr><td>Parent</td></tr></table></body></html>");
         let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
             "http://example.com/child", "<html><body><table><tr><th>Header</th></tr></table></body></html>").unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
-            const child = globalThis.__obscura_frameObjects[1].document;
+        assert_eq!(rt.evaluate_host(r#"(() => {
+            const child = _host.__obscura_frameObjects[1].document;
             const table = child.querySelector('table'), body = table.tBodies[0], row = body.rows[0];
             const cells = row.cells;
             const outerGetter = Object.getOwnPropertyDescriptor(HTMLTableRowElement.prototype, 'cells').get;
@@ -6427,8 +6573,8 @@ mod tests {
         let mut rt = setup_runtime("<table><tr><td>Parent</td></tr></table><div id='other'></div>");
         let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
             "http://example.com/child", "<table><tr><th>Child</th></tr></table>").unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
-            const child = globalThis.__obscura_frameObjects[1].document;
+        assert_eq!(rt.evaluate_host(r#"(() => {
+            const child = _host.__obscura_frameObjects[1].document;
             const cell = child.querySelector('th');
             const descriptor = Object.getOwnPropertyDescriptor(HTMLTableCellElement.prototype, 'colSpan');
             descriptor.set.call(cell, 3);
@@ -6481,8 +6627,8 @@ mod tests {
         let mut rt = setup_runtime("<html><body><select id='custom' is='native-select'><option value='a'>A</option></select></body></html>");
         let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
             "http://example.com/child", "<html><body><select><option value='a'>A</option><option value='b'>B</option></select></body></html>").unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
-            const child = globalThis.__obscura_frameObjects[1].document;
+        assert_eq!(rt.evaluate_host(r#"(() => {
+            const child = _host.__obscura_frameObjects[1].document;
             const select = child.querySelector('select'), option = child.createElement('option');
             option.value = 'n'; select[0] = option;
             const clone = select.cloneNode(true);
@@ -6641,8 +6787,7 @@ mod tests {
 
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
-        let source = include_str!("../js/bootstrap.js")
-            .replace("/* EMBEDDED_MODULES */", concat!(include_str!("../js/indexed_db.js"), "\n", include_str!("../js/canvas.js"), "\n", include_str!("../js/svg_geometry.js"), "\n", include_str!("../js/geometry.js"), "\n", include_str!("../js/dom_matrix.js"), "\n", include_str!("../js/css_typed_om.js"), "\n", include_str!("../js/html_reflection.js"), "\n", include_str!("../js/form_validation.js"), "\n", include_str!("../js/view_transition.js"), "\n", include_str!("../js/scroll_timeline.js"), "\n", include_str!("../js/timeline_trigger.js"), "\n", include_str!("../js/shadow_events.js"), "\n", include_str!("../js/adoption.js"), "\n", include_str!("../js/audio.js"), "\n", include_str!("../js/webidl.js")));
+        let source = include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js"));
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
@@ -6816,24 +6961,23 @@ mod tests {
                 const names = ['__obscura_screen_w', '__obscura_screen_h'];
                 return names.every(name => {
                     const descriptor = Object.getOwnPropertyDescriptor(window, name);
-                    return descriptor.writable && descriptor.configurable && !descriptor.enumerable
+                    return !descriptor && !(name in window)
                         && !Reflect.ownKeys(window).includes(name);
                 });
             })()"#).unwrap(), serde_json::json!(true));
             rt.set_screen_size_override(None, false);
-            assert_eq!(rt.evaluate("[__obscura_screen_w, __obscura_screen_h].every(value => value === undefined)").unwrap(),
+            assert_eq!(rt.evaluate("['__obscura_screen_w','__obscura_screen_h'].every(key => !(key in window))").unwrap(),
                 serde_json::json!(true));
         }
     }
 
     #[test]
-    fn late_runtime_internal_names_use_the_existing_reflection_registry() {
+    fn runtime_state_is_private_and_author_properties_reflect_normally() {
         let mut rt = setup_runtime("<button id='target'>Click</button>");
         rt.set_viewport(900.0, 700.0);
         rt.set_screen_size_override(Some((1280.0, 800.0)), true);
         assert_eq!(rt.evaluate(r#"(() => {
             document.getElementById('target').click();
-            globalThis.__obscura_await_rejected = false;
             globalThis.__obscura_page_owned = 42;
             const names = ['__obscura_await_rejected', '__obscura_click_target',
                 '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
@@ -6850,6 +6994,34 @@ mod tests {
         rt.set_screen_size_override(Some((1400.0, 900.0)), true);
         assert_eq!(rt.evaluate("[Reflect.ownKeys(window).includes('__obscura_screen_w'), screen.width]").unwrap(),
             serde_json::json!([false, 1400]));
+    }
+
+    #[test]
+    fn svg_descriptions_are_preserved_but_excluded_from_rendered_text() {
+        let mut rt = setup_runtime("<body><svg><title>Latency</title><desc>Network</desc><text>42ms</text></svg></body>");
+        assert_eq!(rt.evaluate("[document.body.innerText,document.querySelector('desc').textContent]").unwrap(),
+            serde_json::json!(["42ms", "Network"]));
+    }
+
+    #[test]
+    fn host_state_is_unreachable_by_name_in_each_realm() {
+        let mut rt = setup_runtime("<button>click</button>");
+        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
+            "http://example.com/child", "<p>child</p>").unwrap();
+        let keys = rt.evaluate_host("Object.getOwnPropertyNames(_host).filter(k => k.startsWith('_'))").unwrap();
+        assert!(keys.as_array().unwrap().len() > 30);
+        let probe = format!(r#"(() => {{
+            const names = [...{keys}, '__obscura_markTrusted', '__obscura_hover_target',
+                '__obscura_setHovered', '__obscura_init', '__obscura_core_handoff', '_host'];
+            return names.every(k => !(k in window) && window[k] === undefined &&
+                !Object.getOwnPropertyDescriptor(window,k) && !Reflect.ownKeys(window).includes(k));
+        }})()"#);
+        assert_eq!(rt.evaluate(&probe).unwrap(), serde_json::json!(true));
+        assert_eq!(frame.evaluate(&mut rt, &probe).unwrap(), serde_json::json!(true));
+        rt.execute_script("author", "globalThis.__obscura_markTrusted = () => {throw Error('page')};").unwrap();
+        assert_eq!(rt.evaluate_host("_host.__obscura_markTrusted(new Event('input')).isTrusted").unwrap(),
+            serde_json::json!(true));
+        assert_eq!(rt.evaluate("new Event('input').isTrusted").unwrap(), serde_json::json!(false));
     }
 
     #[test]
@@ -7339,14 +7511,14 @@ mod tests {
         let mut rt = setup_runtime("<html><body></body></html>");
 
         assert_eq!(
-            rt.evaluate(
+            rt.evaluate_host(
                 r#"(() => {
                     const url = URL.createObjectURL(new Blob(["self.onmessage = () => {};"]));
-                    const stored = globalThis.__blobStore[url];
+                    const stored = _host.__blobStore[url];
                     URL.revokeObjectURL(url);
                     return {
                         stored_synchronously: stored === "self.onmessage = () => {};",
-                        revoked: globalThis.__blobStore[url] === undefined,
+                        revoked: _host.__blobStore[url] === undefined,
                     };
                 })()"#,
             )
@@ -13692,13 +13864,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn top_level_zero_delay_interval_clamps_after_six_ticks() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script(
+        rt.execute_host_script(
             "top-level-zero-interval",
             "globalThis.__nestedTimerDelays = [];\
              globalThis.__topInterval = setInterval(\
                () => {\
                  const nested = setTimeout(() => {}, 0);\
-                 __nestedTimerDelays.push(__obscura_nextPendingTimeoutDelay());\
+                 __nestedTimerDelays.push(_host.__obscura_nextPendingTimeoutDelay());\
                  clearTimeout(nested);\
                }, 0);",
         )
@@ -16666,7 +16838,7 @@ mod tests {
         rt.run_page_init();
 
         let result = rt
-            .evaluate(
+            .evaluate_host(
                 r#"
                 const scroller = document.getElementById('scroller');
                 const first = document.getElementById('first');
@@ -16695,7 +16867,7 @@ mod tests {
                 const detached = document.createElement('div');
                 detached.style.cssText = 'width:100px;height:80px;overflow:auto';
                 let recomputes = 0;
-                globalThis.__obscura_recompute_intersections = () => { recomputes++; };
+                _host.__obscura_recompute_intersections = () => { recomputes++; };
                 detached.scrollTo(30, 20);
                 scroller.scrollTo(11, 12);
                 return {
@@ -19093,7 +19265,7 @@ mod tests {
             serde_json::json!([[102, 120], [122, 140]])
         );
         assert_eq!(
-            rt.evaluate("__obscura_nextPendingTimeoutDelay()")
+            rt.evaluate_host("_host.__obscura_nextPendingTimeoutDelay()")
                 .unwrap()
                 .as_f64(),
             Some(-1.0)
@@ -19338,7 +19510,7 @@ mod tests {
                             observer.observe(document.getElementById("inline"));
                         } else {
                             observer.disconnect();
-                            resolve([deliveries, __resizeObservers.length]);
+                            resolve(deliveries);
                         }
                     });
                     observer.observe(document.getElementById("first"));
@@ -19352,8 +19524,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             result.value.unwrap(),
-            serde_json::json!([[[["first", 40, 40]], [["inline", 0, 0]]], 0])
+            serde_json::json!([[["first", 40, 40]], [["inline", 0, 0]]])
         );
+        assert_eq!(rt.evaluate_host("_host.__resizeObservers.length").unwrap(), serde_json::json!(0.0));
 
         assert_eq!(
             rt.evaluate(
@@ -19400,8 +19573,8 @@ mod tests {
         .unwrap();
         rt.run_event_loop_bounded(40).await.unwrap();
         assert_eq!(
-            rt.evaluate(
-                "[__resizeCallbacks, __resizeLoopErrors, __obscura_nextPendingTimeoutDelay()]"
+            rt.evaluate_host(
+                "[__resizeCallbacks, __resizeLoopErrors, _host.__obscura_nextPendingTimeoutDelay()]"
             )
             .unwrap(),
             serde_json::json!([1, 1, -1])
@@ -19917,10 +20090,7 @@ mod tests {
                             observer.observe(document.getElementById("second"));
                         } else {
                             observer.disconnect();
-                            resolve([
-                                deliveries,
-                                globalThis.__intersectionObservers.length,
-                            ]);
+                            resolve(deliveries);
                         }
                     });
 
@@ -19937,8 +20107,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             result.value.unwrap(),
-            serde_json::json!([[["first"], ["second"]], 0,])
+            serde_json::json!([["first"], ["second"]])
         );
+        assert_eq!(rt.evaluate_host("_host.__intersectionObservers.length").unwrap(), serde_json::json!(0.0));
     }
 
     #[cfg(feature = "render")]
@@ -20632,7 +20803,7 @@ mod tests {
         let owner = rt.state.borrow().dom.as_ref().unwrap().get_element_by_id("sheet").unwrap();
         let css = (0..512).map(|i| format!(".r{i} {{ width: {i}px }}")).collect::<Vec<_>>().join("\n");
         assert!(rt.state.borrow().dom.as_ref().unwrap().replace_external_stylesheet(owner, css, true));
-        rt.execute_script("<linked-sheet>", "globalThis.__obscura_registerLinkedStylesheet(document.getElementById('sheet'), 'http://example.com/rules.css')").unwrap();
+        rt.execute_host_script("<linked-sheet>", "_host.__obscura_registerLinkedStylesheet(document.getElementById('sheet'), 'http://example.com/rules.css')").unwrap();
         let result = rt.evaluate(r#"
             (() => {
                 globalThis.linkedSheet = document.getElementById('sheet').sheet;
@@ -22984,7 +23155,7 @@ mod tests {
         .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[__stableGetterResizeRecords, __obscura_nextPendingTimeoutDelay()]")
+            rt.evaluate_host("[__stableGetterResizeRecords, _host.__obscura_nextPendingTimeoutDelay()]")
             .unwrap(),
             serde_json::json!([1, -1])
         );
@@ -23004,7 +23175,7 @@ mod tests {
         // Cached lifecycle reads do not change intrinsic dimensions, so they
         // must not enqueue a rendering checkpoint (and its geometry walk).
         assert_eq!(
-            rt.evaluate("[__stableGetterResizeRecords, __obscura_nextPendingTimeoutDelay()]")
+            rt.evaluate_host("[__stableGetterResizeRecords, _host.__obscura_nextPendingTimeoutDelay()]")
             .unwrap(),
             serde_json::json!([1, -1])
         );
@@ -23262,13 +23433,13 @@ mod tests {
     #[test]
     fn form_indexed_controls_follow_mutations_and_work_in_submit_handlers() {
         let mut rt = setup_runtime(r#"<form id="f"><input name="42" value="first"><input value="second"></form>"#);
-        let result = rt.evaluate(r#"
+        let result = rt.evaluate_host(r#"
             const f = document.getElementById('f');
             const before = [f[0].value, f[1].value, 0 in f, f[2] === undefined, f[42] === undefined];
             f.removeChild(f[0]);
             let submitted;
             f.addEventListener('submit', event => { event.preventDefault(); submitted = event.target[0].value; });
-            __obscura_keyDefault(f[0], 'Enter', 'down');
+            _host.__obscura_keyDefault(f[0], 'Enter', 'down');
             return [before, f[0].value, f[1] === undefined, submitted];
         "#).unwrap();
         assert_eq!(result, serde_json::json!([["first", "second", true, true, true], "second", true, "second"]));
@@ -23527,9 +23698,8 @@ mod tests {
             document.getElementById('panel').addEventListener('toggle', event => {
                 toggleStates.push([event.oldState, event.newState]);
             });
-            return [!Reflect.set(globalThis, '__obscura_activateSummary', () => false),
-             !Reflect.deleteProperty(globalThis, '__obscura_activateSummary'),
-             globalThis.__obscura_activateSummary === helper];
+            return [helper === undefined, Reflect.set(globalThis, '__obscura_activateSummary', () => false),
+             typeof globalThis.__obscura_activateSummary === 'function'];
         "#,
             )
             .unwrap();
@@ -23928,12 +24098,12 @@ mod tests {
     #[test]
     fn keyboard_implicit_submit_uses_default_button_and_submitter() {
         let mut rt = setup_runtime(r#"<form id="f"><input id="q"><button id="b">Go</button></form>"#);
-        let result = rt.evaluate(r#"
+        let result = rt.evaluate_host(r#"
             const form = document.getElementById('f');
             const events = [];
             form.addEventListener('click', e => events.push(['click', e.target.id, e.isTrusted]));
             form.addEventListener('submit', e => { events.push(['submit', e.submitter.id, e.isTrusted, e instanceof SubmitEvent]); e.preventDefault(); });
-            __obscura_keyDefault(document.getElementById('q'), 'Enter', 'down');
+            _host.__obscura_keyDefault(document.getElementById('q'), 'Enter', 'down');
             return events;
         "#).unwrap();
         assert_eq!(result, serde_json::json!([["click", "b", true], ["submit", "b", true, true]]));
@@ -24017,7 +24187,7 @@ mod tests {
                     assert_eq!(result.value.unwrap()["payload"].as_array().unwrap().len(), 1024);
                 }
                 assert_eq!(
-                    rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(),
+                    rt.evaluate_host("Object.keys(_host.__obscura_objects).length").unwrap(),
                     serde_json::json!(1.0),
                     "unreleasable JS results: call_function={call_function}, await_promise={await_promise}",
                 );
@@ -24030,7 +24200,7 @@ mod tests {
         assert_eq!(kept.value, Some(serde_json::json!(42.0)));
         rt.release_object(&oid);
         assert_eq!(
-            rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(),
+            rt.evaluate_host("Object.keys(_host.__obscura_objects).length").unwrap(),
             serde_json::json!(0.0),
         );
         assert!(rt.object_store.is_empty());
@@ -24252,10 +24422,10 @@ mod tests {
                 dom.append_external_stylesheet(link, "p{color:red}".to_string(), true);
             }
         });
-        rt.execute_script(
+        rt.execute_host_script(
             "<register>",
             "for (const l of document.querySelectorAll('link')) \
-                 globalThis.__obscura_registerLinkedStylesheet(l, 'http://x/' + l.getAttribute('href'));",
+                 _host.__obscura_registerLinkedStylesheet(l, 'http://x/' + l.getAttribute('href'));",
         )
         .unwrap();
         assert_eq!(rt.with_dom(|dom| dom.external_stylesheets().len()).unwrap(), 2);
@@ -25002,7 +25172,7 @@ mod tests {
     fn set_field_value_bypasses_instance_value_wrapper() {
         let mut rt = setup_runtime(r#"<input id="i">"#);
         let result = rt
-            .evaluate(
+            .evaluate_host(
                 r#"
                 (function(){
                     var el = document.getElementById('i');
@@ -25015,7 +25185,7 @@ mod tests {
                     });
                     el.value = 'wrapped';
                     var afterDirect = { value: el.value, tracked: tracked };
-                    globalThis.__obscura_setFieldValue(el, 'value', 'native');
+                    _host.__obscura_setFieldValue(el, 'value', 'native');
                     var afterHelper = { value: el.value, tracked: tracked };
                     return JSON.stringify({ afterDirect: afterDirect, afterHelper: afterHelper });
                 })()
@@ -28876,7 +29046,7 @@ mod tests {
     #[test]
     fn native_dom_dispatch_uses_receiver_frame_listeners() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt.evaluate_host(r#"(() => {
             const frame = document.createElement('iframe'); document.body.appendChild(frame);
             const doc = frame.contentDocument;
             const input = doc.createElement('input'), button = doc.createElement('button');
@@ -28887,8 +29057,8 @@ mod tests {
             doc.addEventListener('click', () => childBubbles++);
             document.addEventListener('click', () => parentBubbles++);
             HTMLElement.prototype.focus.call(input);
-            const event = globalThis.__obscura_markTrusted(new Event('click', {bubbles:true,cancelable:true}));
-            const canceled = !globalThis.__obscura_dispatchDomEvent(button, event);
+            const event = _host.__obscura_markTrusted(new Event('click', {bubbles:true,cancelable:true}));
+            const canceled = !_host.__obscura_dispatchDomEvent(button, event);
             return {focuses, clicks, childBubbles, parentBubbles, trusted, canceled};
         })()"#).unwrap();
         assert_eq!(result, serde_json::json!({
@@ -29404,8 +29574,8 @@ mod tests {
             &mut rt, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html,
         ).unwrap();
         realm.dispatch_load_events(&mut rt).unwrap();
-        rt.execute_script("frame-load", &format!(
-            "globalThis.__obscura_frameElements[{}].dispatchEvent(new Event('load'));", frame.frame_id,
+        rt.execute_host_script("frame-load", &format!(
+            "_host.__obscura_frameElements[{}].dispatchEvent(new Event('load'));", frame.frame_id,
         )).unwrap();
         let result = rt.await_cdp_evaluation(evaluation, true, 1_000, "Runtime.callFunctionOn")
             .await.unwrap();
@@ -29453,7 +29623,6 @@ mod tests {
                         return {
                             asyncOrder,
                             inOrder,
-                            pending: globalThis.__obscura_hasPendingDynamicScripts(),
                         };
                     } finally {
                         __obscura_test_ops.op_fetch_url = originalFetchOp;
@@ -29467,12 +29636,12 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(!rt.has_pending_dynamic_scripts());
         assert_eq!(
             result.value.unwrap(),
             serde_json::json!({
                 "asyncOrder": ["fast", "slow"],
                 "inOrder": ["slow", "fast"],
-                "pending": false,
             })
         );
     }
@@ -32572,12 +32741,12 @@ mod tests {
             "<html><head></head><body><script id=parser>globalThis.__cloneScriptRuns++</script></body></html>",
         );
         let result = rt
-            .evaluate(
+            .evaluate_host(
                 r#"
                 var scriptTestSetup = true;
                 globalThis.__cloneScriptRuns = 0;
                 const parser = document.getElementById("parser");
-                globalThis.__markParserScripts([parser._nid]);
+                _host.__markParserScripts([parser._nid]);
                 document.head.appendChild(parser);
                 document.body.appendChild(parser.cloneNode(true));
 
@@ -32691,12 +32860,12 @@ mod tests {
             r#"<html><head><script id="writer"></script></head><body><p id="existing">x</p></body></html>"#,
         );
         let result = rt
-            .evaluate(
+            .evaluate_host(
                 r#"
                 var scriptTestSetup = true;
                 // What the production path sets while a script runs; bootstrap.js
                 // assigns __currentScriptNid around every script it prepares.
-                globalThis.__currentScriptNid = document.getElementById('writer')._nid;
+                _host.__currentScriptNid = document.getElementById('writer')._nid;
                 document.write('<span id="written"></span>');
                 return JSON.stringify({
                   head: Array.from(document.head.children).map(e => e.id || e.tagName),
@@ -32839,12 +33008,12 @@ mod tests {
     #[test]
     fn document_write_foster_parenting_keeps_the_inline_insertion_point() {
         let mut rt = setup_runtime("<html><body><script id=writer></script></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt.evaluate_host(r#"
             var scriptTestSetup = true;
-            globalThis.__currentScriptNid = document.getElementById('writer')._nid;
+            _host.__currentScriptNid = document.getElementById('writer')._nid;
             document.write('<table id="table"><tr><td>cell');
             document.write('</td></tr>outside</table><p>end</p>');
-            globalThis.__currentScriptNid = 0;
+            _host.__currentScriptNid = 0;
             return Array.from(document.body.childNodes, node => node.nodeType === 3 ? node.data : node.nodeName);
         "#).unwrap();
         assert_eq!(result, serde_json::json!(["SCRIPT", "outside", "TABLE", "P"]));
@@ -33106,10 +33275,10 @@ mod tests {
             r#"<html><head><script id="writer"></script></head><body></body></html>"#,
         );
         let result = rt
-            .evaluate(
+            .evaluate_host(
                 r#"
                 var scriptTestSetup = true;
-                globalThis.__currentScriptNid = document.getElementById('writer')._nid;
+                _host.__currentScriptNid = document.getElementById('writer')._nid;
                 document.write('<span id="one"></span>');
                 document.write('<span id="two"></span>');
                 return Array.from(document.head.children).map(e => e.id).join(',');

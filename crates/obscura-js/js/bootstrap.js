@@ -6,68 +6,24 @@
 // after deno_core finishes binding ops and before any page script runs. All
 // browser APIs below close over this reference.
 const __obscuraCore = globalThis.Deno.core;
+const ISOLATED = /* ISOLATED */ false;
+const _host = Object.create(null);
 
 // ECMAScript and host built-ins: what the global holds before this script runs.
 const _baselineGlobals = new Map(Object.getOwnPropertyNames(globalThis)
   .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 
-// Pre-declare all internal globals as non-enumerable so they are invisible
-// to Object.keys(window) / for-in enumeration. Must run before any var
-// declarations or property assignments below: once a property is defined
-// with enumerable:false here, subsequent `var x = value` assignments will
-// find the property already exists and only update the value, leaving the
-// descriptor intact. Direct globalThis.x = value assignments also only
-// update the value without touching enumerable when the property is
-// writable:true and configurable:true.
-(function _preHideInternals() {
-  var _names = [
-    // runtime-set by Rust (runtime.rs / page.rs)
-    '__obscura_errors', '__obscura_init', '__obscura_hide_list',
-    '__obscura_objects', '__obscura_oid', '__obscura_ua', '__obscura_language', '__obscura_ua_override',
-    '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
-    // Created by later evaluation, input and emulation paths. Register them
-    // before the snapshot hide list is captured, just like the other internals.
-    '__obscura_await_rejected', '__obscura_click_target',
-    '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
-    '__obscura_viewport_w', '__obscura_viewport_h', '__obscura_window_w', '__obscura_window_h',
-    '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
-    '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
-    '__obscura_liveFrameIds', '__obscura_forgetFrame',
-    '__obscuraHistory',
-    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
-    '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
-    '__obscura_inputChecked', '__obscura_setInputChecked',
-    '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
-    '__markParserScripts', '__obscura_hasPendingDynamicScripts',
-    '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
-    '__obscura_finishDocumentLoad',
-    '__obscura_nextPendingTimeoutDelay',
-    '__documentReadyState__', '__currentUrl',
-    // internal helpers (var-declared throughout the file)
-    '__processDynScriptQueue', '_decodeDataScriptUrl', '_markNative', '_fpRand', '_fpNoise',
-    '_fpCache', '_getFp', '_fp', '_splitAsciiWhitespace',
-    '_getElementsByClassName', '_docEncoding', '_docIsUtf8', '_docContentType',
-    '_anchorBase',
-    '_elemHrefURL', '_setElemHrefPart', '_pad', '_daysInMonth',
-    '_isoWeek1Monday', '_inputParseNumber', '_inputFormatNumber',
-    '_htmlAttrName', '_convertNodes', '_fragmentContextPayload', '_parseHTMLFragment', '_elementClassFor', '_wrap', '_wrapEl',
-    '_resolveUrl', '_registerIframe', '_base64ToUint8Array',
-    '_bodyToUint8Array', '_arrayBufferFromBytes',
-    '_installWasmStreamingFallback', '_urlParseOp', '_urlSetOp',
-    '_urlResolveOp', '_decodeBodyWithCharset',
-    '_selectionFor', '_isConstructorCE', '_isValidCustomElementName', '_shadowRootForHost',
-    '_blobPartToBytes', '_bytesToBinaryString', '_formEncode', '_hexv',
-    '_commonFonts', '_isXMLDocument', '_isValidPITarget', '_isHTMLEl',
-    '_nodeList', '_rngNodeLength', '_rngNodeIndex', '_rngSame', '_rngRoot',
-    '_rngAncestors', '_rngOrder', '_rngCmp', '_rngCheckOffset',
-    '_idbRequest', '_idbObjectStore', '_idbTransaction', '_idbDatabase',
-    '_makeListenerBox',
-  ];
-  var _desc = { value: undefined, writable: true, enumerable: false, configurable: true };
-  for (var _i = 0; _i < _names.length; _i++) {
-    try { Object.defineProperty(globalThis, _names[_i], _desc); } catch (_e) {}
-  }
-})();
+// Only the embedder receives this per-realm state. The intrinsic eval is
+// captured before any author code runs. Only host-owned scripts use this
+// entry point; page scripts and CDP Runtime.evaluate run in global scope.
+
+_host.run = Function("_host", "eval", "return function (source) { 'use strict'; return eval(source); }")(_host, eval);
+_host.__obscura_objects = Object.create(null);
+const _realmProxies = new WeakSet();
+const _realmHosts = new WeakMap();
+const _rememberHost = Function.prototype.call.bind(WeakMap.prototype.set, _realmHosts);
+_host.forWindow = Function.prototype.call.bind(WeakMap.prototype.get, _realmHosts);
+_host.remember = _rememberHost;
 
 // Handoff for child frame realms. deno_core binds ops into the main context
 // only, so a realm restored from the snapshot arrives with its own empty
@@ -75,25 +31,45 @@ const _baselineGlobals = new Map(Object.getOwnPropertyNames(globalThis)
 // and to find each new realm's own table to fill, then deletes the global in
 // the same step, so page script never sees it (see runtime.rs
 // `take_ops_handoff` / `share_ops_with_realm`).
-globalThis.__obscura_core_handoff = __obscuraCore;
+globalThis.__obscura_core_handoff = { ops: __obscuraCore.ops, host: _host };
 
 // Runtime.addBinding installs a named page function which forwards through
 // this narrow bridge. Calling it grants no capability beyond calling the
 // installed binding itself; the full op table remains unreachable.
-Object.defineProperty(globalThis, "__obscura_binding_called", {
+Object.defineProperty(_host, "__obscura_binding_called", {
   value: (name, payload) => __obscuraCore.ops.op_binding_called(String(name), String(payload)),
   writable: false,
   enumerable: false,
   configurable: false,
 });
 
-globalThis.__obscura_errors = [];
+_host.bindings = [];
+_host.installBinding = function(name) {
+  if (_host.bindings.includes(name)) return;
+  _host.bindings.push(name);
+  Object.defineProperty(globalThis, name, {configurable: true, writable: true, value: function(arg) {
+    if (arguments.length !== 1 || !_host.bindings.includes(name)) return;
+    try { _host.__obscura_binding_called(name, typeof arg === 'string' ? arg : String(arg)); } catch {}
+  }});
+};
+_host.removeBinding = function(name) {
+  const i = _host.bindings.indexOf(name);
+  if (i < 0) return;
+  _host.bindings.splice(i, 1);
+  delete globalThis[name];
+};
+_host.syncBindings = function(names) {
+  for (const name of _host.bindings.slice()) if (!names.includes(name)) _host.removeBinding(name);
+  for (const name of names) _host.installBinding(name);
+};
+
+_host.__obscura_errors = [];
 
 globalThis.addEventListener = globalThis.addEventListener || function(){};
 globalThis.onunhandledrejection = function(e) { if (e?.preventDefault) e.preventDefault(); };
 
 globalThis.onerror = function(msg, src, line, col, error) {
-  globalThis.__obscura_errors.push({msg: String(msg), src: String(src||""), line, error: String(error||"")});
+  _host.__obscura_errors.push({msg: String(msg), src: String(src||""), line, error: String(error||"")});
 };
 globalThis.addEventListener = function(type, fn, options) {
   _eventTargetAdd(globalThis, type, fn, options);
@@ -175,14 +151,14 @@ const _dom = (cmd, a1, a2, moving = false, declarative = false) => {
     }
     // Resize observation is tied to rendering-invalidating DOM work. The
     // hook is installed later in bootstrap, before page script can run.
-    if (typeof globalThis.__obscura_recompute_resizes === "function") {
-      globalThis.__obscura_recompute_resizes();
+    if (typeof _host.__obscura_recompute_resizes === "function") {
+      _host.__obscura_recompute_resizes();
     }
     // Intersection geometry is invalidated synchronously as well. Deferring
     // this solely through MutationObserver misses the IO phase of the current
     // rendering opportunity when an rAF callback changes layout.
-    if (typeof globalThis.__obscura_recompute_intersections === "function") {
-      globalThis.__obscura_recompute_intersections();
+    if (typeof _host.__obscura_recompute_intersections === "function") {
+      _host.__obscura_recompute_intersections();
     }
   }
   // Native mutation ops report their verified postcondition. Only a real tree
@@ -192,9 +168,9 @@ const _dom = (cmd, a1, a2, moving = false, declarative = false) => {
     _treeMutationEpoch++;
     // HTML removal steps reset the focused area to the viewport without
     // dispatching blur/change events. Cover native replacement paths too.
-    const focused = globalThis.__obscura_focused;
+    const focused = _host.__obscura_focused;
     if (focused && !focused.isConnected) {
-      globalThis.__obscura_focused = null;
+      _host.__obscura_focused = null;
       _dom("set_focused", "");
     }
   }
@@ -273,55 +249,6 @@ function _linkNativeTextRealms() {
   _nativeTextRealms = realms;
 }
 
-// unusualWindowProperties: obscura's internal globals are made non-enumerable
-// (see _preHideInternals and __obscura_init), which hides them from
-// Object.keys / for-in. But fingerprinting scripts enumerate the global object
-// with Object.getOwnPropertyNames and Reflect.ownKeys, which return
-// non-enumerable properties too, so the internals still leak (pixelscan's
-// unusualWindowProperties check). Filter the engine's own globals out of the
-// reflection APIs when they target the global object. The canonical name set is
-// __obscura_hide_list, precomputed at snapshot-build time; referencing it lazily
-// means the list is already populated by the time any page calls these.
-(function _hideInternalsFromReflection() {
-  var _cache = null, _cacheLen = -1;
-  function _set() {
-    var list = globalThis.__obscura_hide_list;
-    if (!list) { return null; }
-    if (_cache && _cacheLen === list.length) { return _cache; }
-    _cache = new Set(list);
-    _cache.add('__obscura_hide_list');
-    _cacheLen = list.length;
-    return _cache;
-  }
-  function _isGlobal(t) { return t === globalThis; }
-  function _filter(t, names) {
-    if (!_isGlobal(t)) { return names; }
-    var set = _set();
-    if (!set) { return names; }
-    var out = [];
-    for (var i = 0; i < names.length; i++) { if (!set.has(names[i])) { out.push(names[i]); } }
-    return out;
-  }
-  var _oGOPN = Object.getOwnPropertyNames;
-  var _oOwnKeys = Reflect.ownKeys;
-  var _oKeys = Object.keys;
-  var _oGOPDs = Object.getOwnPropertyDescriptors;
-  function define(obj, prop, impl) {
-    try { Object.defineProperty(obj, prop, { value: _markNative(impl), writable: true, enumerable: false, configurable: true }); } catch (e) {}
-  }
-  define(Object, 'getOwnPropertyNames', function getOwnPropertyNames(t) { return _filter(t, _oGOPN(t)); });
-  define(Reflect, 'ownKeys', function ownKeys(t) { return _filter(t, _oOwnKeys(t)); });
-  define(Object, 'keys', function keys(t) { return _filter(t, _oKeys(t)); });
-  define(Object, 'getOwnPropertyDescriptors', function getOwnPropertyDescriptors(t) {
-    var all = _oGOPDs(t);
-    if (_isGlobal(t)) {
-      var set = _set();
-      if (set) { var ks = _oGOPN(all); for (var i = 0; i < ks.length; i++) { if (set.has(ks[i])) { delete all[ks[i]]; } } }
-    }
-    return all;
-  });
-})();
-
 const _stackCache = new WeakMap();
 const _origStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
 if (_origStackDesc && _origStackDesc.get) {
@@ -363,7 +290,7 @@ let _autofocusScheduled = false;
 
 function _flushAutofocus() {
   _autofocusScheduled = false;
-  if (_autofocusDone || globalThis.__obscura_focused) return;
+  if (_autofocusDone || _host.__obscura_focused) return;
   const parsed = _domParse("autofocus_candidates") || [];
   const candidates = _pendingAutofocus || new Set();
   _pendingAutofocus = null;
@@ -378,7 +305,10 @@ function _flushAutofocus() {
 
 function _focusableCandidate(el) {
   if (el.hidden || el.inert || _isActuallyDisabled(el) || el.localName === "input" && el.type === "hidden") return false;
-  return el.hasAttribute("tabindex") || el.tabIndex >= 0 || el.isContentEditable;
+  // The reflected tabIndex can be zero even on an anchor without a link.
+  if (el.hasAttribute("tabindex") || el.isContentEditable) return true;
+  if (["a", "area", "link"].includes(el.localName)) return el.hasAttribute("href");
+  return ["button", "input", "select", "textarea", "iframe"].includes(el.localName);
 }
 
 let _keyboardFocus = true;
@@ -398,14 +328,14 @@ function _focusInputMode(event) {
     _pointerFocusing = true;
     queueMicrotask(() => { _pointerFocusing = false; });
   }
-  const el = globalThis.__obscura_focused;
+  const el = _host.__obscura_focused;
   const visible = keyboard || !!el && _supportsKeyboardInput(el);
   if (el && _focusIndicator !== visible) _dom("set_focused", el._nid, visible ? "visible" : "hidden");
   _focusIndicator = visible;
 }
 
 function _activeElementIn(root) {
-  let el = globalThis.__obscura_focused;
+  let el = _host.__obscura_focused;
   while (el) {
     const scope = el.getRootNode();
     if (scope === root) return el;
@@ -416,7 +346,7 @@ function _activeElementIn(root) {
 
 function _focusDelegate(root) {
   const active = _activeElementIn(root);
-  if (active) return globalThis.__obscura_focused;
+  if (active) return _host.__obscura_focused;
   let first = null;
   const stack = Array.from(root.children).reverse();
   while (stack.length) {
@@ -441,8 +371,8 @@ function _finishDocumentLoad() {
   _documentLoadDeferred = false;
   _flushAutofocus();
   _dom('performance_lifecycle', 'domComplete');
-  globalThis.__documentReadyState__ = 'complete';
-  try { globalThis.__obscura_dispatchDomEvent(document, globalThis.__obscura_markTrusted(new Event('readystatechange'))); } catch (_) {}
+  _host.__documentReadyState__ = 'complete';
+  try { _host.__obscura_dispatchDomEvent(document, _host.__obscura_markTrusted(new Event('readystatechange'))); } catch (_) {}
   _dom('performance_lifecycle', 'loadEventStart');
   try { window.dispatchEvent(new Event('load', { bubbles: false, cancelable: false })); } catch (_) {}
   _dom('performance_lifecycle', 'loadEventEnd');
@@ -459,13 +389,13 @@ function _finishQueuedImage(image) {
   }
 }
 
-Object.defineProperty(globalThis, '__obscura_finishDocumentLoad', { value: _finishDocumentLoad });
+Object.defineProperty(_host, '__obscura_finishDocumentLoad', { value: _finishDocumentLoad });
 
 let __parserBlockingScriptQueue = [];
 let __parserBlockingScriptBusy = false;
 let __parserBlockingScriptPending = 0;
 const __documentWriteScripts = new WeakSet();
-Object.defineProperty(globalThis, '__obscura_hasPendingDynamicScripts', {
+Object.defineProperty(_host, '__obscura_hasPendingDynamicScripts', {
   value: function() {
     return __dynClassicPending > 0 || __dynScriptBusy || __dynScriptQueue.length > 0;
   },
@@ -478,9 +408,9 @@ Object.defineProperty(globalThis, '__obscura_hasPendingDynamicScripts', {
 // before `load` joins that set until its load/error processing finishes;
 // dynamic import() and scripts created by a load handler are post-load work.
 // Keep this bridge hidden for the same reason as the general queue status.
-Object.defineProperty(globalThis, '__obscura_hasPendingLoadDelayingScripts', {
+Object.defineProperty(_host, '__obscura_hasPendingLoadDelayingScripts', {
   value: function() {
-    if (!_checkedParserImages && globalThis.__documentReadyState__ === "interactive"
+    if (!_checkedParserImages && _host.__documentReadyState__ === "interactive"
         && typeof __obscuraCore.ops.op_load_image_metadata === "function") {
       _checkedParserImages = true;
       for (const image of _document.querySelectorAll("img[src],img[srcset],picture>img")) {
@@ -493,7 +423,7 @@ Object.defineProperty(globalThis, '__obscura_hasPendingLoadDelayingScripts', {
   enumerable: false,
   configurable: false,
 });
-Object.defineProperty(globalThis, '__obscura_hasPendingParserBlockingScripts', {
+Object.defineProperty(_host, '__obscura_hasPendingParserBlockingScripts', {
   value: function() { return __parserBlockingScriptPending > 0; },
   writable: false,
   enumerable: false,
@@ -547,7 +477,7 @@ function _decodeDataScriptUrl(url) {
 // A script element executes at most once.  The authoritative flag lives in
 // native per-document state so it survives wrapper churn, fragment parsing,
 // moves, and cloneNode().
-globalThis.__markParserScripts = function(nids) {
+_host.__markParserScripts = function(nids) {
   for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
 async function __fetchDynClassicScript(task) {
@@ -555,6 +485,8 @@ async function __fetchDynClassicScript(task) {
   if (task.url.startsWith('data:')) {
     body = _decodeDataScriptUrl(task.url);
   } else {
+    if (ISOLATED) throw new TypeError("External scripts are disabled.");
+    /* BROWSER_ONLY_START */
     const raw = await __obscuraCore.ops.op_fetch_url(
       task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
     );
@@ -567,6 +499,7 @@ async function __fetchDynClassicScript(task) {
       throw new Error('HTTP ' + (parsed.status || 0));
     }
     body = parsed.body;
+    /* BROWSER_ONLY_END */
   }
   return body;
 }
@@ -602,11 +535,11 @@ async function __runDynScriptTask(task) {
         // parser script happened to trigger the microtask checkpoint.
         await new Promise(resolve => {
           const execute = () => {
-            const previousNid = globalThis.__currentScriptNid;
-            globalThis.__currentScriptNid = task.nid;
+            const previousNid = _host.__currentScriptNid;
+            _host.__currentScriptNid = task.nid;
             try { _executeClassicScript(body); }
             catch(e) { console.error('Dynamic script error (' + task.url + '):', e.message); }
-            finally { globalThis.__currentScriptNid = previousNid || 0; }
+            finally { _host.__currentScriptNid = previousNid || 0; }
             resolve();
           };
           if (_scheduleAfter(0, execute) === undefined) execute();
@@ -705,7 +638,7 @@ function _registerLinkedStylesheet(link, explicitHref) {
   sheet._bindLinkedOwner(link, href);
   return sheet;
 }
-globalThis.__obscura_registerLinkedStylesheet = _registerLinkedStylesheet;
+_host.__obscura_registerLinkedStylesheet = _registerLinkedStylesheet;
 
 // A fetched sheet becomes an inline <style>, so relative url() references
 // must keep resolving against the stylesheet URL rather than document.URL.
@@ -789,6 +722,8 @@ function _cssImportApplies(media) {
 }
 
 async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
+  if (ISOLATED) throw new TypeError("Linked stylesheets are disabled.");
+  /* BROWSER_ONLY_START */
   if (depth > 4 || seen.has(url)) {
     return { css: "", responseUrl: url, originClean: true };
   }
@@ -829,6 +764,7 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
     responseUrl,
     originClean: ownOriginClean && imported.every(result => result.originClean),
   };
+  /* BROWSER_ONLY_END */
 }
 
 // A dynamically-inserted <link rel="stylesheet" href> must fetch, enter the
@@ -855,7 +791,7 @@ async function _loadLinkedStylesheet(c) {
     if (_linkedRequests.get(c) !== request || !c.isConnected) return;
     __obscuraCore.ops.op_external_stylesheet_set(
       c._nid, loaded.css, loaded.responseUrl, loaded.originClean,
-      globalThis.__obscura_frameId || 0
+      _host.__obscura_frameId || 0
     );
     _scheduleCssAnimationRefresh(true);
     _registerLinkedStylesheet(c, loaded.responseUrl);
@@ -944,14 +880,14 @@ const _getFp = (function _getFp() {
   return _fpCache;
 });
 function _fp(key) { return _getFp()[key]; }
-globalThis._eventRegistry = globalThis._eventRegistry || {};
-globalThis._formValues = globalThis._formValues || {};
-globalThis._formChecked = globalThis._formChecked || {};
-globalThis._formIndeterminate = globalThis._formIndeterminate || {};
-const _eventRegistry = globalThis._eventRegistry;
-const _formValues = globalThis._formValues;
-const _formChecked = globalThis._formChecked;
-const _formIndeterminate = globalThis._formIndeterminate;
+_host._eventRegistry = _host._eventRegistry || {};
+_host._formValues = _host._formValues || {};
+_host._formChecked = _host._formChecked || {};
+_host._formIndeterminate = _host._formIndeterminate || {};
+const _eventRegistry = _host._eventRegistry;
+const _formValues = _host._formValues;
+const _formChecked = _host._formChecked;
+const _formIndeterminate = _host._formIndeterminate;
 function _setTopLayer(element, modal, showing) {
   if (__obscuraCore.ops.op_set_top_layer(_realmFrameId, element._nid, modal, showing)) {
     _domMutationEpoch++;
@@ -1003,10 +939,10 @@ function _setInputIndeterminate(el, value) {
   _formIndeterminate[el._nid] = indeterminate;
   _dom("set_form_indeterminate", el._nid, String(indeterminate));
 }
-globalThis.__obscura_inputChecked = _inputChecked;
-globalThis.__obscura_setInputChecked = _setInputChecked;
-globalThis.__obscura_inputIndeterminate = _inputIndeterminate;
-globalThis.__obscura_setInputIndeterminate = _setInputIndeterminate;
+_host.__obscura_inputChecked = _inputChecked;
+_host.__obscura_setInputChecked = _setInputChecked;
+_host.__obscura_inputIndeterminate = _inputIndeterminate;
+_host.__obscura_setInputIndeterminate = _setInputIndeterminate;
 
 // HTML "ASCII whitespace": U+0009 TAB, U+000A LF, U+000C FF, U+000D CR, U+0020 SPACE.
 // Class token splitting (classList, getElementsByClassName) uses exactly this set.
@@ -1044,8 +980,8 @@ function _getElementsByClassName(root, classNames) {
 }
 let _consoleOid = 0;
 const _consoleObjectId = (value) => {
-  const objectId = "console-" + (globalThis.__obscura_frameId >>> 0) + "-" + (++_consoleOid);
-  const store = globalThis.__obscura_objects || (globalThis.__obscura_objects = {});
+  const objectId = "console-" + (_host.__obscura_frameId >>> 0) + "-" + (++_consoleOid);
+  const store = _host.__obscura_objects || (_host.__obscura_objects = {});
   store[objectId] = value;
   return objectId;
 };
@@ -1137,7 +1073,7 @@ const _nativeTimerIds = new Map();
 const _timerStates = new Map();
 const _frameTimerStates = new Map();
 const __obscuraPendingTimeoutDeadlines = new Map();
-Object.defineProperty(globalThis, '__obscura_nextPendingTimeoutDelay', {
+Object.defineProperty(_host, '__obscura_nextPendingTimeoutDelay', {
   value: function() {
     const now = performance.now();
     let nearest = Infinity;
@@ -1179,7 +1115,7 @@ const _scheduleAfter = (delay, fn) => {
   // tell the two queues apart. Keep cancellation state by native id and remove
   // it on either fire or clear, so repeated clearTimeout calls do not grow a
   // permanent set.
-  if (globalThis.__obscura_frameId) {
+  if (_host.__obscura_frameId) {
     const frameTimerId = -(++_frameTimerSeq);
     const state = { cancelled: false };
     _frameTimerStates.set(frameTimerId, state);
@@ -3185,6 +3121,11 @@ function __prepareInsertedScript(script) {
   const scriptType = (script.getAttribute('type') || '').trim().toLowerCase();
   const isModule = scriptType === 'module';
   const isImportMap = scriptType === 'importmap';
+  if (ISOLATED && (isModule || isImportMap)) {
+    queueMicrotask(() => _fireResourceEvent(script, 'error'));
+    return;
+  }
+  /* BROWSER_ONLY_START */
   if (isImportMap) {
     const src = script.getAttribute('src');
     let error = '';
@@ -3208,6 +3149,7 @@ function __prepareInsertedScript(script) {
     }
     return;
   }
+  /* BROWSER_ONLY_END */
   if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
     return;
   }
@@ -3217,7 +3159,7 @@ function __prepareInsertedScript(script) {
   const src = script.getAttribute('src');
   const code = src ? "" : script.textContent;
   if (!src && !code) return;
-  const prevNid = globalThis.__currentScriptNid;
+  const prevNid = _host.__currentScriptNid;
   const parserInserted = __documentWriteScripts.has(script);
   const parserBlocking = parserInserted
     && !isModule
@@ -3310,10 +3252,10 @@ function __prepareInsertedScript(script) {
     });
     __processParserBlockingScriptQueue();
   } else {
-    globalThis.__currentScriptNid = script._nid;
+    _host.__currentScriptNid = script._nid;
     try { _executeClassicScript(code); }
     catch(e) { console.error('Dynamic inline script error:', e.message); }
-    finally { globalThis.__currentScriptNid = prevNid || 0; }
+    finally { _host.__currentScriptNid = prevNid || 0; }
   }
 }
 
@@ -3740,7 +3682,7 @@ function _recordSiblings(node) {
 // Attribute records need the old value only when a registration asked for
 // it; removals still read it, since a removal of a missing attribute is none.
 function _attributeOldValuesWanted() {
-  const observers = globalThis.__mutationObservers;
+  const observers = _host.__mutationObservers;
   if (!observers || !observers.length) return false;
   for (const observer of observers) {
     for (const registration of observer._targets) if (registration.options.attributeOldValue) return true;
@@ -3748,7 +3690,7 @@ function _attributeOldValuesWanted() {
   return false;
 }
 function _hasMutationObservers() {
-  const observers = globalThis.__mutationObservers;
+  const observers = _host.__mutationObservers;
   return !!(observers && observers.length);
 }
 // "String replace all". Removal keeps the old cheap per-child steps; the
@@ -3783,7 +3725,7 @@ function _stringReplaceAll(node, value, oldChildren = _domParse("child_nodes", n
 const _documentsWithObservers = new WeakSet();
 function _noteObservedNodesAdopted(node, doc) {
   if (!doc || _documentsWithObservers.has(doc) || !_hasMutationObservers()) return;
-  for (const observer of globalThis.__mutationObservers) {
+  for (const observer of _host.__mutationObservers) {
     for (const {target} of observer._targets) {
       if (target === node || node.contains(target)) {
         _documentsWithObservers.add(doc);
@@ -4292,8 +4234,8 @@ function _replaceCharacterData(node, data, offset, count, value) {
     if (point.offset > offset + count) point.offset += value.length - count;
     else if (point.offset > offset) point.offset = offset;
   });
-  if (globalThis.__mutationObservers?.length) {
-    globalThis.__notifyMutation('characterData', node._nid, [], [], null, data);
+  if (_host.__mutationObservers?.length) {
+    _host.__notifyMutation('characterData', node._nid, [], [], null, data);
   }
 }
 
@@ -4565,7 +4507,7 @@ function _docContentType() {
 function _documentBase() {
   // history.pushState moves the document URL without reaching the Rust side. Then the base must
   // be built here, or every relative URL resolves against the pre-routing address.
-  const virtual = globalThis.__virtualUrl;
+  const virtual = _host.__virtualUrl;
   if (virtual) {
     const raw = _domParse("document_base_href");
     if (!raw) return virtual;
@@ -4920,7 +4862,7 @@ function _dispatchActivation(element, target, event) {
   if (_checkable && element.isConnected && _inputChecked(element) !== _oldChecked) {
     for (const _type of ['input', 'change']) {
       const _e = new Event(_type, {bubbles:true, composed:_type === 'input'});
-      if (_trusted) globalThis.__obscura_markTrusted(_e);
+      if (_trusted) _host.__obscura_markTrusted(_e);
       try { _domEventDispatch(element, _e); } catch (e) {}
     }
     return true;
@@ -4929,10 +4871,10 @@ function _dispatchActivation(element, target, event) {
   if (_tag === 'LABEL') {
     const interactive = target.closest?.(_INTERACTIVE);
     if (!interactive || !element.contains(interactive)) {
-      globalThis.__obscura_activateLabel(element, _labeledControl(element), _trusted);
+      _host.__obscura_activateLabel(element, _labeledControl(element), _trusted);
     }
   } else if (_tag === 'SUMMARY') {
-    globalThis.__obscura_activateSummary(target.nodeType === 1 ? target : element);
+    _host.__obscura_activateSummary(target.nodeType === 1 ? target : element);
   } else if (_tag === 'A' || _tag === 'AREA') {
     const href = element.getAttribute('href');
     if (href && !href.startsWith('javascript:')) location.assign(href);
@@ -4944,15 +4886,21 @@ function _dispatchActivation(element, target, event) {
   return true;
 }
 
-globalThis.__obscura_activateSummary = function(target) {
+function _isFirstSummary(summary) {
+  const details = summary.parentElement;
+  if (details?.localName !== 'details') return false;
+  for (let child = details.firstElementChild; child; child = child.nextElementSibling) {
+    if (child.localName === 'summary') return child === summary;
+  }
+  return false;
+}
+
+_host.__obscura_activateSummary = function(target) {
   const summary = target.tagName === 'SUMMARY' ? target : target.closest?.('summary');
-  if (!summary || summary.parentElement?.tagName !== 'DETAILS') return false;
+  if (!summary || !_isFirstSummary(summary)) return false;
   const interactive = target.closest?.(_INTERACTIVE);
   if (interactive && summary.contains(interactive)) return false;
   const details = summary.parentElement;
-  let firstSummary = details.firstElementChild;
-  while (firstSummary && firstSummary.tagName !== 'SUMMARY') firstSummary = firstSummary.nextElementSibling;
-  if (firstSummary !== summary) return false;
   details.open = !details.open;
   return true;
 };
@@ -4963,7 +4911,7 @@ function _isActuallyDisabled(el) {
   return el.matches?.(":disabled") === true;
 }
 
-globalThis.__obscura_activateLabel = function(label, control, trusted) {
+_host.__obscura_activateLabel = function(label, control, trusted) {
   if (!label || !control || _forwardingLabels.has(label)) return false;
   if (_isActuallyDisabled(control) || typeof control.click !== 'function') return false;
   _forwardingLabels.add(label);
@@ -4973,9 +4921,9 @@ globalThis.__obscura_activateLabel = function(label, control, trusted) {
 };
 // The CDP click path runs its own JS snippet, so it reaches the same rules
 // through these helpers rather than restating the selectors.
-globalThis.__obscura_isDisabled = function(el) { return _isActuallyDisabled(el); };
-globalThis.__obscura_labeledControl = function(label) { return _labeledControl(label); };
-globalThis.__obscura_interactiveHost = function(el) {
+_host.__obscura_isDisabled = function(el) { return _isActuallyDisabled(el); };
+_host.__obscura_labeledControl = function(label) { return _labeledControl(label); };
+_host.__obscura_interactiveHost = function(el) {
   return el && el.closest ? el.closest(_INTERACTIVE) : null;
 };
 // Frozen so page script can neither replace the helpers to suppress or fake
@@ -4984,7 +4932,7 @@ for (const _name of ['__obscura_activateLabel', '__obscura_activateSummary', '__
                      '__obscura_labeledControl', '__obscura_interactiveHost',
                      '__obscura_inputChecked', '__obscura_setInputChecked',
                      '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate']) {
-  Object.defineProperty(globalThis, _name, { writable: false, configurable: false });
+  Object.defineProperty(_host, _name, { writable: false, configurable: false });
 }
 
 const _formsFiringSubmissionEvents = new WeakSet();
@@ -5002,26 +4950,26 @@ function _inputType(el) {
           'datetime-local','number','range','color','checkbox','radio','file','submit','image',
           'reset','button'].includes(type) ? type : 'text';
 }
-globalThis.__obscura_inputType = _inputType;
-Object.defineProperty(globalThis, '__obscura_inputType', {writable:false, configurable:false});
+_host.__obscura_inputType = _inputType;
+Object.defineProperty(_host, '__obscura_inputType', {writable:false, configurable:false});
 
 // Keyboard activation is shared by the CDP and MCP input paths. It is kept
 // separate from dispatchEvent: synthetic events from page scripts have no
 // browser default action.
-globalThis.__obscura_keyDefault = function(target, key, phase) {
+_host.__obscura_keyDefault = function(target, key, phase) {
   if (!target || _isActuallyDisabled(target)) return;
   const tag = target.localName;
   const type = tag === 'input' ? _inputType(target) : ((target.getAttribute && target.getAttribute('type')) || '').toLowerCase();
   const button = tag === 'button' || (tag === 'input' && ['button','submit','reset','image'].includes(type));
   const checkable = tag === 'input' && (type === 'checkbox' || type === 'radio');
   if (phase === 'up') {
-    const pending = globalThis.__obscura_spaceActivation;
-    globalThis.__obscura_spaceActivation = null;
+    const pending = _host.__obscura_spaceActivation;
+    _host.__obscura_spaceActivation = null;
     if (key === ' ' && pending === target && (button || checkable)) target.click(_TRUSTED_ACTIVATION);
     return;
   }
   if (key === ' ' && (button || checkable)) {
-    globalThis.__obscura_spaceActivation = target;
+    _host.__obscura_spaceActivation = target;
     return;
   }
   if (key !== 'Enter') return;
@@ -5031,21 +4979,21 @@ globalThis.__obscura_keyDefault = function(target, key, phase) {
   }
   if (tag === 'textarea') {
     if (target.hasAttribute('readonly')) return;
-    const before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {bubbles:true,composed:true,cancelable:true,inputType:'insertLineBreak',data:null}));
+    const before = _host.__obscura_markTrusted(new InputEvent('beforeinput', {bubbles:true,composed:true,cancelable:true,inputType:'insertLineBreak',data:null}));
     if (!_dispatchDomEvent(target, before)) return;
     const value = target.value || '';
     let start = target.selectionStart, end = target.selectionEnd;
     start = start == null ? value.length : Math.max(0, Math.min(start, value.length));
     end = end == null ? start : Math.max(0, Math.min(end, value.length));
     const lower = Math.min(start, end), upper = Math.max(start, end);
-    globalThis.__obscura_setFieldValue(target, 'value', value.slice(0, lower) + '\n' + value.slice(upper));
+    _host.__obscura_setFieldValue(target, 'value', value.slice(0, lower) + '\n' + value.slice(upper));
     target.setSelectionRange(lower + 1, lower + 1);
-    _dispatchDomEvent(target, globalThis.__obscura_markTrusted(new InputEvent('input', {bubbles:true,composed:true,inputType:'insertLineBreak',data:null})));
+    _dispatchDomEvent(target, _host.__obscura_markTrusted(new InputEvent('input', {bubbles:true,composed:true,inputType:'insertLineBreak',data:null})));
     return;
   }
   if (tag !== 'input' || !['','text','search','tel','url','email','password','date','month','week','time','datetime-local','number'].includes(type)) return;
   if (!target.hasAttribute('readonly')) {
-    const before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {bubbles:true,composed:true,cancelable:true,inputType:'insertLineBreak',data:null}));
+    const before = _host.__obscura_markTrusted(new InputEvent('beforeinput', {bubbles:true,composed:true,cancelable:true,inputType:'insertLineBreak',data:null}));
     if (!_dispatchDomEvent(target, before)) return;
   }
   const form = target.form;
@@ -5060,7 +5008,7 @@ globalThis.__obscura_keyDefault = function(target, key, phase) {
   if (submitter) submitter.click(_TRUSTED_ACTIVATION);
   else if (blocking <= 1) form.requestSubmit(undefined, _TRUSTED_ACTIVATION);
 };
-Object.defineProperty(globalThis, '__obscura_keyDefault', {writable:false, configurable:false});
+Object.defineProperty(_host, '__obscura_keyDefault', {writable:false, configurable:false});
 
 // The HTML labelable-elements list (hidden inputs excluded), shared by the
 // Element.labels and HTMLLabelElement.control getters.
@@ -6659,6 +6607,9 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   }
   if (node.nodeType !== 1) return;
 
+  // Descriptive SVG nodes contribute accessible names, never rendered text.
+  if (node.namespaceURI === 'http://www.w3.org/2000/svg' &&
+      ['title', 'desc', 'metadata', 'defs', 'symbol', 'clipPath', 'mask', 'pattern'].includes(node.localName)) return;
   const style = getComputedStyle(node);
   const display = style.display;
   if (display === 'none') return;
@@ -6704,6 +6655,7 @@ function _renderedInnerText(element) {
     .replace(/^[ \n\t]+|[ \n\t]+$/g, '');
 }
 
+const _renderedRects = new WeakMap();
 const _elementStyles = new WeakMap();
 const _elementStyleGet = _elementStyles.get.bind(_elementStyles);
 const _elementStyleSet = _elementStyles.set.bind(_elementStyles);
@@ -6839,7 +6791,7 @@ class Element extends Node {
     const leavingCustomElements = _connectedCustomElementsIn(this, false);
     let oldChildren = [];
     let newChildren = [];
-    if (globalThis.__mutationObservers?.length) {
+    if (_host.__mutationObservers?.length) {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
     const html = v === null ? "" : String(v);
@@ -6852,9 +6804,9 @@ class Element extends Node {
     _registerWindowNamedTree(this);
     _reconcileWindowNamedProperties(previousWindowNames);
     _connectInsertedResources(this, html);
-    if (globalThis.__mutationObservers?.length) {
+    if (_host.__mutationObservers?.length) {
       newChildren = _domParse("child_nodes", this._nid) || [];
-      globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
+      _host.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
     _connectCustomElements(this, false);
     _disconnectCustomElements(leavingCustomElements);
@@ -7308,7 +7260,7 @@ class Element extends Node {
     }
     if (_isActuallyDisabled(this) || _clickingElements.has(this)) return;
     const event = new MouseEvent("click", {bubbles:true, cancelable:true, composed:true});
-    if (_trusted) globalThis.__obscura_markTrusted(event);
+    if (_trusted) _host.__obscura_markTrusted(event);
     _clickingElements.add(this);
     try { _domEventDispatch(this, event, false, true); }
     finally { _clickingElements.delete(this); }
@@ -7320,27 +7272,27 @@ class Element extends Node {
       if (delegate) delegate.focus();
       return;
     }
-    const previous = globalThis.__obscura_focused || null;
+    const previous = _host.__obscura_focused || null;
     if (previous === this) return;
     if (previous) {
-      _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
-      _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
+      _dispatchDomEvent(previous, _host.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
+      _dispatchDomEvent(previous, _host.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
     }
     _autofocusDone = true;
     _focusIndicator = _keyboardFocus || (!_pointerFocusing && previous && _focusIndicator) || _supportsKeyboardInput(this);
     _pointerFocusing = false;
     _dom("set_focused", this._nid, _focusIndicator ? "visible" : "hidden");
-    globalThis.__obscura_focused = this;
-    globalThis.__obscura_click_target = this;
-    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
-    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: previous })));
+    _host.__obscura_focused = this;
+    _host.__obscura_click_target = this;
+    _dispatchDomEvent(this, _host.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
+    _dispatchDomEvent(this, _host.__obscura_markTrusted(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: previous })));
   }
   blur() {
-    if (globalThis.__obscura_focused !== this) return;
-    globalThis.__obscura_focused = null;
+    if (_host.__obscura_focused !== this) return;
+    _host.__obscura_focused = null;
     _dom("set_focused", "");
-    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
-    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
+    _dispatchDomEvent(this, _host.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
+    _dispatchDomEvent(this, _host.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
   }
 
   // --- Popover API (HTML "popover") ---------------------------------------
@@ -7829,6 +7781,8 @@ class Element extends Node {
     _resetIframeElement(this);
   }
   _loadIframeSrc(url, submission) {
+    if (ISOLATED) return;
+    /* BROWSER_ONLY_START */
     _connectFrameContext(this);
     if (!submission && this.localName === "iframe" && this.hasAttribute('srcdoc')) { this._loadIframeSrcdoc(); return; }
     if (url === 'about:blank' || !url) { this._resetIframeFrame(); if (submission) _ensureInitialFrameRealm(this); return; }
@@ -7865,11 +7819,11 @@ class Element extends Node {
         try { el._iframeOpaque ||= new URL(loadedUrl).origin !== pageOrigin; } catch (_) { el._iframeOpaque = true; }
         // The host fires load after creating the realm and running its scripts.
         const box = el.getBoundingClientRect();
-        if (el._frameId) globalThis.__obscura_forgetFrame(el._frameId);
+        if (el._frameId) _host.__obscura_forgetFrame(el._frameId);
         el._frameId = __obscuraCore.ops.op_frame_document_ready(
           loadedUrl, html, responseHeaders.get('last-modified') || '',
           Math.round(box.width) || 300, Math.round(box.height) || 150, el._nid, svg);
-        if (el._frameId) globalThis.__obscura_frameElements[el._frameId] = el;
+        if (el._frameId) _host.__obscura_frameElements[el._frameId] = el;
         el._iframeDoc = el._iframeOpaque || svg ? null : new _IframeDocument(html, loadedUrl, el);
         if (el._iframeOpaque) {
           const contextId = _connectFrameContext(el);
@@ -7882,8 +7836,8 @@ class Element extends Node {
         // message coming back out arrive with this window as its `source`.
         if (el._frameId) {
           if (!el._iframeOpaque) el._iframeWin._frameId = el._frameId;
-          globalThis.__obscura_frameWindows[el._frameId] = el._iframeWin;
-          globalThis.__obscura_frameElements[el._frameId] = el;
+          _host.__obscura_frameWindows[el._frameId] = el._iframeWin;
+          _host.__obscura_frameElements[el._frameId] = el;
           return;
         }
       } else {
@@ -7904,8 +7858,10 @@ class Element extends Node {
 
       el.dispatchEvent(new Event('load'));
     });
+    /* BROWSER_ONLY_END */
   }
   _loadIframeSrcdoc(force = false) {
+    if (ISOLATED) return;
     if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !this.isConnected) return;
     _connectFrameContext(this);
     const html = this.getAttribute('srcdoc');
@@ -7920,7 +7876,7 @@ class Element extends Node {
     _browserPostedTaskEnqueue(() => {
       this._iframeSrcdocTaskPending = false;
       if (!this.isConnected || this._iframeLoadingUrl !== 'about:srcdoc' || !this.hasAttribute('srcdoc')) return;
-      if (this._frameId) globalThis.__obscura_forgetFrame(this._frameId);
+      if (this._frameId) _host.__obscura_forgetFrame(this._frameId);
       this._frameId = 0;
       _ensureInitialFrameRealm(this, this._iframeSrcdoc);
       this._iframeLoadedUrl = 'about:srcdoc';
@@ -7955,6 +7911,7 @@ class Element extends Node {
     return this._iframeDoc;
   }
   get contentWindow() {
+    if (ISOLATED) return null;
     if (this.localName === 'object') {
       if (!this.isConnected || !this._frameId) return null;
       return this._iframeOpaque ? _remoteWindow(this._frameId) : _frameWindowFor(this._frameId);
@@ -8097,7 +8054,7 @@ class Element extends Node {
     try {
       if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
       const event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
-      if (arguments[1] === _TRUSTED_ACTIVATION) globalThis.__obscura_markTrusted(event);
+      if (arguments[1] === _TRUSTED_ACTIVATION) _host.__obscura_markTrusted(event);
       if (!_dispatchDomEvent(this, event)) return;
     } finally {
       _formsFiringSubmissionEvents.delete(this);
@@ -8181,6 +8138,7 @@ class Element extends Node {
         }
       }
     }
+    if (ISOLATED) throw new DOMException("Navigation is disabled.", "SecurityError");
     if (method === 'POST') {
       __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
     } else {
@@ -8386,14 +8344,7 @@ class Element extends Node {
     const x = geometry.x, y = geometry.y;
     const width = geometry.width, height = geometry.height;
     const rect = new DOMRect(x, y, width, height);
-    Object.defineProperty(rect, "__obscuraViewportFixed", {
-      value: !!geometry.viewportFixed,
-      enumerable: false,
-    });
-    Object.defineProperty(rect, "__obscuraPointerEventsNone", {
-      value: !!geometry.pointerEventsNone,
-      enumerable: false,
-    });
+    _renderedRects.set(rect, {fixed: !!geometry.viewportFixed, ignoresPointer: !!geometry.pointerEventsNone});
     return rect;
   }
   get scrollWidth() {
@@ -8507,9 +8458,9 @@ class Element extends Node {
     this._scrollTop = actual;
     if (changed && !this._scrollSuppress) this._fireScroll();
     if (changed &&
-        typeof globalThis.__obscura_recompute_intersections === "function") {
+        typeof _host.__obscura_recompute_intersections === "function") {
       // Scrolling changes target positions, not ResizeObserver box sizes.
-      globalThis.__obscura_recompute_intersections();
+      _host.__obscura_recompute_intersections();
     }
   }
   get scrollLeft() {
@@ -8543,12 +8494,12 @@ class Element extends Node {
     this._scrollLeft = actual;
     if (changed && !this._scrollSuppress) this._fireScroll();
     if (changed &&
-        typeof globalThis.__obscura_recompute_intersections === "function") {
-      globalThis.__obscura_recompute_intersections();
+        typeof _host.__obscura_recompute_intersections === "function") {
+      _host.__obscura_recompute_intersections();
     }
   }
   getBoundingClientRect() {
-    globalThis.__obscura_click_target = this;
+    _host.__obscura_click_target = this;
     // Real layout when the render feature is compiled in: ask the Rust layout
     // cache for this element's border box. The op is absent in the default
     // build, so probe with typeof and fall through to the synthetic rect below.
@@ -8673,7 +8624,7 @@ class Element extends Node {
     this._scrollIntoView(alignment, alignment, true);
   }
   _scrollIntoView(block, inline, onlyIfNeeded, behavior) {
-    globalThis.__obscura_click_target = this;
+    _host.__obscura_click_target = this;
     const align = (mode, start, end, size, viewportSize, current) => {
       if (onlyIfNeeded && start >= 0 && end <= viewportSize) return current;
       if (mode === "start") return current + start;
@@ -8690,7 +8641,7 @@ class Element extends Node {
     };
     // Use the renderer's retained scroll ranges, not overflow guesses. A
     // clipped/non-scrolling box has zero range even when descendants overflow.
-    const viewportFixed = this.getBoundingClientRect().__obscuraViewportFixed;
+    const viewportFixed = _renderedRects.get(this.getBoundingClientRect())?.fixed;
     const style = getComputedStyle(this);
     const margins = ['top', 'right', 'bottom', 'left'].map(side =>
       parseFloat(style.getPropertyValue('scroll-margin-' + side)) || 0);
@@ -8771,8 +8722,8 @@ class Element extends Node {
       this._scrollLeft = actualLeft;
       this._scrollTop = actualTop;
       if (actualLeft !== oldLeft || actualTop !== oldTop) {
-        if (typeof globalThis.__obscura_recompute_intersections === "function") {
-          globalThis.__obscura_recompute_intersections();
+        if (typeof _host.__obscura_recompute_intersections === "function") {
+          _host.__obscura_recompute_intersections();
         }
         this._fireScroll();
       }
@@ -8971,12 +8922,10 @@ const _ariaAttributes = {
   reflectEnum("dir", "dir", ["ltr", "rtl", "auto"], "", "");
   reflectBool("autofocus", "autofocus");
   reflectBool("hidden", "hidden");
-  // tabIndex default is element-dependent (0 for natively-focusable, else -1);
-  // reflection.js does not assert it, but match the common case anyway.
   reflectLong("tabIndex", "tabindex", function () {
-    const ln = this.localName;
-    if (ln === "a" || ln === "area" || ln === "link") return this.hasAttribute("href") ? 0 : -1;
-    return (ln === "button" || ln === "input" || ln === "select" || ln === "textarea" || ln === "iframe") ? 0 : -1;
+    if (this.localName === "summary") return _isFirstSummary(this) ? 0 : -1;
+    return ["a", "area", "button", "input", "select", "textarea", "iframe", "frame", "object"]
+      .includes(this.localName) ? 0 : -1;
   });
 
   for (const prop in _ariaAttributes) reflectNullable(prop, _ariaAttributes[prop]);
@@ -9600,13 +9549,13 @@ class Document extends Node {
   get readyState() {
     if (this._detached) return 'complete';
     const get = _documentRealmMember(this, 'readyState');
-    return get ? Reflect.apply(get, this, []) : (globalThis.__documentReadyState__ || 'complete');
+    return get ? Reflect.apply(get, this, []) : (_host.__documentReadyState__ || 'complete');
   }
   get currentScript() {
     // Next.js / Turbopack chunk loader reads document.currentScript.src to
     // derive its base path. page.rs sets __currentScriptNid before each
     // <script> body runs and clears it after, mirroring real Chrome.
-    const nid = globalThis.__currentScriptNid;
+    const nid = _host.__currentScriptNid;
     return nid ? _wrapEl(+nid) : null;
   }
   get hidden() { return false; }
@@ -9862,7 +9811,7 @@ class Document extends Node {
     if (!this._styleSheetList) this._styleSheetList = new StyleSheetList(this);
     return this._styleSheetList;
   }
-  get forms() { return this.querySelectorAll("form"); }
+  get forms() { return this.getElementsByTagName("form"); }
   get images() { return this.querySelectorAll("img"); }
   get links() { return this.querySelectorAll("a[href], area[href]"); }
   get scripts() { return this.querySelectorAll("script"); }
@@ -9907,7 +9856,7 @@ class Document extends Node {
     this._writeAnchorNid = 0;
     this._writeGeneration = (this._writeGeneration || 0) + 1;
     this._writeOpen = true;
-    globalThis.__documentReadyState__ = 'loading';
+    _host.__documentReadyState__ = 'loading';
     _dom('document_lifecycle', 'init');
     return this;
   }
@@ -9924,7 +9873,7 @@ class Document extends Node {
       // classic script. It must finish before DOMContentLoaded is observable.
       if (__parserBlockingScriptPending > 0) { setTimeout(finishParsing, 1); return; }
       _dom('performance_lifecycle', 'domInteractive');
-      globalThis.__documentReadyState__ = 'interactive';
+      _host.__documentReadyState__ = 'interactive';
       this.dispatchEvent(new Event('readystatechange'));
       _dom('performance_lifecycle', 'domContentLoadedEventStart');
       this.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
@@ -9934,7 +9883,7 @@ class Document extends Node {
         if (generation !== this._writeGeneration) return;
         if (__dynLoadDelayingPending > 0) { setTimeout(complete, 1); return; }
         _dom('performance_lifecycle', 'domComplete');
-        globalThis.__documentReadyState__ = 'complete';
+        _host.__documentReadyState__ = 'complete';
         this.dispatchEvent(new Event('readystatechange'));
         _dom('performance_lifecycle', 'loadEventStart');
         globalThis.dispatchEvent(new Event('load'));
@@ -9962,7 +9911,7 @@ class Document extends Node {
 // Shared by write and the final EOF flush. A nonnegative parent is a real node,
 // including document node 0; -1 denotes the running script's insertion point.
 function _insertWrittenNodes(doc, placements) {
-  var scriptNid = globalThis.__currentScriptNid || 0;
+  var scriptNid = _host.__currentScriptNid || 0;
   var after = null;
   if (scriptNid) {
     var anchorNid = doc._writeAnchorScript === scriptNid && doc._writeAnchorNid
@@ -10103,6 +10052,7 @@ class DocumentType extends Node {
 }
 
 const _cache = new Map();
+_host._cache = _cache;
 const _nodeCacheGet = Map.prototype.get.bind(_cache);
 
 class TextTrackCue {
@@ -10405,7 +10355,7 @@ class HTMLImageElement extends Element {
 
   _queueImageRequest(reportCachedCompletion = false, retry = false) {
     if (this._imageComplete && !reportCachedCompletion && !this._imageQueued) return;
-    if (_checkedParserImages && globalThis.__documentReadyState__ === "interactive"
+    if (_checkedParserImages && _host.__documentReadyState__ === "interactive"
         && this.isConnected && this.loading.toLowerCase() !== "lazy") _loadDelayingImages.add(this);
     if (this._imageQueued) return;
     this._imageQueued = true;
@@ -10808,7 +10758,7 @@ const _wrapEl = (function _wrapEl(nid) {
   return n;
 });
 
-globalThis._wrap = _wrap;
+_host._wrap = _wrap;
 globalThis.self = globalThis;
 
 // Match Window's read-only document attribute. Script assignment is ignored in
@@ -10832,9 +10782,9 @@ function _resolveUrl(url) {
 // (Next.js, React Router, vue-router) call `pushState` but the URL never
 // changes, so their `useLocation` hooks return the wrong path and the UI
 // freezes on the original route.
-globalThis.__virtualUrl = null;
+_host.__virtualUrl = null;
 function __currentUrl() {
-  return globalThis.__virtualUrl || _domParse("document_url") || "about:blank";
+  return _host.__virtualUrl || _domParse("document_url") || "about:blank";
 }
 // HTML "navigate": a target that has a fragment and otherwise equals the
 // current URL is a same-document fragment navigation. It must not load a new
@@ -10846,13 +10796,14 @@ function __stripFragment(url) {
   return i < 0 ? url : url.slice(0, i);
 }
 function __locationNavigate(url, replace) {
+  if (ISOLATED) throw new DOMException("Navigation is disabled.", "SecurityError");
   var r = _resolveUrl(url);
   var target = r;
   try { target = new URL(r).href; } catch (e) {}
   var current = __currentUrl();
   if (target.indexOf('#') >= 0 && __stripFragment(target) === __stripFragment(current) &&
-      typeof globalThis.__obscuraNavigateToFragment === 'function') {
-    globalThis.__obscuraNavigateToFragment(target, replace);
+      typeof _host.__obscuraNavigateToFragment === 'function') {
+    _host.__obscuraNavigateToFragment(target, replace);
     return;
   }
   // Location keeps describing the current document until the new one
@@ -10895,7 +10846,7 @@ globalThis.location = {
   set port(v) { __locationSetPart('port', v); },
   toString() { return this.href; },
   assign(url) { __locationNavigate(url, false); },
-  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
+  reload() { if (ISOLATED) throw new DOMException("Navigation is disabled.", "SecurityError"); var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
   replace(url) { __locationNavigate(url, true); },
 };
 const _locationObj = globalThis.location;
@@ -11277,7 +11228,7 @@ function _permissionRefusal(name, params) {
 }
 // 150 m: Location.DEFAULT_ACCURACY of DevTools' location override (EmulationModel.ts).
 function _geolocationAnswer(success, error) {
-  var lat = globalThis.__obscura_geo_lat, lon = globalThis.__obscura_geo_lon;
+  var lat = _host.__obscura_geo_lat, lon = _host.__obscura_geo_lon;
   setTimeout(function() {
     if (typeof lat === 'number' && typeof lon === 'number') {
       if (typeof success === 'function') success({ coords: { latitude: lat, longitude: lon, accuracy: 150,
@@ -11289,7 +11240,7 @@ function _geolocationAnswer(success, error) {
 }
 // A protocol override without userAgentMetadata reports none, as in Chrome.
 function _uaMetadata() {
-  var o = globalThis.__obscura_ua_override;
+  var o = _host.__obscura_ua_override;
   if (!o) {
     var id = _identity();
     return {brands: id.brands, fullVersionList: id.fullVersionList, platform: id.uaPlatform,
@@ -11391,24 +11342,24 @@ globalThis.navigator = {
   }
 
   defGetter('webdriver', function() { return false; });
-  defGetter('userAgent', function() { return globalThis.__obscura_ua || _identity().userAgent; });
+  defGetter('userAgent', function() { return _host.__obscura_ua || _identity().userAgent; });
   defGetter('appVersion', function() {
-    var ua = globalThis.__obscura_ua || _identity().userAgent;
+    var ua = _host.__obscura_ua || _identity().userAgent;
     return ua.startsWith('Mozilla/') ? ua.slice(8) : ua;
   });
   defGetter('appName', function() { return 'Netscape'; });
   defGetter('appCodeName', function() { return 'Mozilla'; });
   defGetter('vendorSub', function() { return ''; });
   defGetter('platform', function() {
-    var o = globalThis.__obscura_ua_override;
+    var o = _host.__obscura_ua_override;
     return o && o.platform ? o.platform : _identity().platform;
   });
   // An override is the comma-separated language list.
   defGetter('language', function() {
-    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',')[0] : _identity().languages[0];
+    return _host.__obscura_language ? _host.__obscura_language.split(',')[0] : _identity().languages[0];
   });
   defGetter('languages', function() {
-    return globalThis.__obscura_language ? globalThis.__obscura_language.split(',') : _identity().languages.slice();
+    return _host.__obscura_language ? _host.__obscura_language.split(',') : _identity().languages.slice();
   });
 
   // The HTML Standard's fixed PDF lists when a viewer is reported, else empty.
@@ -11533,18 +11484,18 @@ function _applyScreenSize(w, h) {
     globalThis.screen = new Screen(w, h, w, h);
   }
 }
-globalThis.__obscura_set_screen_override = function(w, h, emulated) {
-  globalThis.__obscura_screen_emulated = !!emulated;
+_host.__obscura_set_screen_override = function(w, h, emulated) {
+  _host.__obscura_screen_emulated = !!emulated;
   if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
-    globalThis.__obscura_screen_w = w;
-    globalThis.__obscura_screen_h = h;
+    _host.__obscura_screen_w = w;
+    _host.__obscura_screen_h = h;
     _applyScreenSize(w, h);
     return;
   }
   // Keep the snapshot's writable, hidden slots when clearing an override.
   // Deleting them makes page initialization recreate read-only properties.
-  globalThis.__obscura_screen_w = undefined;
-  globalThis.__obscura_screen_h = undefined;
+  _host.__obscura_screen_w = undefined;
+  _host.__obscura_screen_h = undefined;
   _applyScreenSize(globalThis.outerWidth, globalThis.outerHeight);
 };
 globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
@@ -11554,8 +11505,8 @@ globalThis.outerWidth = 1920; globalThis.outerHeight = 1080;
 globalThis.scrollX = 0; globalThis.scrollY = 0;
 globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
 
-globalThis.__fetchInterceptEnabled = false;
-globalThis.__fetchInterceptCallback = null; // Set by CDP to handle paused requests
+_host.__fetchInterceptEnabled = false;
+_host.__fetchInterceptCallback = null; // Set by CDP to handle paused requests
 
 // charCode -> 6-bit value reverse table for base64 decode. -1 for any byte not
 // in the standard alphabet, which mirrors String.indexOf's miss exactly, so the
@@ -11747,6 +11698,7 @@ function _filterRequestHeaders(headers) {
   return filtered;
 }
 
+/* BROWSER_ONLY_START */
 const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
   init = init || {};
   const request = input instanceof Request ? input : null;
@@ -11843,15 +11795,10 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     promise.catch(() => {}); // An unread/cancelled body must not report an unhandled rejection.
     response._fetchBody = { promise, resource: { rid: parsed.bodyRid, consumers: 1 } };
   } else cleanup();
-  if (parsed.requestId) {
-    Object.defineProperty(response, "__obscuraRequestId", {
-      value: parsed.requestId,
-      configurable: true,
-    });
-  }
   return response;
 });
 globalThis.fetch = (input, init = {}) => _fetch(input, init);
+/* BROWSER_ONLY_END */
 
 if (typeof Headers === "undefined") {
   globalThis.Headers = class Headers {
@@ -11871,6 +11818,7 @@ if (typeof Headers === "undefined") {
 // XMLHttpRequestEventTarget: spec-required ancestor for XHR EventTarget methods.
 // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
 // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
+/* BROWSER_ONLY_START */
 class XMLHttpRequestEventTarget {
   addEventListener(type, handler) {
     if (!this._listeners) this._listeners = {};
@@ -12149,6 +12097,7 @@ _markNative(XMLHttpRequest.prototype.removeEventListener);
 _markNative(XMLHttpRequest.prototype.dispatchEvent);
 _markNative(XMLHttpRequest.prototype.getResponseHeader);
 _markNative(XMLHttpRequest.prototype.getAllResponseHeaders);
+/* BROWSER_ONLY_END */
 
 // WHATWG URL parsing/serialization is delegated to the Rust `url` crate via
 // op_url_parse / op_url_set. The op returns the full component set as JSON; the
@@ -12520,21 +12469,21 @@ if (!('isConnected' in Node.prototype)) {
 // last delivered size for each observed box and perform one coalesced geometry
 // checkpoint after DOM/viewport work. This follows the browser lifecycle and,
 // importantly, does not keep the event loop alive with speculative re-fires.
-globalThis.__resizeObservers = [];
+_host.__resizeObservers = [];
 let _resizeRenderCheckpointPending = false;
 let _resizeRenderCheckpointRunning = false;
 let _resizeRenderCheckpointRerun = false;
 function _registerResizeObserver(observer) {
-  if (!globalThis.__resizeObservers.includes(observer)) {
-    globalThis.__resizeObservers.push(observer);
+  if (!_host.__resizeObservers.includes(observer)) {
+    _host.__resizeObservers.push(observer);
   }
 }
 function _unregisterResizeObserver(observer) {
-  const index = globalThis.__resizeObservers.indexOf(observer);
-  if (index >= 0) globalThis.__resizeObservers.splice(index, 1);
+  const index = _host.__resizeObservers.indexOf(observer);
+  if (index >= 0) _host.__resizeObservers.splice(index, 1);
 }
 function _scheduleResizeRenderCheckpoint() {
-  if (!globalThis.__resizeObservers.length) return;
+  if (!_host.__resizeObservers.length) return;
   if (_resizeRenderCheckpointRunning) {
     _resizeRenderCheckpointRerun = true;
     return;
@@ -12553,7 +12502,7 @@ function _runResizeRenderCheckpoint() {
   // that manufacture an ever-deeper subtree during one delivery cycle.
   for (let iteration = 0; iteration < 64; iteration++) {
     _resizeRenderCheckpointRerun = false;
-    const observers = [...globalThis.__resizeObservers];
+    const observers = [..._host.__resizeObservers];
     const targets = [];
     const seenTargets = new Set();
     for (const observer of observers) {
@@ -12593,7 +12542,7 @@ function _runResizeRenderCheckpoint() {
     } catch (_error) {}
   }
 }
-globalThis.__obscura_recompute_resizes = _scheduleResizeRenderCheckpoint;
+_host.__obscura_recompute_resizes = _scheduleResizeRenderCheckpoint;
 function _roNumber(value) {
   const number = Number.parseFloat(value);
   return Number.isFinite(number) ? number : 0;
@@ -13117,12 +13066,12 @@ const _mediaQueries = new Set();
 const _activeMediaQueries = new Set();
 const _mediaQueryState = new WeakMap();
 let _mediaGeneration = 0;
-globalThis.__obscura_update_media_preferences = () => {
+_host.__obscura_update_media_preferences = () => {
   _prefersDark = !!_domParse("prefers_dark");
   _prefersReducedMotion = !!_domParse("prefers_reduced_motion");
-  globalThis.__obscura_recompute_media_queries();
+  _host.__obscura_recompute_media_queries();
 };
-globalThis.__obscura_recompute_media_queries = (renderingUpdate = false) => {
+_host.__obscura_recompute_media_queries = (renderingUpdate = false) => {
   _mediaGeneration++;
   // Media/viewport changes also invalidate live computed-style snapshots.
   // Keep the epoch in this private scope, not in host-injected page script.
@@ -14170,7 +14119,7 @@ class CSSStyleSheet extends StyleSheet {
       let loaded;
       try {
         loaded = JSON.parse(__obscuraCore.ops.op_external_stylesheet_get(
-          this._ownerNode._nid, globalThis.__obscura_frameId || 0
+          this._ownerNode._nid, _host.__obscura_frameId || 0
         ));
       } catch(e) { loaded = null; }
       state.originClean = loaded?.originClean === true;
@@ -14343,7 +14292,7 @@ function _releaseLinkedStylesheet(link) {
   if (!_linkedStylesheetNodes.has(link)) return;
   _linkedStylesheetNodes.delete(link);
   try {
-    __obscuraCore.ops.op_external_stylesheet_remove(link._nid, globalThis.__obscura_frameId || 0);
+    __obscuraCore.ops.op_external_stylesheet_remove(link._nid, _host.__obscura_frameId || 0);
   } catch (e) {}
   _detachLinkedStyleSheet(link);
 }
@@ -14546,7 +14495,7 @@ Object.defineProperty(Document.prototype, 'adoptedStyleSheets', {
   configurable: true,
 });
 
-globalThis.__mutationObservers = [];
+_host.__mutationObservers = [];
 // MutationRecord fields are prototype getters over internal state, as in
 // browsers; records are only built while an observer exists. Node lists and
 // sibling wrappers are materialized on first read.
@@ -14695,7 +14644,7 @@ globalThis.MutationObserver = class MutationObserver {
 // "Queue a mutation record": find every observer registered on the target or,
 // with subtree, on one of its inclusive ancestors, and apply its filters.
 function _queueMutationRecord(type, target, init) {
-  const observers = globalThis.__mutationObservers;
+  const observers = _host.__mutationObservers;
   if (!observers.length || !target) return;
   for (const observer of observers) {
     let matched = false;
@@ -14743,8 +14692,8 @@ function _queueTreeMutationRecord(target, addedNodes, removedNodes, previousSibl
 }
 // Node-id entry point kept for the native-backed callers (innerHTML,
 // attributes, character data).
-globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNodes, attributeName, oldValue, attributeNamespace) {
-  if (!globalThis.__mutationObservers.length) return;
+_host.__notifyMutation = function(type, target_nid, addedNodes, removedNodes, attributeName, oldValue, attributeNamespace) {
+  if (!_host.__mutationObservers.length) return;
   const target = _wrap(target_nid);
   if (!target) return;
   _queueMutationRecord(type, target, {
@@ -14822,7 +14771,7 @@ Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', {
   set(sheets) { _replaceAdoptedStyleSheets(this, sheets); },
   configurable: true,
 });
-globalThis.__obscura_shadowHostNames = new Set(['article','aside','blockquote','body','div','footer','h1','h2','h3','h4','h5','h6','header','main','nav','p','section','span']);
+_host.__obscura_shadowHostNames = new Set(['article','aside','blockquote','body','div','footer','h1','h2','h3','h4','h5','h6','header','main','nav','p','section','span']);
 function _isConstructorCE(v) {
   if (typeof v !== 'function') return false;
   try { new (new Proxy(v, _ceConstructorProbe))(); return true; } catch (e) { return false; }
@@ -15197,7 +15146,7 @@ globalThis.NodeFilter = {
 //
 // IntersectionObserver. Render builds provide real, scroll-relative target,
 // element-root, and overflow-ancestor boxes from one prepared layout snapshot.
-globalThis.__intersectionObservers = [];
+_host.__intersectionObservers = [];
 let _intersectionRenderCheckpointPending = false;
 const _intersectionDeliveryObservers = new Set();
 let _intersectionDeliveryTaskPending = false;
@@ -15240,7 +15189,7 @@ function _scheduleIntersectionObserverDelivery(observer) {
 }
 
 function _scheduleIntersectionRenderCheckpoint() {
-  if (!globalThis.__intersectionObservers.some(
+  if (!_host.__intersectionObservers.some(
     observer => observer._connected && observer._targets.size,
   )) return;
   if (_intersectionRenderCheckpointPending) return;
@@ -15249,7 +15198,7 @@ function _scheduleIntersectionRenderCheckpoint() {
 }
 function _runIntersectionRenderCheckpoint() {
   _intersectionRenderCheckpointPending = false;
-  const observers = globalThis.__intersectionObservers.filter(
+  const observers = _host.__intersectionObservers.filter(
     observer => observer._connected && observer._targets.size,
   );
   const elements = [];
@@ -15402,7 +15351,7 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     this._records = [];
     this._documentGeneration = _browserPostedTaskGeneration();
     this._connected = true;
-    globalThis.__intersectionObservers.push(this);
+    _host.__intersectionObservers.push(this);
   }
   _rootBounds(measurements) {
     let x = 0, y = 0;
@@ -15537,8 +15486,8 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     // geometry recomputation list forever.
     if (!this._connected) {
       this._connected = true;
-      if (!globalThis.__intersectionObservers.includes(this)) {
-        globalThis.__intersectionObservers.push(this);
+      if (!_host.__intersectionObservers.includes(this)) {
+        _host.__intersectionObservers.push(this);
       }
     }
     this._targets.add(el);
@@ -15555,8 +15504,8 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     this._previous.clear();
     this._records.length = 0;
     _intersectionDeliveryObservers.delete(this);
-    const index = globalThis.__intersectionObservers.indexOf(this);
-    if (index >= 0) globalThis.__intersectionObservers.splice(index, 1);
+    const index = _host.__intersectionObservers.indexOf(this);
+    if (index >= 0) _host.__intersectionObservers.splice(index, 1);
   }
   takeRecords() { return this._records.splice(0); }
   get root() { return this._root; }
@@ -15565,20 +15514,9 @@ globalThis.IntersectionObserver = class IntersectionObserver {
   }
   get thresholds() { return this._thresholds.slice(); }
 };
-(function() {
-  const renderingUpdate = () => {
-    _scheduleIntersectionRenderCheckpoint();
-    _scheduleResizeRenderCheckpoint();
-  };
-  // Scrolling calls the IO-only hook. Actual viewport resizing remains a full
-  // rendering update and schedules both observer families.
-  globalThis.__obscura_recompute_intersections = _scheduleIntersectionRenderCheckpoint;
-  globalThis.addEventListener("resize", renderingUpdate);
-  // DOM mutations need no MutationObserver here: every mutating `_dom`
-  // command already schedules the intersection checkpoint synchronously. A
-  // document-wide observer would make every page build spec mutation records
-  // (siblings, old values) for every DOM write without reading them.
-})();
+// Scroll only schedules intersection checks. DOM mutations already
+// schedule them in _dom, without a document-wide MutationObserver.
+_host.__obscura_recompute_intersections = _scheduleIntersectionRenderCheckpoint;
 
 globalThis.DOMException = (function () {
   const NAME_TO_CODE = {
@@ -15623,9 +15561,9 @@ __obscuraCore.ops.__obscura_activeEvents = new WeakSet();
 const _eventSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
 const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
 const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
-globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
+_host.__obscura_dispatchDomEvent = _dispatchDomEvent;
 let _hasStickyActivation = false;
-globalThis.__obscura_markTrusted = function(ev) {
+_host.__obscura_markTrusted = function(ev) {
   try {
     if (ev) {
       _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, ev);
@@ -15648,7 +15586,7 @@ globalThis.__obscura_markTrusted = function(ev) {
 // prototype setter leaves the tracker stale, so the edit is seen as a real
 // user change. When no framework wrapper is present this is identical to a
 // direct assignment.
-globalThis.__obscura_setFieldValue = function(el, field, value) {
+_host.__obscura_setFieldValue = function(el, field, value) {
   _userEditDepth++;
   try {
     try {
@@ -15665,10 +15603,10 @@ globalThis.__obscura_setFieldValue = function(el, field, value) {
   }
 };
 // The text a user is editing: a string the control could not convert keeps its characters here while the value is empty.
-globalThis.__obscura_fieldText = function(el) {
+_host.__obscura_fieldText = function(el) {
   return el._userEdit?.text ?? el.value ?? '';
 };
-globalThis.__obscura_setHovered = function(el) {
+_host.__obscura_setHovered = function(el) {
   if (typeof __obscuraCore.ops.op_set_hovered === 'function') {
     __obscuraCore.ops.op_set_hovered(el?._nid | 0, 0);
     if (_cssAnimationHasRules) _scheduleCssAnimationRefresh();
@@ -15692,7 +15630,7 @@ function _emptyFileList() { return _makeFileList([]); }
 // Rust side. Real File objects (backed by the bytes) are created so page code can
 // read them via FileReader or upload them via fetch/FormData, then input+change
 // fire as a genuine selection would (issue #359).
-globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
+_host.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
   if (!el || _cache.get(el._nid) !== el || !(el instanceof HTMLInputElement)
       || (el.getAttribute('type') || '').toLowerCase() !== 'file') return false;
   if (validateOnly) return true;
@@ -15709,8 +15647,8 @@ globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
   // trusted events; upload flows that gate their change handler on
   // event.isTrusted (common in frameworks and anti-bot code) ignore untrusted
   // ones, which would silently break the exact case this feature targets.
-  _dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", { bubbles: true })));
-  _dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", { bubbles: true })));
+  _dispatchDomEvent(el, _host.__obscura_markTrusted(new Event("input", { bubbles: true })));
+  _dispatchDomEvent(el, _host.__obscura_markTrusted(new Event("change", { bubbles: true })));
   return true;
 };
 function _eventDictionary(value) {
@@ -15763,11 +15701,11 @@ globalThis.BeforeUnloadEvent = class BeforeUnloadEvent extends Event {
     _beforeUnloadValues.set(this, String(value));
   }
 };
-globalThis.__obscura_fireBeforeUnload = function() {
+_host.__obscura_fireBeforeUnload = function() {
   const event = new Event('beforeunload', { cancelable: true });
   _beforeUnloadValues.set(event, '');
   Object.setPrototypeOf(event, BeforeUnloadEvent.prototype);
-  globalThis.__obscura_markTrusted(event);
+  _host.__obscura_markTrusted(event);
   const allowed = _eventTargetDispatch(globalThis, event);
   return _hasStickyActivation && (!allowed || event.returnValue !== '');
 };
@@ -15892,7 +15830,7 @@ function _reportBrowserException(error) {
       _reportingBrowserException = false;
     }
   }
-  __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
+  __obscuraCore.ops.op_report_browser_exception(error, _host.__obscura_frameId || 0);
   _consoleFn("error", [error]);
 }
 __obscuraCore.setReportExceptionCallback(_reportBrowserException);
@@ -17098,8 +17036,8 @@ function _structuredClone(value, seen) {
   // Platform objects that carry internal slots opt into cloning via a hook
   // (CryptoKey re-registers its key material so the clone stays usable by
   // crypto.subtle). Anything else with a registered hook takes that path.
-  if (typeof value[Symbol.toStringTag] === "string" && globalThis.__obscura_clone_hooks) {
-    const hook = globalThis.__obscura_clone_hooks[value[Symbol.toStringTag]];
+  if (typeof value[Symbol.toStringTag] === "string" && _host.__obscura_clone_hooks) {
+    const hook = _host.__obscura_clone_hooks[value[Symbol.toStringTag]];
     if (typeof hook === "function") return hook(value, seen);
   }
   // Plain objects clone onto Object.prototype (like Chrome), not the source's
@@ -17138,6 +17076,7 @@ function _structuredClone(value, seen) {
 globalThis.structuredClone = globalThis.structuredClone || ((v) => _structuredClone(v, new Map()));
 globalThis.reportError = globalThis.reportError || ((e) => console.error(e));
 
+/* BROWSER_ONLY_START */
 // WHATWG Storage as a legacy platform object: a Proxy routes property access
 // (localStorage.foo, localStorage["foo"], delete, `in`, Object.keys) through
 // the named getter/setter so length/key()/iteration stay in sync with the
@@ -17243,6 +17182,7 @@ for (const [name, local] of [['localStorage', true], ['sessionStorage', false]])
     return store;
   }});
 }
+/* BROWSER_ONLY_END */
 
 globalThis.btoa = globalThis.btoa || ((s) => { s = String(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const cp = s.charCodeAt(i); if (cp > 0xFF) throw new DOMException("The string to be encoded contains characters outside of the Latin1 range.", "InvalidCharacterError"); b[i] = cp; } const c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let r=""; for(let i=0;i<b.length;i+=3){const a=b[i],bb=b[i+1]??0,cc=b[i+2]??0; r+=c[a>>2]+c[((a&3)<<4)|(bb>>4)]+(i+1<b.length?c[((bb&15)<<2)|(cc>>6)]:"=")+(i+2<b.length?c[cc&63]:"=");} return r; });
 globalThis.atob = globalThis.atob || ((s) => {
@@ -17271,9 +17211,10 @@ globalThis.atob = globalThis.atob || ((s) => {
 // never updated, and popstate-driven UI froze.
 //
 // Internally we keep a tiny in-memory stack of {state, url} entries. push/
-// replace mutate the stack and set globalThis.__virtualUrl so location.href
+// replace mutate the stack and set _host.__virtualUrl so location.href
 // reads the new URL. Real Chrome doesn't fire popstate on push/replace,
 // only on user-driven back/forward; we match that exactly.
+/* BROWSER_ONLY_START */
 (() => {
   const stack = [{state: null, url: undefined}]; // initial entry; url=undefined means "use document URL"
   let idx = 0;
@@ -17334,7 +17275,7 @@ globalThis.atob = globalThis.atob || ((s) => {
   };
   const applyVirtual = (action) => {
     const entry = stack[idx];
-    globalThis.__virtualUrl = entry.url ?? null;
+    _host.__virtualUrl = entry.url ?? null;
     dirty = true;
     if (action !== 'traverse') {
       if (idx < changedStart) changedStart = idx;
@@ -17349,7 +17290,7 @@ globalThis.atob = globalThis.atob || ((s) => {
   // `<a href="#x">` activation. Per the HTML spec it adds a history entry
   // (or replaces the current one), keeps the document, and queues a
   // hashchange task when the fragment changed. No popstate fires here.
-  Object.defineProperty(globalThis, "__obscuraNavigateToFragment", {
+  Object.defineProperty(_host, "__obscuraNavigateToFragment", {
     value: (url, replace) => {
       const prevUrl = __currentUrl();
       if (prevUrl === url) return;
@@ -17446,7 +17387,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     forward() { this.go(1); }
   }
   const traverse = History.prototype.go.bind(null);
-  Object.defineProperty(globalThis, '__obscuraHistory', {
+  Object.defineProperty(_host, '__obscuraHistory', {
     writable: false, configurable: false,
     value: Object.freeze({
       take() {
@@ -17474,7 +17415,7 @@ globalThis.atob = globalThis.atob || ((s) => {
         dirty = false; syncedLength = 1;
         truncateForward = false; forwardCleared = false;
         changedStart = Infinity; changedEnd = 0;
-        globalThis.__virtualUrl = url;
+        _host.__virtualUrl = url;
       },
     }),
   });
@@ -17584,6 +17525,7 @@ globalThis.atob = globalThis.atob || ((s) => {
   };
   globalThis.navigation = nav;
 })();
+/* BROWSER_ONLY_END */
 
 globalThis.screenX = 0; globalThis.screenY = 0;
 globalThis.screenLeft = 0; globalThis.screenTop = 0;
@@ -20629,28 +20571,28 @@ const _iframeWindowProxyHandler = {
 // handed to the host, which delivers it into the target realm. These are
 // declared rather than assigned by the host so the snapshot-time hide list
 // picks them up; a global added later would stay enumerable on `window`.
-globalThis.__obscura_frameId = 0;        // 0 is the page's own realm
-globalThis.__obscura_parentFrameId = 0;
-globalThis.__obscura_frameWindows = Object.create(null); // frame id -> its window
+_host.__obscura_frameId = 0;        // 0 is the page's own realm
+_host.__obscura_parentFrameId = 0;
+_host.__obscura_frameWindows = Object.create(null); // frame id -> its window
 // frame id -> the iframe element that owns it. The host uses this composed-tree
 // registry to retain frames inside closed shadow roots without keeping removed
 // elements alive after their browsing context is released.
-globalThis.__obscura_frameElements = Object.create(null);
+_host.__obscura_frameElements = Object.create(null);
 // frame id -> that frame's real window and document, filled by the host.
 // Declared here rather than created by the host at runtime: the hide list is
 // computed from this global at snapshot time, so a property the host adds later
 // would stay enumerable on `window` and be visible to any script that walks it.
-globalThis.__obscura_frameObjects = Object.create(null);
+_host.__obscura_frameObjects = Object.create(null);
 // The frames of this realm whose element is still in the document.
 //
 // Liveness is asked of the element, not of a document query: an iframe inside
 // a shadow root is absent from `document.querySelectorAll('iframe')` (the
 // shape a challenge widget uses), while `isConnected` reports it correctly.
 // Treating it as gone would tear down a frame that is still in the page.
-globalThis.__obscura_liveFrameIds = function () {
+_host.__obscura_liveFrameIds = function () {
   const live = [];
-  for (const id in globalThis.__obscura_frameElements) {
-    const element = globalThis.__obscura_frameElements[id];
+  for (const id in _host.__obscura_frameElements) {
+    const element = _host.__obscura_frameElements[id];
     if (element && element.isConnected) live.push(id >>> 0);
   }
   return live;
@@ -20663,13 +20605,13 @@ const _frameViewportObservers = new Map();
 function _reportFrameViewports() {
   for (const { report } of _frameViewportObservers.values()) report();
 }
-globalThis.__obscura_forgetFrame = function (frameId) {
+_host.__obscura_forgetFrame = function (frameId) {
   _dom('retire_frame', frameId);
   _frameViewportObservers.get(frameId)?.observer.disconnect();
   _frameViewportObservers.delete(frameId);
-  delete globalThis.__obscura_frameElements[frameId];
-  delete globalThis.__obscura_frameObjects[frameId];
-  delete globalThis.__obscura_frameWindows[frameId];
+  delete _host.__obscura_frameElements[frameId];
+  delete _host.__obscura_frameObjects[frameId];
+  delete _host.__obscura_frameWindows[frameId];
 };
 
 function _realmOrigin() {
@@ -20726,7 +20668,7 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
   const clone = JSON.parse(json).v;
   setTimeout(() => {
     try {
-      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+      _eventTargetDispatch(globalThis, _host.__obscura_markTrusted(
         new MessageEvent('message', { data: clone, origin, source: globalThis })));
     } catch (error) {
       console.error('message listener failed:', error && error.message || error);
@@ -20745,7 +20687,7 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
 function _frameObjectsFor(element) {
   const frameId = element._frameId;
   if (!frameId) return null;
-  const entry = globalThis.__obscura_frameObjects[frameId];
+  const entry = _host.__obscura_frameObjects[frameId];
   return entry || null;
 }
 
@@ -20756,6 +20698,7 @@ function _connectInsertedResources(root, html) {
 }
 
 function _ensureInitialFrameRealm(element, srcdoc) {
+  if (ISOLATED) return false;
   if (element._frameId || !element.isConnected || (_foreignDocumentCount && _nodeDocumentOf(element) !== document)) return;
   _connectFrameContext(element);
   // An opaque sandbox must never receive the creator's security token.
@@ -20767,6 +20710,8 @@ function _ensureInitialFrameRealm(element, srcdoc) {
   const frameId = __obscuraCore.ops.op_initial_frame(_realmFrameId, (child, id, sandboxOpaque) => {
     opaque = sandboxOpaque;
     const core = child.__obscura_core_handoff;
+    const childHost = core.host;
+    _rememberHost(child, childHost);
     for (const name of Object.keys(__obscuraCore.ops)) core.ops[name] = __obscuraCore.ops[name];
     delete child.__obscura_core_handoff;
     delete child.Deno;
@@ -20774,18 +20719,19 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     for (const name of ['__obscura_ua', '__obscura_language', '__obscura_ua_override', '__obscura_window_w', '__obscura_window_h',
                        '__obscura_screen_w', '__obscura_screen_h', '__obscura_screen_emulated',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
-      if (globalThis[name] !== undefined) child[name] = globalThis[name];
+      if (_host[name] !== undefined) childHost[name] = _host[name];
     }
-    child.__obscura_frameId = id;
-    child.__obscura_parentFrameId = _realmFrameId;
-    child.__obscura_init();
+    childHost.__obscura_frameId = id;
+    childHost.__obscura_parentFrameId = _realmFrameId;
+    childHost.syncBindings(_host.bindings);
+    childHost.__obscura_init();
     if (!opaque) {
       Object.defineProperties(child, {
         parent: { value: globalThis, configurable: true },
         top: { value: globalThis.top, configurable: true },
         frameElement: { value: element, configurable: true },
       });
-      globalThis.__obscura_frameObjects[id] = {
+      _host.__obscura_frameObjects[id] = {
         window: child, document: child.document, initial: true,
       };
     }
@@ -20805,7 +20751,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
         if ((w === viewport.width && h === viewport.height) || !__obscuraCore.ops.op_resize_frame(id, w, h)) return;
         viewport.width = child.visualViewport.width = w;
         viewport.height = child.visualViewport.height = h;
-        if (initial) child.__obscura_recompute_media_queries();
+        if (initial) childHost.__obscura_recompute_media_queries();
       };
       Object.defineProperties(child, {
         innerWidth: { get() { layout(); return viewport.width; }, set(value) { viewport.width = value; }, configurable: true, enumerable: true },
@@ -20822,7 +20768,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
         if (viewport.reported[0] === viewport.width && viewport.reported[1] === viewport.height) return;
         viewport.reported = [viewport.width, viewport.height];
         child.dispatchEvent(new child.Event('resize'));
-        child.__obscura_recompute_media_queries(true);
+        childHost.__obscura_recompute_media_queries(true);
       };
       const observer = new ResizeObserver(report);
       observer.observe(element);
@@ -20833,13 +20779,13 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     element._frameId = frameId;
     element._iframeOpaque = opaque;
     element._iframeWin = opaque ? _remoteWindow(frameId)
-      : globalThis.__obscura_frameObjects[frameId].window;
+      : _host.__obscura_frameObjects[frameId].window;
     element._iframeDoc = opaque ? null
-      : globalThis.__obscura_frameObjects[frameId].document;
-    globalThis.__obscura_frameElements[frameId] = element;
+      : _host.__obscura_frameObjects[frameId].document;
+    _host.__obscura_frameElements[frameId] = element;
     if (srcdoc === undefined && !opaque) {
       const evaluate = element._iframeWin.eval;
-      const initializeFrames = element._iframeWin.__obscura_init_frames;
+      const initializeFrames = _host.forWindow(element._iframeWin)?.__obscura_init_frames;
       const sources = JSON.parse(__obscuraCore.ops.op_frame_preload_scripts());
       for (const source of sources) {
         try { evaluate(source); }
@@ -20852,7 +20798,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
 }
 
 function _resetIframeElement(element) {
-  if (element._frameId) globalThis.__obscura_forgetFrame(element._frameId);
+  if (element._frameId) _host.__obscura_forgetFrame(element._frameId);
   element._frameId = 0;
   element._iframeOpaque = false;
   element._iframeLoadingUrl = null;
@@ -20873,13 +20819,13 @@ function _resetIframeElement(element) {
 function _frameWindowFor(frameId) {
   if (frameId === _realmFrameId) return globalThis;
   if (!frameId) return _remoteWindow(0);
-  const real = globalThis.__obscura_frameObjects?.[frameId]?.window;
-  const existing = globalThis.__obscura_frameWindows[frameId];
+  const real = _host.__obscura_frameObjects?.[frameId]?.window;
+  const existing = _host.__obscura_frameWindows[frameId];
   if (!real) return existing || _remoteWindow(frameId);
-  if (globalThis.__obscura_frameObjects[frameId].initial) return real;
-  if (existing && existing.__obscura_wrapsRealm) return existing;
+  if (_host.__obscura_frameObjects[frameId].initial) return real;
+  if (existing && _realmProxies.has(existing)) return existing;
 
-  const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
+  const parentId = _host.forWindow(real)?.__obscura_parentFrameId || 0;
   const contextId = __obscuraCore.ops.op_frame_context(frameId);
   const post = _markNative(function (data, targetOrigin, _transfer) {
     _sendContextMessage(contextId, data, targetOrigin);
@@ -20887,7 +20833,6 @@ function _frameWindowFor(frameId) {
   const win = new Proxy(real, {
     get(target, prop) {
       if (prop === 'postMessage') return post;
-      if (prop === '__obscura_wrapsRealm') return true;
       // Message sources can be grandchildren. Resolve their actual parent in
       // the caller's realm so replies keep both the recipient and sender.
       if (prop === 'parent') return parentId === _realmFrameId
@@ -20901,15 +20846,16 @@ function _frameWindowFor(frameId) {
       return Reflect.set(target, prop, value);
     },
     has(target, prop) {
-      return prop === '__obscura_wrapsRealm' || Reflect.has(target, prop);
+      return Reflect.has(target, prop);
     },
   });
-  globalThis.__obscura_frameWindows[frameId] = win;
+  _realmProxies.add(win);
+  _host.__obscura_frameWindows[frameId] = win;
   return win;
 }
 
 // The host calls this inside the target realm.
-globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
+_host.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
   // Enforce postMessage's targetOrigin against THIS (the receiving) realm's
   // origin, the same check a real browser does at delivery time. A mismatch
   // drops the message silently.
@@ -20918,8 +20864,8 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
   try { data = JSON.parse(dataJson).v; } catch (_) {}
   // Who to reply to: the frame above, or one of the frames below.
   const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
-    : (globalThis.__obscura_frameId !== 0
-                  && sourceFrameId === globalThis.__obscura_parentFrameId)
+    : (_host.__obscura_frameId !== 0
+                  && sourceFrameId === _host.__obscura_parentFrameId)
     ? globalThis.parent
     : _frameWindowFor(sourceFrameId);
   try {
@@ -20927,7 +20873,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // postMessage, it did not dispatch this. Real embedders check the flag and
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
-    _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+    _eventTargetDispatch(globalThis, _host.__obscura_markTrusted(
       new MessageEvent('message', { data, origin, source })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
@@ -20936,6 +20882,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
 
 function _connectFrameContext(element) {
   if (!element.isConnected || element.namespaceURI !== 'http://www.w3.org/1999/xhtml') return -1;
+  if (ISOLATED) return 0;
   return __obscuraCore.ops.op_connect_frame(_realmFrameId, element._nid);
 }
 
@@ -21006,7 +20953,6 @@ const _remoteWindowProxyHandler = {
   preventExtensions() { throw _remoteAccessError(); },
   get(target, prop, receiver) {
     if (_remoteAllowed(prop)) return Reflect.get(target, prop, receiver);
-    if (prop === '__obscura_wrapsRealm') return false;
     const child = _remoteChild(_remoteContextId(target), prop);
     if (child >= 0) return _windowForContext(child);
     if (_remoteFallbacks.includes(prop)) return undefined;
@@ -21071,9 +21017,9 @@ Object.defineProperty(globalThis, 'name', {
 // window` is how a document decides it is top-level, and one script taking
 // that branch wrongly is enough to change everything after it.
 function _installFramingRelationships() {
-  if (!globalThis.__obscura_frameId) return; // the page really is the top
+  if (!_host.__obscura_frameId) return; // the page really is the top
   for (const [name, frameId] of [
-    ['parent', globalThis.__obscura_parentFrameId],
+    ['parent', _host.__obscura_parentFrameId],
     ['top', 0], // the top browsing context is always the page's realm
   ]) {
     try {
@@ -21248,8 +21194,8 @@ function _encodePNG(w, h, rgba) {
   return b64;
 }
 
-globalThis.__ariaQuerySelector = function(root, selector) { return null; };
-globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
+_host.__ariaQuerySelector = function(root, selector) { return null; };
+_host.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
 class _Canvas2D {
@@ -21721,7 +21667,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
   if (_mode !== 'open' && _mode !== 'closed') {
     throw new TypeError('Failed to execute attachShadow on Element: the mode value is not a valid ShadowRootMode.');
   }
-  if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml' || (!globalThis.__obscura_shadowHostNames.has(this.localName) && !_isValidCustomElementName(this.localName))) {
+  if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml' || (!_host.__obscura_shadowHostNames.has(this.localName) && !_isValidCustomElementName(this.localName))) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   const definition = this._customDefinition || _customRegistryOf(this)?._definitions.get(this.localName);
@@ -21813,6 +21759,7 @@ if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'func
   _markNative(Document.parseHTMLUnsafe);
 }
 
+/* BROWSER_ONLY_START */
 globalThis.AudioContext = class AudioContext {
   constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
   addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
@@ -21872,7 +21819,7 @@ function _rtcHandler(target, type, value) {
 function _rtcEvent(target, type, candidate) {
   const event = type === 'icecandidate'
     ? new RTCPeerConnectionIceEvent(type, { candidate }) : new Event(type);
-  globalThis.__obscura_markTrusted(event);
+  _host.__obscura_markTrusted(event);
   _eventTargetDispatch(target, event);
 }
 function _rtcMediaLines(media, hasAudio) {
@@ -22145,12 +22092,14 @@ globalThis.RTCIceCandidate = class RTCIceCandidate {
   }
   toJSON() { return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex, usernameFragment: this.usernameFragment }; }
 };
+/* BROWSER_ONLY_END */
 
 /* EMBEDDED_MODULES */
 
 // Do not advertise CacheStorage until it can retain responses. A successful
 // no-op cache selects broken persistence paths instead of normal fetch fallbacks.
 
+/* BROWSER_ONLY_START */
 _markNative(AudioContext); _markNative(OfflineAudioContext);
 _markNative(SpeechSynthesisUtterance);
 _markNative(MediaStream); _markNative(MediaStreamTrack);
@@ -22164,6 +22113,7 @@ for (const name of ['createOffer', 'createAnswer', 'setLocalDescription', 'setRe
 for (const name of ['close', 'send', 'addEventListener', 'removeEventListener', 'dispatchEvent']) {
   _markNative(RTCDataChannel.prototype[name]);
 }
+/* BROWSER_ONLY_END */
 
 // Timezone is driven by the process TZ (set by the CLI, default Europe/Berlin),
 // so native Intl.DateTimeFormat and Date report the same zone. No JS override:
@@ -22205,6 +22155,7 @@ navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not a
 
 globalThis.opener = null;
 
+/* BROWSER_ONLY_START */
 const WORKER_GLOBALS = [
   'Object', 'Function', 'Array', 'Number', 'parseFloat', 'parseInt', 'Infinity', 'NaN', 'undefined',
   'Boolean', 'String', 'Symbol', 'Date', 'Promise', 'RegExp', 'Error', 'AggregateError', 'EvalError',
@@ -22226,7 +22177,7 @@ globalThis.Worker = class Worker {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
     // Stored blob URLs are already canonical; avoid reparsing each worker's source.
-    if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
+    if (!url.startsWith('blob:') || _host.__blobStore?.[url] === undefined) {
       url = _urlResolveOp(url, _documentBase() || 'about:blank');
       if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
     }
@@ -22239,7 +22190,7 @@ globalThis.Worker = class Worker {
     this._pendingMessages = [];
     const worker = this;
 
-    const blob = globalThis.__blobStore?.[url];
+    const blob = _host.__blobStore?.[url];
     if (blob) {
       worker._code = blob;
       // Auto-start on next tick so caller can set onmessage first.
@@ -22400,7 +22351,7 @@ globalThis.Worker = class Worker {
   }
 };
 
-globalThis.__blobStore = globalThis.__blobStore || {};
+_host.__blobStore = _host.__blobStore || {};
 URL.createObjectURL = function(blob) {
   // Chrome mints blob:<document-origin>/<v4-uuid> (blob:null/<uuid> on an opaque
   // origin) and throws a TypeError on missing/non-Blob input. The old code named
@@ -22442,26 +22393,27 @@ URL.createObjectURL = function(blob) {
     if (blob._bytes) {
       let text = '';
       try { text = new TextDecoder().decode(blob._bytes); } catch (e) {}
-      globalThis.__blobStore[id] = text;
+      _host.__blobStore[id] = text;
       __obscuraCore.ops.op_blob_url_register(id, String(blob.type || ''), blob._bytes);
     } else if (typeof blob.text === 'function') {
-      globalThis.__blobStore[id] = '';
+      _host.__blobStore[id] = '';
       blob.text().then(text => {
-        if (Object.prototype.hasOwnProperty.call(globalThis.__blobStore, id)) {
-          globalThis.__blobStore[id] = text;
+        if (Object.prototype.hasOwnProperty.call(_host.__blobStore, id)) {
+          _host.__blobStore[id] = text;
           __obscuraCore.ops.op_blob_url_register(id, String(blob.type || ''), new TextEncoder().encode(text));
         }
       });
     } else {
-      globalThis.__blobStore[id] = '';
+      _host.__blobStore[id] = '';
     }
     return id;
   }
 };
 URL.revokeObjectURL = function(url) {
   __obscuraCore.ops.op_blob_url_revoke(String(url));
-  delete globalThis.__blobStore[url];
+  delete _host.__blobStore[url];
 };
+/* BROWSER_ONLY_END */
 
 // Window-level scrolling (issue #468). #431 gave elements functional
 // scrollTop/scrollLeft plus scroll methods, but left these three as no-ops, so
@@ -22874,22 +22826,24 @@ if (!globalThis.crypto.subtle) {
     }
     return material.bytes;
   }
+  /* BROWSER_ONLY_START */
   _idbPlatformCodecs.push({
     name:"CryptoKey", test:key => keyMaterial.has(key),
     encode:key => ({type:key.type,extractable:key.extractable,...keyMaterial.get(key)}),
     decode:data => makeKey(data.type,data.extractable,data.algorithm,data.usages,data.bytes),
   });
+  /* BROWSER_ONLY_END */
   // A CryptoKey cloned via structuredClone or postMessage is a different
   // object, so the WeakMap lookup above misses and crypto.subtle throws
   // "Argument is not a valid CryptoKey". Re-register the (cloned) key's
   // material so the clone stays usable. The clone hook is dispatched by
   // _structuredClone via Symbol.toStringTag ("CryptoKey"); registered lazily
   // because structuredClone is defined before this block (issue #389).
-  globalThis.__obscura_clone_hooks = globalThis.__obscura_clone_hooks || {};
+  _host.__obscura_clone_hooks = _host.__obscura_clone_hooks || {};
   // `seen` is the clone memo _structuredClone hands every hook. Populate it so
   // one key reached twice in a graph clones to one shared object (and its key
   // material is registered once), matching structuredClone's identity rules.
-  globalThis.__obscura_clone_hooks["CryptoKey"] = function (src, seen) {
+  _host.__obscura_clone_hooks["CryptoKey"] = function (src, seen) {
     if (seen && seen.has(src)) return seen.get(src);
     const bytes = keyBytes(src);
     const material = keyMaterial.get(src);
@@ -23327,6 +23281,7 @@ function _makeListenerBox(self) {
   };
 }
 
+/* BROWSER_ONLY_START */
 if (typeof EventSource === 'undefined') {
   globalThis.EventSource = class EventSource {
     constructor(url, init) {
@@ -23509,6 +23464,7 @@ if (typeof BroadcastChannel === 'undefined') {
   // without invoking Node's DOM-node constructor or exposing a fake `_nid`.
   Object.setPrototypeOf(globalThis.BroadcastChannel.prototype, globalThis.EventTarget.prototype);
 }
+/* BROWSER_ONLY_END */
 
 globalThis.MediaQueryListEvent = class MediaQueryListEvent extends Event {
   constructor(type, init = {}) {
@@ -24079,6 +24035,7 @@ if (typeof FontFace === 'undefined') {
   });
 }
 
+/* BROWSER_ONLY_START */
 if (typeof SharedWorker === 'undefined') {
   globalThis.SharedWorker = class SharedWorker {
     constructor() { this.port = { postMessage(){}, onmessage:null, start(){}, close(){}, addEventListener(){}, removeEventListener(){} }; this.onerror = null; }
@@ -24087,6 +24044,7 @@ if (typeof SharedWorker === 'undefined') {
 if (typeof ServiceWorkerContainer === 'undefined') {
   globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistrations(){return Promise.resolve([]);} };
 }
+/* BROWSER_ONLY_END */
 
 if (typeof URLPattern === 'undefined') {
   globalThis.URLPattern = class URLPattern {
@@ -24228,8 +24186,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
       if (r.width === 0 || r.height === 0) continue;
       // The renderer resolves this inherited property and carries it with the
       // existing geometry read, avoiding another native call per candidate.
-      if (r.__obscuraPointerEventsNone ||
-          (!('__obscuraPointerEventsNone' in r) && el.style?.pointerEvents === 'none')) continue;
+      if (_renderedRects.get(r)?.ignoresPointer ?? (el.style?.pointerEvents === 'none')) continue;
       if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
         // A descendant's layout rect can extend beyond an overflow clip. It
         // must not win hit testing where its scrolling ancestor hides it;
@@ -24532,7 +24489,7 @@ function _embeddedSvgDocument(el) {
   return _frameObjectsFor(el)?.document || null;
 }
 
-globalThis.__obscura_init_frames = function() {
+_host.__obscura_init_frames = function() {
   // A parser-created <iframe src> never went through the src setter, so
   // nothing had started its load and the frame stayed empty (issue #600).
   // This also runs inside a frame realm, so a frame nested in a frame loads
@@ -24551,7 +24508,14 @@ globalThis.__obscura_init_frames = function() {
   }
 };
 
-globalThis.__obscura_init = (function(skipFrames) {
+_host.__obscura_init = (function(skipFrames) {
+  // The snapshot's global proxy is replaced when V8 creates the realm.
+  // Populate WeakMaps keyed by the live window only after restoration.
+  _rememberHost(globalThis, _host);
+  globalThis.addEventListener("resize", () => {
+    _scheduleIntersectionRenderCheckpoint();
+    _scheduleResizeRenderCheckpoint();
+  });
   _linkNativeTextRealms();
   _installPropertyRegistration();
   _installViewTransitions();
@@ -24586,7 +24550,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   _cssAnimationCheckRules = true;
   _cssAnimationRefreshPending = false;
   // The host sets __obscura_frameId on a frame realm before calling this.
-  _realmFrameId = globalThis.__obscura_frameId >>> 0;
+  _realmFrameId = _host.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
   if (!_realmFrameId && !_videoGL) {
     const factory = __obscuraCore.ops.op_video_webgl_factory?.();
@@ -24598,7 +24562,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   _formControlSnapshots = new WeakMap();
   _scriptingEnabled = _domParse('scripting_enabled') !== false;
   _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
-  globalThis.__obscura_update_media_preferences();
+  _host.__obscura_update_media_preferences();
   const caretMembers = _installCaretGeometry();
   __obscuraCore.ops.op_register_document_realm(
     Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,
@@ -24610,7 +24574,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   // A real navigation just completed (this runs after set_url), so drop any
   // URL a location setter previewed synchronously and let document_url drive
   // location.href again, including any redirect target.
-  globalThis.__virtualUrl = null;
+  _host.__virtualUrl = null;
   _installWasmStreamingFallback();
 
   const documentNid = +_dom("document_node_id");
@@ -24648,12 +24612,12 @@ globalThis.__obscura_init = (function(skipFrames) {
 
   // Headless Chrome: screen and outer size are the window; metrics emulation changes only the viewport.
   const positive = v => Number.isFinite(v) && v > 0;
-  const vw = positive(globalThis.__obscura_viewport_w) ? globalThis.__obscura_viewport_w : 1280;
-  const vh = positive(globalThis.__obscura_viewport_h) ? globalThis.__obscura_viewport_h : 720;
-  const ww = positive(globalThis.__obscura_window_w) ? globalThis.__obscura_window_w : vw;
-  const wh = positive(globalThis.__obscura_window_h) ? globalThis.__obscura_window_h : vh;
-  const sw = positive(globalThis.__obscura_screen_w) ? globalThis.__obscura_screen_w : ww;
-  const sh = positive(globalThis.__obscura_screen_h) ? globalThis.__obscura_screen_h : wh;
+  const vw = positive(_host.__obscura_viewport_w) ? _host.__obscura_viewport_w : 1280;
+  const vh = positive(_host.__obscura_viewport_h) ? _host.__obscura_viewport_h : 720;
+  const ww = positive(_host.__obscura_window_w) ? _host.__obscura_window_w : vw;
+  const wh = positive(_host.__obscura_window_h) ? _host.__obscura_window_h : vh;
+  const sw = positive(_host.__obscura_screen_w) ? _host.__obscura_screen_w : ww;
+  const sh = positive(_host.__obscura_screen_h) ? _host.__obscura_screen_h : wh;
   _applyScreenSize(sw, sh);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
   // Screen dimensions do not determine the output device scale. The embedding
@@ -24683,7 +24647,7 @@ globalThis.__obscura_init = (function(skipFrames) {
     totalJSHeapSize: heap[1],
     usedJSHeapSize: heap[0],
   };
-  globalThis.Notification.permission = "default";
+  if (!ISOLATED) globalThis.Notification.permission = "default";
 
   // userAgentData brands and getHighEntropyValues now derive the Chrome
   // version from navigator.userAgent and read the platform from the page
@@ -24694,33 +24658,10 @@ globalThis.__obscura_init = (function(skipFrames) {
   // wrongly changes everything after it.
   _installFramingRelationships();
 
-  if (!skipFrames && JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) globalThis.__obscura_init_frames();
+  if (!ISOLATED && !skipFrames && JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) _host.__obscura_init_frames();
 
-  // Hide internals (_*, obscura, Obscura). The set of keys is static at
-  // snapshot-build time, so we precompute it ONCE below (after this
-  // function definition) and reuse it on every page init. Was an
-  // Object.keys + filter on every navigation, ~5-40ms per page on
-  // SPAs that load 1000+ globals.
-  const toHide = globalThis.__obscura_hide_list || [];
-  for (let i = 0; i < toHide.length; i++) {
-    try { Object.defineProperty(globalThis, toHide[i], { enumerable: false }); } catch(e) {}
-  }
-  delete globalThis.__obscura_init;
+  delete _host.__obscura_init;
 });
-
-// Snapshot-time pre-computation of the hide list. Bootstrap.js runs once
-// during the V8 snapshot build (build.rs); this line captures the set of
-// globals defined by bootstrap that we want to hide and stashes them
-// for __obscura_init to consume on every subsequent page. The snapshot
-// preserves the array as a regular global.
-// Use getOwnPropertyNames, not Object.keys: the internal globals declared by
-// _preHideInternals are already non-enumerable, so Object.keys would omit them
-// and leave them out of the hide list (and thus visible to the reflection-API
-// filter and to fingerprinting scripts). getOwnPropertyNames captures them.
-globalThis.__obscura_hide_list = Object.getOwnPropertyNames(globalThis).filter(k =>
-  k !== '__obscura_snapshot_compile' &&
-  (k.startsWith('_') || k.includes('obscura') || k.includes('Obscura'))
-);
 
 /* ===== WPT conformance shims: batch 2 ===== */
 

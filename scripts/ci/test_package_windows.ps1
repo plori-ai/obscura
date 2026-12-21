@@ -60,4 +60,14 @@ $script:imports['vcruntime140.dll'] = @('vcruntime140d.dll')
 Assert-Fails { Resolve-WindowsDependencies $stage 'unused' $redist } 'vcruntime140d.dll'
 Remove-Item (Join-Path $stage 'obscura-worker.exe')
 Assert-Fails { Resolve-WindowsDependencies $stage 'unused' } 'Missing packaged executable'
+$isolatedStage = Join-Path $root 'isolated'
+New-Item -ItemType Directory -Path $isolatedStage | Out-Null
+Assert-Fails { Resolve-WindowsDependencies $isolatedStage 'unused' -Isolated } 'Missing packaged executable'
+Set-Content (Join-Path $isolatedStage 'obscura-isolated.exe') 'fixture'
+$script:imports['obscura-isolated.exe'] = @('msvcp140.dll')
+$script:imports['vcruntime140.dll'] = @('kernel32.dll')
+Assert-Fails { Resolve-WindowsDependencies $isolatedStage 'unused' -Isolated } 'Unbundled non-system dependency'
+Resolve-WindowsDependencies $isolatedStage 'unused' $redist -Isolated
+Resolve-WindowsDependencies $isolatedStage 'unused' -Isolated
+Assert-Fails { Resolve-WindowsDependencies $isolatedStage 'unused' } 'Missing packaged executable'
 Write-Host 'Windows packaging helper regression checks passed'

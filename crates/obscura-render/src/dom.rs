@@ -6498,11 +6498,13 @@ fn layout_cascaded(
             let mut child_cb_width = inh.cb_width;
             let mut child_cb_height = inh.cb_height;
             let mut child_cb_height_definite = false;
-            // A ratio-derived height becomes definite during layout; keep
-            // descendant percentages for Taffy to resolve against that size.
+            // A preferred ratio or opposing absolute insets can establish
+            // the height during layout. Keep descendant percentages until then.
             let mut child_cb_height_deferred = styles.get(&id).is_some_and(|style| {
+                let stretched_absolute = style.position == Some(taffy::Position::Absolute)
+                    && !style.position_fixed && style.inset[0].is_some() && style.inset[2].is_some();
                 style.height == crate::Dimension::Auto
-                    && style.aspect_ratio.is_some()
+                    && (style.aspect_ratio.is_some() || stretched_absolute)
                     && !style.ignores_used_box_sizes()
             }) || styles.get(&id).is_some_and(|style| {
                 flex_item_defers_height(

@@ -245,12 +245,14 @@ async fn runtime_events_only_reach_sessions_while_runtime_is_enabled() {
         9,
         "Runtime.evaluate",
         json!({
-            "expression": "(() => { console.log({notRetained:true}); return Object.keys(globalThis.__obscura_objects).filter(k => k.startsWith('console-')).length; })()",
+            "expression": "(() => { console.log({notRetained:true}); return typeof globalThis.__obscura_objects; })()",
             "returnByValue": true,
         }),
         Some(&second),
     )
     .await;
-    assert_eq!(retained["result"]["value"], 0.0);
+    assert_eq!(retained["result"]["value"], "undefined");
+    let page = ctx.get_session_page_mut(&Some(second.clone())).unwrap();
+    assert_eq!(page.evaluate_host("Object.keys(_host.__obscura_objects).filter(k => k.startsWith('console-')).length"), 0.0);
     assert!(events(&ctx, "Runtime.consoleAPICalled").is_empty());
 }

@@ -161,13 +161,7 @@ pub(crate) fn execution_context_created_event(
     }
 }
 
-/// Whether a binding name is a plain JS identifier and therefore safe to
-/// interpolate into the generated shim / teardown scripts. Chromium bindings
-/// are identifiers; anything else (quotes, brackets, spaces, operators) could
-/// break out of the surrounding string literal and inject arbitrary JS into the
-/// page. `Runtime.addBinding` always enforced this, but `Runtime.removeBinding`
-/// did not, so a crafted name escaped `delete globalThis['{name}']` and ran in
-/// the page context. Both handlers now share this guard.
+/// Preserve the identifier policy for both installing and removing bindings.
 fn is_valid_binding_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
@@ -449,7 +443,7 @@ pub async fn handle(
                             if (v === null) {{ item.value = null; return item; }}\
                             if (t !== 'object' && t !== 'function') {{ item.value = v; return item; }}\
                             var childOid = {oid} + '::' + k;\
-                            globalThis.__obscura_objects[childOid] = v;\
+                            _host.__obscura_objects[childOid] = v;\
                             item.childOid = childOid;\
                             if (typeof v.nodeType === 'number') {{\
                                 item.subtype = 'node';\
@@ -469,7 +463,7 @@ pub async fn handle(
                     oid = oid_literal,
                     retrieval = retrieval,
                 );
-                let result = page.evaluate(&code);
+                let result = page.evaluate_host(&code);
                 if let serde_json::Value::Array(props) = result {
                     let descriptors: Vec<Value> = props
                         .iter()
@@ -549,69 +543,26 @@ pub async fn handle(
             }
             Ok(json!({}))
         }
-        "addBinding" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        "addBinding" | "removeBinding" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             if is_valid_binding_name(name) {
-                // The shim forwards every call back to Rust through
-                // op_binding_called; the CDP dispatcher then drains the
-                // queue and emits Runtime.bindingCalled events the same
-                // way Chromium does. Chromium's V8InspectorImpl rejects
-                // calls without exactly one argument and ToString-coerces
-                // that argument before emitting it as the payload — we
-                // match the coercion (`String(arg)`) and silently drop
-                // calls with wrong arity, which is what Chrome does.
-                let shim = format!(
-                    "globalThis['{name}'] = function (arg) {{\
-                        if (arguments.length !== 1) return;\
-                        try {{\
-                            const payload = typeof arg === 'string' ? arg : String(arg);\
-                            globalThis.__obscura_binding_called('{name}', payload);\
-                        }} catch (e) {{ /* swallow: binding must not throw into page */ }}\
-                    }};",
-                    name = name,
-                );
-                // Re-install on every navigation: globalThis is wiped on
-                // each new document, and puppeteer registers bindings
-                // once-per-page rather than once-per-document.
-                let key = format!("__obscura_binding__{}", name);
-                ctx.preload_scripts.retain(|(k, _)| k != &key);
-                ctx.preload_scripts.push((key, shim.clone()));
-                // Remember who subscribed, so the call goes back to this
-                // session rather than to whichever session of the page a
-                // HashMap happens to yield first. A client discards an event
-                // addressed to a session it does not hold, and the session
-                // Target.createTarget leaves behind is not the one a client
-                // ends up using.
-                if let Some(session_id) = session_id {
+                let session = session_id.as_ref().ok_or("No session for binding")?;
+                let page_id = ctx.sessions.get(session).ok_or("No page for binding")?;
+                if method == "addBinding" {
                     let owners = ctx.binding_sessions.entry(name.to_string()).or_default();
-                    if !owners.contains(session_id) {
-                        owners.push(session_id.clone());
-                    }
+                    if !owners.contains(session) { owners.push(session.clone()); }
+                } else if let Some(owners) = ctx.binding_sessions.get_mut(name) {
+                    owners.retain(|owner| owner != session);
+                    if owners.is_empty() { ctx.binding_sessions.remove(name); }
                 }
-                // Install on the current page so the binding is usable
-                // immediately, without waiting for the next navigation.
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    page.evaluate(&shim);
-                }
-            }
-            Ok(json!({}))
-        }
-        "removeBinding" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if is_valid_binding_name(name) {
-                let key = format!("__obscura_binding__{}", name);
-                ctx.preload_scripts.retain(|(k, _)| k != &key);
-                if let Some(session_id) = session_id {
-                    if let Some(owners) = ctx.binding_sessions.get_mut(name) {
-                        owners.retain(|owner| owner != session_id);
-                        if owners.is_empty() {
-                            ctx.binding_sessions.remove(name);
-                        }
-                    }
-                }
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    page.evaluate(&format!("delete globalThis['{}'];", name));
-                }
+                // A binding belongs to one page, and multiple attached sessions
+                // can subscribe to the same name. Keep author preloads separate.
+                let mut names: Vec<_> = ctx.binding_sessions.iter()
+                    .filter(|(_, owners)| owners.iter().any(|id| ctx.sessions.get(id) == Some(page_id)))
+                    .map(|(name, _)| name.clone()).collect();
+                names.sort_unstable();
+                ctx.get_session_page_mut(session_id).ok_or("No page for binding")?
+                    .set_binding_names(names)?;
             }
             Ok(json!({}))
         }
@@ -904,6 +855,9 @@ mod tests {
         assert_eq!(object_context(&json!({"result":resolved["object"]})).1, isolated);
         assert!(crate::domains::dom::handle("resolveNode", &json!({"nodeId":node,"executionContextId":999999}), &mut ctx, &session).await.is_err());
         ctx.get_page_mut(&page).unwrap().evaluate("globalThis._wrap=()=>null");
+        crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await
+            .expect("page globals cannot override the internal node wrapper");
+        ctx.get_page_mut(&page).unwrap().evaluate_host("_host._wrap=()=>null");
         let error = crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await.unwrap_err();
         assert!(error.contains("Could not resolve node"), "no fabricated node handle: {error}");
     }
@@ -1236,10 +1190,6 @@ mod tests {
             .unwrap()
             .evaluate("globalThis.__pwned = 0");
 
-        // The generated code is `delete globalThis['{name}']`, which the runtime
-        // wraps as `return ( ... )`. A comma-expression payload stays a single
-        // valid expression through that wrapper and runs the assignment:
-        //   delete globalThis['x'] , (globalThis.__pwned = 1) , globalThis['y']
         handle(
             "removeBinding",
             &json!({ "name": "x'] , (globalThis.__pwned = 1) , globalThis['y" }),

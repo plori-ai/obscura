@@ -152,10 +152,11 @@ impl FrameRealm {
         // `top`, and a document that runs even one script believing it is
         // top-level has already taken the wrong branch.
         let watchdog = parent.arm_watchdog(std::time::Duration::from_secs(5));
-        let initialized = realm.run(parent, &format!(
-            "globalThis.__obscura_frameId = {frame_id};\
-             globalThis.__obscura_parentFrameId = {parent_frame_id};\
-             globalThis.__obscura_init();"
+        let initialized = parent.host_in_realm(&realm.context, &format!(
+            "_host.__obscura_frameId = {frame_id};\
+             _host.__obscura_parentFrameId = {parent_frame_id};\
+             _host.syncBindings(_host.inheritedBindings || []);\
+             _host.__obscura_init();"
         ));
         parent.disarm_watchdog(watchdog);
         initialized.ok()?;
@@ -182,9 +183,9 @@ impl FrameRealm {
             state.navigation_timing.record("domInteractive");
             state.navigation_timing.record("domContentLoadedEventStart");
         }
-        self.execute_script(
+        self.execute_host_script(
             parent,
-            "globalThis.__documentReadyState__ = 'interactive';\
+            "_host.__documentReadyState__ = 'interactive';\
              try { document.dispatchEvent(new Event('DOMContentLoaded', \
                  { bubbles: false, cancelable: false })); } catch (_) {}\
              try { window.dispatchEvent(new Event('DOMContentLoaded', \
@@ -196,9 +197,9 @@ impl FrameRealm {
             state.navigation_timing.record("domComplete");
             state.navigation_timing.record("loadEventStart");
         }
-        let result = self.execute_script(
+        let result = self.execute_host_script(
             parent,
-            "globalThis.__documentReadyState__ = 'complete';\
+            "_host.__documentReadyState__ = 'complete';\
              try { document.dispatchEvent(new Event('readystatechange')); } catch (_) {}\
              try { const loadEvent = new Event('load', \
                  { bubbles: false, cancelable: false }); \
@@ -220,10 +221,10 @@ impl FrameRealm {
         source_frame_id: u32,
         target_origin: &str,
     ) -> Result<(), String> {
-        self.execute_script(
+        self.execute_host_script(
             parent,
             &format!(
-                "globalThis.__obscura_deliverMessage({}, {}, {source_frame_id}, {});",
+                "_host.__obscura_deliverMessage({}, {}, {source_frame_id}, {});",
                 encode_json_argument(data_json),
                 encode_json_argument(origin),
                 encode_json_argument(target_origin),
@@ -237,8 +238,8 @@ impl FrameRealm {
         parent: &mut ObscuraJsRuntime,
         message: &crate::ops::PendingFrameMessage,
     ) -> Result<(), String> {
-        self.execute_script(parent, &format!(
-            "globalThis.__obscura_deliverMessage({}, {}, {}, {}, {});",
+        self.execute_host_script(parent, &format!(
+            "_host.__obscura_deliverMessage({}, {}, {}, {}, {});",
             encode_json_argument(&message.data_json),
             encode_json_argument(&message.origin),
             message.source_frame_id,
@@ -274,7 +275,7 @@ impl FrameRealm {
                 .ok_or_else(|| "could not resize frame: missing realm".to_string())?;
             state.borrow_mut().set_viewport(width, height);
         }
-        self.execute_script(
+        self.execute_host_script(
             parent,
             &format!(
                 "globalThis.innerWidth={width};globalThis.innerHeight={height};\
@@ -308,6 +309,17 @@ impl FrameRealm {
 
     /// Runs `source` in the frame's realm. Ops called from it find the frame's
     /// document by looking up the realm they were called from.
+    #[doc(hidden)]
+    pub fn execute_host_script(&self, parent: &mut ObscuraJsRuntime, source: &str) -> Result<(), String> {
+        parent.host_in_realm(&self.context, source).map(|_| ())
+    }
+
+    #[doc(hidden)]
+    pub fn evaluate_host(&self, parent: &mut ObscuraJsRuntime, expression: &str) -> Result<serde_json::Value, String> {
+        let json = parent.host_in_realm(&self.context, &format!("JSON.stringify({expression})"))?;
+        serde_json::from_str(&json).map_err(|error| error.to_string())
+    }
+
     fn run(&self, parent: &mut ObscuraJsRuntime, source: &str) -> Result<String, String> {
         parent.eval_in_realm(&self.context, source)
     }
@@ -616,8 +628,8 @@ mod tests {
             "<html><body><form id='same'><input id='parent'></form></body></html>");
         let _frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
             "<html><body><form id='same'><input id='inside'></form><input id='outside' form='same'></body></html>").unwrap();
-        assert_eq!(parent.evaluate(r#"(() => {
-            const doc = globalThis.__obscura_frameObjects[1].document;
+        assert_eq!(parent.evaluate_host(r#"(() => {
+            const doc = _host.__obscura_frameObjects[1].document;
             const form = doc.querySelector('form'), outside = doc.getElementById('outside');
             const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get;
             const owner = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'form').get;
@@ -640,8 +652,8 @@ mod tests {
                 !(node instanceof HTMLSpanElement), document.createElement('div').__brandProbe,
                 document.querySelector('span').__brandProbe === undefined];
         })()"#).unwrap(), serde_json::json!([true,true,true,"child",true]));
-        assert_eq!(parent.evaluate(r#"(() => {
-            const child = globalThis.__obscura_frameObjects[1].document.getElementById('child');
+        assert_eq!(parent.evaluate_host(r#"(() => {
+            const child = _host.__obscura_frameObjects[1].document.getElementById('child');
             const node = document.getElementById('parent');
             return [child.constructor.name, child.__brandProbe, child instanceof HTMLDivElement,
                 node.constructor === HTMLDivElement, node.__brandProbe === undefined,
@@ -655,8 +667,8 @@ mod tests {
             "<html><body><select id='parent'><option>Parent</option></select></body></html>");
         let _frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
             "<html><body><select><option id='a'>A</option><optgroup><option id='b'>B</option></optgroup></select></body></html>").unwrap();
-        assert_eq!(parent.evaluate(r#"(() => {
-            const select = globalThis.__obscura_frameObjects[1].document.querySelector('select');
+        assert_eq!(parent.evaluate_host(r#"(() => {
+            const select = _host.__obscura_frameObjects[1].document.querySelector('select');
             const length = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'length');
             const index = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'index').get;
             const item = HTMLSelectElement.prototype.item.call(select, 1);
@@ -688,8 +700,8 @@ mod tests {
         let _frame = FrameRealm::new(&mut parent, 1, 0,
             "https://parent.example/frame", "<html><body style='color: red'>Child</body></html>")
             .expect("frame realm");
-        assert_eq!(parent.evaluate(r#"(() => {
-            const element = globalThis.__obscura_frameObjects[1].document.body;
+        assert_eq!(parent.evaluate_host(r#"(() => {
+            const element = _host.__obscura_frameObjects[1].document.body;
             const getter = Object.getOwnPropertyDescriptor(Element.prototype, 'style').get;
             const borrowed = getter.call(element);
             const same = borrowed === element.style;
@@ -708,8 +720,8 @@ mod tests {
         let _frame = FrameRealm::new(&mut parent, 1, 0,
             "https://parent.example/frame", "<html><body>Child</body></html>")
             .expect("frame realm");
-        assert_eq!(parent.evaluate(r#"(function(){
-            const child = globalThis.__obscura_frameObjects[1].document;
+        assert_eq!(parent.evaluate_host(r#"(function(){
+            const child = _host.__obscura_frameObjects[1].document;
             const get = Object.getOwnPropertyDescriptor(Document.prototype, 'contentType').get;
             return [get.call(child), child.contentType, document.contentType];
         })()"#).unwrap(), serde_json::json!(["text/html", "text/html", "text/plain"]));
@@ -841,8 +853,12 @@ mod tests {
         parent.execute_script("nested-message-parent", r#"
             globalThis.sources = [];
             addEventListener('message', event => sources.push(event.source));
-            __obscura_deliverMessage('{"v":"child"}', 'https://parent.example', 1, '*');
-            __obscura_deliverMessage('{"v":"grandchild"}', 'https://parent.example', 2, '*');
+        "#).unwrap();
+        parent.execute_host_script("<frame-message>", r#"
+            _host.__obscura_deliverMessage('{"v":"child"}', 'https://parent.example', 1, '*');
+            _host.__obscura_deliverMessage('{"v":"grandchild"}', 'https://parent.example', 2, '*');
+        "#).unwrap();
+        parent.execute_script("reply", r#"
             sources[1].parent.postMessage('reply', '*');
         "#).unwrap();
         assert_eq!(parent.evaluate(
@@ -863,7 +879,11 @@ mod tests {
             "https://parent.example/grandchild", "<html><body></body></html>").unwrap();
         parent.execute_script("opaque-message-parent", r#"
             addEventListener('message', event => { globalThis.sourceParent = event.source.parent; });
-            __obscura_deliverMessage('{"v":"grandchild"}', 'https://parent.example', 2, '*');
+        "#).unwrap();
+        parent.execute_host_script("<frame-message>", r#"
+            _host.__obscura_deliverMessage('{"v":"grandchild"}', 'https://parent.example', 2, '*');
+        "#).unwrap();
+        parent.execute_script("reply", r#"
             sourceParent.postMessage('reply', '*');
         "#).unwrap();
         assert_eq!(parent.evaluate("[sourceParent !== window, (() => { try { sourceParent.document; return false; } catch (e) { return e.name === 'SecurityError'; } })()]").unwrap(),
@@ -1350,9 +1370,9 @@ mod tests {
         );
         assert_eq!(
             parent
-                .evaluate(
+                .evaluate_host(
                     "(function(){\
-                       const window = globalThis.__obscura_frameObjects[1]?.window;\
+                       const window = _host.__obscura_frameObjects[1]?.window;\
                        const controller = window?.__staleController;\
                        return [typeof window, typeof controller,\
                          controller?.signal?._listeners?.length];\
@@ -1714,12 +1734,12 @@ mod tests {
         assert_eq!(queued[0].target_frame_id, 0);
         assert_eq!(queued[0].source_frame_id, 1);
         let script = format!(
-            "globalThis.__obscura_deliverMessage({}, {}, {});",
+            "_host.__obscura_deliverMessage({}, {}, {});",
             serde_json::to_string(&queued[0].data_json).unwrap(),
             serde_json::to_string(&queued[0].origin).unwrap(),
             queued[0].source_frame_id,
         );
-        parent.execute_script("<frame-message>", &script).unwrap();
+        parent.execute_host_script("<frame-message>", &script).unwrap();
 
         assert_eq!(
             parent.evaluate("globalThis.got").unwrap(),
@@ -1753,13 +1773,13 @@ mod tests {
         // Deliver the way `Page` does, now carrying the queued targetOrigin.
         let deliver = |parent: &mut ObscuraJsRuntime, m: &crate::ops::PendingFrameMessage| {
             let script = format!(
-                "globalThis.__obscura_deliverMessage({}, {}, {}, {});",
+                "_host.__obscura_deliverMessage({}, {}, {}, {});",
                 serde_json::to_string(&m.data_json).unwrap(),
                 serde_json::to_string(&m.origin).unwrap(),
                 m.source_frame_id,
                 serde_json::to_string(&m.target_origin).unwrap(),
             );
-            parent.execute_script("<frame-message>", &script).unwrap();
+            parent.execute_host_script("<frame-message>", &script).unwrap();
         };
 
         // Restricted to an origin the parent does NOT have -> must be dropped.
@@ -1950,7 +1970,7 @@ mod tests {
             // Reachable from the page while the frame is alive.
             assert_eq!(
                 parent
-                    .evaluate("globalThis.__obscura_frameObjects[1].window.marker")
+                    .evaluate_host("_host.__obscura_frameObjects[1].window.marker")
                     .unwrap(),
                 serde_json::json!("child"),
             );
@@ -1963,7 +1983,7 @@ mod tests {
         // what `Page::release_detached_frames` is for.
         assert_eq!(
             parent
-                .evaluate("globalThis.__obscura_frameObjects[1].window.marker")
+                .evaluate_host("_host.__obscura_frameObjects[1].window.marker")
                 .unwrap(),
             serde_json::json!("child"),
         );
@@ -1974,11 +1994,11 @@ mod tests {
         );
         // Dropping the page's reference is what lets the frame be collected.
         parent
-            .execute_script("p", "delete globalThis.__obscura_frameObjects[1];")
+            .execute_host_script("p", "delete _host.__obscura_frameObjects[1];")
             .unwrap();
         assert_eq!(
             parent
-                .evaluate("globalThis.__obscura_frameObjects[1] === undefined")
+                .evaluate_host("_host.__obscura_frameObjects[1] === undefined")
                 .unwrap(),
             serde_json::json!(true),
         );
@@ -2008,13 +2028,13 @@ mod tests {
         // Read the frame's document from the *page's* realm.
         assert_eq!(
             parent
-                .evaluate("globalThis.__obscura_frameObjects[1].document.title")
+                .evaluate_host("_host.__obscura_frameObjects[1].document.title")
                 .unwrap(),
             serde_json::json!("RAN-IN-CHILD"),
         );
         assert_eq!(
             parent
-                .evaluate("globalThis.__obscura_frameObjects[1].document.querySelector('p').textContent")
+                .evaluate_host("_host.__obscura_frameObjects[1].document.querySelector('p').textContent")
                 .unwrap(),
             serde_json::json!("child"),
         );
@@ -2045,7 +2065,7 @@ mod tests {
 
         assert_eq!(
             parent
-                .evaluate("globalThis.__obscura_frameObjects[1] === undefined")
+                .evaluate_host("_host.__obscura_frameObjects[1] === undefined")
                 .unwrap(),
             serde_json::json!(true),
             "a cross-origin frame was published to the page"
@@ -2063,7 +2083,7 @@ mod tests {
         let frame = FrameRealm::new(&mut parent, 1, 0, "https://example.com/child",
             "<base href='/assets/'><span id=child>child</span>").unwrap();
         let info = parent.store_object_with_meta(
-            "globalThis.__obscura_frameObjects[1].document.getElementById('child')").unwrap();
+            "_host.__obscura_frameObjects[1].document.getElementById('child')").unwrap();
         let object_id = info.object_id.unwrap();
         let description = parent.with_remote_dom_node(&object_id, |dom, node, frame, url, base| {
             (frame, url.to_string(), base.to_string(), dom.outer_html(node))
@@ -2075,7 +2095,7 @@ mod tests {
             (url.to_string(), base.to_string())
         }).unwrap(), ("https://example.com/changed".into(), "https://example.com/assets/".into()));
         let document = parent.store_object_with_meta(
-            "globalThis.__obscura_frameObjects[1].document").unwrap().object_id.unwrap();
+            "_host.__obscura_frameObjects[1].document").unwrap().object_id.unwrap();
         assert_eq!(parent.with_remote_dom_node(&document, |dom, node, frame, _, _| {
             (node == dom.document(), frame)
         }).unwrap(), (true, 1));
@@ -2141,10 +2161,10 @@ mod tests {
             "https://example.com/",
             "<html><body><input type=file id=f multiple></body></html>",
         );
-        let result = rt.evaluate(r#"(() => {
+        let result = rt.evaluate_host(r#"(() => {
             const input = document.getElementById('f');
             const empty = [...input.files].length;
-            __obscura_setInputFiles(input, [
+            _host.__obscura_setInputFiles(input, [
                 {name: 'first.txt', type: 'text/plain', b64: 'YQ=='},
                 {name: 'second.txt', type: 'text/plain', b64: 'Yg=='}
             ]);
@@ -2191,7 +2211,7 @@ mod tests {
                 <iframe name=\"b\" src=\"https://other.example/b\"></iframe>\
             </body></html>",
         );
-        parent.evaluate_script("__obscura_init_frames();").unwrap();
+        parent.execute_host_script("<frame-init>", "_host.__obscura_init_frames();").unwrap();
         let frame_a = FrameRealm::new(
             &mut parent,
             1,

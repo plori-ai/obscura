@@ -670,6 +670,52 @@ fn percentage_padding_uses_final_flex_containing_block_width() {
 }
 
 #[test]
+fn absolute_auto_width_fits_between_the_inset_and_the_opposite_edge() {
+    let tree = parse_html(r#"
+        <style>
+          div{position:relative;width:100px;overflow-wrap:anywhere;font:16px/20px monospace}
+          span{position:absolute;left:100%}
+          #right{left:auto;right:100%}
+          #partial{left:85%}
+          #normal{overflow-wrap:normal}
+          #emergency{overflow-wrap:break-word}
+          #explicit{width:30px}
+        </style>
+        <div>
+          <span id="left">20</span><span id="right">20</span><span id="partial">20</span>
+          <span id="normal">20</span><span id="emergency">20</span><span id="explicit">20</span>
+        </div>"#);
+    let layout = layout_dom(&tree, (240., 100.));
+    let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    for id in ["left", "right"] {
+        assert_eq!(rect(id).height, 40., "{id}: {:?}", rect(id));
+        assert!((rect(id).width * 2. - rect("normal").width).abs() < 0.1);
+    }
+    assert_eq!((rect("partial").width, rect("partial").height), (15., 40.));
+    assert_eq!(rect("normal").height, 20.);
+    assert_eq!(rect("emergency").width, rect("normal").width);
+    assert_eq!((rect("explicit").width, rect("explicit").height), (30., 20.));
+}
+
+#[test]
+fn stretched_absolute_box_resolves_percentage_svg_height_before_viewbox_ratio() {
+    let tree = parse_html(r#"
+        <style>
+          body{margin:0}
+          #frame{position:relative;width:716px;height:398px;border:1px solid}
+          #plot{position:absolute;inset:66px 0 0}
+          svg{display:block;width:100%;height:100%}
+        </style>
+        <div id="frame"><div id="plot"><svg id="chart" viewBox="0 0 720 330"></svg></div></div>
+    "#);
+    let layout = layout_dom(&tree, (718.0, 400.0));
+    for id in ["plot", "chart"] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (716.0, 332.0), "{id}: {rect:?}");
+    }
+}
+
+#[test]
 fn aspect_ratio_height_resolves_percentage_child_before_nested_absolute_fill() {
     let tree = parse_html(r#"
         <style>
