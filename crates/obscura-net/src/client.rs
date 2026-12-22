@@ -2694,7 +2694,7 @@ mod ssrf_tests {
             Some(b"confirm=a%2Bb&same=first&same=second".to_vec()), jar.clone()).await;
         let request = received.recv().await.unwrap();
         let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-        let headers = headers.to_ascii_lowercase();
+        let headers = format!("{}\r\n", headers.to_ascii_lowercase());
         assert!(headers.starts_with("post /resource http/1.1"));
         assert!(headers.contains("sec-fetch-site: same-origin\r\n"));
         assert!(headers.contains("sec-fetch-mode: navigate\r\n"));

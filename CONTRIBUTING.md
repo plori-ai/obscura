@@ -87,6 +87,11 @@ OBSCURA_BIN=./target/release/obscura python3 obstacle-course/run.py --runs 1 --w
 
 It serves local fixtures, so it is deterministic and offline.
 
+Upstream's fingerprint stage expects a Windows browser in Berlin. This fork
+reports the host it runs on, so apply `scripts/ci/obstacle-course.patch` to the
+`obscura-benchmark` checkout first. The patched stage checks that the platform,
+language and time zone agree with the user agent.
+
 ## Rendering changes
 
 The native renderer is shared by every capture surface:
