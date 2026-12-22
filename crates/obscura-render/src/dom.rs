@@ -5205,6 +5205,11 @@ pub fn computed_style_without_layout(
     NonGeometricStyleCache::new(tree, viewport, media_type, cache)?.resolve(tree, id, property)
 }
 
+/// Only CSS white space collapses; `str::trim` also removes a no-break space.
+fn is_css_blank(text: &str) -> bool {
+    text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+}
+
 /// Ancestor cascade shared by non-geometric reads while document, style,
 /// viewport and media state remain unchanged.
 #[cfg(feature = "paint")]
@@ -5298,7 +5303,8 @@ impl NonGeometricStyleCache {
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
-        if !Self::supports(property) || !tree.is_connected(id) {
+        // Any ancestor answers a `style()` condition, so its rules need the full cascade.
+        if !Self::supports(property) || !tree.is_connected(id) || self.sheet.has_style_container_queries() {
             return None;
         }
         if self.ancestors.contains_key(&id) {
@@ -11801,7 +11807,7 @@ fn has_inline_content(
             return false;
         };
         match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => !contents.trim().is_empty(),
+            obscura_dom::tree::NodeData::Text { contents } => !is_css_blank(contents),
             _ => styles
                 .get(&cid)
                 .map(|s| {
@@ -13475,7 +13481,7 @@ fn build_table(
     if style.before_pseudo.is_none() && style.after_pseudo.is_none() && children.iter().all(|child| {
         styles.get(child).is_some_and(|s| s.display == crate::Display::None)
             || tree.with_node(*child, |node| match &node.data {
-                obscura_dom::tree::NodeData::Text { contents } => contents.trim().is_empty(),
+                obscura_dom::tree::NodeData::Text { contents } => is_css_blank(contents),
                 _ => !node.is_element(),
             }).unwrap_or(true)
     }) {
@@ -14265,7 +14271,7 @@ fn definite_row_flex_intrinsic_width(
             let node = tree.borrow_node(child)?;
             if matches!(
                 &node.data,
-                obscura_dom::tree::NodeData::Text { contents } if contents.trim().is_empty()
+                obscura_dom::tree::NodeData::Text { contents } if is_css_blank(contents)
             ) {
                 continue;
             }
@@ -16047,7 +16053,7 @@ fn build_mixed_block(
                     }
                     if after_break && tree.borrow_node(rc).is_some_and(|node| {
                         matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
-                            if contents.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)))
+                            if is_css_blank(contents))
                     }) {
                         continue;
                     }
@@ -16200,7 +16206,7 @@ fn needs_column_flex_text_fit_content_cap(
             matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !is_css_blank(contents)
             )
         })
     });
@@ -16294,7 +16300,7 @@ fn inline_wraps_only_in_flow_blocks(
             continue;
         };
         if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
-            if !contents.trim().is_empty() {
+            if !is_css_blank(contents) {
                 return false;
             }
             continue;
@@ -16788,7 +16794,7 @@ fn can_use_native_float_band(
             if matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !is_css_blank(contents)
             ) {
                 return false;
             }
@@ -17882,9 +17888,9 @@ mod tests {
             &tree, (400.0, 200.0), crate::CssMediaType::Screen, &sheets,
         ).unwrap();
         for (name, display) in [
-            ("closed-summary", "block"), ("closed-span", "inline"), ("closed-inline-flex", "inline-flex"),
-            ("before-summary", "inline"), ("grid-summary", "block"), ("second-summary", "block"),
-            ("open-summary", "block"), ("open-span", "block"), ("plain-item", "block"),
+            ("closed-summary", "list-item"), ("closed-span", "inline"), ("closed-inline-flex", "inline-flex"),
+            ("before-summary", "inline"), ("grid-summary", "list-item"), ("second-summary", "block"),
+            ("open-summary", "list-item"), ("open-span", "block"), ("plain-item", "block"),
         ] {
             let id = tree.get_element_by_id(name).unwrap();
             let layout = full.computed_style(id).unwrap()["display"].clone();

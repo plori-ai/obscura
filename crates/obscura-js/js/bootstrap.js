@@ -394,6 +394,7 @@ function _finishQueuedImage(image) {
 }
 
 Object.defineProperty(_host, '__obscura_finishDocumentLoad', { value: _finishDocumentLoad });
+Object.defineProperty(_host, '__obscura_loadUsedFonts', { value: () => { _documentFontLoadsPending(); } });
 
 let __parserBlockingScriptQueue = [];
 let __parserBlockingScriptBusy = false;
@@ -25459,7 +25460,8 @@ if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint)
     return el ? [el] : [];
   };
 }
-const _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
+// Read at realm initialization: the interface shape pass replaces the method.
+let _nativeDocumentElementFromPoint;
 Object.defineProperty(_host, '__obscura_inputElementFromPoint', {
   value(x, y, nativeId) {
     const publicHit = document.elementFromPoint;
@@ -25764,15 +25766,16 @@ _host.__obscura_init = (function(skipFrames, onWrittenLoad) {
   _cssAnimationRefreshPending = false;
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = _host.__obscura_frameId >>> 0;
+  _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
   if (_host.__obscura_initialFrame) {
     delete _host.__obscura_initialFrame;
-    globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
+    globalThis.postMessage = _markNative({ postMessage(data, targetOrigin, transfer) {
       if (!__obscuraCore.ops.op_relay_initial_frame_message(
           globalThis, _realmFrameId, data, targetOrigin, transfer)) {
         _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
       }
-    });
+    } }.postMessage);
   }
   if (typeof __obscuraInitializeWebGL === 'function') __obscuraInitializeWebGL();
   if (!_realmFrameId && !_videoGL) {
@@ -26002,7 +26005,7 @@ if (!globalThis.Attr) {
     // Attributes have no arena node or tree children.
     get parentNode() { return null; }
     get parentElement() { return null; }
-    get childNodes() { return super.childNodes; }
+    get childNodes() { return this._childNodes ||= _nodeList([]); }
     get firstChild() { return null; }
     get lastChild() { return null; }
     get nextSibling() { return null; }

@@ -4103,6 +4103,10 @@ impl Page {
         }
         if defer_load_event {
             self.pending_load_deadline = Some(script_deadline);
+            // The renderer requests these faces now; `document.fonts` reports the same state.
+            if let Some(js) = &mut self.js {
+                let _ = js.execute_host_script("<used-fonts>", "_host.__obscura_loadUsedFonts()");
+            }
         } else {
             self.finish_load_event(script_deadline).await;
         }
@@ -4144,10 +4148,13 @@ impl Page {
     #[cfg(feature = "render")]
     fn finish_deferred_load_if_ready(&mut self) -> bool {
         if let Some(deadline) = self.pending_load_deadline {
-            let blocked = self.has_pending_render_resources() || self.js.as_mut().is_some_and(|js| {
-                js.has_pending_load_delaying_scripts() || js.has_pending_frame_tasks() || js.has_loading_frame_document()
-            });
-            if blocked && tokio::time::Instant::now() < deadline { return false; }
+            // The deadline bounds scripts and frames. Images keep their own request timeout.
+            if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
+                && self.js.as_mut().is_some_and(|js| {
+                    js.has_pending_load_delaying_scripts() || js.has_pending_frame_tasks() || js.has_loading_frame_document()
+                })) {
+                return false;
+            }
             self.pending_load_deadline = None;
             self.dispatch_load_event();
         }
@@ -5049,9 +5056,9 @@ impl Page {
 
         self.lifecycle = LifecycleState::DomContentLoaded;
 
-        if self.js.as_ref().is_some_and(|js| js.has_pending_frame_tasks() || js.has_loading_frame_document()) {
-            self.build_document_frames().await;
-        }
+        // Before any `wait_until` can return: a deferred load has not queued
+        // its frames yet, and CDP clients read them as soon as navigate returns.
+        self.build_document_frames().await;
 
         #[cfg(feature = "render")]
         self.finish_deferred_load_if_ready();
@@ -13716,8 +13723,8 @@ mod tests {
             const [faces, face] = await Promise.all([document.fonts.load('16px Unmatched'), detached.load()]);
             return [faces[0].family, faces[0].status, face === detached, await detached.loaded === face,
                     document.fonts.check('16px Unmatched')];
-        })()"#, true, true, 3_000).await.unwrap().value;
-        assert_eq!(value, Some(serde_json::json!(["Unmatched", "loaded", true, true, true])));
+        })()"#, true, true, 3_000).await.unwrap();
+        assert_eq!(value.value, Some(serde_json::json!(["Unmatched", "loaded", true, true, true])), "{}", value.description);
         let requests = wire.try_iter().collect::<Vec<_>>();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET /theme/font "));
@@ -15113,9 +15120,9 @@ mod tests {
         install_linked_stylesheet(&mut rt, 1, "@font-face{font-family:Other;src:url(b.ttf)}",
             false, "https://other.test/other.css");
         let names = "Array.from(document.fonts, f => f.family)";
-        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Linked", "Inline"]));
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Linked", "Inline", "Other"]));
         rt.evaluate("first.sheet.deleteRule(0)").unwrap();
-        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Inline"]));
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Inline", "Other"]));
     }
 
     #[test]

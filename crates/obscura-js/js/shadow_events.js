@@ -21,7 +21,7 @@ function _shadowEventParent(node, originalRoot, event) {
   if (node instanceof ShadowRoot) return event.composed || node !== originalRoot ? node.host : null;
   if (node.nodeType === 9) return event.type === "load" ? null : node.defaultView;
   if (node.nodeType !== 1 && node.nodeType !== 3) return node.parentNode;
-  const slot = +_dom("assigned_slot", node._nid);
+  const slot = +_dom("event_slot", node._nid);
   return slot >= 0 ? _wrap(slot) : node.parentNode;
 }
 

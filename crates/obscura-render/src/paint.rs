@@ -24774,9 +24774,9 @@ mod tests {
             let tree = parse_html(&format!(r#"<style>
                 @font-face {{ font-family: Alias; src: {source} }}
                 span {{ display:inline-block; width:max-content; white-space:nowrap; font-size:40px }}
-                </style><span id=used style="font-family:Alias">WWWWiiii</span>
-                <span id=mono style="font-family:'Liberation Mono'">WWWWiiii</span>
-                <span id=serif style="font-family:'Liberation Serif'">WWWWiiii</span>"#));
+                </style><span id=used style="font-family:Alias">iiiiiiii</span>
+                <span id=mono style="font-family:'Liberation Mono'">iiiiiiii</span>
+                <span id=serif style="font-family:'Liberation Serif'">iiiiiiii</span>"#));
             let mut resources = RenderResourceCache::with_loader(move |request: &str| {
                 match request {
                     "https://example.test/fixture.ttf" => Some(SERIF_FONT_BYTES.to_vec()),

@@ -600,14 +600,23 @@ async fn parallel_prefetch_works_with_request_interception_and_onload_removal() 
             .ok()
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), css_arrived.notified())
-            .await
-            .expect("stylesheet request should reach the server");
-        for _ in 0..2 {
+        for _ in 0..3 {
             let script_req = tokio::time::timeout(Duration::from_secs(2), requests.recv())
                 .await
                 .expect("intercepted classic script must start while stylesheet is in flight")
                 .unwrap();
+            if script_req.url.ends_with("/style.css") {
+                let _ = script_req.resolver.send(InterceptResolution::Continue {
+                    url: None,
+                    method: None,
+                    headers: None,
+                    body: None,
+                });
+                tokio::time::timeout(Duration::from_secs(2), css_arrived.notified())
+                    .await
+                    .expect("stylesheet request should reach the server");
+                continue;
+            }
             let body = if script_req.url == keep_url {
                 "globalThis.__intercept = [document.styleSheets.length, getComputedStyle(document.getElementById('el')).color];"
             } else {
@@ -873,13 +882,13 @@ async fn hanging_script_prefetch_respects_single_budget_and_preserves_completed_
     let mut held_resolvers = Vec::new();
     let started = Instant::now();
     let (nav_result, ()) = tokio::join!(page.navigate(&target_url), async {
-        // Expect exactly 4 intercepted requests: document + 3 initial classic scripts.
+        // Expect exactly 5 intercepted requests: document, stylesheet and 3 initial classic scripts.
         // /hang2.js must never be requested because prefetch exhausts the script budget.
-        for _ in 0..4 {
+        for _ in 0..5 {
             let Some(req) = requests.recv().await else {
                 break;
             };
-            if req.url == target_url {
+            if req.url == target_url || req.url.ends_with("/style.css") {
                 let _ = req.resolver.send(InterceptResolution::Continue {
                     url: None,
                     method: None,

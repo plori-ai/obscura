@@ -4224,6 +4224,11 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
                     .is_some_and(|info| info.mode == ShadowRootMode::Open))
                 .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
         }
+        // Event paths cross closed shadow trees, which `assignedSlot` hides.
+        "event_slot" => {
+            let slot = arg1.parse::<u32>().ok().and_then(|id| dom.assigned_slot(NodeId::new(id)));
+            slot.map_or_else(|| "-1".into(), |id| id.raw().to_string())
+        }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
         // first same-name slot in the shadow tree wins). `null` when the node is
         // not an HTML slot inside a shadow tree, so JS can tell "no slot" from
@@ -4240,10 +4245,6 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
             serde_json::json!(ids).to_string()
         }
         "has_shadow_roots" => dom.has_shadow_roots().to_string(),
-        "assigned_slot" => {
-            let slot = arg1.parse::<u32>().ok().and_then(|id| dom.assigned_slot(NodeId::new(id)));
-            slot.map_or_else(|| "-1".into(), |id| id.raw().to_string())
-        }
         "assigned_nodes" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             match dom.assigned_nodes(NodeId::new(nid)) {

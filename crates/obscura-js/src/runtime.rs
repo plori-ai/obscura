@@ -22609,7 +22609,8 @@ mod tests {
             ctx.fill();
             return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
+        // The diagonal clip edge crosses pixel (1, 0) and covers 11/12 of it.
+        assert_eq!(result, serde_json::json!([[240, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
     }
 
     #[cfg(feature = "render")]
