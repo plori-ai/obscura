@@ -156,14 +156,16 @@ pub use tiny_skia::Pixmap;
 pub use paint::{
     VideoLayers, paint_video_region,
     ViewSnapshot,
-    visit_linked_font_faces, LinkedFontFaceRule, image_intrinsic_dimensions, paint_dom, paint_dom_scrolled,
+    visit_linked_font_faces, LinkedFontFaceRule, FontFaceCandidate, selected_font_face_groups,
+    image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
     paint_dom_scrolled_at_animation_time_with_surface_color, paint_prepared,
     paint_prepared_region_with_scroll, paint_prepared_region_with_scroll_and_surface_color,
     paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     paint_prepared_with_scroll, paint_prepared_with_scroll_and_surface_color,
-    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, prepare_dom,
+    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, pixmap_into_rgba,
+    prepare_dom,
     prepare_dom_at_animation_time,
     prepare_dom_with_dynamic_fonts, prepare_dom_with_dynamic_fonts_at_animation_time,
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache,
@@ -185,7 +187,7 @@ pub use paint::{
     screenshot_prepared_with_scroll,
     screenshot_prepared_with_scroll_and_surface_color,
     screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
-    validate_capture_region, CaptureError, CaptureRegion, DynamicFontFace, ElementScrollMetrics,
+    validate_capture_region, CaptureError, CaptureRegion, DynamicFontFace, ElementScrollMetrics, ExplicitFontSource,
     CanvasSurface, CanvasSurfaceSource, ImageRequestProfile, PreparedRender, RenderResourceCache, RenderResourceLoader,
     ResolvedScrollState, SelectedImage,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,
@@ -2127,11 +2129,40 @@ impl LayoutStyle {
             && self.containing_block_triggers & CB_TRIGGER_CONTENT_VISIBILITY == 0
     }
 
-    pub(crate) fn establishes_positioning_containing_block(&self) -> bool {
+    /// Whether fixed and absolute descendants use this element as a containing block.
+    pub fn establishes_positioning_containing_block(&self) -> bool {
         let transforms = CB_TRIGGER_TRANSFORM | CB_TRIGGER_TRANSLATE | CB_TRIGGER_ROTATE
             | CB_TRIGGER_SCALE | CB_TRIGGER_PERSPECTIVE | CB_TRIGGER_PRESERVE_3D | CB_TRIGGER_MOTION;
         self.containing_block_triggers & !transforms != 0
             || self.containing_block_triggers != 0 && self.accepts_box_transforms()
+    }
+
+    /// Computed CSS position, including the fixed and sticky positioning flags.
+    pub fn computed_position_name(&self) -> &'static str {
+        if self.position_fixed {
+            "fixed"
+        } else if self.position_sticky {
+            "sticky"
+        } else {
+            match self.position {
+                Some(taffy::Position::Absolute) => "absolute",
+                Some(taffy::Position::Relative) => "relative",
+                _ => "static",
+            }
+        }
+    }
+
+    /// Computed CSS overflow keywords after the two axes are resolved together.
+    pub fn computed_overflow_names(&self) -> (&'static str, &'static str) {
+        let name = |axis| match axis {
+            1 => "clip",
+            2 => "hidden",
+            3 => "scroll",
+            4 => "auto",
+            _ => "visible",
+        };
+        let (x, y) = style::computed_overflow_axes(self);
+        (name(x), name(y))
     }
 
     pub(crate) fn has_paint_containment(&self) -> bool {

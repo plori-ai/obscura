@@ -224,7 +224,7 @@ async fn send_get_with_connection_reset_retry(
 
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
-    client: wreq::Client,
+    client: Result<wreq::Client, ObscuraNetError>,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
@@ -257,6 +257,28 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        Self {
+            client: Self::build_client(proxy_url, allow_private_network),
+            allow_private_network,
+            allow_file_access: false,
+            block_trackers: tracker_blocking_enabled(
+                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
+            ),
+            cookie_jar,
+            extra_headers: RwLock::new(HashMap::new()),
+            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            user_agent: std::sync::RwLock::new(None),
+            accept_language: RwLock::new(crate::identity::identity().accept_language()),
+            client_hints: RwLock::new(Some(crate::identity::ClientHints::engine())),
+            navigation_protocol: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn build_client(
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+    ) -> Result<wreq::Client, ObscuraNetError> {
+        let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome149)
             .platform(emulation_platform())
@@ -314,29 +336,17 @@ impl StealthHttpClient {
             }
         }
 
-        if let Some(proxy) = proxy_url {
-            if let Ok(p) = wreq::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy);
         }
 
-        let client = builder.build().expect("failed to build wreq stealth client");
+        builder
+            .build()
+            .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
+    }
 
-        StealthHttpClient {
-            client,
-            allow_private_network,
-            allow_file_access: false,
-            block_trackers: tracker_blocking_enabled(
-                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
-            ),
-            cookie_jar,
-            extra_headers: RwLock::new(HashMap::new()),
-            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            user_agent: std::sync::RwLock::new(None),
-            accept_language: RwLock::new(crate::identity::identity().accept_language()),
-            client_hints: RwLock::new(Some(crate::identity::ClientHints::engine())),
-            navigation_protocol: std::sync::Mutex::new(None),
-        }
+    fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        self.client.as_ref().map_err(Clone::clone)
     }
 
     /// Sets an explicit User-Agent for every request (`--user-agent`).
@@ -483,7 +493,7 @@ impl StealthHttpClient {
         // Authentication retries do not consume a redirect hop.
         while redirects.len() <= 20 {
             validate_request_mode(&request, &current_url)?;
-            let mut req = self.client.request(method.clone(), current_url.as_str());
+            let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
             if request.mode == RequestMode::Navigate {
                 // Preserve Chrome's navigation header order and HTTP/1 casing.
@@ -793,7 +803,7 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client.request(req_method, url.as_str());
+        let mut req = self.client()?.request(req_method, url.as_str());
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -896,8 +906,8 @@ mod tests {
         }
         for blocked in [true, false] {
             let mut client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-            client.client = wreq::Client::builder().no_proxy()
-                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap();
+            client.client = Ok(wreq::Client::builder().no_proxy()
+                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap());
             let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
             assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
         }
@@ -929,6 +939,52 @@ mod tests {
                 let agents=wire.lines().filter_map(|line|line.split_once(':')).filter(|(name,_)|name.eq_ignore_ascii_case("user-agent"))
                     .map(|(_,value)|value.trim()).collect::<Vec<_>>();
                 assert_eq!(agents,vec![if override_mode == 2 {"RequestUA/3.0"} else if extra {"HeaderUA/2.0"} else {"TestingUA/1.0"}],"scripted={scripted}, override={override_mode}: {wire}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_explicit_client_hints_override_generated_values() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+                .with_user_agent(Some("Mozilla/5.0 Chrome/120.0.0.0".into()));
+            client.extra_headers.write().await.extend([
+                ("sec-ch-ua".into(), "\"Custom\";v=\"1\"".into()),
+                ("sec-ch-ua-platform".into(), "\"Custom OS\"".into()),
+            ]);
+            let request_headers = if scripted { [
+                ("Sec-CH-UA".into(), "\"Request\";v=\"2\"".into()),
+                ("Sec-CH-UA-Platform".into(), "\"Request OS\"".into()),
+            ].into() } else { std::collections::HashMap::new() };
+            let status = if scripted {
+                client.send_single("GET", &url, &request_headers, &[], true, true).await.unwrap().status
+            } else {
+                client.fetch(&url).await.unwrap().status
+            };
+            assert_eq!(status, 200);
+            let wire = server.join().unwrap();
+            for (name, expected) in [
+                ("sec-ch-ua", if scripted { "\"Request\";v=\"2\"" } else { "\"Custom\";v=\"1\"" }),
+                ("sec-ch-ua-platform", if scripted { "\"Request OS\"" } else { "\"Custom OS\"" }),
+            ] {
+                let values = wire.lines().filter_map(|line| line.split_once(':'))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                assert_eq!(values, vec![expected], "{name}: scripted={scripted}: {wire}");
             }
         }
     }
@@ -1152,7 +1208,7 @@ mod tests {
     async fn stealth_post_does_not_retry_connection_reset() {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
-            client: wreq::Client::builder().no_proxy().build().unwrap(),
+            client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,

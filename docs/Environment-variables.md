@@ -68,6 +68,16 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
 
+### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
+
+How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.
+
+The default is half the logical CPUs, at least `2` and at most `4`. A higher value shortens the queue when many pages navigate together, at the cost of more CPU contention and a higher peak memory. A lower value does the opposite. Values that are not a positive integer are ignored.
+
+```bash
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=6 obscura serve
+```
+
 ### `OBSCURA_CDP_COMMAND_TIMEOUT_MS`
 
 Per-command V8 deadline for the CDP server. Default 60000 (60 seconds); `0`
@@ -117,6 +127,7 @@ OBSCURA_FETCH_TIMEOUT_MS=15000 obscura serve
 ### `OBSCURA_PROXY`
 
 Default proxy URL for `serve` and direct `obscura-worker` invocations.
+An invalid explicit proxy configuration is rejected rather than ignored.
 The `scrape` command passes its `--proxy` value to workers through this variable;
 an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 `scrape`, and `mcp`.
@@ -162,6 +173,22 @@ For example:
 OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
+
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
 
 ## Stealth and identity
 
@@ -262,7 +289,7 @@ V8 flags are passed via `--v8-flags`, not environment variables:
 obscura --v8-flags "--max-old-space-size=2048 --expose-gc" serve
 ```
 
-Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size` on 64-bit systems. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
+Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072` on 64-bit systems. The last one keeps V8 from baseline-compiling a small page's functions in the background, where the page is gone before the code is used; pass `--baseline-batch-compilation-threshold=4096` to restore V8's own default. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
 
 User flags are appended after the defaults, but V8 applies flag implications afterwards. To change the young-generation cap, also disable size optimization, for example `obscura --v8-flags "--no-optimize-for-size --max-semi-space-size=8" serve`. This can reduce GC CPU at the cost of more memory; measure the complete workload before adopting it. Use `--v8-flags "--print-flag-values"` to inspect the effective settings after V8 initialization.
 

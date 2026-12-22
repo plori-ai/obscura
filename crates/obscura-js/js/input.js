@@ -3,6 +3,7 @@
   let hovered = null;
   let down = null;
   let held = 0;
+  let moved = false;
 
   function dispatch(target, event) {
     return _host.__obscura_dispatchDomEvent(target, _host.__obscura_markTrusted(event));
@@ -96,7 +97,10 @@
     }
   }
 
-  _host.input = function(event) {
+  _host.cancelPress = () => { down = null; };
+
+  // `through` marks the owner of the frame that receives the event itself.
+  _host.input = function(event, target, through = false) {
     const {type, x = 0, y = 0, modifiers = 0, clickCount = 1} = event;
     const flags = {altKey: !!(modifiers & 1), ctrlKey: !!(modifiers & 2),
                    metaKey: !!(modifiers & 4), shiftKey: !!(modifiers & 8)};
@@ -107,17 +111,19 @@
     const move = type === 'mouseMoved';
     const press = type === 'mousePressed';
     if (!move && !press && type !== 'mouseReleased') return;
-    const target = document.elementFromPoint(x, y) ||
-      (move ? null : _host.__obscura_click_target || active(document) || document.body);
+    if (arguments.length < 2) target = document.elementFromPoint(x, y);
+    target = target || (move ? null : _host.__obscura_click_target || active(document) || document.body);
     const button = Math.max(0, ['left', 'middle', 'right', 'back', 'forward'].indexOf(event.button));
     const mask = event.button === 'none' ? 0 : [1, 4, 2, 8, 16][button];
     const buttons = event.buttons ?? (move ? held : press ? held | mask : held & ~mask);
     const init = {...flags, bubbles: true, cancelable: true, composed: true, view: globalThis,
                   clientX: x, clientY: y, button, buttons, detail: 0, pointerId: 1,
                   pointerType: 'mouse', isPrimary: true, pressure: buttons ? 0.5 : 0};
+    if (through && !moved && target === hovered) hovered = null;
+    moved ||= move;
     if (move || press) transition(target, init);
     held = buttons;
-    if (!target) return;
+    if (!target || through) return;
     if (move) {
       dispatch(target, new PointerEvent('pointermove', {...init, button: -1}));
       dispatch(target, new MouseEvent('mousemove', {...init, button: 0}));

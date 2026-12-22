@@ -8,7 +8,7 @@ impl DomLayout {
         tree: &DomTree,
         viewport: (f32, f32),
         intrinsic: &ReplacedIntrinsicMap,
-        fonts: &[crate::inline::WebFont],
+        make_text_engine: &mut super::LayoutTextEngine<'_>,
         shape_images: &mut super::ShapeImages,
         forced: Option<NodeId>,
     ) {
@@ -59,7 +59,7 @@ impl DomLayout {
                 tree,
                 (area.width, area.height),
                 intrinsic,
-                fonts,
+                make_text_engine,
                 styles,
                 props,
                 Some(HashSet::new()),

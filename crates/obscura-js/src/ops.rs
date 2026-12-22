@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 #[cfg(feature = "browser")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -339,16 +339,73 @@ pub use obscura_render::ImageRequestProfile;
 pub(crate) struct CanvasBackingSurface {
     pub width: u32,
     pub height: u32,
-    pub pixels: JsBuffer,
+    pub pixels: CanvasPixels,
     budget: Rc<Cell<usize>>,
 }
 
 #[cfg(feature = "render")]
 impl Drop for CanvasBackingSurface {
     fn drop(&mut self) {
-        self.budget.set(self.budget.get().saturating_sub(self.pixels.len()));
+        self.budget.set(self.budget.get().saturating_sub(self.pixels.as_ref().len()));
     }
 }
+
+#[cfg(all(feature = "render", not(all(feature = "native-webgl", target_os = "linux"))))]
+pub(crate) type CanvasPixels = JsBuffer;
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+pub(crate) enum CanvasPixels {
+    JavaScript(JsBuffer),
+    Native { bytes: Vec<u8>, session: Option<obscura_webgl::Session>, presentation: Option<(bool, bool, bool)>, resize_pending: bool, composited: std::cell::Cell<bool>, dirty: bool },
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+impl AsRef<[u8]> for CanvasPixels {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::JavaScript(buffer) => buffer.as_ref(),
+            Self::Native { bytes, .. } => bytes,
+        }
+    }
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+impl std::ops::Deref for CanvasPixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.as_ref() }
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+impl std::ops::DerefMut for CanvasPixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::JavaScript(buffer) => &mut *buffer,
+            Self::Native { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// Canvas2D surfaces hold premultiplied pixels; a native drawing buffer keeps its negotiated alpha.
+#[cfg(feature = "render")]
+fn premultiplied_canvas_pixels(pixels: &CanvasPixels) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    if let CanvasPixels::Native { bytes, presentation, .. } = pixels {
+        if !matches!(presentation, Some((true, _, _))) {
+            let mut bytes = bytes.clone();
+            for pixel in bytes.chunks_exact_mut(4) {
+                let alpha = u16::from(pixel[3]);
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                }
+            }
+            return bytes.into();
+        }
+    }
+    AsRef::<[u8]>::as_ref(pixels).into()
+}
+
+#[cfg(feature = "render")]
+pub(crate) const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
 const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
     "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
@@ -677,8 +734,16 @@ mod hidden_geometry;
 #[cfg(feature = "render")]
 use hidden_geometry::HiddenGeometry;
 
+pub struct PendingNavigation {
+    pub url: String,
+    pub method: String,
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
+    pub(crate) current_script: Option<NodeId>,
     form_cache_buffer: Option<FormCacheBuffer>,
     pub url: String,
     /// Initial about:blank and srcdoc documents retain their creator's base and origin.
@@ -735,7 +800,7 @@ pub struct ObscuraState {
     /// hints instead of the rustls ClientHello op_fetch_url would otherwise send.
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
-    pub pending_navigation: Option<(String, String, String)>,
+    pub pending_navigation: Option<PendingNavigation>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -808,6 +873,9 @@ pub struct ObscuraState {
     /// Bytes of payload currently queued above, tracked rather than summed so
     /// the cap costs nothing per message.
     pub pending_frame_message_bytes: usize,
+    /// Allocated only when a message transfers ports between frame realms.
+    pending_port_transfers: Option<Rc<RefCell<PortTransferRegistry>>>,
+    next_port_transfer_id: u32,
     /// Requests initiated by this runtime only. Browser contexts share their
     /// transport client across pages, so the client's aggregate counter cannot
     /// be used as a page-readiness signal.
@@ -889,6 +957,8 @@ pub struct ObscuraState {
     /// relayout of the same document reuses it without refetching.
     #[cfg(feature = "render")]
     pub render_resources: obscura_render::RenderResourceCache,
+    #[cfg(feature = "native-webgl")]
+    pub(crate) webgl_image_provenance: HashMap<(String, ImageRequestProfile), WebGlImageProvenance>,
     #[cfg(feature = "render")]
     embedded_svg_documents: HashMap<NodeId, EmbeddedSvgDocument>,
     /// Page-transport loads requested by scripts and the renderer.
@@ -905,8 +975,6 @@ pub struct ObscuraState {
     #[cfg(feature = "render")]
     pub render_resource_in_flight:
         std::collections::HashSet<(String, Option<ImageRequestProfile>, bool)>,
-    #[cfg(feature = "render")]
-    pub font_sources: HashMap<String, std::sync::Weak<[u8]>>,
     /// Applied transport responses the page still has to report as
     /// Network events (recording needs the page, not the runtime).
     #[cfg(feature = "render")]
@@ -1021,6 +1089,26 @@ pub struct PendingFrameMessage {
     /// a widget reporting a result. Anything it cannot encode is rejected by
     /// the sender rather than silently arriving as null.
     pub data_json: String,
+    /// Zero for ordinary messages; nonzero identifies port states awaiting adoption.
+    pub port_transfer_id: u32,
+    port_transfers: Option<Rc<RefCell<PortTransferRegistry>>>,
+}
+
+struct PortTransferRecord {
+    target_frame_id: u32,
+    target_origin: String,
+    source_origin: String,
+    values: Vec<v8::Global<v8::Value>>,
+}
+
+type PortTransferRegistry = HashMap<u32, PortTransferRecord>;
+
+impl Drop for PendingFrameMessage {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.port_transfers {
+            registry.borrow_mut().remove(&self.port_transfer_id);
+        }
+    }
 }
 
 impl ObscuraState {
@@ -1065,6 +1153,7 @@ impl ObscuraState {
     }
 
     pub(crate) fn replace_dom(&mut self, dom: DomTree) {
+        self.current_script = None;
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let generation = dom.form_cache_generation_handle();
             generation.store(cache.generation.load(AtomicOrdering::Relaxed).wrapping_add(1), AtomicOrdering::Relaxed);
@@ -1080,6 +1169,9 @@ impl ObscuraState {
 
     pub(crate) fn take_dom(&mut self) -> Option<DomTree> {
         let dom = self.dom.take()?;
+        self.current_script = None;
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        self.discard_native_canvases();
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let mut publisher = cache.publisher.lock().expect("form cache backing storage poisoned");
             publisher.generation = std::sync::Weak::new();
@@ -1132,6 +1224,7 @@ impl ObscuraState {
         let (render_resource_tx, render_resource_rx) = tokio::sync::mpsc::unbounded_channel();
         ObscuraState {
             dom: None,
+            current_script: None,
             form_cache_buffer: None,
             url: "about:blank".to_string(),
             about_base_url: None,
@@ -1202,6 +1295,8 @@ impl ObscuraState {
             parent_frame_id: 0,
             pending_frame_messages: Vec::new(),
             pending_frame_message_bytes: 0,
+            pending_port_transfers: None,
+            next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             frame_fetches: Arc::default(),
             activity_generation: 0,
@@ -1256,6 +1351,8 @@ impl ObscuraState {
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
             render_resources: obscura_render::RenderResourceCache::default(),
+            #[cfg(feature = "native-webgl")]
+            webgl_image_provenance: HashMap::new(),
             #[cfg(feature = "render")]
             embedded_svg_documents: HashMap::new(),
             #[cfg(feature = "render")]
@@ -1264,8 +1361,6 @@ impl ObscuraState {
             render_resource_rx,
             #[cfg(feature = "render")]
             render_resource_in_flight: std::collections::HashSet::new(),
-            #[cfg(feature = "render")]
-            font_sources: HashMap::new(),
             #[cfg(feature = "render")]
             render_resource_events: Vec::new(),
             #[cfg(feature = "render")]
@@ -1737,6 +1832,7 @@ pub struct RealmStates {
     frame_contexts: HashMap<u32, FrameContext>,
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
     frame_context_children: HashMap<u32, Vec<u32>>,
+    cdp_frame_owners: HashMap<i32, u32>,
     last_frame_context: u32,
     pub(crate) frame_preload_scripts: Vec<String>,
 }
@@ -1752,9 +1848,30 @@ struct FrameContext {
     parent: Option<u32>,
     frame_id: Option<u32>,
     name: String,
+    cdp_owner_id: Option<i32>,
 }
 
+// Document arenas use unsigned ids. Reserve negative protocol ids for nested
+// owners and never recycle one onto another document or target.
+static NEXT_CDP_FRAME_OWNER: AtomicI32 = AtomicI32::new(-1);
+
 impl RealmStates {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    pub(crate) fn discard_native_canvases(&self) {
+        for (_, _, state) in &self.entries {
+            state.borrow_mut().discard_native_canvases();
+        }
+    }
+
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    pub(crate) fn native_canvas_usage_excluding(&self, root: &SharedState) -> (usize, usize) {
+        self.entries.iter().filter(|(_, _, state)| !Rc::ptr_eq(root, state))
+            .fold((0, 0), |(count, bytes), (_, _, state)| {
+                let usage = state.borrow().native_canvas_usage();
+                (count + usage.0, bytes + usage.1)
+            })
+    }
+
     pub(crate) fn media_realms(&self) -> Vec<(v8::Global<v8::Context>, SharedState)> {
         self.entries.iter().map(|(context, _, state)| (context.clone(), state.clone())).collect()
     }
@@ -1784,7 +1901,7 @@ impl RealmStates {
             .or_else(|| {
                 let parent = self.context_for_frame(state.borrow().parent_frame_id);
                 self.allocate_frame_context(FrameContext {
-                    owner: None, parent, frame_id: Some(frame_id), name: String::new(),
+                    owner: None, parent, frame_id: Some(frame_id), name: String::new(), cdp_owner_id: None,
                 })
             });
         self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
@@ -1882,7 +1999,7 @@ impl RealmStates {
             node.get_attribute("name").unwrap_or("").to_owned()).unwrap_or_default();
         let id = self.allocate_frame_context(FrameContext {
             owner: Some((Rc::downgrade(parent), node, state.document_generation)),
-            parent: Some(parent_context), frame_id: None, name,
+            parent: Some(parent_context), frame_id: None, name, cdp_owner_id: None,
         })?;
         self.frame_context_owners.insert(key, id);
         Some(id)
@@ -1934,6 +2051,10 @@ impl RealmStates {
         #[cfg(feature = "render")]
         self.pending_image_queues.remove(&frame_id);
         self.cancel_frame_timers(frame_id);
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if let Some(state) = self.by_frame_id(frame_id) {
+            state.borrow_mut().discard_native_canvases();
+        }
         if let Some(context) = self.context_for_frame(frame_id)
             .and_then(|id| self.frame_contexts.get_mut(&id))
         {
@@ -1947,11 +2068,18 @@ impl RealmStates {
             if let Some(context) = self.frame_contexts.remove(id) {
                 #[cfg(feature = "render")]
                 if let Some(frame_id) = context.frame_id { self.pending_image_queues.remove(&frame_id); }
+                #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+                if let Some(state) = context.frame_id.and_then(|id| self.by_frame_id(id)) {
+                    state.borrow_mut().discard_native_canvases();
+                }
                 if let Some(frame) = context.frame_id.and_then(|id| self.frame_timers.get(&id)) {
                     frame.cancel.cancel();
                 }
                 if let Some((owner, node, generation)) = context.owner {
                     self.frame_context_owners.remove(&(owner.as_ptr(), node, generation));
+                }
+                if let Some(id) = context.cdp_owner_id {
+                    self.cdp_frame_owners.remove(&id);
                 }
                 self.frame_context_children.remove(id);
             }
@@ -2034,9 +2162,9 @@ impl RealmStates {
         self.entries.iter().any(|(_, _, state)| state.borrow().pending_navigation.is_some())
     }
 
-    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, PendingNavigation)> {
         self.entries.iter().filter_map(|(_, id, state)| {
-            state.borrow_mut().pending_navigation.take().map(|(url, method, body)| (*id, url, method, body))
+            state.borrow_mut().pending_navigation.take().map(|navigation| (*id, navigation))
         }).collect()
     }
 
@@ -2055,6 +2183,30 @@ impl RealmStates {
                 && *owner_generation == generation && self.frame_timers_active(*id) == Some(true))
                 .then_some(*id)
         })
+    }
+
+    pub(crate) fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_timers.get(&frame_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
+    }
+
+    pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
+        let context_id = self.context_for_frame(frame_id)?;
+        let context = self.frame_contexts.get_mut(&context_id)?;
+        if let Some(id) = context.cdp_owner_id { return Some(id); }
+        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |id| id.checked_sub(1)).ok()?;
+        context.cdp_owner_id = Some(id);
+        self.cdp_frame_owners.insert(id, context_id);
+        Some(id)
+    }
+
+    pub(crate) fn cdp_nested_frame_owner(&self, owner_id: i32) -> Option<(SharedState, NodeId)> {
+        let context_id = *self.cdp_frame_owners.get(&owner_id)?;
+        if self.frame_context_active(context_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_contexts.get(&context_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?, *node))
     }
 }
 
@@ -3374,6 +3526,53 @@ fn structural_root<'a>(cmd: &str, arg1: &'a str, arg2: &'a str) -> Option<(&'a s
     }
 }
 
+#[op2(fast)]
+fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        frame_state(state, frame_id).try_borrow().ok()
+            .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
+            .unwrap_or(f64::NAN)
+    })).unwrap_or(f64::NAN)
+}
+
+/// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
+/// "prev_sibling", in that order, for a caller that holds a node index. Tree
+/// walks read these links per node; the generic command path converts three
+/// strings in and one out for each. Returns -1 where that path does.
+#[op2(fast)]
+fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let Some(dom) = gs.dom.as_ref() else { return -1 };
+    dom.with_node(NodeId::new(nid), |node| match link {
+        0 => node.parent,
+        1 => node.first_child,
+        2 => node.last_child,
+        3 => node.next_sibling,
+        4 => node.prev_sibling,
+        _ => None,
+    })
+    .flatten()
+    .map_or(-1, |id| id.index() as i32)
+}
+
+/// `op_dom`'s "text_content" without the JSON round trip.
+#[op2]
+#[string]
+fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+}
+
+/// `op_dom`'s "contains".
+#[op2(fast)]
+fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -3566,6 +3765,8 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
         // the prepared render. The next relevant mutation invalidates once;
         // subsequent writes are coalesced until geometry is read again.
         let mut state = shared.borrow_mut();
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        state.reset_native_canvas_for_attribute(&cmd, &arg1, &arg2);
         let impact = state
             .dom
             .as_ref()
@@ -3837,6 +4038,7 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
         "document_content_type" => {
             serde_json::to_string(&gs.content_type).unwrap_or("\"text/html\"".into())
         }
+        "document_current_script" => gs.current_script.map_or_else(|| "0".into(), |node| node.index().to_string()),
         "document_element" | "document_head" | "document_body" => {
             let root = if arg1.is_empty() { Some(dom.document()) }
                 else { arg1.parse::<u32>().ok().map(NodeId::new) };
@@ -3883,29 +4085,9 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
             }
             "null".into()
         }
-        "get_element_by_id" => {
-            // Verify the indexed node is in the live document. The id_index is best-effort:
-            // it only registers nodes at creation time and doesn't update on reparent, so
-            // it can point to a detached clone while the live node is elsewhere in the tree.
-            let doc = dom.document();
-            let nid = dom.get_element_by_id(&arg1);
-            let live = nid.filter(|&n| n != doc && dom.is_inclusive_ancestor(doc, n));
-            match live {
-                Some(n) => n.index().to_string(),
-                None => {
-                    // Fall back to full scan for the live document.
-                    let sel = format!(
-                        "[id=\"{}\"]",
-                        arg1.replace('\\', "\\\\").replace('"', "\\\"")
-                    );
-                    dom.query_selector(&sel)
-                        .ok()
-                        .flatten()
-                        .map(|id| id.index().to_string())
-                        .unwrap_or("-1".into())
-                }
-            }
-        }
+        "get_element_by_id" => dom.document_element_by_id(&arg1)
+            .map(|id| id.index().to_string())
+            .unwrap_or("-1".into()),
         "has_animation_handler" => dom.descendants(dom.document()).into_iter().any(|id| {
             dom.with_node(id, |node| ["onanimationstart", "onanimationend",
                 "onanimationiteration", "onanimationcancel"].iter()
@@ -4026,6 +4208,22 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
                 .collect();
             serde_json::to_string(&ids).unwrap_or("[]".into())
         }
+        "assigned_slot" => {
+            let node = NodeId::new(arg1.parse::<u32>().unwrap_or(u32::MAX));
+            let valid = dom.with_node(node, |n| match arg2.as_str() {
+                "element" => n.is_element(),
+                "text" => matches!(n.data, NodeData::Text { .. }),
+                _ => false,
+            }).unwrap_or(false);
+            if !valid {
+                return "-2".into();
+            }
+            dom.assigned_slot(node)
+                .filter(|slot| dom.containing_shadow_root(*slot)
+                    .and_then(|root| dom.shadow_root_info(root))
+                    .is_some_and(|info| info.mode == ShadowRootMode::Open))
+                .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
+        }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
         // first same-name slot in the shadow tree wins). `null` when the node is
         // not an HTML slot inside a shadow tree, so JS can tell "no slot" from
@@ -4114,20 +4312,13 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
                 .with_node(NodeId::new(nid), |n| {
                     n.as_element().map(|name| {
                         let html = name.ns == html5ever::ns!(html);
-                        let tag = if html && arg2 != "xml" {
-                            match &name.prefix {
-                                Some(prefix) => {
-                                    let mut qualified = format!("{}:{}", prefix, name.local);
-                                    qualified.make_ascii_uppercase();
-                                    qualified
-                                }
-                                None => name.local.as_ref().to_ascii_uppercase(),
-                            }
-                        } else {
+                        let tag = if html && arg2 == "xml" {
                             match &name.prefix {
                                 Some(prefix) => format!("{}:{}", prefix, name.local),
                                 None => name.local.to_string(),
                             }
+                        } else {
+                            element_tag_name(name)
                         };
                         if arg2 == "interface" && (!html || name.prefix.is_some()
                             || name.local.as_ref().bytes().any(|byte| byte.is_ascii_uppercase())) {
@@ -4669,6 +4860,11 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
         }
+        "first_element_child" | "last_element_child" => {
+            arg1.parse::<u32>().ok()
+                .and_then(|nid| dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child"))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
+        }
         "element_children" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let ids: Vec<i32> = dom
@@ -4688,9 +4884,7 @@ fn op_dom_inner(shared: &SharedState, cmd: String, arg1: String, arg2: String, d
         "contains" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let other = arg2.parse::<u32>().unwrap_or(0);
-            dom.descendants(NodeId::new(nid))
-                .contains(&NodeId::new(other))
-                .to_string()
+            dom.is_descendant(NodeId::new(nid), NodeId::new(other)).to_string()
         }
         // arg1 is an inclusive ancestor of arg2 through ordinary parents.
         "is_inclusive_ancestor" => {
@@ -4976,8 +5170,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
     if let Some(proxy) = proxy_url {
-        let p = reqwest::Proxy::all(proxy)
-            .map_err(|e| format!("Invalid op_fetch_url proxy '{}': {}", proxy, e))?;
+        let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
     }
     builder
@@ -5445,6 +5638,220 @@ impl FetchHopResponse {
 }
 
 #[cfg(feature = "browser")]
+fn intercept_fulfill_result(
+    state: &Rc<RefCell<OpState>>,
+    network_guard: &mut FetchNetworkGuard,
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+    body_base64: String,
+) -> String {
+    network_guard.event = None;
+    // Keep fulfilled responses visible to CDP just like transport
+    // responses, including exact binary bodies and bounded retention.
+    let encoded = !body_base64.is_empty();
+    let body_size = if encoded { body_base64.trim_end_matches('=').len() * 3 / 4 } else { body.len() };
+    record_js_network_completion(&**state, JsNetworkEvent {
+        request_id: request_id.to_string(), intercepted: true,
+        error_text: None,
+        url: url.to_string(), method: method.to_string(), status,
+        request_headers: HashMap::new(),
+        resource_type: resource_type_name.to_string(),
+        response_headers: headers.clone(), body_size,
+        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs_f64(),
+    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
+        body: if encoded { body_base64.clone() } else { body.clone() }, base64_encoded: encoded,
+    }));
+    let mut response = intercept_fulfill_response(
+        status,
+        headers,
+        &body,
+        &body_base64,
+        url,
+        origin,
+        mode,
+        credentials,
+        internal_load,
+    );
+    response["requestId"] = serde_json::json!(request_id);
+    response.to_string()
+}
+
+#[cfg(feature = "browser")]
+struct RedirectHopOverrides {
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<Vec<u8>>,
+    intercepted: bool,
+}
+
+#[cfg(feature = "browser")]
+impl RedirectHopOverrides {
+    fn none(intercepted: bool) -> Self {
+        Self { url: None, method: None, headers: None, body: None, intercepted }
+    }
+}
+
+#[cfg(feature = "browser")]
+enum RedirectHopOutcome {
+    Proceed(RedirectHopOverrides),
+    Respond(String),
+}
+
+#[cfg(feature = "browser")]
+fn sanitize_intercepted_redirect_headers(
+    source: &url::Url,
+    overrides: &RedirectHopOverrides,
+    headers: &mut HashMap<String, String>,
+) {
+    // A URL-only rewrite must not carry inherited credentials to a new origin.
+    if overrides.headers.is_none() {
+        if let Some(url) = overrides.url.as_deref().and_then(|url| url::Url::parse(url).ok()) {
+            sanitize_redirect_headers(headers, source.origin() != url.origin(), false);
+        }
+    }
+}
+
+#[cfg(feature = "browser")]
+async fn intercept_redirect_hop(
+    state: &Rc<RefCell<OpState>>,
+    intercept_tx: Option<&tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_patterns: &[String],
+    cdp_patterns: Option<&[CdpRequestPattern]>,
+    page_id: &str,
+    request_id: &str,
+    next_url: &url::Url,
+    current_method: &str,
+    current_headers: &HashMap<String, String>,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    allow_private_network: bool,
+    network_guard: &mut FetchNetworkGuard,
+) -> RedirectHopOutcome {
+    let Some(tx) = intercept_tx else {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    };
+    let cdp_type = if resource_type_name == "Fetch" { "XHR" } else { resource_type_name };
+    if !should_intercept_url(intercept_enabled, intercept_patterns, next_url.as_str())
+        || !matches_cdp_request_patterns(cdp_patterns, next_url.as_str(), cdp_type)
+    {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+    let intercepted = InterceptedRequest {
+        request_id: request_id.to_string(),
+        network_id: None,
+        page_id: page_id.to_string(),
+        url: next_url.to_string(),
+        method: current_method.to_string(),
+        headers: current_headers.clone(),
+        resource_type: resource_type_name.to_string(),
+        auth_challenge: None,
+        response: None,
+        resolver: resolve_tx,
+    };
+    if tx.send(intercepted).is_err() {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    if let Some(event) = network_guard.event.as_mut() {
+        event.intercepted = true;
+    }
+    match resolve_rx.await {
+        Ok(InterceptResolution::Fulfill { status, headers, body, body_base64 }) => {
+            let response = intercept_fulfill_result(
+                state,
+                network_guard,
+                request_id,
+                next_url.as_str(),
+                current_method,
+                resource_type_name,
+                origin,
+                mode,
+                credentials,
+                internal_load,
+                status,
+                headers,
+                body,
+                body_base64,
+            );
+            RedirectHopOutcome::Respond(response)
+        }
+        Ok(InterceptResolution::Fail { reason }) => {
+            // The live CDP interception consumer already reports this
+            // explicit failure. Do not emit a second terminal event.
+            network_guard.event = None;
+            let body = serde_json::json!({
+                "status": 0,
+                "body": "",
+                "url": next_url.as_str(),
+                "headers": {},
+                "blocked": true,
+                "interceptFailed": true,
+                "error": reason,
+            })
+            .to_string();
+            RedirectHopOutcome::Respond(body)
+        }
+        Ok(InterceptResolution::Continue { url, method, headers, body }) => {
+            let url = if let Some(new_url) = url {
+                let parsed = match url::Url::parse(&new_url) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        let body = serde_json::json!({
+                            "status": 0,
+                            "body": "",
+                            "url": new_url,
+                            "blocked": true,
+                            "error": format!("Intercept rewrite to unparsable URL blocked: {}", err),
+                        })
+                        .to_string();
+                        return RedirectHopOutcome::Respond(body);
+                    }
+                };
+                if let Err(reason) = validate_fetch_url(&parsed, allow_private_network) {
+                    let body = serde_json::json!({
+                        "status": 0,
+                        "body": "",
+                        "url": new_url,
+                        "headers": {},
+                        "blocked": true,
+                        "error": format!("Intercept rewrite to forbidden URL blocked: {}", reason),
+                    })
+                    .to_string();
+                    return RedirectHopOutcome::Respond(body);
+                }
+                Some(new_url)
+            } else {
+                None
+            };
+            RedirectHopOutcome::Proceed(RedirectHopOverrides {
+                url,
+                method,
+                headers,
+                body,
+                intercepted: true,
+            })
+        }
+        Ok(InterceptResolution::ContinueResponse { .. } | InterceptResolution::FulfillResponse { .. }) | Err(_) =>
+            RedirectHopOutcome::Proceed(RedirectHopOverrides::none(true)),
+    }
+}
+
+#[cfg(feature = "browser")]
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -5488,6 +5895,92 @@ enum FetchOptions {
 pub(crate) struct VideoDocument(pub url::Url);
 
 #[cfg(feature = "browser")]
+/// The document URL a script subresource's `Referer` and `Sec-Fetch-Site`
+/// come from. An initial about:blank/srcdoc document keeps its creator's base,
+/// which is the referrer source a browser uses for it too; a document that is
+/// neither http nor https yields nothing, so no script header is derived from
+/// it.
+fn script_document_url(url: &str, about_base_url: Option<&str>) -> Option<url::Url> {
+    let document = url::Url::parse(url).ok()?;
+    if matches!(document.scheme(), "http" | "https") {
+        Some(document)
+    } else if document.scheme() == "about" && matches!(document.path(), "blank" | "srcdoc") {
+        about_base_url
+            .and_then(|base| url::Url::parse(base).ok())
+            .filter(|document| matches!(document.scheme(), "http" | "https"))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "browser")]
+/// `Sec-Fetch-Site` keeps the least trusted site relationship seen across a
+/// script request's redirect chain.
+fn script_fetch_site(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> &'static str {
+    if prior_site == "cross-site" || !same_site(document, target) {
+        "cross-site"
+    } else if prior_site == "same-site" || document.origin() != target.origin() {
+        "same-site"
+    } else {
+        "same-origin"
+    }
+}
+
+#[cfg(feature = "browser")]
+/// `Referer` for a script subresource under the browser's default
+/// `strict-origin-when-cross-origin` policy: the document URL for a same-origin
+/// request, only the document origin for a cross-origin one, and nothing when
+/// the policy withholds it (a non-HTTP document, or an https document
+/// requesting an http script). Mirrors the rule obscura-net already applies to
+/// the subresources the page scheduler fetches.
+fn script_referer(document: &url::Url, target: &url::Url, prior_site: &'static str) -> Option<String> {
+    if !matches!(document.scheme(), "http" | "https")
+        || !matches!(target.scheme(), "http" | "https")
+        || (document.scheme() == "https" && target.scheme() == "http")
+    {
+        return None;
+    }
+    if prior_site == "same-origin" && document.origin() == target.origin() {
+        let mut value = document.clone();
+        let _ = value.set_username("");
+        let _ = value.set_password(None);
+        value.set_fragment(None);
+        Some(value.to_string())
+    } else {
+        Some(format!("{}/", document.origin().ascii_serialization()))
+    }
+}
+
+#[cfg(feature = "browser")]
+/// The request headers a browser sends for a script subresource:
+/// several CDNs answer HTTP 403 to a script request that carries no `Accept`,
+/// no `Referer` and no `Sec-Fetch-*` metadata. The `User-Agent` is not here:
+/// the caller already sends the one the main navigation uses.
+fn script_subresource_headers(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "*/*".to_string()),
+        ("Sec-Fetch-Dest", "script".to_string()),
+        ("Sec-Fetch-Mode", "no-cors".to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
+#[cfg(feature = "browser")]
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5509,8 +6002,10 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, _frame_fetch, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client,
-        network_reporting_enabled, extra_http_headers, reported_stealth_ua, auth_handler, network_offline, network_cache_disabled, response_context) = {
+    let (cookie_jar, in_flight, page_in_flight, _frame_fetch, intercept_tx, raw_intercept_tx, intercept_enabled,
+        intercept_url_patterns, cdp_request_patterns, page_id, request_id, proxy_url, callbacks, http_client,
+        network_reporting_enabled, extra_http_headers, reported_stealth_ua, auth_handler, network_offline, network_cache_disabled, response_context,
+        document_url) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -5556,9 +6051,13 @@ async fn fetch_url_inner(
         let response_context = gs.cdp_response_patterns.as_ref().and_then(|patterns| gs.intercept_tx.as_ref()
             .map(|tx| (tx.clone(), gs.intercept_page_id.clone(), patterns.clone())));
         let fetch_type = if resource_type_name == "Fetch" { "XHR" } else { resource_type_name };
-        let itx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url)
-            && matches_cdp_request_patterns(gs.cdp_request_patterns.as_deref().map(Vec::as_slice), &url, fetch_type) {
-            gs.intercept_tx.clone()
+        let raw_intercept_tx = gs.intercept_tx.clone();
+        let intercept_enabled = gs.intercept_enabled;
+        let intercept_url_patterns = gs.intercept_url_patterns.clone();
+        let cdp_request_patterns = gs.cdp_request_patterns.clone();
+        let itx = if should_intercept_url(intercept_enabled, &intercept_url_patterns, &url)
+            && matches_cdp_request_patterns(cdp_request_patterns.as_deref().map(Vec::as_slice), &url, fetch_type) {
+            raw_intercept_tx.clone()
         } else {
             None
         };
@@ -5568,6 +6067,8 @@ async fn fetch_url_inner(
         } else { None };
         #[cfg(not(feature = "stealth"))]
         let reported_stealth_ua: Option<String> = None;
+        let document_url = (resource_type == ResourceType::Script)
+            .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
         (
             jar,
             in_flight,
@@ -5577,6 +6078,9 @@ async fn fetch_url_inner(
                 PageInFlightGuard(gs.frame_fetches.clone())
             }),
             itx,
+            raw_intercept_tx,
+            intercept_enabled,
+            intercept_url_patterns,
             gs.intercept_page_id.clone(),
             request_id,
             proxy_url,
@@ -5589,6 +6093,7 @@ async fn fetch_url_inner(
             gs.network_offline.load(std::sync::atomic::Ordering::Relaxed),
             gs.network_cache_disabled.load(std::sync::atomic::Ordering::Relaxed),
             response_context,
+            document_url,
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
@@ -5662,7 +6167,7 @@ async fn fetch_url_inner(
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let intercepted = InterceptedRequest {
             request_id: request_id.clone(),
-            page_id,
+            page_id: page_id.clone(),
             url: url.clone(),
             method: method.clone(),
             headers: custom_headers.clone(),
@@ -5679,36 +6184,23 @@ async fn fetch_url_inner(
                     body: b,
                     body_base64: bb,
                 }) => {
-                    network_guard.event = None;
-                    // Keep fulfilled responses visible to CDP just like transport
-                    // responses, including exact binary bodies and bounded retention.
-                    let encoded = !bb.is_empty();
-                    let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
-                    record_js_network_completion(&state, JsNetworkEvent {
-                        request_id: request_id.clone(), intercepted: true,
-                        error_text: None,
-                        url: url.clone(), method: method.clone(), status,
-                        request_headers: HashMap::new(),
-                        resource_type: resource_type_name.to_string(),
-                        response_headers: h.clone(), body_size,
-                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default().as_secs_f64(),
-                    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
-                        body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
-                    }));
-                    let mut response = intercept_fulfill_response(
-                        status,
-                        h,
-                        &b,
-                        &bb,
+                    let response = intercept_fulfill_result(
+                        &state,
+                        &mut network_guard,
+                        &request_id,
                         &url,
+                        &method,
+                        resource_type_name,
                         &origin,
                         &mode,
                         credentials,
                         internal_load,
+                        status,
+                        h,
+                        b,
+                        bb,
                     );
-                    response["requestId"] = serde_json::json!(request_id);
-                    return Ok(response.to_string());
+                    return Ok(response);
                 }
                 Ok(InterceptResolution::Fail { reason }) => {
                     // The live CDP interception consumer already reports this
@@ -5795,7 +6287,10 @@ async fn fetch_url_inner(
     }
 
     let client = match &http_client {
-        Some(client) => client.request_client().await,
+        Some(client) => client
+            .request_client()
+            .await
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
         None => {
             cached_request_client(proxy_url.as_deref()).map_err(deno_error::JsErrorBox::generic)?
         }
@@ -6001,6 +6496,14 @@ async fn fetch_url_inner(
                 replace_extra_headers,
                 auth_handler,
                 response_hook,
+                raw_intercept_tx,
+                intercept_enabled,
+                intercept_url_patterns,
+                cdp_request_patterns,
+                page_id,
+                request_id,
+                resource_type_name,
+                document_url.clone(),
             )
             .await;
         }
@@ -6030,6 +6533,7 @@ async fn fetch_url_inner(
     let mut crossed_origin = is_cross_origin;
     let mut attempted_auth = false;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
@@ -6041,6 +6545,27 @@ async fn fetch_url_inner(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
             req = req.header("Origin", &page_origin);
+        }
+
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40). Every other destination keeps
+        // sending exactly what it sent before, and a header the caller set
+        // explicitly always wins.
+        if resource_type == ResourceType::Script {
+            if let (Some(document), Ok(target)) =
+                (document_url.as_ref(), url::Url::parse(&current_url))
+            {
+                for (name, value) in
+                    script_subresource_headers(document, &target, script_redirect_site)
+                {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -6225,8 +6750,48 @@ async fn fetch_url_inner(
         let crosses_origin = base.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
 
+        let hop = intercept_redirect_hop(
+            &state,
+            raw_intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            cdp_request_patterns.as_deref().map(Vec::as_slice),
+            &page_id,
+            &request_id,
+            &next_url,
+            current_method.as_str(),
+            &current_headers,
+            resource_type_name,
+            &origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        if overrides.intercepted {
+            was_intercepted = true;
+        }
+        sanitize_intercepted_redirect_headers(&base, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method.parse().unwrap_or(reqwest::Method::GET);
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &base, script_redirect_site);
+        }
         redirected_from.push(base);
-        current_url = next_url.to_string();
         attempted_auth = false;
     };
 
@@ -6375,9 +6940,17 @@ async fn stealth_fetch_all(
     cancel: Option<Rc<CancelHandle>>,
     mut network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
-    replace_extra_headers: bool,
+    mut replace_extra_headers: bool,
     auth_handler: Option<BasicAuthHandler>,
     response_hook: Option<CdpResponseHook>,
+    intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_url_patterns: Vec<String>,
+    cdp_request_patterns: Option<Arc<Vec<CdpRequestPattern>>>,
+    page_id: String,
+    request_id: String,
+    resource_type_name: &str,
+    document_url: Option<url::Url>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -6392,6 +6965,7 @@ async fn stealth_fetch_all(
         .unwrap_or(false);
     let mut attempted_auth = false;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -6412,6 +6986,20 @@ async fn stealth_fetch_all(
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
+        }
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40); other destinations are untouched.
+        if resource_type == ResourceType::Script {
+            if let Some(document) = document_url.as_ref() {
+                for (name, value) in
+                    script_subresource_headers(document, &parsed_current, script_redirect_site)
+                {
+                    let key = name.to_ascii_lowercase();
+                    if !req_headers.contains_key(&key) {
+                        req_headers.insert(key, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -6536,8 +7124,47 @@ async fn stealth_fetch_all(
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
+
+        let hop = intercept_redirect_hop(
+            &state,
+            intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            cdp_request_patterns.as_deref().map(Vec::as_slice),
+            &page_id,
+            &request_id,
+            &next_url,
+            &current_method,
+            &current_headers,
+            resource_type_name,
+            &page_origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        sanitize_intercepted_redirect_headers(&parsed_current, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method;
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+            replace_extra_headers = true;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
+        }
         redirected_from.push(parsed_current);
-        current_url = next_url.to_string();
         attempted_auth = false;
     };
 
@@ -6660,11 +7287,12 @@ pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
 mod tests {
     use super::{
         FetchCredentials, LOCAL_STORAGE_ORIGIN_COUNT_LIMIT, LOCAL_STORAGE_ORIGIN_LIMIT,
-        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, cors_response_allows,
+        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, PendingFrameMessage,
+        cors_response_allows,
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
-        sanitize_redirect_headers, validate_fetch_url,
+        sanitize_redirect_headers, script_document_url, validate_fetch_url,
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
@@ -6682,6 +7310,38 @@ mod tests {
         assert_eq!(cert.first(), Some(&0x30));
         assert_eq!(key.first(), Some(&0x30));
         assert_ne!(first["fingerprint"], second["fingerprint"]);
+    }
+
+    #[test]
+    fn script_referrer_source_inherits_only_for_about_documents() {
+        let base = Some("https://parent.example/path?private=1");
+        assert_eq!(script_document_url("about:blank", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("about:srcdoc", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("data:text/html,child", base), None);
+        assert_eq!(script_document_url("blob:https://parent.example/id", base), None);
+    }
+
+    #[test]
+    fn dropping_undelivered_frame_message_releases_transfer_token() {
+        let registry = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        registry.borrow_mut().insert(7, super::PortTransferRecord {
+            target_frame_id: 1,
+            target_origin: "https://other.example".into(),
+            source_origin: "https://sender.example".into(),
+            values: Vec::new(),
+        });
+        let message = PendingFrameMessage {
+            target_frame_id: 1,
+            source_frame_id: 0,
+            source_context_id: Some(0),
+            origin: "https://sender.example".into(),
+            target_origin: "https://other.example".into(),
+            data_json: r#"{"v":"dropped"}"#.into(),
+            port_transfer_id: 7,
+            port_transfers: Some(registry.clone()),
+        };
+        drop(message);
+        assert!(registry.borrow().is_empty());
     }
 
     // #678: Web Storage lives in Rust, keyed by origin, so these pin the
@@ -8429,7 +9089,9 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
     let Some(url) = gs.session_history.urls.get(index).cloned() else {
         return false;
     };
-    gs.pending_navigation = Some((url, "GET".to_string(), String::new()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url, method: "GET".into(), body: Vec::new(), content_type: None,
+    });
     gs.pending_history_traversal = Some(index);
     true
 }
@@ -8455,7 +9117,28 @@ fn op_navigate(
     // Moving it early let synchronous JS run between two navigations read and
     // write another origin's cookies through document.cookie, whose ops derive
     // the cookie domain from this URL (SOP bypass, #940).
-    gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: method.into(), body: body.as_bytes().to_vec(), content_type: None,
+    });
+}
+
+#[cfg(feature = "browser")]
+#[op2]
+fn op_navigate_post(
+    state: &OpState,
+    #[string] url: &str,
+    #[buffer] body: JsBuffer,
+    #[string] content_type: &str,
+    frame_id: u32,
+) -> bool {
+    // Frame navigations currently re-enter author-observable parent JavaScript.
+    if frame_id != 0 { return false; }
+    let Some(gs) = navigation_state(state, frame_id) else { return false; };
+    gs.borrow_mut().pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: "POST".into(), body: body.to_vec(),
+        content_type: Some(content_type.into()),
+    });
+    true
 }
 
 #[cfg(feature = "browser")]
@@ -8532,8 +9215,124 @@ fn op_post_frame_message(
         origin,
         target_origin: target_origin.to_string(),
         data_json: data_json.to_string(),
+        port_transfer_id: 0,
+        port_transfers: None,
     });
     true
+}
+
+// The ordinary postMessage op stays fast. This path runs only when a message
+// transfers ports, retaining their state until the receiving realm adopts it.
+#[cfg(feature = "browser")]
+#[op2(nofast)]
+fn op_post_frame_message_with_ports(
+    scope: &mut v8::PinScope,
+    state: &OpState,
+    target_frame_id: u32,
+    #[string] target_origin: &str,
+    #[string] data_json: &str,
+    states: v8::Local<v8::Array>,
+) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let source = realm_state(scope, state);
+        let source = source.borrow();
+        let source_frame_id = source.frame_id;
+        let origin = source.inherited_origin.clone().unwrap_or_else(|| {
+            url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+        drop(source);
+        let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
+            .context_for_frame(source_frame_id);
+        let gs = state.borrow::<SharedState>().clone();
+        let mut gs = gs.borrow_mut();
+        if states.length() == 0 || states.length() > 4096
+            || gs.pending_frame_messages.len() >= frame_message_queue_entry_limit()
+            || gs.pending_frame_message_bytes.saturating_add(data_json.len()) > frame_message_queue_byte_limit()
+        {
+            return 0;
+        }
+        let mut values = Vec::with_capacity(states.length() as usize);
+        for index in 0..states.length() {
+            let Some(value) = states.get_index(scope, index) else { return 0 };
+            values.push(v8::Global::new(scope, value));
+        }
+        let registry = gs.pending_port_transfers.get_or_insert_with(||
+            Rc::new(RefCell::new(PortTransferRegistry::new()))).clone();
+        let Some(id) = gs.next_port_transfer_id.checked_add(1) else { return 0 };
+        gs.next_port_transfer_id = id;
+        registry.borrow_mut().insert(id, PortTransferRecord {
+            target_frame_id,
+            target_origin: target_origin.to_string(),
+            source_origin: origin.clone(),
+            values,
+        });
+        gs.pending_frame_message_bytes = gs.pending_frame_message_bytes.saturating_add(data_json.len());
+        gs.pending_frame_messages.push(PendingFrameMessage {
+            target_frame_id,
+            source_frame_id,
+            source_context_id,
+            origin,
+            target_origin: target_origin.to_string(),
+            data_json: data_json.to_string(),
+            port_transfer_id: id,
+            port_transfers: Some(registry),
+        });
+        id
+    })).unwrap_or(0)
+}
+
+#[cfg(feature = "browser")]
+#[op2]
+fn op_take_frame_ports<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    transfer_id: u32,
+) -> v8::Local<'s, v8::Array> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let target = realm_state(scope, state);
+        let target = target.borrow();
+        let target_frame_id = target.frame_id;
+        let receiver_origin = target.inherited_origin.clone().unwrap_or_else(|| {
+            url::Url::parse(&target.url).map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+        drop(target);
+        let gs = state.borrow::<SharedState>().clone();
+        let registry = gs.borrow().pending_port_transfers.clone();
+        let values = registry.and_then(|registry| {
+            let mut registry = registry.borrow_mut();
+            let record = registry.get(&transfer_id)?;
+            let allowed_origin = match record.target_origin.as_str() {
+                "" | "*" => true,
+                "/" => receiver_origin == record.source_origin,
+                target_origin => {
+                    let expected = url::Url::parse(target_origin)
+                        .map(|url| url.origin().ascii_serialization())
+                        .unwrap_or_else(|_| target_origin.to_string());
+                    receiver_origin == expected
+                }
+            };
+            if record.target_frame_id != target_frame_id || !allowed_origin { return None; }
+            registry.remove(&transfer_id).map(|record| record.values)
+        }).unwrap_or_default();
+        let result = v8::Array::new(scope, values.len() as i32);
+        for (index, value) in values.iter().enumerate() {
+            let local = v8::Local::new(scope, value);
+            result.set_index(scope, index as u32, local);
+        }
+        result
+    })).unwrap_or_else(|_| v8::Array::new(scope, 0))
+}
+
+#[cfg(feature = "browser")]
+#[op2(fast)]
+fn op_frame_port_transfer_pending(state: &OpState, transfer_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let gs = state.borrow::<SharedState>().clone();
+        let registry = gs.borrow().pending_port_transfers.clone();
+        registry.is_some_and(|registry| registry.borrow().contains_key(&transfer_id))
+    })).unwrap_or(false)
 }
 
 /// Resolves after `millis`, as the timer source for child frame realms.
@@ -8805,6 +9604,37 @@ fn op_document_realm_member<'s, 'i>(
         value.is_function().then_some(value)
     })();
     member.unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+#[cfg(feature = "browser")]
+#[op2(nofast, reentrant)]
+fn op_relay_initial_frame_message<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    target_window: v8::Local<'s, v8::Object>,
+    target_frame_id: u32,
+    data: v8::Local<'s, v8::Value>,
+    target_origin: v8::Local<'s, v8::Value>,
+    transfer: v8::Local<'s, v8::Value>,
+) -> bool {
+    let Some(target_context) = target_window.get_creation_context(scope) else { return false };
+    let entered = scope.get_entered_or_microtask_context();
+    if entered == target_context { return false; }
+    let owner = target_context.get_embedder_data(scope, DOCUMENT_OWNER_SLOT)
+        .and_then(|value| value.uint32_value(scope));
+    if owner != Some(target_frame_id) { return false; }
+    let sender = entered.get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)
+        .and_then(|value| value.to_object(scope))
+        .and_then(|members| v8::String::new(scope, "sendFrameMessage")
+            .and_then(|key| members.get(scope, key.into())))
+        .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
+    if let Some(sender) = sender {
+        let target = v8::Integer::new_from_unsigned(scope, target_frame_id);
+        let receiver = entered.global(scope);
+        let _ = sender.call(scope, receiver.into(), &[target.into(), data, target_origin, transfer]);
+    } else if let Some(message) = v8::String::new(scope, "The sender realm is no longer available") {
+        scope.throw_exception(v8::Exception::type_error(scope, message));
+    }
+    true
 }
 
 /// Limit live contexts and DOM trees, including initial realms awaiting Page
@@ -9924,26 +10754,6 @@ struct DynamicFontFaceInput {
 }
 
 #[cfg(feature = "render")]
-#[op2]
-#[string]
-fn op_document_text_fonts(state: &OpState, frame_id: u32) -> String {
-    let shared = frame_state(state, frame_id);
-    let mut state = shared.borrow_mut();
-    if ensure_prepared_geometry(&mut state).is_none() { return "[]".into(); }
-    let (Some(prepared), Some(dom)) = (&state.prepared_render, &state.dom) else { return "[]".into() };
-    let layout = prepared.layout();
-    let mut fonts = HashSet::new();
-    for id in layout.rects.keys() {
-        let Some(style) = layout.styles.get(id) else { continue };
-        let Some(family) = style.font_family.as_deref() else { continue };
-        if dom.find_child(*id, |node| node.text_content_of_text_node().is_some_and(|text| !text.trim().is_empty())).is_some() {
-            fonts.insert((family, style.font_weight.as_deref().unwrap_or("normal"), style.font_style_italic.unwrap_or(false)));
-        }
-    }
-    serde_json::to_string(&fonts).unwrap_or_else(|_| "[]".into())
-}
-
-#[cfg(feature = "render")]
 struct LinkedFontSources(Vec<String>);
 
 #[cfg(feature = "render")]
@@ -9969,7 +10779,7 @@ fn op_font_x_height(state: &OpState, node: u32, frame_id: u32) -> f64 {
 fn op_linked_font_faces<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>, state: &OpState, owner: u32, frame_id: u32,
 ) -> v8::Local<'s, v8::Array> {
-    use std::hash::BuildHasher;
+    use std::hash::{Hash as _, Hasher as _};
     let mut entries = Vec::new();
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
@@ -9990,7 +10800,9 @@ fn op_linked_font_faces<'s, 'i>(
                 descriptors.insert(attribute.into(), value.into());
             }
         }
-        let source = gs.font_sources.hasher().hash_one(&sources).to_string();
+        let mut hasher = std::hash::DefaultHasher::new();
+        sources.hash(&mut hasher);
+        let source = hasher.finish().to_string();
         let rule = serde_json::json!({"family": family.trim_matches(['\'', '"']), "descriptors": descriptors, "source": source});
         let Ok(descriptors) = deno_core::serde_v8::to_v8(scope, &rule) else { return };
         let handle = deno_core::cppgc::make_cppgc_object(scope, LinkedFontSources(sources));
@@ -10005,68 +10817,140 @@ fn op_linked_font_faces<'s, 'i>(
 async fn op_load_linked_font(
     state: Rc<RefCell<OpState>>, #[cppgc] sources: &LinkedFontSources, frame_id: u32,
 ) -> bool {
-    for url in &sources.0 {
-        if load_font_source(&state, url, frame_id).await { return true; }
-    }
-    false
+    load_font_sources(state, FontRequest::Linked(sources.0.clone()), frame_id).await
 }
 
+#[cfg(feature = "render")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FontFaceCandidateInput {
+    family: String,
+    style: String,
+    weight: String,
+    unicode_range: String,
+}
+
+/// Selection is based on prepared layout, not on which font resources happened
+/// to be prefetched. Return set indices so JS retains the exact FontFace object.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(inputs) = serde_json::from_str::<Vec<FontFaceCandidateInput>>(registrations) else {
+            return "[]".to_string();
+        };
+        if inputs.len() > 2048 || registrations.len() > 2 * 1024 * 1024 { return "[]".to_string(); }
+        let candidates = inputs.into_iter().map(|face| obscura_render::FontFaceCandidate {
+            family: face.family,
+            style: face.style,
+            weight: face.weight,
+            unicode_range: face.unicode_range,
+        }).collect::<Vec<_>>();
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let families = candidates.iter().map(|face| face.family.trim().trim_matches(['\'', '"'])
+            .to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+        if gs.dom.as_ref().is_some_and(|dom| {
+            !obscura_render::dom::document_may_use_font_families(
+                dom, &families.iter().cloned().collect::<Vec<_>>())
+        }) {
+            return "[]".to_string();
+        }
+        let base_url = document_base_url_for_javascript_task(&gs);
+        if let Some(mut cache) = take_cascade_style_cache(&mut gs, "display", base_url.as_deref()) {
+            let mut possible = false;
+            let mut uncertain = false;
+            let mut certain_single_face = false;
+            let single_full_range = candidates.len() == 1
+                && candidates[0].unicode_range.eq_ignore_ascii_case("U+0-10FFFF");
+            if let Some(dom) = gs.dom.as_ref() {
+                for node in dom.descendants(dom.document()) {
+                    let (parent, text_has_glyph) = dom.with_node(node, |entry| match &entry.data {
+                        obscura_dom::tree::NodeData::Text { contents } if !contents.trim().is_empty() =>
+                            (entry.parent, contents.chars().any(char::is_alphanumeric)),
+                        _ => (None, false),
+                    }).unwrap_or((None, false));
+                    let Some(parent) = parent else { continue };
+                    match cache.cascade.visible_font_family(dom, parent) {
+                        Some(Some(stack)) => {
+                            if stack.split(',').any(|name| families.contains(
+                                &name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())) {
+                                possible = true;
+                                let special_ancestor = dom.ancestors(parent).into_iter()
+                                    .chain(std::iter::once(parent)).any(|id| dom.with_node(id, |node| {
+                                        node.as_element().is_some_and(|element| matches!(element.local.as_ref(),
+                                            "details" | "select" | "option" | "textarea" | "template" | "script" | "style" | "title"))
+                                    }).unwrap_or(false));
+                                if single_full_range && text_has_glyph && !special_ancestor
+                                    && stack.split(',').next().is_some_and(|name| {
+                                    families.contains(&name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())
+                                }) {
+                                    certain_single_face = true;
+                                }
+                                break;
+                            }
+                        }
+                        Some(None) => {}
+                        None => uncertain = true,
+                    }
+                }
+            }
+            gs.style_query_cache = Some(cache);
+            // shortcut: one full-range face used by visible text needs no
+            // per-run layout selection; ambiguous faces still use layout.
+            if certain_single_face { return "[[0]]".to_string(); }
+            if !possible && !uncertain { return "[]".to_string(); }
+        }
+        if ensure_prepared_render(&mut gs).is_none() { return "[]".to_string(); }
+        let Some(dom) = gs.dom.as_ref() else { return "[]".to_string() };
+        let Some(prepared) = gs.prepared_render.as_ref() else { return "[]".to_string() };
+        serde_json::to_string(&obscura_render::selected_font_face_groups(dom, prepared, &candidates))
+            .unwrap_or_else(|_| "[]".to_string())
+    })).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Explicit CSS Font Loading API request, including faces outside document.fonts.
 #[cfg(all(feature = "browser", feature = "render"))]
 #[op2]
-async fn op_load_font_url(state: Rc<RefCell<OpState>>, #[string] source: String, frame_id: u32) -> bool {
-    load_font_source(&state, &source, frame_id).await
+async fn op_load_font_face(state: Rc<RefCell<OpState>>, #[string] source: String, #[string] base: String, frame_id: u32) -> bool {
+    load_font_sources(state, FontRequest::Descriptor { source, base }, frame_id).await
 }
 
 #[cfg(all(feature = "browser", feature = "render"))]
-async fn load_font_source(state: &Rc<RefCell<OpState>>, source: &str, frame_id: u32) -> bool {
-    if source.starts_with("data:") {
-        if source.len() > 12 * 1024 * 1024 { return false; }
-        return data_url::DataUrl::process(source).ok()
-            .and_then(|data| data.decode_to_vec().ok())
-            .is_some_and(|(bytes, _)| obscura_render::usable_font_source(&bytes));
-    }
-    let shared = frame_state(&state.borrow(), frame_id);
-    let (key, generation, notify, start) = {
-        let mut gs = shared.borrow_mut();
-        if !has_page_transport(&gs) { return false; }
-        let Some(mut url) = document_base_url(&gs).and_then(|base| url::Url::parse(&base).ok())
-            .and_then(|base| base.join(source).ok()) else { return false };
-        url.set_fragment(None);
-        let url = url.to_string();
-        if !crate::runtime::page_render_resource_url_allowed(&gs.url, &url)
-            || gs.blocked_urls.iter().any(|pattern| glob_match(pattern, &url)) {
-            return false;
+pub(crate) enum FontRequest {
+    Descriptor { source: String, base: String },
+    Linked(Vec<String>),
+}
+
+#[cfg(all(feature = "browser", feature = "render"))]
+async fn load_font_sources(state: Rc<RefCell<OpState>>, request: FontRequest, frame_id: u32) -> bool {
+    let (shared, parent, cancel) = {
+        let state = state.borrow();
+        if frame_id == 0 {
+            (state.borrow::<SharedState>().clone(), None, None)
+        } else {
+            let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+            if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+            let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+            let Some(timers) = registry.frame_timers.get(&frame_id) else { return false };
+            (shared, Some(state.borrow::<SharedState>().clone()), Some(timers.cancel.clone()))
         }
-        if gs.render_resources.has_live_outcome(&url) {
-            if !gs.render_resources.has_cached_bytes(&url) { return false; }
-            if let Some(bytes) = gs.font_sources.get(&url).and_then(std::sync::Weak::upgrade) {
-                return obscura_render::usable_font_source(&bytes);
-            }
-        }
-        let key = (url, None, true);
-        if gs.render_resource_in_flight.len() >= crate::runtime::MAX_PENDING_RENDER_RESOURCES
-            && !gs.render_resource_in_flight.contains(&key) { return false; }
-        let start = gs.render_resource_in_flight.insert(key.clone());
-        (key, gs.document_generation, gs.render_resource_notify.clone(), start)
     };
-    if start {
-        crate::runtime::ObscuraJsRuntime::start_resource_loads(&shared, vec![key.clone()]);
-    }
-    loop {
-        let wake = notify.notified();
-        tokio::pin!(wake);
-        wake.as_mut().enable();
-        {
-            let mut gs = shared.borrow_mut();
-            if gs.document_generation != generation { return false; }
-            crate::runtime::ObscuraJsRuntime::apply_resource_loads(&mut gs);
-            if !gs.render_resource_in_flight.contains(&key) {
-                return gs.render_resources.has_cached_bytes(&key.0) &&
-                    gs.font_sources.get(&key.0).and_then(std::sync::Weak::upgrade)
-                        .is_some_and(|bytes| obscura_render::usable_font_source(&bytes));
+    let document = shared.borrow().render_resource_tx.clone();
+    let load = crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), request);
+    match cancel {
+        Some(cancel) => match load.or_cancel(cancel).await {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let mut state = shared.borrow_mut();
+                if state.render_resource_tx.same_channel(&document) {
+                    crate::runtime::ObscuraJsRuntime::abandon_shared_render_resources(&mut state);
+                }
+                false
             }
-        }
-        wake.await;
+        },
+        None => load.await,
     }
 }
 
@@ -10110,6 +10994,8 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id
         })
         .collect::<Vec<_>>();
     let shared = frame_state(state, frame_id);
+    if frame_id != 0 && state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
+        .frame_timers_active(frame_id) != Some(true) { return false; }
     let mut state = shared.borrow_mut();
     if state.dynamic_fonts != fonts {
         state.dynamic_fonts = fonts;
@@ -10152,7 +11038,6 @@ fn register_canvas_surface(
 ) -> bool {
     const MAX_CANVAS_DIMENSION: u32 = 32_767;
     const MAX_CANVAS_PIXELS: usize = 67_108_864;
-    const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
     let Some(expected) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -10170,6 +11055,10 @@ fn register_canvas_surface(
     let Some(shared) = canvas_frame_state(state, frame_id) else { return false };
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    if state.canvas_surfaces.get(&node).is_some_and(|surface| matches!(surface.pixels, CanvasPixels::Native { .. })) {
+        return false;
+    }
     let is_canvas = state
         .dom
         .as_ref()
@@ -10184,7 +11073,7 @@ fn register_canvas_surface(
     let replacing = state
         .canvas_surfaces
         .get(&node)
-        .map(|surface| surface.pixels.len());
+        .map(|surface| surface.pixels.as_ref().len());
     let budget = state.canvas_bytes.clone();
     let retained_bytes = budget.get()
         .checked_sub(replacing.unwrap_or(0))
@@ -10192,6 +11081,8 @@ fn register_canvas_surface(
     let Some(retained_bytes) = retained_bytes.filter(|bytes| *bytes <= MAX_CANVAS_SURFACE_BYTES) else {
         return false;
     };
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    let pixels = CanvasPixels::JavaScript(pixels);
     let old = state.canvas_surfaces.insert(
         node,
         CanvasBackingSurface {
@@ -10322,8 +11213,9 @@ fn op_canvas_draw(state: &OpState, nid: u32, source_id: u32, frame_id: u32,
             let [target, source] = state.canvas_surfaces.get_disjoint_mut([&dst, &src]);
             let target = target?;
             let source = source?;
+            let pixels = premultiplied_canvas_pixels(&source.pixels);
             return drawing.paint(&mut target.pixels, target.width, target.height,
-                Some((&source.pixels, source.width, source.height)), run.as_ref());
+                Some((&pixels, source.width, source.height)), run.as_ref());
         }
         let target = state.canvas_surfaces.get_mut(&dst)?;
         let snapshot = (source_id != 0).then(|| target.pixels.to_vec());
@@ -10339,15 +11231,19 @@ fn op_canvas_draw(state: &OpState, nid: u32, source_id: u32, frame_id: u32,
 #[op2(fast)]
 fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        canvas_paint_damage(state, nid, frame_id)
+        frame_canvas_paint_damage(state, nid, frame_id)
     })).unwrap_or(false)
 }
 
 #[cfg(feature = "render")]
-pub(crate) fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
+pub(crate) fn frame_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let Some(shared) = canvas_frame_state(state, frame_id) else { return false };
     let mut state = shared.borrow_mut();
-    let node = NodeId::new(nid);
+    canvas_paint_damage(&mut state, NodeId::new(nid))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn canvas_paint_damage(state: &mut ObscuraState, node: NodeId) -> bool {
     if !state.canvas_surfaces.contains_key(&node) {
         return false;
     }
@@ -10357,7 +11253,6 @@ pub(crate) fn canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> b
         .is_some_and(|dom| node_is_connected(dom, node));
     if connected {
         state.activity_generation = state.activity_generation.wrapping_add(1);
-        #[cfg(feature = "render")]
         state.note_video_paint(Some(node));
     }
     connected
@@ -10744,6 +11639,10 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_mutation_generation(),
+        op_dom_link(),
+        op_dom_text_content(),
+        op_dom_contains(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
@@ -10815,6 +11714,8 @@ pub fn build_extension() -> Extension {
         #[cfg(feature = "browser")]
         op_navigate(),
         #[cfg(feature = "browser")]
+        op_navigate_post(),
+        #[cfg(feature = "browser")]
         op_session_history(),
         #[cfg(feature = "browser")]
         op_history_traverse(),
@@ -10829,9 +11730,17 @@ pub fn build_extension() -> Extension {
         op_frame_relation(),
         op_frame_name(),
         op_document_realm_member(),
+        #[cfg(feature = "browser")]
+        op_relay_initial_frame_message(),
         op_register_document_realm(),
         #[cfg(feature = "browser")]
         op_post_frame_message(),
+        #[cfg(feature = "browser")]
+        op_post_frame_message_with_ports(),
+        #[cfg(feature = "browser")]
+        op_take_frame_ports(),
+        #[cfg(feature = "browser")]
+        op_frame_port_transfer_pending(),
         op_sleep(),
         op_async_runtime_available(),
         op_posted_task(),
@@ -10861,17 +11770,19 @@ pub fn build_extension() -> Extension {
         op_text_decode(),
         op_begin_render_task(),
     ];
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    ops.extend(crate::runtime::native_canvas::declarations());
     // Only registered when the render feature is compiled in. bootstrap.js
     // probes with typeof before calling, so the op's absence is a clean fallback.
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
         #[cfg(feature = "browser")]
-        ops.push(op_load_font_url());
+        ops.push(op_load_font_face());
+        ops.push(op_selected_font_faces());
         ops.push(op_linked_font_faces());
         #[cfg(feature = "browser")]
         ops.push(op_load_linked_font());
-        ops.push(op_document_text_fonts());
         ops.push(op_font_x_height());
         #[cfg(feature = "browser")]
         ops.push(crate::webgl::op_video_webgl_factory());
@@ -10907,6 +11818,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_css_transition_keyframes());
         ops.push(op_css_animation_control());
         ops.push(op_check_visibility());
+        ops.push(op_inner_text());
         ops.push(op_set_hovered());
         ops.push(op_css_supports());
         ops.push(op_media_query_matches());
@@ -11696,8 +12608,6 @@ fn sample_document_clock(state: &mut ObscuraState) {
 
 pub(crate) fn begin_animation_task(state: &mut ObscuraState) {
     state.animation_task_generation = state.animation_task_generation.wrapping_add(1);
-    #[cfg(feature = "render")]
-    { state.style_query_cache = None; }
 }
 
 #[op2(fast)]
@@ -11712,7 +12622,7 @@ pub(crate) fn ensure_resolved_scroll(state: &mut ObscuraState) -> Option<()> {
 }
 
 #[cfg(feature = "render")]
-fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
+pub(crate) fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
     ensure_resolved_scroll_for_consumer(state, true)
 }
 
@@ -11803,7 +12713,7 @@ fn image_metadata_json(
 }
 
 #[cfg(feature = "render")]
-fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile {
+pub(crate) fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile {
     match dom
         .get_node(node_id)
         .and_then(|node| node.get_attribute("crossorigin").map(str::to_owned))
@@ -11814,6 +12724,90 @@ fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile 
         Some(_) => ImageRequestProfile::CorsSameOrigin,
         None => ImageRequestProfile::NoCorsInclude,
     }
+}
+
+#[cfg(feature = "native-webgl")]
+pub(crate) struct WebGlImageProvenance {
+    bytes: std::sync::Weak<[u8]>,
+    document_generation: u64,
+    origin_clean: bool,
+}
+
+/// Only the exact successful response bytes carry an origin-clean decision.
+/// Cache eviction, replacement, a different request profile, or a new document
+/// must not inherit the previous response's permission to expose pixels.
+#[cfg(feature = "native-webgl")]
+pub(crate) fn webgl_image_origin_clean(
+    state: &ObscuraState,
+    node: NodeId,
+    bytes: &Arc<[u8]>,
+) -> bool {
+    let Some(dom) = state.dom.as_ref() else { return false; };
+    let Some((url, _, known, dimensions)) = profiled_cached_image_metadata(state, node) else {
+        return false;
+    };
+    if !known || dimensions.is_none() { return false; }
+    // Data URLs contain their own image bytes and do not expose another origin.
+    if url::Url::parse(&url).is_ok_and(|url| url.scheme() == "data") { return true; }
+    let profile = image_request_profile(dom, node);
+    state.webgl_image_provenance.get(&(url, profile)).is_some_and(|record| {
+        record.origin_clean
+            && record.document_generation == state.document_generation
+            && record.bytes.upgrade().is_some_and(|recorded| Arc::ptr_eq(&recorded, bytes))
+    })
+}
+
+#[cfg(feature = "native-webgl")]
+pub(crate) fn record_webgl_image_provenance(
+    state: &mut ObscuraState,
+    url: String,
+    profile: ImageRequestProfile,
+    bytes: std::sync::Weak<[u8]>,
+    origin_clean: bool,
+) {
+    if state.webgl_image_provenance.len() >= 256 {
+        state.webgl_image_provenance.retain(|_, record| record.bytes.strong_count() > 0
+            && record.document_generation == state.document_generation);
+    }
+    let key = (url, profile);
+    if state.webgl_image_provenance.len() < 256 || state.webgl_image_provenance.contains_key(&key) {
+        state.webgl_image_provenance.insert(key, WebGlImageProvenance {
+            bytes, document_generation: state.document_generation, origin_clean,
+        });
+    }
+}
+
+#[cfg(all(test, feature = "native-webgl"))]
+#[test]
+fn webgl_image_provenance_cannot_transfer_to_replaced_bytes_documents_or_frames() {
+    let mut state = ObscuraState::new();
+    state.url = "https://example.test/page".into();
+    state.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
+    let node = state.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
+    let bytes: Arc<[u8]> = Arc::from(BASE64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGM4ocHVwCAS8MEBAA74Aw89gdiZAAAAAElFTkSuQmCC").unwrap());
+    let url = "https://example.test/image.png".to_string();
+    let profile = ImageRequestProfile::NoCorsInclude;
+    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "unrecorded responses cannot expose pixels");
+    record_webgl_image_provenance(&mut state, url.clone(), profile, Arc::downgrade(&bytes), true);
+    assert!(webgl_image_origin_clean(&state, node, &bytes));
+    let replacement: Arc<[u8]> = Arc::from(bytes.to_vec());
+    state.render_resources.seed_image_shared(url.clone(), profile, replacement.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &replacement), "identical contents are not the same response");
+    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    state.document_generation += 1;
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "document identity must match");
+    state.document_generation -= 1;
+    let mut child = ObscuraState::new();
+    child.inherit_resources(&state);
+    child.url = state.url.clone();
+    child.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
+    let child_node = child.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
+    child.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(!webgl_image_origin_clean(&child, child_node, &bytes), "frame resource inheritance must not copy provenance");
+    state.dom.as_mut().unwrap().with_node_mut(node, |image| image.set_attribute("crossorigin", "anonymous".into()));
+    state.render_resources.seed_image_shared(url, ImageRequestProfile::CorsSameOrigin, bytes.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "request profiles cannot share permission");
 }
 
 #[cfg(feature = "render")]
@@ -12042,7 +13036,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     }
     let _in_flight = ImageInFlight(in_flight);
     if start {
-        crate::runtime::ObscuraJsRuntime::start_resource_loads(&shared, vec![key.clone()]);
+        crate::runtime::ObscuraJsRuntime::start_resource_loads(&shared, None, vec![key.clone()]);
     }
 
     // The transport can finish between JS turns. A host command can apply
@@ -12056,7 +13050,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             if gs.document_generation != document_generation {
                 break;
             }
-            crate::runtime::ObscuraJsRuntime::apply_resource_loads(&mut gs);
+            crate::runtime::ObscuraJsRuntime::apply_resource_loads(&mut gs, None);
             if !gs.render_resource_in_flight.contains(&key) {
                 break;
             }
@@ -12105,6 +13099,20 @@ fn bounds_of_fragments(rects: &[obscura_render::Rect]) -> Option<obscura_render:
         .reduce(|a, b| a.union(&b)).or_else(|| rects.first().copied())
 }
 
+/// Appends `value` as a JSON number, or `null` when JSON cannot represent it,
+/// which is what `serde_json` writes for a non-finite float.
+#[cfg(feature = "render")]
+fn push_json_number(out: &mut String, value: f32) {
+    use std::fmt::Write as _;
+    if value.is_finite() {
+        // Widen first, as `serde_json` does: the shortest decimal for the
+        // `f32` is a different `f64` once JavaScript parses it.
+        let _ = write!(out, "{}", f64::from(value));
+    } else {
+        out.push_str("null");
+    }
+}
+
 /// Real border-box geometry for an element from the obscura-render layout
 /// cache. The cache is computed lazily on first read and cleared on navigation
 /// (see `set_dom`). Coordinates are viewport-relative after the shared root
@@ -12141,31 +13149,39 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
         let Some(rect) = bounds_of_fragments(&client_rects) else {
             return String::new();
         };
-        let client_rects = client_rects
-            .into_iter()
-            .map(|rect| {
-                serde_json::json!({
-                    "x": rect.x,
-                    "y": rect.y,
-                    "width": rect.width,
-                    "height": rect.height,
-                })
-            })
-            .collect::<Vec<_>>();
         let viewport_fixed = prepared.viewport_fixed_nodes().contains(&nid);
         let pointer_events_none = prepared.pointer_events_none(nid);
-        return serde_json::json!({
-            "x": rect.x,
-            "y": rect.y,
-            "width": rect.width,
-            "height": rect.height,
-            "clientWidth": client_width,
-            "clientHeight": client_height,
-            "clientRects": client_rects,
-            "viewportFixed": viewport_fixed,
-            "pointerEventsNone": pointer_events_none,
-        })
-        .to_string();
+        // Written directly: this runs once per element for every geometry
+        // read, and a `serde_json::Value` tree per call cost more than the
+        // layout lookup it reports.
+        let mut json = String::with_capacity(160 + 64 * client_rects.len());
+        json.push_str("{\"x\":");
+        push_json_number(&mut json, rect.x);
+        json.push_str(",\"y\":");
+        push_json_number(&mut json, rect.y);
+        json.push_str(",\"width\":");
+        push_json_number(&mut json, rect.width);
+        json.push_str(",\"height\":");
+        push_json_number(&mut json, rect.height);
+        json.push_str(",\"clientWidth\":");
+        push_json_number(&mut json, client_width);
+        json.push_str(",\"clientHeight\":");
+        push_json_number(&mut json, client_height);
+        json.push_str(",\"clientRects\":[");
+        for (index, rect) in client_rects.iter().enumerate() {
+            json.push_str(if index == 0 { "{\"x\":" } else { ",{\"x\":" });
+            push_json_number(&mut json, rect.x);
+            json.push_str(",\"y\":");
+            push_json_number(&mut json, rect.y);
+            json.push_str(",\"width\":");
+            push_json_number(&mut json, rect.width);
+            json.push_str(",\"height\":");
+            push_json_number(&mut json, rect.height);
+            json.push('}');
+        }
+        json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
+        json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
+        return json;
     }
     String::new()
 }
@@ -12219,6 +13235,8 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
         "clientHeight": client_height,
         "offsetWidth": offset_width,
         "offsetHeight": offset_height,
+        "containsPositioned": layout.styles.get(&nid)
+            .is_some_and(|style| style.establishes_positioning_containing_block()),
     })
     .to_string()
 }
@@ -12423,29 +13441,43 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
             .unwrap_or_else(|_| "[]".to_string());
     };
 
-    let style_value = |snapshot: &std::collections::HashMap<&'static str, String>,
-                       name: &'static str| {
-            snapshot.get(name).cloned().unwrap_or_default()
-        };
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Measurement {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        client_width: f64,
+        client_height: f64,
+        border_top_width: f32,
+        border_left_width: f32,
+        overflow_x: &'static str,
+        overflow_y: &'static str,
+        position: &'static str,
+        contains_positioned: bool,
+    }
     let measurements = nids
         .into_iter()
         .map(|nid| {
             let nid = obscura_dom::tree::NodeId::new(nid);
             let rect = prepared.viewport_rect_with_scroll(nid, scroll)?;
             let (client_width, client_height) = prepared.client_size(nid)?;
-            let snapshot = prepared.computed_style(nid)?;
-            Some(serde_json::json!({
-                "x": rect.x,
-                "y": rect.y,
-                "width": rect.width,
-                "height": rect.height,
-                "clientWidth": client_width,
-                "clientHeight": client_height,
-                "borderTopWidth": style_value(&snapshot, "border-top-width"),
-                "borderLeftWidth": style_value(&snapshot, "border-left-width"),
-                "overflowX": style_value(&snapshot, "overflow-x"),
-                "overflowY": style_value(&snapshot, "overflow-y"),
-            }))
+            let style = prepared.layout().styles.get(&nid)?;
+            let (overflow_x, overflow_y) = style.computed_overflow_names();
+            Some(Measurement {
+                x: rect.x.into(),
+                y: rect.y.into(),
+                width: rect.width.into(),
+                height: rect.height.into(),
+                client_width: client_width.into(),
+                client_height: client_height.into(),
+                border_top_width: style.border.top,
+                border_left_width: style.border.left,
+                overflow_x, overflow_y,
+                position: style.computed_position_name(),
+                contains_positioned: style.establishes_positioning_containing_block(),
+            })
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&measurements).unwrap_or_else(|_| "[]".to_string())
@@ -12455,12 +13487,506 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
 /// the ancestor cascade while leaving layout damage pending for geometry/paint.
 #[cfg(feature = "render")]
 pub(crate) struct StyleQueryCache {
-    task_generation: u64,
     activity_generation: u64,
+    mutation_generation: u64,
     stylesheet_generation: u64,
+    base_url: Option<String>,
     viewport: (f32, f32),
     media: obscura_render::CssMediaType,
     cascade: obscura_render::dom::NonGeometricStyleCache,
+}
+
+/// The ancestor-cascade cache, taken out of `gs`, when it can answer a read of
+/// `property`: the retained render is stale and the property needs no layout.
+/// The caller puts it back. `None` leaves `gs` to the prepared-render path.
+#[cfg(feature = "render")]
+fn take_cascade_style_cache(
+    gs: &mut ObscuraState,
+    property: &str,
+    base_url: Option<&str>,
+) -> Option<StyleQueryCache> {
+    let needs_style_resolution = gs.prepared_render.as_ref().is_none_or(|prepared| {
+        prepared.viewport() != gs.viewport || prepared.base_url() != base_url
+    }) || !gs.pending_style_mutations.is_empty();
+    // An animation-only time change can resample the existing frame without
+    // duplicating its style graph in the ancestor-cascade cache.
+    if !(needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
+        && obscura_render::dom::NonGeometricStyleCache::supports(property))
+    {
+        return None;
+    }
+    let cached = gs.style_query_cache.take();
+    let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+    let mutation_generation = gs.dom.as_ref().map_or(0, |dom| dom.mutation_generation());
+    if cached.as_ref().is_some_and(|cache| {
+        cache.activity_generation == gs.activity_generation
+            && cache.mutation_generation == mutation_generation
+            && cache.stylesheet_generation == stylesheet_generation
+            && cache.base_url.as_deref() == base_url
+            && cache.viewport == gs.viewport && cache.media == gs.render_media
+    }) {
+        return cached;
+    }
+    // With no render prepared yet the stylesheets have not been parsed either:
+    // parse them here instead of laying the document out for a style read.
+    let cold = gs.prepared_render.is_none();
+    let cascade = {
+        let state = &mut *gs;
+        let mut build = || {
+            state.dom.as_ref().and_then(|dom| {
+                if cold {
+                    Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
+                        dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                    ))
+                } else {
+                    obscura_render::dom::NonGeometricStyleCache::new(
+                        dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                    )
+                }
+            })
+        };
+        // Cold stylesheet parsing runs inside a V8 op.
+        if cold {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok().flatten()
+        } else {
+            build()
+        }
+    };
+    cascade.map(|cascade| StyleQueryCache {
+        activity_generation: gs.activity_generation,
+        mutation_generation, stylesheet_generation, base_url: base_url.map(str::to_owned),
+        viewport: gs.viewport, media: gs.render_media, cascade,
+    })
+}
+
+/// Resolves `property` for one element from the ancestor cascade alone.
+#[cfg(feature = "render")]
+fn cascade_only_style(
+    gs: &mut ObscuraState,
+    nid: NodeId,
+    property: &str,
+    base_url: Option<&str>,
+) -> Option<HashMap<&'static str, String>> {
+    let cold = gs.prepared_render.is_none();
+    let mut cache = take_cascade_style_cache(gs, property, base_url)?;
+    let dom = gs.dom.as_ref();
+    let mut resolve = || dom.and_then(|dom| cache.cascade.resolve(dom, nid, property));
+    // Cold cascade resolution runs inside a V8 op as well. A cache that
+    // panicked part-way is dropped, not put back.
+    let snapshot = if cold {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut resolve)).ok()?
+    } else {
+        resolve()
+    };
+    if snapshot.is_some() {
+        cache.cascade.remember_before_change(nid, &mut gs.animation_timeline);
+    }
+    gs.style_query_cache = Some(cache);
+    snapshot
+}
+
+/// `innerText` for a rendered element, in one call.
+///
+/// This is `_renderedInnerText` from `bootstrap.js`, which remains the
+/// implementation for builds without a renderer. There, every node cost a
+/// wrapper, a child list, a tag name and a style snapshot, each a separate trip
+/// across this boundary, and the text was then assembled with a regular
+/// expression pass per text node. The two must produce identical strings:
+/// `inner_text_matches_the_script_implementation` holds them to that.
+///
+/// Returns `None` when the renderer has no style for some element in the
+/// subtree, so the caller can fall back to the script path and its inline and
+/// default style lookups.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner_text_impl(state, nid, frame_id)))
+        .ok().flatten()
+}
+
+#[cfg(feature = "render")]
+fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    sample_live_document_animations(&mut gs);
+    let base_url = document_base_url_for_javascript_task(&gs);
+    let mut cache = take_cascade_style_cache(&mut gs, "display", base_url.as_deref());
+    if cache.is_none() {
+        gs.style_query_cache = None;
+        let _ = ensure_prepared_render_with_base_url(&mut gs, base_url);
+    }
+    let text = gs.dom.as_ref().and_then(|dom| {
+        InnerTextStyles { dom, cache: cache.as_mut(), prepared: gs.prepared_render.as_ref(), known: HashMap::new() }
+            .collect(NodeId::new(nid))
+    });
+    if cache.is_some() {
+        gs.style_query_cache = cache;
+    }
+    text.map(InnerText::finish)
+}
+
+#[cfg(feature = "render")]
+fn is_collapsible_space(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
+}
+
+/// Display and visibility of the elements `innerText` visits, and the table box
+/// rules of `bootstrap.js` (`_innerTextLastCell` and its neighbours) over them.
+/// Every method returns `None` when an element has no style.
+#[cfg(feature = "render")]
+struct InnerTextStyles<'a> {
+    dom: &'a DomTree,
+    cache: Option<&'a mut StyleQueryCache>,
+    prepared: Option<&'a obscura_render::PreparedRender>,
+    known: HashMap<NodeId, (&'static str, &'static str)>,
+}
+
+#[cfg(feature = "render")]
+impl InnerTextStyles<'_> {
+    fn style(&mut self, id: NodeId) -> Option<(&'static str, &'static str)> {
+        if let Some(style) = self.known.get(&id) {
+            return Some(*style);
+        }
+        let style = match self.cache.as_mut() {
+            Some(cache) => cache.cascade.resolve_display_and_visibility(self.dom, id),
+            None => self.prepared.and_then(|prepared| prepared.computed_display_and_visibility(id)),
+        }?;
+        self.known.insert(id, style);
+        Some(style)
+    }
+
+    fn collect(&mut self, root: NodeId) -> Option<InnerText> {
+        /// An element whose children are being visited.
+        struct Open {
+            id: NodeId,
+            visible: bool,
+            display: &'static str,
+            breaks: u8,
+        }
+        enum Step {
+            Visit(NodeId),
+            Close(Open),
+        }
+        enum Kind {
+            Text { visible: bool, blank: bool },
+            Element { is_br: bool, is_p: bool, descriptive: bool },
+            Other,
+        }
+        let dom = self.dom;
+        let mut text = InnerText::default();
+        // Text takes the visibility of the element that contains it. The
+        // element `innerText` was read on counts as visible.
+        let mut parents_visible = vec![true];
+        let mut pending: Vec<Step> = dom.children(root).into_iter().rev().map(Step::Visit).collect();
+        while let Some(step) = pending.pop() {
+            let id = match step {
+                Step::Visit(id) => id,
+                Step::Close(open) => {
+                    parents_visible.pop();
+                    if open.visible {
+                        if open.display == "table-cell" && !self.last_cell(open.id)? {
+                            text.push_separator('\t');
+                        }
+                        if open.display == "table-row" && !self.last_row(open.id)? {
+                            text.push_separator('\n');
+                        }
+                        text.require_breaks(open.breaks);
+                    }
+                    continue;
+                }
+            };
+            let kind = dom.with_node(id, |node| match &node.data {
+                NodeData::Text { contents } => Kind::Text {
+                    visible: parents_visible.last().copied().unwrap_or(true),
+                    blank: contents.chars().all(is_collapsible_space),
+                },
+                NodeData::Element { name, .. } => Kind::Element {
+                    is_br: tag_name_is(name, "BR"),
+                    is_p: tag_name_is(name, "P"),
+                    // Descriptive SVG nodes contribute accessible names, never rendered text.
+                    descriptive: name.ns == html5ever::ns!(svg) && matches!(name.local.as_ref(),
+                        "title" | "desc" | "metadata" | "defs" | "symbol" | "clipPath" | "mask" | "pattern"),
+                },
+                _ => Kind::Other,
+            })?;
+            let (is_br, is_p) = match kind {
+                Kind::Text { visible: true, blank } => {
+                    if !blank || !self.dropped_space(id)? {
+                        dom.with_node(id, |node| if let NodeData::Text { contents } = &node.data {
+                            text.push_text(contents);
+                        });
+                    }
+                    continue;
+                }
+                Kind::Element { is_br, is_p, descriptive: false } => (is_br, is_p),
+                _ => continue,
+            };
+            let (display, visibility) = self.style(id)?;
+            if display == "none" {
+                continue;
+            }
+            let visible = visibility == "visible";
+            if visible && is_br {
+                text.push_separator('\n');
+                continue;
+            }
+            let breaks = match (visible, is_p, display) {
+                (false, ..) => 0,
+                (true, true, _) => 2,
+                (true, false, "block" | "flow-root" | "flex" | "grid" | "list-item" | "table" | "table-caption") => 1,
+                (true, false, _) => 0,
+            };
+            text.require_breaks(breaks);
+            parents_visible.push(visible);
+            pending.push(Step::Close(Open { id, visible, display, breaks }));
+            pending.extend(dom.children(id).into_iter().rev().map(Step::Visit));
+        }
+        Some(text)
+    }
+
+    fn element_parent(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.dom.with_node(id, |node| node.parent).flatten()?;
+        self.dom.with_node(parent, |node| node.is_element()).unwrap_or(false).then_some(parent)
+    }
+
+    /// Calls `visit` with the display of each box `node` generates among its
+    /// parent's boxes ("text" for text) until it returns true; reports whether it did.
+    fn visit_boxes(&mut self, node: NodeId, reverse: bool, visit: &mut dyn FnMut(&'static str) -> bool) -> Option<bool> {
+        let mut pending = vec![node];
+        while let Some(id) = pending.pop() {
+            let text = self.dom.with_node(id, |node| match &node.data {
+                NodeData::Text { contents } => Some(!contents.chars().all(is_collapsible_space)),
+                NodeData::Element { .. } => None,
+                _ => Some(false),
+            })?;
+            let display = match text {
+                Some(true) => "text",
+                Some(false) => continue,
+                None => self.style(id)?.0,
+            };
+            match display {
+                "none" => {}
+                "contents" => {
+                    let mut children = self.dom.children(id);
+                    if !reverse {
+                        children.reverse();
+                    }
+                    pending.extend(children);
+                }
+                display => if visit(display) { return Some(true); },
+            }
+        }
+        Some(false)
+    }
+
+    /// `visit_boxes` over the boxes after `node`, or before it, nearest first.
+    fn visit_neighbours(&mut self, mut node: NodeId, before: bool, visit: &mut dyn FnMut(&'static str) -> bool) -> Option<bool> {
+        let dom = self.dom;
+        let next = |id| dom.with_node(id, |node| if before { node.prev_sibling } else { node.next_sibling }).flatten();
+        loop {
+            let mut sibling = next(node);
+            while let Some(id) = sibling {
+                if self.visit_boxes(id, before, visit)? {
+                    return Some(true);
+                }
+                sibling = next(id);
+            }
+            match self.element_parent(node) {
+                Some(parent) if self.style(parent)?.0 == "contents" => node = parent,
+                _ => return Some(false),
+            }
+        }
+    }
+
+    fn nearest_box(&mut self, node: NodeId, before: bool) -> Option<Option<&'static str>> {
+        let mut nearest = None;
+        self.visit_neighbours(node, before, &mut |display| { nearest = Some(display); true })?;
+        Some(nearest)
+    }
+
+    fn box_parent_display(&mut self, node: NodeId) -> Option<&'static str> {
+        let mut parent = self.element_parent(node);
+        while let Some(id) = parent {
+            let display = self.style(id)?.0;
+            if display != "contents" {
+                return Some(display);
+            }
+            parent = self.element_parent(id);
+        }
+        Some("block")
+    }
+
+    fn dropped_space(&mut self, text: NodeId) -> Option<bool> {
+        let before = self.nearest_box(text, true)?;
+        let after = self.nearest_box(text, false)?;
+        let table_box = |display: &str| display.starts_with("table-");
+        let parent = self.box_parent_display(text)?;
+        Some(if is_table(parent) || is_row_group(parent) || parent == "table-row" {
+            before.is_none_or(table_box) && after.is_none_or(table_box)
+        } else {
+            before.is_some_and(table_box) && after.is_some_and(table_box)
+        })
+    }
+
+    fn last_cell(&mut self, cell: NodeId) -> Option<bool> {
+        let parent = self.box_parent_display(cell)?;
+        Some(match self.nearest_box(cell, false)? {
+            None => true,
+            Some(_) if parent == "table-row" => false,
+            Some(display) if is_table(parent) || is_row_group(parent) => is_proper_table_child(display),
+            Some(display) => display != "table-cell",
+        })
+    }
+
+    fn last_row(&mut self, row: NodeId) -> Option<bool> {
+        let parent = self.box_parent_display(row)?;
+        if !is_row_group(parent) {
+            return self.last_row_from(row, is_table(parent));
+        }
+        if self.nearest_box(row, false)?.is_some() {
+            return Some(false);
+        }
+        let mut group = self.element_parent(row)?;
+        while self.style(group)?.0 == "contents" {
+            group = self.element_parent(group)?;
+        }
+        let table = self.box_parent_display(group)?;
+        self.last_row_from(group, is_table(table))
+    }
+
+    fn last_row_from(&mut self, node: NodeId, in_table: bool) -> Option<bool> {
+        let mut last = true;
+        self.visit_neighbours(node, false, &mut |display| {
+            let proper = is_proper_table_child(display);
+            if matches!(display, "table-row" | "table-cell") || is_row_group(display) || (in_table && !proper) {
+                last = false;
+                return true;
+            }
+            !in_table && !proper
+        })?;
+        Some(last)
+    }
+}
+
+#[cfg(feature = "render")]
+fn is_table(display: &str) -> bool {
+    matches!(display, "table" | "inline-table")
+}
+
+#[cfg(feature = "render")]
+fn is_row_group(display: &str) -> bool {
+    matches!(display, "table-row-group" | "table-header-group" | "table-footer-group")
+}
+
+#[cfg(feature = "render")]
+fn is_proper_table_child(display: &str) -> bool {
+    is_row_group(display) || matches!(display, "table-row" | "table-column" | "table-column-group" | "table-caption")
+}
+
+/// Assembles `innerText` from the text runs and required line breaks of a tree
+/// walk: `_renderedInnerText`'s second half.
+#[cfg(feature = "render")]
+#[derive(Default)]
+struct InnerText {
+    result: String,
+    /// Line breaks owed before the next text, the largest requested so far.
+    pending_breaks: u8,
+}
+
+#[cfg(feature = "render")]
+impl InnerText {
+    fn require_breaks(&mut self, breaks: u8) {
+        self.pending_breaks = self.pending_breaks.max(breaks);
+    }
+
+    /// The line break or tab an element contributes.
+    fn push_separator(&mut self, separator: char) {
+        self.flush_breaks();
+        self.result.push(separator);
+    }
+
+    /// One text node, its whitespace collapsed to single spaces.
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() || (self.pending_breaks > 0 && text.chars().all(is_collapsible_space)) {
+            return;
+        }
+        self.flush_breaks();
+        let mut in_space = false;
+        for c in text.chars() {
+            if is_collapsible_space(c) {
+                if !in_space {
+                    self.result.push(' ');
+                }
+                in_space = true;
+            } else {
+                self.result.push(c);
+                in_space = false;
+            }
+        }
+    }
+
+    fn flush_breaks(&mut self) {
+        if !self.result.is_empty() {
+            for _ in 0..self.pending_breaks {
+                self.result.push('\n');
+            }
+        }
+        self.pending_breaks = 0;
+    }
+
+    /// Collapse runs of spaces, drop spaces around newlines, and trim.
+    fn finish(self) -> String {
+        let mut out = String::with_capacity(self.result.len());
+        let mut chars = self.result.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => {
+                    while chars.peek() == Some(&' ') {
+                        chars.next();
+                    }
+                    // A space run directly before a newline belongs to it.
+                    if chars.peek() != Some(&'\n') {
+                        out.push(' ');
+                    }
+                }
+                '\n' => {
+                    out.push('\n');
+                    while chars.peek() == Some(&' ') {
+                        chars.next();
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out.trim_matches([' ', '\n', '\t']).to_owned()
+    }
+}
+
+/// Whether `element_tag_name(name)` equals `upper`, an uppercase ASCII name.
+#[cfg(feature = "render")]
+fn tag_name_is(name: &html5ever::QualName, upper: &str) -> bool {
+    name.prefix.is_none()
+        && if name.ns == html5ever::ns!(html) {
+            name.local.as_ref().eq_ignore_ascii_case(upper)
+        } else {
+            name.local.as_ref() == upper
+        }
+}
+
+/// `Element.tagName`: uppercase for an element in the HTML namespace.
+fn element_tag_name(name: &html5ever::QualName) -> String {
+    let html = name.ns == html5ever::ns!(html);
+    match (&name.prefix, html) {
+        (Some(prefix), true) => {
+            let mut qualified = format!("{}:{}", prefix, name.local);
+            qualified.make_ascii_uppercase();
+            qualified
+        }
+        (None, true) => name.local.as_ref().to_ascii_uppercase(),
+        (Some(prefix), false) => format!("{}:{}", prefix, name.local),
+        (None, false) => name.local.to_string(),
+    }
 }
 
 #[cfg(feature = "render")]
@@ -12484,40 +14010,8 @@ fn op_computed_style(
         .is_some_and(|prepared| prepared.custom_sample_needs_refresh(gs.animation_sample.time)) {
         gs.prepared_render = None;
     }
-    let needs_style_resolution = gs.prepared_render.as_ref().is_none_or(|prepared| {
-        prepared.viewport() != gs.viewport || prepared.base_url() != base_url.as_deref()
-    }) || !gs.pending_style_mutations.is_empty();
-    // An animation-only time change can resample the existing frame without
-    // duplicating its style graph in the ancestor-cascade cache.
-    if pseudo.is_empty() && needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
-        && obscura_render::dom::NonGeometricStyleCache::supports(&property)
-    {
-        let mut cached = gs.style_query_cache.take();
-        let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
-        if !cached.as_ref().is_some_and(|cache| {
-            cache.task_generation == gs.animation_task_generation
-                && cache.activity_generation == gs.activity_generation
-                && cache.stylesheet_generation == stylesheet_generation
-                && cache.viewport == gs.viewport && cache.media == gs.render_media
-        }) {
-            cached = gs.dom.as_ref().and_then(|dom| {
-                obscura_render::dom::NonGeometricStyleCache::new(
-                    dom, gs.viewport, gs.render_media, &gs.stylesheet_cache,
-                )
-            }).map(|cascade| StyleQueryCache {
-                task_generation: gs.animation_task_generation,
-                activity_generation: gs.activity_generation,
-                stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
-            });
-        }
-        let snapshot = cached.as_mut().and_then(|cache| {
-            cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
-        });
-        if snapshot.is_some() {
-            if let Some(cache) = &mut cached { cache.cascade.remember_before_change(nid, &mut gs.animation_timeline); }
-        }
-        gs.style_query_cache = cached;
-        if let Some(snapshot) = snapshot {
+    if pseudo.is_empty() {
+        if let Some(snapshot) = cascade_only_style(&mut gs, nid, &property, base_url.as_deref()) {
             return serde_json::json!([false, snapshot]).to_string();
         }
     }
@@ -12782,7 +14276,7 @@ fn css_animation_snapshot(state: &OpState, frame_id: u32, check_rules: bool) -> 
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
+fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let changed = state.dom.as_ref().is_some_and(|dom| {
@@ -12794,6 +14288,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
+    changed
 }
 
 /// `Element.checkVisibility()` in one native call. Walking ancestors through
@@ -13215,7 +14710,7 @@ fn isolated_runtime_registers_document_ops_without_browser_transports() {
         "op_session_storage", "op_indexed_db", "op_indexed_db_task", "op_navigate",
         "op_session_history", "op_history_traverse", "op_frame_document_ready",
         "op_initial_frame", "op_connect_frame", "op_post_frame_message", "op_binding_called",
-        "op_rtc_certificate", "op_load_font_url", "op_load_linked_font",
+        "op_rtc_certificate", "op_load_font_face", "op_load_linked_font",
     ] {
         assert!(!names.contains(unavailable), "unexpected {unavailable}");
     }

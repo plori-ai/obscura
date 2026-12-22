@@ -19,6 +19,9 @@ pub use deno_core::v8::IsolateHandle;
 use crate::import_map::ImportMap;
 #[cfg(feature = "browser")]
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[path = "native_canvas.rs"]
+pub(crate) mod native_canvas;
 #[cfg(all(test, feature = "render"))]
 use crate::ops::ensure_prepared_render;
 #[cfg(feature = "browser")]
@@ -39,6 +42,14 @@ pub(crate) struct RuntimeCanvasSurfaceSource<'a>(pub(crate) &'a HashMap<NodeId, 
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
+            composited.set(true);
+            if !matches!(presentation, Some((true, _, _))) {
+                return obscura_render::CanvasSurface::from_rgba8(
+                    surface.width, surface.height, surface.pixels.as_ref());
+            }
+        }
         obscura_render::CanvasSurface::from_premultiplied_rgba8(
             surface.width,
             surface.height,
@@ -49,12 +60,94 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
 
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
-/// Serialize first initialization (#430), then allow two snapshot restorations
-/// at a time. Unbounded construction increases CPU and peak memory contention.
+/// Serialize first initialization (#430), then allow a bounded number of
+/// snapshot restorations at a time. Unbounded construction increases CPU and
+/// peak memory contention; a bound that ignores the host leaves most of a
+/// larger machine idle while pages queue to start.
 static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ISOLATE_CREATE_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+/// How many snapshot restorations may run at once on a host with `cores`
+/// logical CPUs.
+///
+/// Half the cores, never fewer than the two this was fixed at before, and
+/// never more than four. On a 16-core host crawling with 25 pages, four took
+/// 45% less time than two for 10% more CPU and 6% more peak memory; six
+/// bought another 7% of time for a further 10% of CPU and 10% of memory, and
+/// nothing above six was faster. `configured` is
+/// `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`; anything that is not a positive
+/// integer is ignored.
+fn isolate_create_concurrency(cores: usize, configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|slots| *slots > 0)
+        .unwrap_or_else(|| (cores / 2).clamp(2, 4))
+}
+
+/// One of the restoration slots, held for the length of a construction.
+struct IsolateCreateSlot;
+
+impl IsolateCreateSlot {
+    #[inline(never)]
+    fn pool() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+        ISOLATE_CREATE_SLOTS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let configured = std::env::var("OBSCURA_ISOLATE_STARTUP_CONCURRENCY").ok();
+            let slots = isolate_create_concurrency(cores, configured.as_deref());
+            (std::sync::Mutex::new(slots), std::sync::Condvar::new())
+        })
+    }
+
+    #[inline(never)]
+    fn acquire() -> Self {
+        let (free, released) = Self::pool();
+        let mut free = free.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *free == 0 {
+            free = released.wait(free).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *free -= 1;
+        Self
+    }
+}
+
+impl Drop for IsolateCreateSlot {
+    fn drop(&mut self) {
+        let (free, released) = Self::pool();
+        *free.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        released.notify_one();
+    }
+}
+
+static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep V8's read-only heap alive for the rest of the process.
+///
+/// Isolates restored from the same snapshot share one read-only heap, but V8
+/// frees it when the last of them is disposed. A page that navigates disposes
+/// its isolate before creating the next, so a process with one page rebuilt
+/// that heap from the snapshot on every navigation. One idle runtime on a
+/// parked thread holds a reference, so every later isolate reuses it.
+///
+/// Idempotent, and returns at once: the runtime is created on its own thread.
+pub fn retain_read_only_heap() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
+            let _runtime = ObscuraJsRuntime::new();
+            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
+            // Never dropped: the thread parks until the process exits.
+            loop {
+                std::thread::park();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::debug!("read-only heap keepalive thread did not start: {error}");
+        }
+    });
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -647,6 +740,11 @@ impl Drop for EnteredRuntime<'_> {
 
 impl Drop for ObscuraJsRuntime {
     fn drop(&mut self) {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        {
+            self.state.borrow_mut().discard_native_canvases();
+            self.realm_states().borrow().discard_native_canvases();
+        }
         // Background render-resource loads belong to this runtime's document;
         // a dropped JoinHandle would only detach them (the page also calls
         // `abandon_render_resources`, a directly embedded runtime may not).
@@ -765,15 +863,20 @@ impl ObscuraJsRuntime {
             // captures the current tokio handle at `JsRuntime::new` time and
             // aborts if a V8 delayed task is posted without one.
             let _tokio_guard = enter_tokio_context();
-            let create_lock = if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
-                && NEXT_ISOLATE_CREATE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 != 0 {
-                &ISOLATE_CREATE_SECOND_LOCK
+            // The first isolate only needs the initialization lock. Avoid
+            // discovering the slot pool on a one-page process. Constructors
+            // that waited for the first lock recheck before taking a slot.
+            let _first_guard = if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                let guard = ISOLATE_CREATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                    None
+                } else {
+                    Some(guard)
+                }
             } else {
-                &ISOLATE_CREATE_LOCK
+                None
             };
-            let _create_guard = create_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _create_slot = _first_guard.is_none().then(IsolateCreateSlot::acquire);
 
             // ICU's own host-locale rules differ from navigator.language's; process-global.
             #[cfg(feature = "browser")]
@@ -1087,12 +1190,13 @@ impl ObscuraJsRuntime {
         copied > 0
     }
 
-    /// Runs `source` inside `realm` and returns its value as a string. Errors
-    /// come back as `Err(message)`.
+    /// Runs `source` inside `realm`, optionally stringifying its completion.
+    /// Errors come back as `Err(message)`.
     pub(crate) fn eval_in_realm(
         &mut self,
         realm: &deno_core::v8::Global<deno_core::v8::Context>,
         source: &str,
+        stringify_result: bool,
     ) -> Result<String, String> {
         use deno_core::v8;
 
@@ -1109,7 +1213,8 @@ impl ObscuraJsRuntime {
             None => return Err(exception_text(tc_scope)),
         };
         match script.run(tc_scope) {
-            Some(value) => Ok(value.to_rust_string_lossy(tc_scope)),
+            Some(value) if stringify_result => Ok(value.to_rust_string_lossy(tc_scope)),
+            Some(_) => Ok(String::new()),
             None => Err(exception_text(tc_scope)),
         }
     }
@@ -1343,7 +1448,7 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
-    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, crate::ops::PendingNavigation)> {
         self.realm_states().borrow().take_pending_navigations()
     }
 
@@ -1553,18 +1658,20 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            gs.webgl_image_provenance.clear();
             for task in gs.render_resource_tasks.drain(..) {
                 task.abort();
             }
             gs.render_resource_in_flight.clear();
             gs.render_resource_backlog.clear();
             gs.render_resource_notify.notify_waiters();
-            gs.font_sources.clear();
             gs.render_resource_events.clear();
             // A fresh channel: a load of the old document that is still
             // finishing (abort is not a join) delivers into a dropped
             // receiver, never into this document's results.
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            gs.render_resource_notify.notify_waiters();
             gs.render_resource_tx = tx;
             gs.render_resource_rx = rx;
             gs.stylesheet_cache = obscura_render::StylesheetCache::default();
@@ -1639,6 +1746,12 @@ impl ObscuraJsRuntime {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|navigation| (
+            navigation.url, navigation.method, String::from_utf8_lossy(&navigation.body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<crate::ops::PendingNavigation> {
         self.state.borrow_mut().pending_navigation.take()
     }
 
@@ -2162,14 +2275,14 @@ impl ObscuraJsRuntime {
     /// runtime already holds for this document keeps the fallback correct while
     /// fetching each resource once.
     #[cfg(feature = "render")]
-    pub fn screenshot_unprepared_with_retained_resources(
+    fn paint_unprepared_with_retained_resources(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         scroll: (f32, f32),
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
@@ -2191,11 +2304,11 @@ impl ObscuraJsRuntime {
                 &mut timeline,
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
-            return obscura_render::screenshot_prepared_with_scroll_and_surface_color(
+            return obscura_render::paint_prepared_with_scroll_and_surface_color(
                 tree, &mut prepared, render_resources, &resolved, surface_color,
             );
         }
-        obscura_render::screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources(
+        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
             dom.as_ref()?,
             viewport,
             base_url,
@@ -2206,18 +2319,63 @@ impl ObscuraJsRuntime {
         )
     }
 
+    /// Encode an ad-hoc viewport capture as PNG bytes while reusing the
+    /// runtime's retained resource cache.
     #[cfg(feature = "render")]
-    pub fn screenshot_prepared_with_surface_color(
+    pub fn screenshot_unprepared_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?
+        .encode_png()
+        .ok()
+    }
+
+    /// Capture an ad-hoc viewport directly as straight 8-bit RGBA pixels while
+    /// reusing the runtime's retained resource cache.
+    #[cfg(feature = "render")]
+    pub fn screenshot_unprepared_raster_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
+    }
+
+    #[cfg(feature = "render")]
+    fn paint_prepared_with_surface_color(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         if self.state.borrow().view_transitions.active() {
             let (x, y) = self.state.borrow().scroll_offset;
-            return self.screenshot_prepared_region_with_surface_color(
+            return self.paint_prepared_region_with_surface_color(
                 obscura_render::CaptureRegion::new(x, y, viewport.0, viewport.1, 1.), surface_color).ok();
         }
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         let effective_base = document_base_url(&state);
         if viewport != state.viewport || base_url != effective_base.as_deref() {
@@ -2235,7 +2393,7 @@ impl ObscuraJsRuntime {
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
                 render_resources,
@@ -2244,6 +2402,29 @@ impl ObscuraJsRuntime {
                 &canvas_surfaces,
             )
         })
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?
+            .encode_png()
+            .ok()
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_raster_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
     }
 
     /// Capture a document-space rectangle without changing the live viewport,
@@ -2275,16 +2456,7 @@ impl ObscuraJsRuntime {
         surface_color: [u8; 4],
     ) -> Result<(u32, u32, Vec<u8>), obscura_render::CaptureError> {
         let raster = self.paint_prepared_region_with_surface_color(region, surface_color)?;
-        let (width, height) = (raster.width(), raster.height());
-        // Opaque frames already contain straight RGBA. Avoid rewriting every
-        // pixel, but inspect the final surface so transparent captures retain
-        // the renderer's exact demultiplication and rounding behavior.
-        let pixels = if raster.pixels().iter().all(|pixel| pixel.is_opaque()) {
-            raster.take()
-        } else {
-            raster.take_demultiplied()
-        };
-        Ok((width, height, pixels))
+        Ok(obscura_render::pixmap_into_rgba(raster))
     }
 
     #[cfg(feature = "render")]
@@ -2301,6 +2473,8 @@ impl ObscuraJsRuntime {
         &self, region: obscura_render::CaptureRegion, surface_color: [u8; 4],
         mut layers: Option<(&mut obscura_render::VideoLayers, Option<&obscura_render::Pixmap>, &mut obscura_render::damage::FrameBuffers)>,
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             {
@@ -2478,6 +2652,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2519,6 +2695,8 @@ impl ObscuraJsRuntime {
         root_scroll: (f32, f32),
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2579,39 +2757,43 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn pending_render_image_urls(&self) -> Vec<(String, crate::ops::ImageRequestProfile)> {
         let state = self.state.borrow();
-        let base_url = document_base_url(&state);
         let Some(dom) = state.dom.as_ref() else {
             return Vec::new();
         };
+        if !dom.may_contain_element_named(&html5ever::LocalName::from("img"))
+            && !dom.may_contain_element_named(&html5ever::LocalName::from("video")) {
+            return Vec::new();
+        }
+        let base_url = document_base_url(&state);
         let mut urls = Vec::new();
         for id in dom.descendants(dom.document()) {
-            let Some(node) = dom.get_node(id) else {
+            // Read in place: `get_node` clones the node, and this scan visits
+            // every node of the document while only images and videos matter.
+            // `Some(Some(profile))` is an image, `Some(None)` a video.
+            let Some(kind) = dom.with_node(id, |node| match node.as_element()?.local.as_ref() {
+                "img" => Some(Some(match node
+                    .get_attribute("crossorigin")
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
+                    Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
+                    None => crate::ops::ImageRequestProfile::NoCorsInclude,
+                })),
+                "video" => Some(None),
+                _ => None,
+            }).flatten() else {
                 continue;
             };
-            let Some(element) = node.as_element() else {
-                continue;
-            };
-            let candidate = match element.local.as_ref() {
-                "img" => state
+            let candidate = match kind {
+                Some(profile) => state
                     .render_resources
                     .cached_image_element_metadata(dom, id, state.viewport, base_url.as_deref())
-                    .map(|(url, _, known, _)| {
-                        let profile = match node
-                            .get_attribute("crossorigin")
-                            .map(|value| value.trim().to_ascii_lowercase())
-                            .as_deref()
-                        {
-                            Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
-                            Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
-                            None => crate::ops::ImageRequestProfile::NoCorsInclude,
-                        };
-                        (url, profile, known)
-                    }),
-                "video" => state
+                    .map(|(url, _, known, _)| (url, profile, known)),
+                None => state
                     .render_resources
                     .cached_video_poster_metadata(dom, id, base_url.as_deref())
                     .map(|(url, profile, known, _)| (url, profile, known)),
-                _ => None,
             };
             let Some((url, profile, known)) = candidate else {
                 continue;
@@ -2639,18 +2821,23 @@ impl ObscuraJsRuntime {
     fn seed_shared_render_resource(
         state: &mut ObscuraState, url: String, bytes: Option<std::sync::Arc<[u8]>>, is_font: bool,
     ) {
+        // Bytes that replace a font keep answering FontFace.load().
+        let is_font = is_font || state.render_resources.explicit_font_status(&url).is_some();
         match bytes {
             Some(bytes) => {
-                if is_font || state.font_sources.contains_key(&url) {
-                    state.font_sources.retain(|_, source| source.strong_count() != 0);
-                    state.font_sources.insert(url.clone(), std::sync::Arc::downgrade(&bytes));
+                if is_font {
+                    state.render_resources.seed_font_shared(url, bytes);
+                } else {
+                    state.render_resources.seed_shared(url, bytes);
                 }
-                state.render_resources.seed_shared(url, bytes);
                 crate::ops::invalidate_render_resource_geometry(state);
             }
             None => {
-                state.font_sources.remove(&url);
-                state.render_resources.seed_missing(url);
+                if is_font {
+                    state.render_resources.seed_font_missing(url);
+                } else {
+                    state.render_resources.seed_missing(url);
+                }
             }
         }
     }
@@ -2682,7 +2869,6 @@ impl ObscuraJsRuntime {
         bytes: Option<std::sync::Arc<[u8]>>, generation: Option<u64>,
     ) {
         let replaces_image = state.render_resources.image_request_replaces_displayed(&url, profile, generation);
-        if profile == crate::ops::ImageRequestProfile::NoCorsInclude { state.font_sources.remove(&url); }
         match bytes {
             Some(bytes) if obscura_render::image_intrinsic_dimensions(&bytes).is_some() => {
                 Self::note_seeded_render_image(state, url, profile, |resources, url| {
@@ -2714,7 +2900,6 @@ impl ObscuraJsRuntime {
         let state = &mut *self.state.borrow_mut();
         let generation = state.render_resources.html_image_request_generation(&url, profile);
         if generation.is_none() && state.render_resources.holds_image_raster(&url, profile, &raster) { return; }
-        if profile == crate::ops::ImageRequestProfile::NoCorsInclude { state.font_sources.remove(&url); }
         Self::note_seeded_render_image(state, url, profile, |resources, url| {
             resources.seed_image_raster_for_request(url, profile, raster, generation)
         });
@@ -2786,6 +2971,7 @@ impl ObscuraJsRuntime {
                         let generation = state.render_resources.html_image_request_generation(&url, profile);
                         Self::seed_shared_render_image_resource_for_request(&mut state, url, profile, None, generation);
                     }
+                    None if is_font => state.render_resources.seed_font_missing(url),
                     None => state.render_resources.seed_missing(url),
                 }
                 continue;
@@ -2832,19 +3018,23 @@ impl ObscuraJsRuntime {
     /// dropped channel.
     #[cfg(feature = "render")]
     pub fn abandon_render_resources(&self) {
-        let mut state = self.state.borrow_mut();
+        Self::abandon_shared_render_resources(&mut self.state.borrow_mut());
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn abandon_shared_render_resources(state: &mut ObscuraState) {
         for task in state.render_resource_tasks.drain(..) {
             task.abort();
         }
         state.render_resource_in_flight.clear();
         state.render_resource_backlog.clear();
         state.render_resource_notify.notify_waiters();
-        state.font_sources.clear();
         state.render_resource_events.clear();
         // A fresh channel fences results that are still on their way (abort
         // is not a join) even when this runtime survives, as after a failed
         // navigation.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        state.render_resource_notify.notify_waiters();
         state.render_resource_tx = tx;
         state.render_resource_rx = rx;
     }
@@ -2871,6 +3061,89 @@ impl ObscuraJsRuntime {
             }
             state.render_resources.stop_resource(&url, profile);
         }
+    }
+
+    /// Join or start an explicit font load without requiring another geometry read
+    /// or protocol command to drive the page's transport.
+    #[cfg(all(feature = "browser", feature = "render"))]
+    pub(crate) async fn load_font_face(
+        shared: &crate::ops::SharedState, parent: Option<&crate::ops::SharedState>, request: crate::ops::FontRequest,
+    ) -> bool {
+        let (sources, document, notify) = {
+            let state = shared.borrow();
+            let sources = match request {
+                crate::ops::FontRequest::Descriptor { source, .. } if source.len() > 12 * 1024 * 1024 => return false,
+                crate::ops::FontRequest::Descriptor { source, base } => {
+                    let base = if base.is_empty() { document_base_url(&state) } else { Some(base) };
+                    obscura_render::RenderResourceCache::explicit_font_sources(&source, base.as_deref())
+                }
+                crate::ops::FontRequest::Linked(urls) =>
+                    urls.into_iter().map(obscura_render::ExplicitFontSource::Url).collect(),
+            };
+            (sources, state.render_resource_tx.clone(), state.render_resource_notify.clone())
+        };
+        let owner_loading = parent.map(|p| {
+            let owner = p.borrow();
+            (owner.render_resource_tx.clone(), owner.render_resource_notify.clone())
+        });
+        for source in sources {
+            let url = match source {
+                obscura_render::ExplicitFontSource::Local => return true,
+                obscura_render::ExplicitFontSource::Url(url) => url,
+            };
+            let request = (url.clone(), None, true);
+            let mut joined = false;
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let owner_wake = owner_loading.as_ref().map(|(_, notify)| notify.notified());
+                tokio::pin!(owner_wake);
+                if let Some(wake) = owner_wake.as_mut().as_pin_mut() { wake.enable(); }
+                let start = {
+                    let mut state = shared.borrow_mut();
+                    if !state.render_resource_tx.same_channel(&document) { return false; }
+                    if let Some((owner, (generation, _))) = parent.zip(owner_loading.as_ref()) {
+                        if !owner.borrow().render_resource_tx.same_channel(generation) {
+                            Self::abandon_shared_render_resources(&mut state);
+                            return false;
+                        }
+                    }
+                    if !url.starts_with("data:") {
+                        let owner = parent.map(|p| p.borrow());
+                        let policy = owner.as_deref().unwrap_or(&state);
+                        if !page_render_resource_url_allowed(&state.url, &url)
+                            || policy.blocked_urls.iter().any(|p| crate::ops::url_matches_cdp_pattern(p, &url)) { break; }
+                    }
+                    Self::apply_resource_loads(&mut state, parent);
+                    if let Some(valid) = state.render_resources.explicit_font_status(&url) {
+                        if valid { return true; }
+                        break;
+                    }
+                    if !crate::ops::has_page_transport(&state) { break; }
+                    if state.render_resource_in_flight.contains(&request) {
+                        joined = true;
+                        false
+                    } else if joined {
+                        // The completed result exceeded the cache budget or was evicted.
+                        break;
+                    } else if state.render_resource_in_flight.len() < MAX_PENDING_RENDER_RESOURCES {
+                        state.render_resource_in_flight.insert(request.clone());
+                        joined = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if start && Self::start_resource_loads(shared, parent, vec![request.clone()]) == 0 { break; }
+                if let Some(owner_wake) = owner_wake.as_mut().as_pin_mut() {
+                    tokio::select! { _ = notified => {}, _ = owner_wake => {} }
+                } else {
+                    notified.await;
+                }
+            }
+        }
+        false
     }
 
     /// Whether a page transport (plain or stealth client) is installed.
@@ -2900,12 +3173,13 @@ impl ObscuraJsRuntime {
         &self,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
     ) -> usize {
-        Self::start_resource_loads(&self.state, requests)
+        Self::start_resource_loads(&self.state, None, requests)
     }
 
     #[cfg(all(feature = "browser", feature = "render"))]
     pub(crate) fn start_resource_loads(
         shared: &crate::ops::SharedState,
+        parent: Option<&crate::ops::SharedState>,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
     ) -> usize {
         if requests.is_empty() {
@@ -2918,7 +3192,13 @@ impl ObscuraJsRuntime {
         }
         // The page transport is the plain client or, when installed, the
         // stealth client; either one on its own is enough (`has_page_transport`).
-        let fetcher = crate::ops::RenderResourceFetcher::from_state(&state);
+        let (fetcher, limiter, offline, cache_disabled) = {
+            let owner = parent.map(|p| p.borrow());
+            let policy = owner.as_deref().unwrap_or(&state);
+            (crate::ops::RenderResourceFetcher::from_state(policy), policy.render_resource_limiter.clone(),
+                policy.network_offline.load(std::sync::atomic::Ordering::Relaxed),
+                policy.network_cache_disabled.load(std::sync::atomic::Ordering::Relaxed))
+        };
         let initiator = url::Url::parse(&state.url).ok();
         if !crate::ops::has_page_transport(&state) || initiator.is_none() {
             // No transport or no document URL: nothing can be loaded; forget
@@ -2929,11 +3209,8 @@ impl ObscuraJsRuntime {
             return 0;
         }
         let initiator = initiator.expect("checked above");
-        let offline = state.network_offline.load(std::sync::atomic::Ordering::Relaxed);
-        let cache_disabled = state.network_cache_disabled.load(std::sync::atomic::Ordering::Relaxed);
         let generation = state.document_generation;
         let tx = state.render_resource_tx.clone();
-        let limiter = state.render_resource_limiter.clone();
         let notify = state.render_resource_notify.clone();
         let started = requests.len();
         let requests: Vec<_> = requests.into_iter().map(|(url, profile, is_font)| {
@@ -3101,11 +3378,11 @@ impl ObscuraJsRuntime {
     /// number of loads that stored usable bytes.
     #[cfg(all(feature = "browser", feature = "render"))]
     pub fn apply_render_resource_results(&mut self) -> usize {
-        Self::apply_resource_loads(&mut self.state.borrow_mut())
+        Self::apply_resource_loads(&mut self.state.borrow_mut(), None)
     }
 
     #[cfg(all(feature = "browser", feature = "render"))]
-    pub(crate) fn apply_resource_loads(state: &mut ObscuraState) -> usize {
+    pub(crate) fn apply_resource_loads(state: &mut ObscuraState, parent: Option<&crate::ops::SharedState>) -> usize {
         let mut loaded = 0;
         while let Ok(mut load) = state.render_resource_rx.try_recv() {
             let generation = state.document_generation;
@@ -3122,7 +3399,8 @@ impl ObscuraJsRuntime {
             ));
             let intercepted_request_id = load.network_event.as_ref().map(|event| event.request_id.clone());
             if let Some(event) = load.network_event {
-                crate::ops::record_network_completion(state, *event, |_| {
+                let mut owner = parent.map(|p| p.borrow_mut());
+                crate::ops::record_network_completion(owner.as_deref_mut().unwrap_or(state), *event, |_| {
                     match &load.response {
                         Some(response) => crate::ops::CachedNetworkResponseBody::raw(&response.body, response.headers.get("content-type").map(String::as_str)),
                         None => crate::ops::CachedNetworkResponseBody::raw(&[], None),
@@ -3142,6 +3420,15 @@ impl ObscuraJsRuntime {
                 Some(profile) => {
                     Self::seed_shared_render_image_resource_for_request(state, load.url.clone(), profile, bytes, load.image_request_generation);
                     if let Some(response) = load.response.as_mut() {
+                        #[cfg(feature = "native-webgl")]
+                        {
+                            // CORS-mode transport validates each response, including redirects.
+                            let clean = profile != crate::ops::ImageRequestProfile::NoCorsInclude
+                                || response.canvas_origin.as_deref().is_some_and(|origin| url::Url::parse(&state.url)
+                                    .is_ok_and(|url| url.origin().ascii_serialization() == origin));
+                            crate::ops::record_webgl_image_provenance(
+                                state, load.url.clone(), profile, std::sync::Arc::downgrade(&response.body), clean);
+                        }
                         if let Some(origin) = response.canvas_origin.take() {
                             state.render_resources.mark_canvas_image_origin(&load.url, profile, &response.body, origin);
                         }
@@ -3150,7 +3437,8 @@ impl ObscuraJsRuntime {
                 None => Self::seed_shared_render_resource(state, load.url, bytes, is_font),
             }
             if let Some(response) = load.response {
-                state.render_resource_events
+                let mut owner = parent.map(|p| p.borrow_mut());
+                owner.as_deref_mut().unwrap_or(state).render_resource_events
                     .push(crate::ops::RenderResourceEvent { is_font, intercepted_request_id, response });
             }
         }
@@ -3948,6 +4236,25 @@ impl ObscuraJsRuntime {
             meta_str
         };
         self.finish_cdp_result(&meta_json, &oid)
+    }
+
+    #[doc(hidden)]
+    pub fn store_host_object_in_frame(&mut self, frame_id: u32, js_expression: &str) -> Result<RemoteObjectInfo, String> {
+        let context = self.cdp_context(Some(frame_id))?;
+        self.begin_javascript_task();
+        let oid = self.make_oid(Some(self.cdp_context_id));
+        let record = {
+            let mut entered = self.runtime();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
+            v8::tc_scope!(let scope, scope);
+            match run_host(scope, js_expression) {
+                Some(value) => cdp_result_record(scope, value, false, false),
+                None => Err(exception_text(scope)),
+            }
+        };
+        let record = self.finish_heap_checked(record)?;
+        self.pending_cdp_evaluations.insert(oid.clone(), record);
+        self.finish_cdp_evaluation(PendingCdpEvaluation { object_id: oid, recipe: None, frame: Some((frame_id, context)) }, false)
     }
 
     #[doc(hidden)]
@@ -5102,15 +5409,17 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();
             }
             state.render_resource_in_flight.clear();
             state.render_resource_backlog.clear();
             state.render_resource_notify.notify_waiters();
-            state.font_sources.clear();
             state.render_resource_events.clear();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            state.render_resource_notify.notify_waiters();
             state.render_resource_tx = tx;
             state.render_resource_rx = rx;
             state.stylesheet_cache = obscura_render::StylesheetCache::default();
@@ -5173,6 +5482,88 @@ impl ObscuraJsRuntime {
         realms.child_frame_for_node(&parent, node)
     }
 
+    /// Native mouse routing may cross an origin boundary, but only through a
+    /// hit, live frame owner. CSSOM hit testing still stops at that owner.
+    #[cfg(feature = "render")]
+    pub fn frame_mouse_target(
+        &mut self,
+        mut x: f64,
+        mut y: f64,
+        mut ancestors: Option<&mut Vec<(u32, f64, f64, NodeId)>>,
+    ) -> (u32, f64, f64, Option<NodeId>) {
+        self.service_render_resources();
+        self.begin_javascript_task();
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        let mut frame = 0;
+        let mut state = self.state.clone();
+        for _ in 0..=realms.live_count() {
+            let (hit, embedded_point) = (|| {
+                let mut state = state.borrow_mut();
+                crate::ops::sample_live_document_animations(&mut state);
+                crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+                let (_, scroll) = state.resolved_scroll.as_ref()?;
+                let prepared = state.prepared_render.as_ref()?;
+                let dom = state.dom.as_ref()?;
+                let hit = prepared.hit_test(dom, scroll, x as f32, y as f32)?;
+                let is_frame = dom.with_node(hit, |node| node.as_element().is_some_and(|tag|
+                    matches!(tag.local.as_ref(), "iframe" | "frame"))) == Some(true);
+                let point = if is_frame {
+                    prepared.viewport_to_content_point(hit, scroll, x as f32, y as f32)
+                } else { None };
+                Some((Some(hit), point))
+            })().unwrap_or((None, None));
+            if let Some((owner, (local_x, local_y))) = hit.zip(embedded_point) {
+                if let Some((child, child_state)) = realms.child_frame_for_node(&state, owner)
+                    .and_then(|id| realms.by_frame_id(id).map(|state| (id, state)))
+                {
+                    if let Some(ancestors) = ancestors.as_deref_mut() {
+                        ancestors.push((frame, x, y, owner));
+                    }
+                    (x, y) = (f64::from(local_x), f64::from(local_y));
+                    frame = child;
+                    state = child_state;
+                    continue;
+                }
+            }
+            return (frame, x, y, hit);
+        }
+        (frame, x, y, None)
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_mouse_script(&mut self, frame: u32, script: &str) -> Result<(), String> {
+        if frame == 0 { return self.evaluate_host(script).map(|_| ()); }
+        let context = {
+            let realms = self.realm_states();
+            let realms = realms.borrow();
+            if realms.frame_timers_active(frame) != Some(true) {
+                return Err("Mouse event target frame was detached".into());
+            }
+            realms.context(frame).ok_or("Mouse event target frame is unavailable")?
+        };
+        self.begin_javascript_task();
+        self.host_in_realm(&context, script).map(|_| ())
+    }
+
+    #[doc(hidden)]
+    pub fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        self.realm_states().borrow().frame_owner(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
+        self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn with_cdp_nested_frame_owner<R>(&self, owner_id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
+        let (parent, node) = self.realm_states().borrow().cdp_nested_frame_owner(owner_id)?;
+        let state = parent.borrow();
+        Some(inspect(state.dom.as_ref()?, state.frame_id, node))
+    }
+
     /// Inspect a genuine remote node in its owning document, including foreign
     /// handles returned through the parent realm. Detached frame handles fail
     /// instead of resolving the same numeric node id in the main document.
@@ -5230,6 +5621,55 @@ impl ObscuraJsRuntime {
         let dom = state.dom.as_ref().ok_or("Remote node document has no DOM")?;
         if dom.get_node(node_id).is_none() { return Err("Remote node is no longer available".into()); }
         Ok(inspect(dom, node_id, frame_id, &url, &base))
+    }
+
+    #[cfg(feature = "render")]
+    pub fn native_hit_is_within(&self, target: NodeId, x: f64, y: f64) -> Option<bool> {
+        if !x.is_finite() || !y.is_finite() { return Some(false); }
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+        let (_, scroll) = state.resolved_scroll.as_ref()?;
+        let prepared = state.prepared_render.as_ref()?;
+        let dom = state.dom.as_ref()?;
+        let hit = prepared.hit_test(dom, scroll, x as f32, y as f32);
+        Some(hit.is_some_and(|hit| dom.is_host_including_inclusive_ancestor(target, hit)))
+    }
+
+    #[cfg(feature = "render")]
+    pub fn accessibility_visibility(&self, id: NodeId) -> Option<bool> {
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        if state.animation_timeline.waapi_nodes().is_empty() {
+            if let Some(visible) = state.dom.as_ref().and_then(|dom| {
+                obscura_render::dom::accessibility_visibility_without_layout(
+                    dom, id, state.viewport, state.render_media, &state.stylesheet_cache,
+                )
+            }) {
+                return Some(visible);
+            }
+        }
+        let rendered_path = {
+            let dom = state.dom.as_ref()?;
+            let mut path = Vec::new();
+            let mut current = Some(id);
+            while let Some(node) = current.filter(|node| *node != dom.document()) {
+                if path.len() >= dom.len() { return None; }
+                path.push(node);
+                current = obscura_render::dom::rendered_parent(dom, node);
+            }
+            if current != Some(dom.document()) { return Some(false); }
+            path
+        };
+        let prepared = crate::ops::ensure_prepared_render(&mut state)?;
+        let styles = &prepared.layout().styles;
+        let mut hidden = false;
+        for node in rendered_path.iter().rev() {
+            let style = styles.get(node)?;
+            if style.display == obscura_render::Display::None { return Some(false); }
+            if let Some(value) = style.visibility_hidden { hidden = value; }
+        }
+        Some(!hidden)
     }
 
     #[cfg(feature = "render")]
@@ -5361,7 +5801,8 @@ impl ObscuraJsRuntime {
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
                     st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') cn = 'HTMLCollection'; }} catch (_) {{}}
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -5382,7 +5823,10 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    desc = cn;
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                        (v.length | 0) === v.length) {{
+                        st = 'array'; desc = cn + '(' + v.length + ')';
+                    }} else {{ desc = cn; }}
                 }}
                 else {{ desc = String(v); }}
                 return JSON.stringify({{type:t,subtype:st,className:cn,description:desc}});
@@ -5616,71 +6060,29 @@ impl ObscuraJsRuntime {
             });
         }
         let value = self.v8_to_json(result)?;
-        Ok(Self::info_from_json(&value))
+        Ok(Self::info_from_json(value))
     }
 
-    fn info_from_json(value: &serde_json::Value) -> RemoteObjectInfo {
-        match value {
-            serde_json::Value::Null => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("null".into()),
-                class_name: String::new(),
-                description: "null".into(),
-                object_id: None,
-                value: Some(serde_json::Value::Null),
-                unserializable_value: None,
-            },
-            serde_json::Value::Bool(b) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "boolean".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: b.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Number(n) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "number".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: n.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::String(s) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "string".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: s.clone(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Array(arr) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("array".into()),
-                class_name: "Array".into(),
-                description: format!("Array({})", arr.len()),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Object(_) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: None,
-                class_name: "Object".into(),
-                description: "Object".into(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
+    /// Takes the value by value: a by-value result can be a large tree, and
+    /// the info becomes its only owner.
+    fn info_from_json(value: serde_json::Value) -> RemoteObjectInfo {
+        let (js_type, subtype, class_name, description) = match &value {
+            serde_json::Value::Null => ("object", Some("null"), "", "null".to_string()),
+            serde_json::Value::Bool(b) => ("boolean", None, "", b.to_string()),
+            serde_json::Value::Number(n) => ("number", None, "", n.to_string()),
+            serde_json::Value::String(s) => ("string", None, "", s.clone()),
+            serde_json::Value::Array(arr) => ("object", Some("array"), "Array", format!("Array({})", arr.len())),
+            serde_json::Value::Object(_) => ("object", None, "Object", "Object".to_string()),
+        };
+        RemoteObjectInfo {
+            thrown: false,
+            js_type: js_type.into(),
+            subtype: subtype.map(Into::into),
+            class_name: class_name.into(),
+            description,
+            object_id: None,
+            value: Some(value),
+            unserializable_value: None,
         }
     }
 
@@ -6075,6 +6477,90 @@ mod tests {
             "invalid":false, "forged":false,
             "events":[["input",true],["change",true],["input",true],["change",true]], "empty":0,
         }));
+    }
+
+    #[test]
+    fn form_data_includes_selected_and_empty_file_controls() {
+        let mut rt = setup_runtime("<form id=f><input name=upload type=file multiple><input name=empty type=file><input name=disabled type=file disabled></form><input name=external type=file form=f>");
+        assert_eq!(rt.evaluate_host(r#"(() => {
+            const form = document.getElementById('f');
+            const upload = form.querySelector('[name=upload]');
+            const external = document.querySelector('[name=external]');
+            _host.__obscura_setInputFiles(upload, [
+              {name:'one.bin', type:'application/octet-stream', b64:'AID/'},
+              {name:'two.txt', type:'text/plain', b64:'aGk='}
+            ]);
+            _host.__obscura_setInputFiles(external, [{name:'three.txt', type:'text/plain', b64:'b2s='}]);
+            const fd = new FormData(form);
+            return [...fd].map(([name, value]) => [name, value instanceof File,
+              value.name, value.type, value.size]);
+        })()"#).unwrap(), serde_json::json!([
+            ["upload", true, "one.bin", "application/octet-stream", 3],
+            ["upload", true, "two.txt", "text/plain", 2],
+            ["empty", true, "", "application/octet-stream", 0],
+            ["external", true, "three.txt", "text/plain", 2]
+        ]));
+    }
+
+    #[test]
+    fn form_data_includes_the_selected_submitter_in_tree_order() {
+        let mut rt = setup_runtime("<form id=f><input name=before value=one><button name=send value=yes>Send</button><input name=after value=two></form>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const form = document.getElementById('f');
+            return [...new FormData(form, form.querySelector('button'))];
+        })()"#).unwrap(), serde_json::json!([
+            ["before", "one"], ["send", "yes"], ["after", "two"]
+        ]));
+    }
+
+    #[test]
+    fn named_frame_multipart_does_not_pass_file_bytes_to_author_method() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data target=sink><input name=upload type=file></form><iframe name=sink></iframe>");
+        assert_eq!(rt.evaluate_host(r#"(() => {
+            const input = document.querySelector('[type=file]');
+            _host.__obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            const frame = document.querySelector('iframe');
+            let leaked = false;
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            frame._loadIframeSrc = (url, submission) => { leaked = submission.body instanceof Uint8Array; };
+            let error = '';
+            try { document.getElementById('f').submit(); }
+            catch (e) { error = e.name; }
+            return [error, leaked, randomCalls];
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", false, 0]));
+    }
+
+    #[test]
+    fn native_submit_ignores_arguments_for_multipart_forms() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><input name=value value=one></form>");
+        assert_eq!(rt.evaluate(r#"(() => { try { document.getElementById('f').submit('ignored'); return 'ok'; } catch (error) { return error.name; } })()"#).unwrap(),
+            serde_json::json!("ok"));
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn request_submit_uses_submitter_method_for_multipart_choice() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><button id=b name=send value=yes formmethod=get>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.content_type, None);
+
+        let mut rt = setup_runtime("<form id=f method=get><button id=b name=send value=yes formmethod=post formenctype=multipart/form-data>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn form_data_ignores_input_type_tokens_on_other_controls() {
+        let mut rt = setup_runtime("<form id=f><select name=choice type=file><option value=one selected>One</option></select><textarea name=message type=submit>hello</textarea></form>");
+        assert_eq!(rt.evaluate(r#"(() => [...new FormData(document.getElementById('f'))])()"#).unwrap(),
+            serde_json::json!([["choice", "one"], ["message", "hello"]]));
     }
 
     #[test]
@@ -6500,8 +6986,19 @@ mod tests {
             const numericName = [Object.getOwnPropertyNames(rows).includes('99'),
                 rows[99] === undefined, rows.namedItem('99') === direct,
                 Reflect.deleteProperty(rows, '99')];
+            const namedKeys = ['00', '-0', '1e0', '4294967295', '4294967296'].every(name => {
+                direct.id = name;
+                return rows[name] === direct && name in rows &&
+                    Object.getOwnPropertyDescriptor(rows, name).value === direct &&
+                    !Reflect.set(rows, name, null) && !Reflect.defineProperty(rows, name, {value:null}) &&
+                    !Reflect.deleteProperty(rows, name);
+            });
+            direct.id = '4294967294';
+            const maxIndex = rows[direct.id] === undefined && !(direct.id in rows) &&
+                Object.getOwnPropertyDescriptor(rows, direct.id) === undefined &&
+                rows.namedItem(direct.id) === direct;
             table.textContent = '';
-            return {initial, collection, writes, reflection, changed, numericName, empty:rows.length};
+            return {initial, collection, writes, reflection, changed, numericName, namedKeys, maxIndex, empty:rows.length};
         })()"#).unwrap(), serde_json::json!({
             "initial":["head","body","direct","foot"],
             "collection":[true,true,false,"[object HTMLCollection]","body","head","head",
@@ -6509,7 +7006,8 @@ mod tests {
             "writes":[false,false,false,false],
             "reflection":[["0","1","2","3","custom"],
                 ["0","1","2","3","head","body","direct","foot","custom"],true,"[object CustomCollection]"],
-            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true], "empty":0,
+            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true],
+            "namedKeys":true, "maxIndex":true, "empty":0,
         }));
     }
 
@@ -6886,7 +7384,8 @@ mod tests {
     #[test]
     fn one_busy_isolate_constructor_does_not_block_all_pages() {
         let warmup = ObscuraJsRuntime::new();
-        let guard = ISOLATE_CREATE_LOCK.lock().unwrap();
+        // Stands in for a constructor that is stuck: it holds one slot.
+        let guard = IsolateCreateSlot::acquire();
         let (tx, rx) = std::sync::mpsc::channel();
         let workers = (0..8).map(|id| {
             let tx = tx.clone();
@@ -6909,6 +7408,125 @@ mod tests {
         drop(warmup);
         assert!(independent, "one busy isolate constructor blocked every page");
         assert_eq!(rx.try_iter().count(), 31);
+    }
+
+    // Builtin accessors keep only their property key and build the text on
+    // request. What a page reads must be exactly what a stored string gave.
+    #[test]
+    fn builtin_accessors_print_as_native_getters_and_setters() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<p id='value'>text</p>"));
+        rt.run_page_init();
+        let result = rt.evaluate(r#"(() => {
+            const text = fn => Function.prototype.toString.call(fn);
+            const accessor = (proto, key) => Object.getOwnPropertyDescriptor(proto, key);
+            const mismatches = [];
+            let checked = 0;
+            for (const name of Object.getOwnPropertyNames(globalThis)) {
+                if (!/^[A-Z]/.test(name)) continue;
+                let ctor; try { ctor = globalThis[name]; } catch (error) { continue; }
+                if (typeof ctor !== 'function' || !ctor.prototype) continue;
+                for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
+                    let d; try { d = accessor(ctor.prototype, key); } catch (error) { continue; }
+                    for (const [kind, fn] of [['get', d && d.get], ['set', d && d.set]]) {
+                        if (typeof fn !== 'function') continue;
+                        checked++;
+                        if (!/^function (get|set) .*\(\) \{ \[native code\] \}$/.test(text(fn))) {
+                            mismatches.push(name + '.' + key + ' ' + kind + ': ' + text(fn));
+                        }
+                    }
+                }
+            }
+            const own = function () { return 1; };
+            return {
+                getter: text(accessor(Node.prototype, 'nodeType').get),
+                setter: text(accessor(Node.prototype, 'textContent').set),
+                method: text(Node.prototype.appendChild),
+                viaInstance: String(accessor(Node.prototype, 'textContent').get),
+                pageFunction: text(own),
+                enough: checked > 1000,
+                mismatches: mismatches.slice(0, 5),
+            };
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "getter": "function get nodeType() { [native code] }",
+            "setter": "function set textContent() { [native code] }",
+            "method": "function appendChild() { [native code] }",
+            "viaInstance": "function get textContent() { [native code] }",
+            "pageFunction": "function () { return 1; }",
+            "enough": true,
+            "mismatches": [],
+        }));
+    }
+
+    #[test]
+    fn retained_read_only_heap_coexists_with_page_runtimes() {
+        retain_read_only_heap();
+        retain_read_only_heap();
+        for _ in 0..500 {
+            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        // Create and dispose runtimes one after another, as a navigating page
+        // does, on this thread and on others at once.
+        let workers = (0..4).map(|id| std::thread::spawn(move || {
+            for round in 0..5 {
+                let mut rt = ObscuraJsRuntime::new();
+                rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                rt.run_page_init();
+                assert_eq!(rt.evaluate("typeof globalThis.mark").unwrap(), serde_json::json!("undefined"));
+                rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round)).unwrap();
+                assert_eq!(rt.evaluate("[mark,document.getElementById('value').textContent]").unwrap(),
+                    serde_json::json!([id * 10 + round, "fresh"]));
+            }
+        })).collect::<Vec<_>>();
+        for worker in workers { worker.join().unwrap(); }
+    }
+
+    #[test]
+    fn isolate_startup_concurrency_follows_the_host_within_bounds() {
+        let automatic = |cores| isolate_create_concurrency(cores, None);
+        // Never below the previous fixed limit, so a small host is unchanged.
+        assert_eq!([automatic(1), automatic(2), automatic(4), automatic(5)], [2, 2, 2, 2]);
+        assert_eq!([automatic(6), automatic(7), automatic(8)], [3, 3, 4]);
+        // Capped: more than this bought little time for its CPU and memory.
+        assert_eq!([automatic(12), automatic(16), automatic(256)], [4, 4, 4]);
+        // An operator's value wins, including one above the cap or below two.
+        assert_eq!(isolate_create_concurrency(16, Some("1")), 1);
+        assert_eq!(isolate_create_concurrency(2, Some(" 12 ")), 12);
+        for ignored in ["0", "-3", "", "many", "2.5"] {
+            assert_eq!(isolate_create_concurrency(6, Some(ignored)), 3, "{ignored:?}");
+        }
+    }
+
+    #[test]
+    fn first_isolate_does_not_initialize_the_concurrency_pool() {
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+        let _runtime = ObscuraJsRuntime::new();
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+    }
+
+    // The bound is real: with every slot held, a constructor waits, and it
+    // proceeds as soon as one slot is released.
+    #[test]
+    fn isolate_constructors_wait_for_a_free_slot() {
+        let warmup = ObscuraJsRuntime::new();
+        let slots = *IsolateCreateSlot::pool().0.lock().unwrap();
+        let held: Vec<_> = (0..slots).map(|_| IsolateCreateSlot::acquire()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let rt = ObscuraJsRuntime::new();
+            tx.send(()).unwrap();
+            drop(rt);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a constructor started while every slot was held");
+        drop(held);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a constructor did not start after the slots were released");
+        waiter.join().unwrap();
+        drop(warmup);
     }
 
     #[test]
@@ -6964,6 +7582,21 @@ mod tests {
         assert!(rt.seek_video(0.1).await.unwrap_err().contains("replacement"));
         rt.set_cdp_context_id(17);
         assert!(rt.seek_video(0.2).await.unwrap_err().contains("execution context"));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn inner_text_cache_tracks_native_dom_mutations_across_tasks() {
+        let mut rt = setup_runtime("<!doctype html><style>.hide{display:none}</style><div id=host><span id=child>visible</span></div>");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+        let generation = rt.state.borrow().activity_generation;
+        let child = rt.with_dom(|dom| dom.get_element_by_id("child").unwrap()).unwrap();
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "hide".into()))).unwrap();
+        assert_eq!(rt.state.borrow().activity_generation, generation,
+            "this edit bypasses the JavaScript activity counter");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!(""));
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "".into()))).unwrap();
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
     }
 
     #[cfg(feature = "render")]
@@ -8831,7 +9464,8 @@ mod tests {
             r#"
             globalThis.__workerReplies = [];
             const source = `
-                const names = ['Object', 'Array', 'Promise', 'JSON', 'Uint8Array', 'Date', 'Reflect', 'WebAssembly', 'Headers', 'AbortController'];
+                const names = ['Object', 'Array', 'Promise', 'JSON', 'Uint8Array', 'Date', 'Reflect', 'WebAssembly', 'Headers', 'AbortController',
+                               'ByteLengthQueuingStrategy', 'CountQueuingStrategy'];
                 postMessage({
                     missing: names.filter(n => typeof self[n] === 'undefined'),
                     viaGlobalThis: names.filter(n => typeof globalThis[n] === 'undefined'),
@@ -9008,6 +9642,39 @@ mod tests {
                 "portCount": 0,
             })
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_self_post_transfers_port_without_reusing_sender_wrapper() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("window-port-transfer", r#"
+            globalThis.__portTransfer = { delivered: false };
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => { __portTransfer.reply = event.data; };
+            channel.port1.postMessage('queued');
+            addEventListener('message', event => {
+                __portTransfer.delivered = true;
+                __portTransfer.portCount = event.ports.length;
+                __portTransfer.newWrapper = event.ports[0] !== channel.port2;
+                __portTransfer.instance = event.ports[0] instanceof MessagePort;
+                event.ports[0].onmessage = message => { __portTransfer.queued = message.data; };
+                event.ports[0].postMessage('reply');
+            });
+            postMessage('hello', '*', [channel.port2]);
+            channel.port2.postMessage('ignored');
+            try { postMessage('again', '*', [channel.port2]); }
+            catch (error) { __portTransfer.secondError = error.name; }
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("__portTransfer").unwrap(), serde_json::json!({
+            "delivered": true,
+            "portCount": 1,
+            "newWrapper": true,
+            "instance": true,
+            "reply": "reply",
+            "queued": "queued",
+            "secondError": "DataCloneError",
+        }));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9583,6 +10250,71 @@ mod tests {
         assert!(
             lead.as_f64().unwrap() <= 1.0,
             "performance.now() advanced ahead of elapsed time: {lead}"
+        );
+    }
+
+    #[test]
+    fn performance_now_survives_a_date_now_built_on_it() {
+        // Fake-timer libraries (Playwright's page.clock, @sinonjs/fake-timers)
+        // keep the original performance.now and install a Date.now that reads
+        // it. performance.now must not read the replaced Date.now back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realNow = performance.now.bind(performance);
+                    const before = realNow();
+                    Date.now = () => performance.timeOrigin + realNow();
+                    const fake = Date.now();
+                    // A frozen Date.now must not freeze performance.now either.
+                    Date.now = () => 0;
+                    let advanced = false;
+                    for (let i = 0; i < 5e6 && !advanced; i++) advanced = realNow() > before;
+                    return [typeof fake, advanced];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["number", true]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timers_survive_a_performance_now_built_on_them() {
+        // Playwright's page.clock keeps the native setTimeout and replaces
+        // globalThis.performance with one whose now() schedules through it.
+        // setTimeout must not read the replaced performance back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realSetTimeout = setTimeout;
+                    globalThis.performance = { now() { realSetTimeout(() => {}, 1000); return 0; } };
+                    return typeof setTimeout(() => {}, 0);
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!("number"));
+    }
+
+    #[test]
+    fn event_time_stamp_is_a_read_only_prototype_accessor() {
+        // Playwright's page.clock redefines Event.prototype.timeStamp with a
+        // getter; constructing an event afterwards must not throw.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const desc = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+                    const before = [Object.hasOwn(new Event('x'), 'timeStamp'),
+                        typeof desc.get, desc.set === undefined,
+                        typeof new CustomEvent('x').timeStamp];
+                    Object.defineProperty(Event.prototype, 'timeStamp', { get() { return 42; } });
+                    return [before, new Event('x').timeStamp, new CustomEvent('x').timeStamp];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([[false, "function", true, "number"], 42, 42])
         );
     }
 
@@ -12381,6 +13113,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn outer_window_size_ignores_viewport_and_screen_emulation() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_viewport(1280.0, 720.0);
+        rt.set_screen_size_override(Some((1280.0, 720.0)), true);
+        rt.run_page_init();
+        let size = "[outerWidth, outerHeight, innerWidth, innerHeight]";
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([1280, 720, 1280, 720]));
+
+        rt.set_viewport(390.0, 844.0);
+        rt.set_screen_size_override(Some((360.0, 800.0)), true);
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([1280, 720, 390, 844]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn screen_override_is_independent_live_and_preserves_screen_identity() {
         let dom = parse_html("<html><body></body></html>");
         let mut rt = ObscuraJsRuntime::new();
@@ -13309,6 +14056,28 @@ mod tests {
         })()"#).unwrap(), serde_json::json!([
             "rgb(255, 0, 0)", "rgb(0, 0, 255)", "inline", "rgb(0, 128, 0)"
         ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_non_geometric_style_read_does_not_prepare_layout() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><style>a { display:block; color:red }</style><body><a id=target>text</a></body>"));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).display").unwrap(),
+            serde_json::json!("block"));
+        assert!(rt.state.borrow().prepared_render.is_none(),
+            "a cold non-geometric style read must not run full layout");
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).color").unwrap(),
+            serde_json::json!("rgb(255, 0, 0)"));
+        assert_eq!(rt.evaluate("document.getElementById('target').innerText").unwrap(),
+            serde_json::json!("text"));
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert!(rt.evaluate("document.getElementById('target').getBoundingClientRect().width").unwrap()
+            .as_f64().is_some_and(|width| width > 0.0));
+        assert!(rt.state.borrow().prepared_render.is_some());
     }
 
     #[cfg(feature = "render")]
@@ -14509,12 +15278,70 @@ mod tests {
         assert_eq!(third.value, Some(serde_json::json!(true)));
     }
 
+    #[test]
+    fn font_face_set_check_ignores_unloaded_faces_outside_sample_text() {
+        let mut rt = setup_runtime("<html><body><p>Plain text</p></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const face = new FontFace('OnlyHan', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            document.fonts.add(face);
+            const emoji = new FontFace('OnlyEmoji', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+1F6??'});
+            document.fonts.add(emoji);
+            return [document.fonts.check('16px OnlyHan', 'A'),
+                document.fonts.check('16px OnlyHan', '中'),
+                document.fonts.check('16px OnlyHan', ''),
+                document.fonts.check('16px OnlyEmoji', '🌀'),
+                document.fonts.check('16px OnlyEmoji', '🚀'),
+                face.status, emoji.status];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, false, true, true, false, "unloaded", "unloaded"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn font_face_set_load_does_not_request_faces_outside_sample_text() {
+        let mut rt = setup_runtime("<html><body><p>Plain text</p></body></html>");
+        #[cfg(feature = "render")]
+        rt.state.borrow_mut().render_resources.seed_font_shared(
+            "http://example.com/used-subset.woff2".into(),
+            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+        );
+        let result = rt.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const latin = new FontFace('OnlyHanLatin', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            const empty = new FontFace('OnlyHanEmpty', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            const used = new FontFace('OnlyHanUsed', 'url(/used-subset.woff2)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            document.fonts.add(latin);
+            document.fonts.add(empty);
+            document.fonts.add(used);
+            const run = async (family, sample) => {
+                try { return (await document.fonts.load('16px ' + family, sample)).length; }
+                catch (error) { return error.name; }
+            };
+            return [await run('OnlyHanLatin', 'A'), await run('OnlyHanEmpty', ''),
+                await run('OnlyHanUsed', '中'), latin.status, empty.status, used.status];
+        })()"#, true, true, 1_000).await.unwrap().value;
+        assert_eq!(result, Some(serde_json::json!([0, 0, 1, "unloaded", "unloaded", "loaded"])));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn font_face_load_updates_status_set_readiness_and_matching() {
-        let mut rt = setup_runtime("<html><body></body></html>");
         use base64::Engine as _;
         let bytes = include_bytes!("../../../render-repros/local-assets/rectangle.ttf");
-        let source = format!("data:font/ttf;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        assert_font_face_lifecycle(&format!("data:font/ttf;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes))).await;
+        assert_font_face_lifecycle("/lifecycle.woff2").await;
+    }
+
+    async fn assert_font_face_lifecycle(source: &str) {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        #[cfg(feature = "render")]
+        rt.state.borrow_mut().render_resources.seed_font_shared(
+            "http://example.com/lifecycle.woff2".into(),
+            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+        );
         rt.execute_script(
             "font-face-lifecycle",
             &r#"
@@ -14531,19 +15358,21 @@ mod tests {
                     document.fonts.check("700 16px Lifecycle")
                 ];
                 globalThis.__fontLoadResult = "pending";
-                document.fonts.load("700 16px Lifecycle").then(faces => {
+                const pending = document.fonts.load("700 16px Lifecycle");
+                globalThis.__fontSynchronousEvents = __fontEvents.length;
+                pending.then(faces => {
                     __fontLoadResult = [faces.length, faces[0] === face, face.status,
                         document.fonts.check("700 16px Lifecycle")];
                 });
                 document.fonts.ready.then(set => {
                     globalThis.__fontReady = set === document.fonts;
                 });
-            "#.replace("FONT_SOURCE", &source),
+            "#.replace("FONT_SOURCE", source),
         )
         .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         let result = rt
-            .evaluate("return [__fontBefore, __fontLoadResult, __fontReady, __fontEvents];")
+            .evaluate("return [__fontBefore, __fontLoadResult, __fontReady, __fontSynchronousEvents, __fontEvents];")
             .unwrap();
         assert_eq!(
             result,
@@ -14551,6 +15380,7 @@ mod tests {
                 ["unloaded", "loaded", false],
                 [1, true, "loaded", true],
                 true,
+                0,
                 [["loading", 1], ["loadingdone", 1]]
             ])
         );
@@ -19679,6 +20509,95 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn intersection_observer_clips_fixed_target_only_through_its_containing_block() {
+        let dom = parse_html(
+            r#"<html style="margin:0"><body style="margin:0">
+                <div style="width:10px;height:10px;overflow:hidden">
+                    <button id="fixed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+                <div style="width:10px;height:10px;overflow:hidden;transform:translateZ(0)">
+                    <button id="fixed-transformed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+            </body></html>"#,
+        );
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_viewport(800.0, 640.0);
+        rt.run_page_init();
+
+        let result = rt
+            .evaluate_for_cdp(
+                r#"
+                new Promise(resolve => {
+                    const ratios = {};
+                    const observer = new IntersectionObserver(entries => {
+                        for (const entry of entries) {
+                            ratios[entry.target.id] = entry.intersectionRatio;
+                        }
+                    }, { threshold: [0, 1] });
+                    observer.observe(document.getElementById("fixed"));
+                    observer.observe(document.getElementById("fixed-transformed"));
+                    setTimeout(() => resolve(ratios), 60);
+                })
+                "#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!({"fixed": 1, "fixed-transformed": 0})
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn intersection_observer_requires_the_root_to_contain_positioned_boxes() {
+        let dom = parse_html(
+            r#"<style>
+              html,body { margin:0 }
+              #root { width:120px; height:120px; overflow:hidden }
+              #clip { width:5px; height:5px; overflow:hidden }
+              .fixed,.absolute { left:20px; top:20px; width:20px; height:20px }
+              .fixed { position:fixed } .absolute { position:absolute }
+              #child { width:20px; height:20px }
+            </style><div id="root"><div id="clip">
+              <div id="fixed" class="fixed"><div id="child"></div></div>
+              <div id="absolute" class="absolute"></div>
+            </div></div>"#,
+        );
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_viewport(800.0, 640.0);
+        rt.run_page_init();
+        let result = rt.evaluate_for_cdp(
+            r#"(async () => {
+              const root = document.getElementById('root');
+              function ratios(observerRoot) {
+                return new Promise(resolve => {
+                  const observer = new IntersectionObserver(entries => {
+                    observer.disconnect();
+                    resolve(Object.fromEntries(entries.map(e => [e.target.id, e.intersectionRatio])));
+                  }, {root: observerRoot});
+                  for (const id of ['absolute','fixed','child']) observer.observe(document.getElementById(id));
+                });
+              }
+              const viewport = await ratios(null);
+              const escaped = await ratios(root);
+              root.style.transform = 'translate(0)';
+              return [viewport, escaped, await ratios(root)];
+            })()"#, true, true,
+        ).await.unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!([
+            {"absolute":1, "fixed":1, "child":1},
+            {"absolute":0, "fixed":0, "child":0},
+            {"absolute":1, "fixed":1, "child":1},
+        ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn intersection_observer_batches_unique_clip_graph_into_one_native_layout_read() {
         let dom = parse_html(
             r#"<html style="margin:0"><body style="margin:0">
@@ -21604,6 +22523,93 @@ mod tests {
             result,
             serde_json::json!([null, null, null, true, "static fallback"])
         );
+    }
+
+    #[test]
+    fn canvas_2d_rect_is_a_path_and_rectangular_clips_restore() {
+        let mut rt = setup_runtime("<canvas width='8' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const canvas = document.querySelector('canvas');
+            const ctx = canvas.getContext('2d');
+            const pixel = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
+            ctx.rect(7, 7, -6, -6);
+            const before = pixel(1, 1);
+            ctx.save();
+            ctx.clip();
+            ctx.fillStyle = 'red';
+            ctx.fillRect(0, 0, 8, 8);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(4, 0, 4, 4);
+            ctx.clip();
+            ctx.clearRect(0, 0, 8, 8);
+            ctx.restore();
+            ctx.fillStyle = 'blue';
+            ctx.fillRect(6, 0, 2, 2);
+            ctx.restore();
+            ctx.fillStyle = 'white';
+            ctx.fillRect(7, 7, 1, 1);
+            const clipped = [pixel(1, 1), pixel(3, 3), pixel(4, 3), pixel(4, 4),
+                pixel(6, 1), pixel(7, 1), pixel(7, 7)];
+
+            canvas.width = 8;
+            ctx.rect(2, 2, 4, 4);
+            ctx.fillStyle = 'green';
+            ctx.fill();
+            const filled = [pixel(4, 4), pixel(7, 7)];
+            ctx.strokeStyle = 'blue';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            return [before, clipped, filled, pixel(2, 4), pixel(4, 4)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            [0, 0, 0, 0],
+            [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0], [255, 0, 0, 255],
+                [0, 0, 255, 255], [0, 0, 0, 0], [255, 255, 255, 255]],
+            [[0, 128, 0, 255], [0, 0, 0, 0]],
+            [0, 0, 255, 255], [0, 128, 0, 255]
+        ]));
+    }
+
+    #[test]
+    fn canvas_2d_clip_preserves_subpaths_and_does_not_clip_image_data() {
+        let mut rt = setup_runtime("<canvas width='12' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const ctx = document.querySelector('canvas').getContext('2d');
+            const alpha = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+            ctx.save();
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(2, 2, 4, 4);
+            ctx.rect(10, 0, 2, 8);
+            ctx.clip('evenodd');
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8);
+            ctx.clip();
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8); ctx.lineTo(0, 8);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(0, 3); ctx.lineTo(11, 3);
+            ctx.stroke();
+            const clipped = [[1,0], [3,3], [7,3], [9,1], [11,5], [1,7]].map(([x,y]) => alpha(x,y));
+            const data = ctx.createImageData(1, 1);
+            data.data.set([255, 0, 0, 255]);
+            ctx.putImageData(data, 1, 7);
+            const unclippedWrite = [...ctx.getImageData(1, 7, 1, 1).data];
+            ctx.restore();
+            ctx.clearRect(0, 0, 12, 8);
+            ctx.beginPath();
+            ctx.clip();
+            ctx.fillRect(0, 0, 12, 8);
+            const empty = alpha(5, 1);
+
+            ctx.canvas.width = 12;
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(6, 2, -4, 4);
+            ctx.fill();
+            return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
     }
 
     #[cfg(feature = "render")]
@@ -24640,6 +25646,43 @@ mod tests {
         let result = rt.evaluate_for_cdp("document", false, false).await.unwrap();
         assert_eq!(result.subtype.as_deref(), Some("node"));
         assert_eq!(result.class_name, "HTMLDocument");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_evaluate_for_cdp_describes_dom_collections_as_arrays() {
+        let mut rt = setup_runtime(
+            "<html><body><a href=\"/f\">one</a><a href=\"/g\">two</a></body></html>",
+        );
+        let node_list = rt
+            .evaluate_for_cdp("document.querySelectorAll('a')", false, false)
+            .await
+            .unwrap();
+        assert_eq!(node_list.subtype.as_deref(), Some("array"));
+        assert_eq!(node_list.class_name, "NodeList");
+        assert_eq!(node_list.description, "NodeList(2)");
+        assert!(node_list.object_id.is_some());
+
+        let tokens = rt
+            .evaluate_for_cdp("document.body.classList", false, false)
+            .await
+            .unwrap();
+        assert_eq!(tokens.subtype.as_deref(), Some("array"));
+        assert_eq!(tokens.class_name, "DOMTokenList");
+
+        let collection = rt
+            .evaluate_for_cdp("document.children", false, false)
+            .await
+            .unwrap();
+        assert_eq!(collection.subtype.as_deref(), Some("array"));
+        assert_eq!(collection.class_name, "HTMLCollection");
+        assert_eq!(collection.description, "HTMLCollection(1)");
+
+        let array = rt
+            .evaluate_for_cdp("(() => { const a = []; Object.defineProperty(a, 'constructor', { get() { throw Error('poison'); } }); return a; })()", false, false)
+            .await
+            .unwrap();
+        assert_eq!(array.subtype.as_deref(), Some("array"));
+        assert_eq!(array.class_name, "Array");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -28032,6 +29075,210 @@ mod tests {
         assert_eq!(rt.get_network_response_body(&request_id).unwrap().body, "arrived");
     }
 
+    async fn assert_fetch_redirect_hop_pauses_each_redirect_target(stealth: bool) {
+        let mut rt = redirect_chain_runtime(2);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => (await fetch('/hop/1')).text()", None, &[], true, true,
+        );
+        let resolve = async {
+            let mut paused = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                paused.push((request.url, request.request_id));
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            paused
+        };
+        let (result, paused) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("arrived"));
+        assert_eq!(paused.len(), 2);
+        assert!(paused[0].0.ends_with("/hop/1"), "first pause was {}", paused[0].0);
+        assert!(paused[1].0.ends_with("/hop/0"), "second pause was {}", paused[1].0);
+        assert_eq!(paused[0].1, paused[1].1, "redirect hops share one request id");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(true).await;
+    }
+
+    async fn assert_fetch_redirect_hop_fail_blocks_the_redirect_target(stealth: bool) {
+        let (mut rt, wire_requests) = redirect_method_runtime(302);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => {
+                try {
+                    const text = await (await fetch("/start", { method: "POST", body: "payload" })).text();
+                    return { rejected: false, text };
+                } catch (error) {
+                    return { rejected: true, error: String(error) };
+                }
+            }"#, None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.expect("first intercepted request");
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: None, body: None,
+            }).unwrap();
+            let second = rx.recv().await.expect("intercepted redirect hop");
+            assert!(second.url.ends_with("/final"), "second pause was {}", second.url);
+            second.resolver.send(crate::ops::InterceptResolution::Fail {
+                reason: "blocked by test".into(),
+            }).unwrap();
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hop fails").0.unwrap();
+        assert_eq!(result.value.unwrap()["rejected"], serde_json::json!(true));
+        assert_eq!(wire_requests.lock().unwrap().len(), 1, "second request must not reach the server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_preserves_post_method_for_307() {
+        let (mut rt, _wire_requests) = redirect_method_runtime(307);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => (await fetch("/start", { method: "POST", body: "payload" })).text()"#,
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                methods.push(request.method);
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            methods
+        };
+        let (result, methods) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("ok"));
+        assert_eq!(methods, vec!["POST".to_string(), "POST".to_string()]);
+    }
+
+    async fn assert_fetch_redirect_rewrite_strips_inherited_authorization(stealth: bool) {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://{}/final", target.local_addr().unwrap());
+        let target_request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = target_request.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = target.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            *captured.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+
+        let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_origin = format!("http://{}", source.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = source.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            stream.read(&mut buffer).unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let mut rt = redirect_runtime_for_origin(&source_origin);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => { await fetch('/start', { mode: 'no-cors' }); return true; }",
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.unwrap();
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("Authorization".into(), "Bearer inherited-secret".into());
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(headers), body: None,
+            }).unwrap();
+            let second = rx.recv().await.unwrap();
+            assert!(second.url.ends_with("/final"));
+            second.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: Some(target_url), method: None, headers: None, body: None,
+            }).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5), async { tokio::join!(fetch, resolve) },
+        ).await.expect("rewritten redirect completes");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!(true));
+        let request = target_request.lock().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /final "), "{request}");
+        assert!(!request.contains("\nauthorization:"), "credential leaked on rewrite: {request}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization_in_stealth() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(true).await;
+    }
+
     async fn assert_script_fetch_xhr_destinations(fulfilled: bool, stealth: bool) {
         const BODY: &str = "globalThis.destinationLoaded = 1;";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -29797,6 +31044,100 @@ mod tests {
             result.value.unwrap(),
             serde_json::json!(["TypeError", "TypeError"])
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn offsets_distinguish_static_and_positioned_body() {
+        let mut rt = setup_runtime(r#"<html><body style="margin:11px 13px">
+            <div id="child" style="position:absolute;width:5px;height:6px"></div>
+            </body></html>"#);
+        let offsets = "[child.offsetLeft, child.offsetTop, document.body.offsetLeft, document.body.offsetTop]";
+        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([13, 11, 0, 0]));
+        rt.evaluate("document.body.style.position = 'relative'").unwrap();
+        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([0, 0, 0, 0]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn sticky_body_child_offset_follows_scroll_constraint() {
+        let mut rt = setup_runtime(r#"<html><body style="margin:8px;height:2000px">
+            <div id="child" style="position:sticky;top:0;margin-top:30px;height:20px"></div>
+            </body></html>"#);
+        rt.evaluate("window.scrollTo(0, 150)").unwrap();
+        let result = rt.evaluate("[child.offsetTop, scrollY]").unwrap();
+        assert_eq!(result, serde_json::json!([150, 150]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn viewport_fixed_offsets_ignore_scroll_and_transform() {
+        let mut rt = setup_runtime(r#"<body style="height:3000px;width:3000px">
+            <div id="child" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
+            </body>"#);
+        rt.evaluate("window.scrollTo(150, 150)").unwrap();
+        let values = rt.evaluate("[scrollX, scrollY, child.offsetParent, child.offsetLeft, child.offsetTop, child.getBoundingClientRect().top]").unwrap();
+        assert_eq!(values, serde_json::json!([150, 150, null, 11, 29, 46]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn positioned_offsets_use_layout_edges_across_transforms_and_scrolling() {
+        let mut rt = setup_runtime(r#"<div id="box" style="position:relative;height:50px;overflow:scroll;border:4px solid">
+          <div style="height:150px"></div><div id="child" style="height:80px;transform:translateY(19px)"></div>
+        </div>"#);
+        rt.evaluate("box.scrollTop = 70").unwrap();
+        assert_eq!(rt.evaluate("[box.scrollTop, child.offsetParent === box, child.offsetTop]").unwrap(),
+            serde_json::json!([70, true, 150]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn positioned_inline_offsets_use_the_first_border_box() {
+        let mut rt = setup_runtime(r#"<div style="width:90px;font:16px monospace">XX
+          <span id="box" style="position:relative;border:6px solid">XX<br><i id="child">text</i> YY</span></div>"#);
+        let result = rt.evaluate(r#"(() => {
+            const pieces = box.getClientRects();
+            const rect = child.getClientRects()[0];
+            return [pieces.length > 1, child.offsetParent === box,
+                child.offsetLeft === Math.round(rect.left - pieces[0].left),
+                child.offsetTop === Math.round(rect.top - pieces[0].top)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, true, true, true]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn fixed_offsets_follow_the_nearest_containing_block() {
+        let mut rt = setup_runtime(r#"<body style="height:3000px">
+            <div id="outer" style="transform:translate(19px,23px);margin:24px;border:5px solid">
+              <div id="inner" style="position:relative">
+                <div id="target" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
+              </div>
+            </div></body>"#);
+        let read = "[target.offsetParent && target.offsetParent.id, target.offsetLeft, target.offsetTop]";
+        rt.evaluate("window.scrollTo(0, 150)").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["outer", 11, 29]));
+        rt.evaluate("inner.style.contain = 'layout'").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["inner", 11, 29]));
+        rt.evaluate("inner.style.contain = 'none'").unwrap();
+        rt.evaluate("outer.style.transform = 'none'").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([null, 11, 29]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn slotted_fixed_offsets_skip_hidden_offset_parents() {
+        let mut rt = setup_runtime(r#"<body style="margin:8px;border:3px solid">
+            <div id="host" style="position:relative;border:11px solid">
+                <div id="child" style="position:fixed;left:10px"></div>
+            </div></body>"#);
+        let result = rt.evaluate(r#"(() => {
+            const root = host.attachShadow({mode:'closed'});
+            root.innerHTML = '<div style="position:relative;border:7px solid;padding:1px"><div style="transform:translate(0);margin:20px;border:2px solid"><slot></slot></div></div>';
+            return [child.offsetParent === host, child.offsetLeft];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, 31]));
     }
 
     // body.offsetParent returned body itself, so walking offsetParent to
@@ -33438,6 +34779,46 @@ mod tests {
             result,
             serde_json::json!("true,true,1,true,1,true,0,0,true"),
             "label association must follow the HTML labelable-element rules"
+        );
+    }
+
+    // Existing elements upgrade after the registry's defining window closes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_custom_element_constructor_may_define_another_element() {
+        let mut rt = setup_runtime("<html><body><x-outer></x-outer><x-inner></x-inner></body></html>");
+        rt.execute_script(
+            "custom-element-nested-define",
+            r#"
+            globalThis.__order = [];
+            globalThis.Inner = class Inner extends HTMLElement {
+              constructor() { super(); __order.push('inner'); }
+              connectedCallback() { __order.push('inner-connected'); }
+            };
+            globalThis.Outer = class Outer extends HTMLElement {
+              constructor() {
+                super();
+                __order.push('outer');
+                customElements.define('x-inner', globalThis.Inner);
+              }
+              connectedCallback() { __order.push('outer-connected'); }
+            };
+            customElements.define('x-outer', globalThis.Outer);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(10).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__order").unwrap(),
+            serde_json::json!(["outer", "inner", "inner-connected", "outer-connected"])
+        );
+        assert_eq!(
+            rt.evaluate("customElements.get('x-inner') === globalThis.Inner")
+                .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            rt.evaluate("document.querySelector('x-inner') instanceof globalThis.Inner").unwrap(),
+            serde_json::json!(true)
         );
     }
 }

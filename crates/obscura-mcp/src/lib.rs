@@ -76,7 +76,7 @@ pub struct BrowserState {
     active_tab: Option<String>,
     tab_counter: u32,
     context: Arc<BrowserContext>,
-    user_agent: Option<String>,
+    slim_tools: bool,
     operator_network_hints: bool,
     console_messages: Vec<String>,
     /// Element-ref table from the last `browser_snapshot` on the ACTIVE
@@ -89,7 +89,11 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    pub fn new(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Self {
+    pub fn new(
+        proxy: Option<String>,
+        user_agent: Option<String>,
+        stealth: bool,
+    ) -> Self {
         // `--storage-dir` is a global flag, so the profile arrives through the
         // environment rather than through every constructor call. Without this
         // the MCP path silently ignored the flag and persisted nothing, cookies
@@ -99,7 +103,7 @@ impl BrowserState {
             "mcp".to_string(),
             proxy,
             stealth,
-            None,
+            user_agent,
             storage_dir,
         );
         BrowserState {
@@ -107,7 +111,7 @@ impl BrowserState {
             active_tab: None,
             tab_counter: 0,
             context: Arc::new(context),
-            user_agent,
+            slim_tools: false,
             operator_network_hints: false,
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
@@ -255,7 +259,7 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     match method {
         "initialize" => handle_initialize(id, params),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => handle_tools_list(id),
+        "tools/list" => handle_tools_list(id, state.slim_tools),
         "tools/call" => handle_tool_call(id, params, state).await,
         "resources/list" => RpcResponse::ok(id, json!({"resources": []})),
         "prompts/list" => RpcResponse::ok(id, json!({"prompts": []})),
@@ -263,13 +267,27 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     }
 }
 
-pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+) -> Result<()> {
+    run_with_slim(proxy, user_agent, stealth, false).await
+}
+
+pub async fn run_with_slim(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    slim: bool,
+) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
 
     let mut state = BrowserState::new(proxy, user_agent, stealth);
+    state.slim_tools = slim;
     state.operator_network_hints = true;
     // Cookies and Web Storage are written on every navigation; this covers the
     // writes an agent makes after a page has settled, on the way out.
@@ -356,7 +374,7 @@ fn handle_initialize(id: Value, params: &Value) -> RpcResponse {
     }))
 }
 
-fn handle_tools_list(id: Value) -> RpcResponse {
+fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
     #[allow(unused_mut)]
     let mut tools = json!([
             {
@@ -800,6 +818,13 @@ fn handle_tools_list(id: Value) -> RpcResponse {
         }));
     }
 
+    if slim {
+        tools.retain(|tool| matches!(tool["name"].as_str(),
+            Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
+                | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
+                | "browser_screenshot" | "browser_close")));
+    }
+
     RpcResponse::ok(id, json!({ "tools": tools }))
 }
 
@@ -1049,12 +1074,8 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     // A timed-out load can already have replaced the document's arena.
     state.interactive_refs.clear();
-    let ua = state.user_agent.clone();
     let operator_hints = state.operator_network_hints;
     let page = state.page_mut();
-    if let Some(ref ua) = ua {
-        page.http_client.set_user_agent(ua).await;
-    }
 
     page.navigate_with_wait(url, condition).await
         .map_err(|e| {
@@ -2041,11 +2062,7 @@ async fn tool_tab_new(args: &Value, state: &mut BrowserState) -> Result<String, 
     let url = args.get("url").and_then(Value::as_str);
     let id = state.new_tab();
     if let Some(u) = url {
-        let ua = state.user_agent.clone();
         let page = state.page_mut();
-        if let Some(ref ua) = ua {
-            page.http_client.set_user_agent(ua).await;
-        }
         page.navigate_with_wait(u, obscura_browser::lifecycle::WaitUntil::DomContentLoaded)
             .await.map_err(|e| e.to_string())?;
         Ok(format!("Opened {id} and navigated to {}", page.url_string()))
@@ -2364,7 +2381,12 @@ async fn fetch_web_search(
     keyless: bool,
 ) -> Result<Value, String> {
     // The context's client carries the configured proxy, CA roots and SSRF guard.
-    let client = state.context.http_client.request_client().await;
+    let client = state
+        .context
+        .http_client
+        .request_client()
+        .await
+        .map_err(|error| format!("web search client error: {error}"))?;
     let mut builder = client.post(request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);
@@ -2531,6 +2553,19 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn stealth_identity_respects_mcp_user_agent_override() {
+        let ua = "Mozilla/5.0 (Test OS) AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36";
+        let mut state = BrowserState::new(None, Some(ua.into()), true);
+        tool_tab_new(&json!({"url": "data:text/html,<title>MCP</title>"}), &mut state)
+            .await
+            .unwrap();
+        let result = evaluate_tool_script(state.page_mut(), "[navigator.userAgent, navigator.platform]")
+            .unwrap();
+        assert_eq!(result, json!([ua, obscura_net::identity::identity().navigator_platform]));
+    }
 
     #[test]
     fn cookie_tools_restore_public_suffix_host_sessions() {
@@ -3078,8 +3113,29 @@ mod tests {
     }
 
     fn listed_tools() -> Vec<Value> {
-        handle_tools_list(json!(1)).result.expect("tools/list result")
+        handle_tools_list(json!(1), false).result.expect("tools/list result")
             .get("tools").and_then(Value::as_array).cloned().expect("tools array")
+    }
+
+    #[tokio::test]
+    async fn slim_list_keeps_core_tools_without_disabling_other_calls() {
+        let mut state = BrowserState::new(None, None, false);
+        let full = dispatch("tools/list", json!(1), &json!({}), &mut state).await;
+        state.slim_tools = true;
+        let compact = dispatch("tools/list", json!(2), &json!({}), &mut state).await;
+        let mut names: Vec<String> = compact.result.as_ref().unwrap()["tools"].as_array().unwrap()
+            .iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_fill",
+            "browser_markdown", "browser_navigate", "browser_snapshot", "browser_wait_for"];
+        if cfg!(feature = "render") { expected.push("browser_screenshot"); }
+        expected.sort();
+        assert_eq!(names, expected);
+        assert!(serde_json::to_vec(&compact).unwrap().len() * 2
+            < serde_json::to_vec(&full).unwrap().len());
+        let hidden_call = dispatch("tools/call", json!(3),
+            &json!({"name":"browser_tab_list","arguments":{}}), &mut state).await;
+        assert!(hidden_call.error.is_none(), "slim is discovery, not an access restriction");
     }
 
     #[test]

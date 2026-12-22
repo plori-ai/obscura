@@ -49,9 +49,8 @@ function _dispatchWithShadowPath(target, event) {
   function invoke(entry, capture) {
     event.target = entry.target;
     if (related !== undefined) event.relatedTarget = entry.related;
-    event._inShadowTree = entry.scopes.length !== 0;
     visiblePath.current = entry;
-    _domEventInvoke(entry.node, event, capture, entry.atTarget ? 2 : capture ? 1 : 3);
+    _domEventInvoke(entry.node, event, capture, entry.atTarget ? 2 : capture ? 1 : 3, entry.scopes.length !== 0);
   }
 
   event._dispatching = true;

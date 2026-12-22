@@ -165,6 +165,8 @@ pub(crate) fn covers(ranges: &UnicodeRanges, ch: char) -> bool {
 pub(crate) struct FontSource {
     css: String,
     pub(crate) url: Option<String>,
+    #[cfg(feature = "paint")]
+    pub(crate) local: Option<String>,
 }
 
 pub(crate) fn sources(value: &str) -> Vec<FontSource> {
@@ -185,7 +187,7 @@ pub(crate) fn sources(value: &str) -> Vec<FontSource> {
             let mut css = String::from("local(");
             cssparser::serialize_string(&name, &mut css).ok()?;
             css.push(')');
-            return p.is_exhausted().then_some(FontSource { css, url: None });
+            return p.is_exhausted().then_some(FontSource { css, url: None, #[cfg(feature = "paint")] local: Some(name) });
         }
         let url = p.expect_url().ok()?.to_string();
         let mut css = String::from("url(");
@@ -207,7 +209,7 @@ pub(crate) fn sources(value: &str) -> Vec<FontSource> {
             })).ok()?;
             css.push_str(&format!(" tech({})", tech.join(", ")));
         }
-        p.is_exhausted().then_some(FontSource { css, url: Some(url) })
+        p.is_exhausted().then_some(FontSource { css, url: Some(url), #[cfg(feature = "paint")] local: None })
     }).collect()
 }
 

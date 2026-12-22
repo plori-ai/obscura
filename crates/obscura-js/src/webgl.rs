@@ -7,7 +7,7 @@ use deno_core::{op2, v8, OpState};
 use libloading::Library;
 use obscura_dom::NodeId;
 
-use crate::ops::{canvas_paint_damage, SharedState};
+use crate::ops::{frame_canvas_paint_damage, SharedState};
 
 type Open = unsafe extern "C" fn() -> *mut c_void;
 type Close = unsafe extern "C" fn(*mut c_void);
@@ -130,7 +130,7 @@ pub(crate) fn op_video_webgl(
         if name == "release" {
             contexts.remove(&nid);
             let shared = state.borrow::<SharedState>().clone();
-            canvas_paint_damage(state, nid, 0);
+            frame_canvas_paint_damage(state, nid, 0);
             shared.borrow_mut().canvas_surfaces.remove(&NodeId::new(nid));
             return Some(String::new());
         }
@@ -158,6 +158,6 @@ pub(crate) fn present(state: &mut OpState) -> Result<(), String> {
             _ => return Err("WebGL drawing buffer readback failed".into()),
         }
     }
-    for nid in damaged { canvas_paint_damage(state, nid, 0); }
+    for nid in damaged { frame_canvas_paint_damage(state, nid, 0); }
     Ok(())
 }

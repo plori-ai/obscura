@@ -62,8 +62,8 @@ impl DomTree {
         source.detach(root);
         self.parser_depth_cache.set(None);
         self.invalidate_form_caches();
-        let mut src = source.inner.borrow_mut();
-        let mut dest = self.inner.borrow_mut();
+        let mut src = source.borrow_inner_mut();
+        let mut dest = self.borrow_inner_mut();
         let addresses = src.adoption_addresses();
         let mapping: HashMap<_, _> = ids.iter().map(|&old| (old, ArenaAddresses::transfer(addresses, &mut dest, old))).collect();
         for &old in &ids {
@@ -73,6 +73,7 @@ impl DomTree {
                 if src.id_index.get(value) == Some(&old) { src.id_index.remove(value); }
                 dest.id_index.entry(value.to_owned()).or_insert(new);
             }
+            if let Some(name) = node.as_element() { dest.element_names.insert(name.local.clone()); }
             node.id = new;
             node.connected = false;
             node.parent = node.parent.and_then(|id| mapping.get(&id).copied());
@@ -105,6 +106,7 @@ impl DomTree {
             }
             if node.get_attribute("autofocus").is_some() { dest.autofocus_candidates.push(new); }
             src.external_stylesheets.remove(&old);
+            src.external_font_owners.remove(&old);
             if let Some(fragment) = node.svg_animation_href().and_then(|s| s.strip_prefix('#')) {
                 src.unindex_svg_animation(old, fragment);
             }

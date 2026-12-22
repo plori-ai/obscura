@@ -37,6 +37,13 @@ python3 scripts/ci/provision_skia.py "$PWD/target/native" -- \
 This is the complete rendering build with the stealth wreq/BoringSSL transport
 (a Chrome TLS and HTTP/2 profile) and the tracker blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
 
+## WebGL 1 preview (Linux x86-64)
+
+WebGL is not part of the standard build. Build the CLI and the sandboxed
+helper separately with `native-webgl`, then supply the matching graphics
+runtime from the preview archive. See [WebGL preview](WebGL-preview.md) for
+the commands, environment variables, and limits.
+
 ## Without rendering
 
 ```bash

@@ -64,20 +64,7 @@ pub struct Identity {
     pub locale: String,
 }
 
-static BROWSER_USER_AGENT: OnceLock<String> = OnceLock::new();
 static IDENTITY: OnceLock<Identity> = OnceLock::new();
-
-/// Sets the process-wide user agent a caller chose on the command line. The
-/// browser-level protocol answers report it, as Chrome does for its
-/// `--user-agent` switch; the client hints keep describing the engine.
-pub fn set_browser_user_agent(user_agent: &str) {
-    let _ = BROWSER_USER_AGENT.set(user_agent.to_string());
-}
-
-/// The browser-wide user agent: the command-line choice, else the engine's.
-pub fn browser_user_agent() -> &'static str {
-    BROWSER_USER_AGENT.get().map_or(identity().user_agent.as_str(), String::as_str)
-}
 
 /// The identity of this process, read from the host at the first call.
 pub fn identity() -> &'static Identity {

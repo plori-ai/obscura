@@ -98,6 +98,15 @@ pub struct DynamicFontFace {
     pub unicode_range: String,
 }
 
+/// A document.fonts entry in set order. Its index identifies the original JS
+/// FontFace object, including when two entries share a family name.
+pub struct FontFaceCandidate {
+    pub family: String,
+    pub style: String,
+    pub weight: String,
+    pub unicode_range: String,
+}
+
 impl<F> RenderResourceLoader for F
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
@@ -158,11 +167,13 @@ enum CachedResource {
     Bytes {
         version: u64,
         bytes: Arc<[u8]>,
+        font_response: bool,
+        decoded_font: Option<Arc<Vec<u8>>>,
         intrinsic: std::sync::OnceLock<Option<crate::ReplacedIntrinsic>>,
         static_raster: std::sync::OnceLock<bool>,
         decoded: Option<Arc<Pixmap>>,
     },
-    Missing(std::time::Instant),
+    Missing { since: std::time::Instant, font_response: bool },
 }
 
 impl CachedResource {
@@ -173,7 +184,7 @@ impl CachedResource {
                 // FIFO eviction discard it with the existing bounded entry.
                 *intrinsic.get_or_init(|| image_intrinsic_metadata(bytes))
             }
-            Self::Missing(_) => None,
+            Self::Missing { .. } => None,
         }
     }
 }
@@ -621,7 +632,7 @@ impl RenderResourceCache {
     pub fn retry_html_image_request(&mut self, node: NodeId, url: &str, profile: ImageRequestProfile) {
         self.html_image_requests.get_mut().forget(node);
         let key = image_resource_key(url, profile);
-        if matches!(self.entries.get(&key), Some(CachedResource::Missing(_))) {
+        if matches!(self.entries.get(&key), Some(CachedResource::Missing { .. })) {
             self.remove(&key);
         }
     }
@@ -753,7 +764,7 @@ impl RenderResourceCache {
             }
             self.observe_html_image(tree, node, url, profile, None);
             if self.html_image_requests.borrow().nodes.contains_key(&node)
-                && matches!(self.entries.get(&key), Some(CachedResource::Missing(_))) {
+                && matches!(self.entries.get(&key), Some(CachedResource::Missing { .. })) {
                 self.remove(&key);
             }
         }
@@ -761,7 +772,7 @@ impl RenderResourceCache {
         let outcome = if intrinsic.is_some() { Some(intrinsic) } else {
             let key = image_resource_key(url, profile);
             match self.entries.get(&key) {
-                Some(CachedResource::Bytes { .. } | CachedResource::Missing(_)) => Some(None),
+                Some(CachedResource::Bytes { .. } | CachedResource::Missing { .. }) => Some(None),
                 _ => self.stopped.contains(&key).then_some(None),
             }
         };
@@ -816,7 +827,7 @@ impl RenderResourceCache {
         if self.stopped.contains(&key) { return true; }
         match self.entries.get(&key) {
             Some(CachedResource::Bytes { .. }) => true,
-            Some(CachedResource::Missing(at)) => at.elapsed() < MISSING_RESOURCE_RETRY_AFTER,
+            Some(CachedResource::Missing { since: at, .. }) => at.elapsed() < MISSING_RESOURCE_RETRY_AFTER,
             None => false,
         }
     }
@@ -833,7 +844,7 @@ impl RenderResourceCache {
 
     pub fn has_live_image_outcome(&self, url: &str, profile: ImageRequestProfile) -> bool {
         let key = image_resource_key(url, profile);
-        if matches!(self.entries.get(&key), Some(CachedResource::Missing(_)))
+        if matches!(self.entries.get(&key), Some(CachedResource::Missing { .. }))
             && self.html_image_requests.borrow().generation(&key).is_some() { return false; }
         self.has_live_outcome(&key)
     }
@@ -955,6 +966,42 @@ impl RenderResourceCache {
         self.insert_bytes(url, bytes, decoded);
     }
 
+    /// Remember that these bytes passed the owning document's font transport policy.
+    pub fn seed_font_shared(&mut self, url: String, bytes: Arc<[u8]>) {
+        let key = network_resource_url(&url);
+        self.seed_shared(url, bytes);
+        if let Some(CachedResource::Bytes { font_response, .. }) = self.entries.get_mut(&key) {
+            *font_response = true;
+        }
+    }
+
+    /// Ordered, supported alternatives for FontFace.load(). A local candidate
+    /// has already matched an embedded full or PostScript name.
+    pub fn explicit_font_sources(source: &str, base: Option<&str>) -> Vec<ExplicitFontSource> {
+        resolved_font_sources(source, base).into_iter().map(|source| match source {
+            FontSource::Local(_) => ExplicitFontSource::Local,
+            FontSource::Url(url) => ExplicitFontSource::Url(url.to_string()),
+        }).collect()
+    }
+
+    /// Only font-transport bytes can satisfy FontFace.load(), even if an image
+    /// request with different CORS or credentials already fetched the same URL.
+    pub fn explicit_font_status(&mut self, url: &str) -> Option<bool> {
+        if url.starts_with("data:") {
+            return Some(fetch_font_bytes(url, None, self).and_then(|bytes| decode_font(&bytes)).is_some());
+        }
+        if self.stopped.contains(url) { return Some(false); }
+        match self.entries.get(url) {
+            Some(CachedResource::Bytes { font_response: true, .. }) => {}
+            Some(CachedResource::Missing { since, font_response: true })
+                if since.elapsed() < MISSING_RESOURCE_RETRY_AFTER => return Some(false),
+            // An image failure at this URL may have used different credentials.
+            // An explicit waiter observes its own failed transport attempt.
+            _ => return None,
+        }
+        Some(fetch_and_decode_font(url, None, self).is_some())
+    }
+
     /// Keep a canceled request stopped until this document's cache is replaced.
     pub fn stop_resource(&mut self, url: &str, profile: Option<ImageRequestProfile>) {
         let key = match profile {
@@ -973,7 +1020,15 @@ impl RenderResourceCache {
     pub fn seed_missing(&mut self, url: String) {
         let url = network_resource_url(&url);
         self.remove(&url);
-        self.insert_missing(url);
+        self.insert_missing(url, false);
+    }
+
+    /// Keep a failed font transport outcome for FontFace.load() without
+    /// treating an unrelated image failure at the same URL as a font failure.
+    pub fn seed_font_missing(&mut self, url: String) {
+        let url = network_resource_url(&url);
+        self.remove(&url);
+        self.insert_missing(url, true);
     }
 
     /// Resolve, fetch, and inspect one image through the exact byte cache used
@@ -1024,7 +1079,7 @@ impl RenderResourceCache {
         if self.stopped.contains(&key) { return Some(None); }
         match self.entries.get(&key) {
             Some(entry @ CachedResource::Bytes { .. }) => Some(entry.image_intrinsic()),
-            Some(CachedResource::Missing(at)) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
+            Some(CachedResource::Missing { since: at, .. }) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
                 Some(None)
             }
             _ => None,
@@ -1074,7 +1129,7 @@ impl RenderResourceCache {
             let mut outcome = self.resolved_url(&resolved_url, None)
                 .and_then(|url| self.cached_profiled_image_intrinsic(&url, profile));
             if self.document_scoped && outcome == Some(None)
-                && matches!(self.entries.get(&image_resource_key(&resolved_url, profile)), Some(CachedResource::Missing(_)))
+                && matches!(self.entries.get(&image_resource_key(&resolved_url, profile)), Some(CachedResource::Missing { .. }))
             {
                 let requests = self.html_image_requests.borrow();
                 if requests.nodes.contains_key(&id) || requests.nodes.len() < MAX_HTML_IMAGE_REQUESTS {
@@ -1092,6 +1147,20 @@ impl RenderResourceCache {
         let dimensions = outcome.flatten().and_then(crate::ReplacedIntrinsic::natural_size)
             .map(|(width, height)| (width / density, height / density));
         Some((source.resolved_url, density, outcome.is_some(), dimensions))
+    }
+
+    /// Return retained bytes only, preserving the image request's CORS identity.
+    pub fn cached_image_bytes(&self, src: &str, profile: ImageRequestProfile) -> Option<Arc<[u8]>> {
+        if src.starts_with("data:") {
+            let mut scratch = Self::with_loader_and_limits(|_url: &str| None, 0, 0);
+            return fetch_bytes(src, None, &mut scratch);
+        }
+        let key = image_resource_key(src, profile);
+        if self.stopped.contains(&key) { return None; }
+        match self.entries.get(&key) {
+            Some(CachedResource::Bytes { bytes, .. }) => Some(Arc::clone(bytes)),
+            _ => None,
+        }
     }
 
     /// Cache-only poster selection for one live `<video>`. Poster images use
@@ -1159,10 +1228,10 @@ impl RenderResourceCache {
         if let Some(entry) = self.entries.get(&url) {
             match entry {
                 CachedResource::Bytes { bytes, .. } => return Some(Arc::clone(bytes)),
-                CachedResource::Missing(at) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
+                CachedResource::Missing { since: at, .. } if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
                     return None;
                 }
-                CachedResource::Missing(_) => {}
+                CachedResource::Missing { .. } => {}
             }
         }
         if !self.sync_loading_enabled {
@@ -1178,7 +1247,7 @@ impl RenderResourceCache {
                 Some(bytes)
             }
             None => {
-                self.insert_missing(url);
+                self.insert_missing(url, is_font);
                 None
             }
         }
@@ -1190,10 +1259,10 @@ impl RenderResourceCache {
         if let Some(entry) = self.entries.get(&key) {
             match entry {
                 CachedResource::Bytes { bytes, .. } => return Some(Arc::clone(bytes)),
-                CachedResource::Missing(at) if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
+                CachedResource::Missing { since: at, .. } if at.elapsed() < MISSING_RESOURCE_RETRY_AFTER => {
                     return None;
                 }
-                CachedResource::Missing(_) => {}
+                CachedResource::Missing { .. } => {}
             }
         }
         if !self.sync_loading_enabled {
@@ -1223,7 +1292,7 @@ impl RenderResourceCache {
             None => {
                 let generation = self.html_image_requests.get_mut().generation(&key);
                 self.html_image_requests.get_mut().complete(&key, generation, None);
-                self.insert_missing(key);
+                self.insert_missing(key, false);
                 None
             }
         }
@@ -1253,6 +1322,8 @@ impl RenderResourceCache {
         self.entries.insert(url, CachedResource::Bytes {
             version: next_raster_version(),
             bytes,
+            font_response: false,
+            decoded_font: None,
             intrinsic: std::sync::OnceLock::new(),
             static_raster: std::sync::OnceLock::new(),
             decoded,
@@ -1361,7 +1432,7 @@ impl RenderResourceCache {
         if density > outer && density.is_finite() && projected_density_supported(tree, laid, id) { (density, image_origin) } else { (outer, None) }
     }
 
-    fn insert_missing(&mut self, url: String) {
+    fn insert_missing(&mut self, url: String, font_response: bool) {
         if self.max_entries == 0 {
             return;
         }
@@ -1373,7 +1444,7 @@ impl RenderResourceCache {
         }
         self.order.push_back(url.clone());
         self.entries
-            .insert(url, CachedResource::Missing(std::time::Instant::now()));
+            .insert(url, CachedResource::Missing { since: std::time::Instant::now(), font_response });
     }
 
     fn remove(&mut self, url: &str) {
@@ -1385,8 +1456,8 @@ impl RenderResourceCache {
 
     fn remove_entry(&mut self, url: &str) {
         self.canvas_origins.remove(url);
-        if let Some(CachedResource::Bytes { bytes, version: _version, .. }) = self.entries.remove(url) {
-            self.retained_bytes = self.retained_bytes.saturating_sub(bytes.len());
+        if let Some(CachedResource::Bytes { bytes, decoded_font, version: _version, .. }) = self.entries.remove(url) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes.len() + decoded_font.map_or(0, |font| font.len()));
             #[cfg(feature = "skia")]
             self.decoded_rasters.remove(_version);
         }
@@ -1619,10 +1690,6 @@ impl<'a> CanvasSurface<'a> {
 
     pub(crate) fn bytes(&self) -> &'a [u8] { self.rgba }
 
-    pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
-        Some(Self { premultiplied: true, ..Self::from_rgba8(width, height, rgba)? })
-    }
-
     pub fn from_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
         let expected = (width as usize)
             .checked_mul(height as usize)?
@@ -1633,6 +1700,14 @@ impl<'a> CanvasSurface<'a> {
             rgba,
             premultiplied: false,
         })
+    }
+
+    /// WebGL may supply premultiplied channels greater than alpha; keep them
+    /// intact until composition instead of clipping through straight-alpha RGBA.
+    pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
+        let mut surface = Self::from_rgba8(width, height, rgba)?;
+        surface.premultiplied = true;
+        Some(surface)
     }
 }
 
@@ -1873,6 +1948,19 @@ pub struct PreparedRender {
     // Owned by the same document preparation as the final layout; replaced on
     // every rebuild and dropped with it on navigation or full invalidation.
     query_seed: Option<RetainedStyleMaps>,
+}
+
+/// DOM ancestors in the flattened tree: a shadow root paints no box, so its host is the next ancestor.
+fn hit_ancestors(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
+    let mut ancestors = tree.ancestors(id);
+    for _ in 0..tree.len() {
+        let Some(host) = ancestors.last().and_then(|root| tree.shadow_root_info(*root))
+            .map(|root| root.host) else { break; };
+        ancestors.pop();
+        ancestors.push(host);
+        ancestors.extend(tree.ancestors(host));
+    }
+    ancestors
 }
 
 impl PreparedRender {
@@ -2279,6 +2367,20 @@ impl PreparedRender {
             .map_or((0., 0.), |owner| self.scroll_tree.destination(owner, requested))
     }
 
+    /// The displacement from sticky positioning alone, in layout coordinates.
+    pub fn sticky_displacement(&self, id: obscura_dom::tree::NodeId, state: &ResolvedScrollState) -> (f32, f32) {
+        let mut delta = state.movement_for(id);
+        let mut owner = self.scroll_tree.movement_owner.get(id.index()).copied().flatten();
+        while let Some(container) = owner {
+            let index = container.index();
+            let (x, y) = state.container_offsets.get(index).copied().unwrap_or_default();
+            delta.0 += x;
+            delta.1 += y;
+            owner = self.scroll_tree.containers[index].parent;
+        }
+        delta
+    }
+
     pub fn element_scroll_metrics(
         &self,
         id: obscura_dom::tree::NodeId,
@@ -2559,7 +2661,7 @@ impl PreparedRender {
             {
                 continue;
             }
-            let ancestors = tree.ancestors(id);
+            let ancestors = hit_ancestors(tree, id);
             if std::iter::once(id)
                 .chain(ancestors.iter().copied())
                 .any(|node| {
@@ -2749,6 +2851,18 @@ impl PreparedRender {
         style.inset_expressions[index].as_deref().filter(|value| value.contains('%'))
             .and_then(|value| crate::style::computed_animation_length(value, style, self.root_font_size, self.viewport))
             .unwrap_or_else(|| dimension_css(style.inset[index].unwrap_or_default(), "auto"))
+    }
+
+    /// The `display` and `visibility` entries of `computed_non_geometric_style`
+    /// without building the other ten. Callers that walk a whole subtree for
+    /// these two values (`innerText`) would otherwise format and hash a full
+    /// snapshot per element.
+    pub fn computed_display_and_visibility(
+        &self,
+        id: obscura_dom::tree::NodeId,
+    ) -> Option<(&'static str, &'static str)> {
+        let style = self.layout.styles.get(&id)?;
+        Some((crate::style::computed_display(style), computed_visibility(style)))
     }
 
     /// CSSOM insets use containing-block distances, before transforms and
@@ -3293,16 +3407,9 @@ impl PreparedRender {
             .to_string(),
         );
 
-        let overflow_axis = |computed: u8| match computed {
-            1 => "clip",
-            2 => "hidden",
-            3 => "scroll",
-            4 => "auto",
-            _ => "visible",
-        };
-        let (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
-        out.insert("overflow-x", overflow_axis(overflow_x).to_string());
-        out.insert("overflow-y", overflow_axis(overflow_y).to_string());
+        let (overflow_x, overflow_y) = style.computed_overflow_names();
+        out.insert("overflow-x", overflow_x.to_string());
+        out.insert("overflow-y", overflow_y.to_string());
 
         for (name, value, auto) in [
             ("margin-top", style.margin.top, style.margin_auto[0]),
@@ -3553,6 +3660,29 @@ impl PreparedRender {
         Some(rect)
     }
 
+    /// Map a viewport point into a replaced element's untransformed content
+    /// box. Its border and padding do not belong to the embedded document.
+    pub fn viewport_to_content_point(
+        &self,
+        id: obscura_dom::tree::NodeId,
+        scroll: &ResolvedScrollState,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32)> {
+        let rect = self.layout.rects.get(&id)?;
+        let style = self.layout.styles.get(&id)?;
+        let movement = scroll.movement_for(id);
+        let inverse = self.layout.transforms.get(&id).copied().unwrap_or_default().inverse()?;
+        let (x, y) = inverse.map_point(x - movement.0, y - movement.1);
+        let x = x - rect.x - style.border.left - style.padding.left;
+        let y = y - rect.y - style.border.top - style.padding.top;
+        let width = rect.width - style.border.left - style.padding.left
+            - style.border.right - style.padding.right;
+        let height = rect.height - style.border.top - style.padding.top
+            - style.border.bottom - style.padding.bottom;
+        (x >= 0.0 && x < width && y >= 0.0 && y < height).then_some((x, y))
+    }
+
     /// Every CSS border-box fragment in the current root viewport. Ordinary
     /// inlines can have one fragment per line; all other boxes expose their
     /// single border box. Keeping this separate from the bounding union is
@@ -3742,36 +3872,14 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert(
-        "position",
-        if style.position_fixed {
-            "fixed"
-        } else if style.position_sticky {
-            "sticky"
-        } else {
-            match style.position {
-                Some(taffy::Position::Absolute) => "absolute",
-                Some(taffy::Position::Relative) => "relative",
-                _ => "static",
-            }
-        }
-        .to_string(),
-    );
+    out.insert("position", style.computed_position_name().to_string());
     out.insert(
         "z-index",
         style
             .z_index
             .map_or_else(|| "auto".to_string(), |v| v.to_string()),
     );
-    out.insert(
-        "visibility",
-        if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .to_string(),
-    );
+    out.insert("visibility", computed_visibility(style).to_string());
     out.insert(
         "pointer-events",
         style.svg_pointer_events.map(|index| crate::style::POINTER_EVENTS[index as usize])
@@ -3820,6 +3928,13 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     out
 }
 
+pub(crate) fn computed_visibility(style: &crate::LayoutStyle) -> &'static str {
+    if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
+        "hidden"
+    } else {
+        "visible"
+    }
+}
 
 fn filter_list_css(operations: &[crate::FilterOperation], style: &crate::LayoutStyle, scene: &PreparedRender) -> String {
     let length = |v: crate::Dimension| dimension_css(v.resolve(style.font_size.unwrap_or(16.),
@@ -4573,18 +4688,15 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         .collect::<HashMap<_, _>>();
     let seeded_content_images =
         resources.seed_content_image_intrinsics(tree, &mut intrinsic, &mut selected_images);
-    let fonts = collect_web_fonts(tree, base_url, resources, dynamic_fonts, viewport, media_type);
-    // Most framework pages use web fonts and many decorative SVG icons, but
-    // only SVG text needs the page font faces. Avoid cloning/loading the page
-    // font database for ordinary icons and HTML-only text.
-    let svg_fonts = (!fonts.is_empty() && has_inline_svg_text(tree))
-        .then(|| svg_font_database_with_web_fonts(&fonts));
+    let sources = collect_font_sources(tree, viewport, media_type, base_url, dynamic_fonts, &mut resources.web_fonts);
+    let mut fonts = None;
     let (retained, mutations) = retained.map_or((None, &[][..]), |(styles, mutations)| {
         (Some(styles), mutations)
     });
     let mut laid = layout_dom_with_query_seed(
-        tree, viewport, &intrinsic, &fonts, stylesheet_cache, retained, mutations,
-        media_type, animation_sample, animation_timeline, &mut query_seed,
+        tree, viewport, &intrinsic,
+        &mut |styles, emoji, images| web_font_engine(&sources, &mut fonts, styles, emoji, images),
+        stylesheet_cache, retained, mutations, media_type, animation_sample, animation_timeline, &mut query_seed,
         Some(&mut crate::dom::ShapeImages { base: base_url, cache: resources }), forced,
     );
     // `content:url(...)` is computed by the author cascade, whereas ordinary
@@ -4655,10 +4767,17 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         // populate it again from a complete cascade.
         query_seed = None;
         laid = layout_dom_with_query_seed(
-            tree, viewport, &intrinsic, &fonts, stylesheet_cache, None, &[], media_type, animation_sample,
-            animation_timeline, &mut None, Some(&mut crate::dom::ShapeImages { base: base_url, cache: resources }), forced,
+            tree, viewport, &intrinsic,
+            &mut |styles, emoji, images| web_font_engine(&sources, &mut fonts, styles, emoji, images),
+            stylesheet_cache, None, &[], media_type, animation_sample, animation_timeline, &mut None,
+            Some(&mut crate::dom::ShapeImages { base: base_url, cache: resources }), forced,
         );
     }
+    // Most framework pages use web fonts and many decorative SVG icons, but
+    // only SVG text needs the page font faces. Avoid cloning/loading the page
+    // font database for ordinary icons and HTML-only text.
+    let svg_fonts = fonts.as_deref().filter(|fonts| !fonts.is_empty() && has_inline_svg_text(tree))
+        .map(svg_font_database_with_web_fonts);
     let mut active_animation_impact = animation_timeline.active_waapi_effect_impact(animation_sample.time);
     let mut custom_active = false;
     let mut svg_transforms = Vec::new();
@@ -4689,7 +4808,8 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         svg_transform::prepare(tree, &mut laid, svg_transforms, viewport, root_font_size, &svg_fonts);
     }
     if !laid.foreign_nodes.is_empty() {
-        laid.prepare_foreign_objects(tree, viewport, &intrinsic, &fonts,
+        laid.prepare_foreign_objects(tree, viewport, &intrinsic,
+            &mut |styles, emoji, images| web_font_engine(&sources, &mut fonts, styles, emoji, images),
             &mut crate::dom::ShapeImages { base: base_url, cache: resources }, forced);
     }
     let derived = laid.derived_layout_state(tree, viewport);
@@ -5267,6 +5387,7 @@ fn video_svg_ink(
         .and_then(|style| style.font_size).unwrap_or(16.);
     let fonts = prepared.svg_fonts.clone().unwrap_or_else(svg_font_database);
     let mut sprite_cache = HashMap::new();
+    let mut local_symbols = HashMap::new();
     resources.text_fills.begin_paint();
     for &id in &order.inline_svgs {
         let (Some(style), Some(&rect)) = (prepared.layout.styles.get(&id), prepared.layout.rects.get(&id)) else { continue };
@@ -5294,7 +5415,7 @@ fn video_svg_ink(
         }
         let source = prepare_inline_svg(tree, id, &mut prepared.layout, prepared.base_url.as_deref(),
             resources, &prepared.selected_images, canvas, &prepared.svg_fonts, None,
-            root_font_size, prepared.viewport, 1., &mut sprite_cache);
+            root_font_size, prepared.viewport, 1., &mut sprite_cache, &mut local_symbols);
         let Some(layer) = resources.layers.svg.query_bounds(id, source, geometry, &fonts, zoom) else { continue };
         let ink = geometry.placed_ink(layer);
         bounds.insert(id, ink);
@@ -6594,6 +6715,7 @@ fn paint_laid_dom_scrolled(
     // inline svg on the page rather than re-parsing the sprite per icon.
     let mut sprite_cache: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
+    let mut local_symbols = HashMap::new();
     let order_timer = stage(FrameStage::Order);
     let root = paint_root.unwrap_or_else(|| tree.document());
     let root_step = [(PaintBand::Background, PaintStep::Box(root))];
@@ -8176,7 +8298,7 @@ fn paint_laid_dom_scrolled(
                 let (PreparedInlineSvg { markup, images, text_device_transform }, whole) = prepared.unwrap_or_else(|| (
                     prepare_inline_svg(
                         tree, nid, laid, base_url, image_cache, selected_images, canvas_surfaces,
-                        svg_fonts, suppress_opacity_for, root_font_size, viewport, svg_scale, &mut sprite_cache,
+                        svg_fonts, suppress_opacity_for, root_font_size, viewport, svg_scale, &mut sprite_cache, &mut local_symbols,
                     ),
                     svg_retained::WholeSvg::default(),
                 ));
@@ -10341,6 +10463,20 @@ impl FastPng for Pixmap {
     }
 }
 
+/// Convert a premultiplied [`tiny_skia::Pixmap`] into straight 8-bit RGBA
+/// pixels. Opaque frames already hold straight RGBA, so skip per-pixel
+/// demultiplication while preserving exact demultiplication for transparent
+/// captures.
+pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let pixels = if pixmap.pixels().iter().all(|pixel| pixel.is_opaque()) {
+        pixmap.take()
+    } else {
+        pixmap.take_demultiplied()
+    };
+    (width, height, pixels)
+}
+
 /// Render `tree` at `viewport` to PNG bytes (RGBA 8-bit). Returns None if the
 /// viewport is zero-sized. Convenience over `paint_dom` + `encode_png`.
 pub fn screenshot_png(
@@ -10875,10 +11011,25 @@ fn resolve_resource_url(src: &str, base_url: Option<&str>) -> Option<String> {
     }
 }
 
+const MAX_WEB_FONTS: usize = 16;
+const MAX_WEB_FONT_REGISTRATIONS: usize = MAX_WEB_FONTS * 4;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExplicitFontSource {
+    Local,
+    Url(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FontSource {
+    Local(crate::inline::BundledFont),
+    Url(Arc<str>),
+}
+
 struct FontRule {
     descriptors: Option<Arc<crate::inline::font_face::Descriptors>>,
     ranges: crate::fonts::UnicodeRanges,
-    sources: Vec<(String, String)>,
+    sources: Vec<FontSource>,
     family: Option<String>,
     weight: Option<(u16, u16)>,
     italic: Option<bool>,
@@ -10886,11 +11037,7 @@ struct FontRule {
 
 impl FontRule {
     fn parse(face: &str, base_url: Option<&str>) -> Option<Self> {
-        let sources: Vec<_> = font_face_urls(face)
-            .into_iter()
-            .filter(|src| font_source_may_be_supported(src))
-            .map(|src| (font_resource_key(&src, base_url), src))
-            .collect();
+        let sources = resolved_font_sources(font_face_declaration(face, "src")?, base_url);
         (!sources.is_empty()).then(|| Self {
             ranges: font_face_declaration(face, "unicode-range").and_then(crate::fonts::ranges),
             sources,
@@ -10902,12 +11049,13 @@ impl FontRule {
     }
 }
 
-/// Parsed `@font-face` rules and decoded font files used by the last two font collections.
+/// Parsed `@font-face` rules and decoded `data:` fonts used by the last two font collections.
+/// A decoded network font belongs to its response entry in `RenderResourceCache`.
 #[derive(Default)]
 struct WebFontCache {
     base_url: Option<String>,
     rules: [HashMap<String, Option<Arc<FontRule>>>; 2],
-    decoded: [HashMap<String, (Option<Arc<[u8]>>, Arc<Vec<u8>>)>; 2],
+    decoded: [HashMap<String, Arc<Vec<u8>>>; 2],
 }
 
 impl WebFontCache {
@@ -10931,53 +11079,40 @@ impl WebFontCache {
         self.rules[0].insert(face, rule.clone());
         rule
     }
-}
 
-/// A `data:` source is its own content; any other source is decoded again when its fetched bytes change.
-fn decoded_web_font(
-    key: &str,
-    src: &str,
-    base_url: Option<&str>,
-    cache: &mut RenderResourceCache,
-) -> Option<Arc<Vec<u8>>> {
-    let fetched = if src.starts_with("data:") { None } else { Some(fetch_font_bytes(src, base_url, cache)?) };
-    let fonts = &mut cache.web_fonts;
-    let kept = fonts.decoded[0].remove_entry(key).or_else(|| fonts.decoded[1].remove_entry(key))
-        .filter(|(_, (bytes, _))| match (bytes, &fetched) {
-            (None, None) => true,
-            (Some(kept), Some(fetched)) => Arc::ptr_eq(kept, fetched),
-            _ => false,
-        });
-    let (key, entry) = match kept {
-        Some(kept) => kept,
-        None => {
-            let bytes = match fetched {
-                Some(bytes) => bytes,
-                None => fetch_font_bytes(src, base_url, cache)?,
-            };
-            let decoded = decode_font(&bytes)?;
-            (key.to_owned(), ((!src.starts_with("data:")).then_some(bytes), decoded))
+    fn decoded(&mut self, src: &str) -> Option<Arc<Vec<u8>>> {
+        if let Some(font) = self.decoded[0].get(src) {
+            return Some(Arc::clone(font));
         }
-    };
-    let decoded = Arc::clone(&entry.1);
-    cache.web_fonts.decoded[0].insert(key, entry);
-    Some(decoded)
+        let (src, font) = self.decoded[1].remove_entry(src)?;
+        self.decoded[0].insert(src, Arc::clone(&font));
+        Some(font)
+    }
 }
 
-/// Fetch the used character subsets from each authored `@font-face` rule and decode
-/// WOFF/WOFF2 into the sfnt bytes consumed by fontdb/cosmic-text.
-fn collect_web_fonts(
+struct FontSources {
+    preloads: Vec<String>,
+    rules: Vec<Arc<FontRule>>,
+}
+
+impl FontSources {
+    fn over_font_limit(&self) -> bool {
+        self.rules.len() + self.preloads.len() > MAX_WEB_FONTS
+    }
+}
+
+/// Collect the `@font-face` rules whose character ranges the document uses.
+fn collect_font_sources(
     tree: &DomTree,
-    base_url: Option<&str>,
-    cache: &mut RenderResourceCache,
-    dynamic_fonts: &[DynamicFontFace],
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
-) -> Vec<crate::inline::WebFont> {
-    cache.web_fonts.begin(base_url);
-    let mut resources = HashMap::new();
-    let mut fonts = Vec::new();
+    base_url: Option<&str>,
+    dynamic_fonts: &[DynamicFontFace],
+    parsed: &mut WebFontCache,
+) -> FontSources {
+    parsed.begin(base_url);
     let mut rules = Vec::new();
+    let mut preloads = Vec::new();
 
     let mut characters = None;
     let mut used = |ranges: &crate::fonts::UnicodeRanges| {
@@ -10998,22 +11133,28 @@ fn collect_web_fonts(
         });
         chars.iter().any(|&ch| ranges.iter().any(|&(a, b)| (a..=b).contains(&(ch as u32))))
     };
-    let mut add_rule = |face: &str| {
-        if let Some(rule) = cache.web_fonts.rule(face).filter(|rule| used(&rule.ranges)) {
-            rules.push(rule);
-        }
-    };
     for nid in crate::dom::rendered_descendants(tree, tree.document()) {
         let Some(node) = tree.borrow_node(nid) else { continue };
-        match node.as_element().map(|element| element.local.as_ref()) {
-            Some("style") => {
-                for face in font_face_blocks(&tree.text_content(nid)) {
-                    add_rule(face);
+        let Some(element) = node.as_element() else { continue };
+        match element.local.as_ref() {
+            "style" => {}
+            "link" => {
+                let rel = node.get_attribute("rel").unwrap_or("");
+                // Critical fonts are normally preloaded with a URL already resolved relative to the HTML.
+                if rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("preload"))
+                    && node.get_attribute("as").is_some_and(|value| value.eq_ignore_ascii_case("font"))
+                {
+                    preloads.extend(node.get_attribute("href").map(str::to_owned));
                 }
             }
-            Some("link") => visit_linked_font_faces(tree, nid, viewport, media_type, |face| add_rule(face.0)),
-            _ => {}
+            _ => continue,
         }
+        drop(node);
+        visit_sheet_font_faces(tree, nid, viewport, media_type, |face| {
+            if let Some(rule) = parsed.rule(face.0).filter(|rule| used(&rule.ranges)) {
+                rules.push(rule);
+            }
+        });
     }
     for face in dynamic_fonts {
         let descriptor_block = format!(
@@ -11024,11 +11165,7 @@ fn collect_web_fonts(
         if !used(&ranges) {
             continue;
         }
-        let sources: Vec<_> = font_face_urls(&descriptor_block)
-            .into_iter()
-            .filter(|src| font_source_may_be_supported(src))
-            .map(|src| (font_resource_key(&src, base_url), src))
-            .collect();
+        let sources = resolved_font_sources(&face.source, base_url);
         if sources.is_empty() {
             continue;
         }
@@ -11041,69 +11178,124 @@ fn collect_web_fonts(
             italic: font_face_italic(&descriptor_block),
         }));
     }
+    FontSources { preloads, rules }
+}
 
-    // Critical web fonts are normally preloaded from the document with a URL
-    // already resolved relative to the HTML. Fetch those first, while retaining
-    // the matching @font-face descriptors needed for CSS family/weight lookup.
-    let mut preloads = Vec::new();
-    for nid in crate::dom::rendered_descendants(tree, tree.document()) {
-        let preload = tree.with_node(nid, |node| {
-            if node.as_element()?.local.as_ref() != "link" {
-                return None;
-            }
-            let rel = node.get_attribute("rel").unwrap_or("");
-            let as_value = node.get_attribute("as").unwrap_or("");
-            if rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("preload"))
-                && as_value.eq_ignore_ascii_case("font")
-            {
-                node.get_attribute("href").map(str::to_owned)
-            } else {
-                None
-            }
-        }).flatten();
-        if let Some(href) = preload {
-            preloads.push(href);
-        }
-    }
-    let mut decoded_resources = 0;
+/// Fetch and decode the collected sources, preloaded files first. When the document
+/// declares more fonts than the limit, `styles` decides which families load first.
+fn load_font_sources(
+    sources: &FontSources,
+    base_url: Option<&str>,
+    cache: &mut RenderResourceCache,
+    styles: Option<&HashMap<NodeId, crate::LayoutStyle>>,
+) -> Vec<crate::inline::WebFont> {
+    let rules = &sources.rules;
+    let used = styles.filter(|_| sources.over_font_limit()).map(|styles| {
+        // Inherited family stacks repeat across many nodes. Split each distinct stack once.
+        let stacks: HashSet<_> = styles.values().flat_map(|style| {
+            [Some(style), style.before_pseudo.as_deref(), style.after_pseudo.as_deref(),
+                style.marker.as_deref().and_then(|marker| marker.pseudo.as_deref()),
+                style.first_line_style.as_deref(), style.first_letter_style.as_deref()]
+                .into_iter().flatten().filter_map(|style| style.font_family.as_deref())
+        }).collect();
+        stacks.into_iter().flat_map(|stack| stack.split(','))
+            .map(|name| name.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase()).collect::<HashSet<_>>()
+    });
+    let unneeded = |rule: &FontRule| used.as_ref().is_some_and(|used| {
+        !rule.family.as_ref().is_some_and(|family| used.contains(&family.to_ascii_lowercase()))
+    });
+
+    let mut loaded = HashMap::new();
+    let mut loaded_count = 0;
+    let mut fonts: Vec<(crate::inline::WebFont, usize)> = Vec::new();
     let mut preload_order = HashMap::new();
-    for (index, src) in preloads.iter().take(16).enumerate() {
-        let key = font_resource_key(src, base_url);
-        if resources.contains_key(&key) { continue; }
-        let data = decoded_web_font(&key, src, base_url, cache);
-        if !rules.iter().any(|r| r.sources.iter().any(|(k, _)| k == &key)) {
-            if let Some(data) = &data {
-                fonts.push(crate::inline::WebFont { descriptors: None, data: Arc::clone(data), family: None,
-                    weight: None, italic: None, ranges: None });
+    for (position, src) in sources.preloads.iter().take(MAX_WEB_FONTS).enumerate() {
+        let Some(resolved) = resolve_resource_url(src, base_url) else { continue };
+        let source = FontSource::Url(network_resource_url(&resolved).into());
+        if loaded.contains_key(&source) {
+            continue;
+        }
+        let data = fetch_and_decode_font(src, base_url, cache);
+        if let Some(data) = &data {
+            loaded_count += 1;
+            if rules.iter().any(|rule| rule.sources.contains(&source)) {
+                preload_order.insert(source.clone(), position);
+            } else {
+                fonts.push((crate::inline::WebFont {
+                    descriptors: None, data: Arc::clone(data), family: None, weight: None, italic: None, ranges: None,
+                }, usize::MAX));
             }
         }
-        if data.is_some() {
-            decoded_resources += 1;
-            preload_order.insert(key.clone(), index);
+        loaded.insert(source, data);
+    }
+
+    let mut order: Vec<usize> = (0..rules.len()).collect();
+    order.sort_by_cached_key(|&index| (
+        unneeded(&rules[index]),
+        rules[index].sources.iter().filter_map(|source| preload_order.get(source)).min().copied().unwrap_or(usize::MAX),
+    ));
+    for index in order {
+        if fonts.len() >= MAX_WEB_FONT_REGISTRATIONS {
+            break;
         }
-        resources.insert(key, data);
-    }
-    if !preload_order.is_empty() {
-        rules.sort_by_key(|rule| rule.sources.iter().filter_map(|(key, _)| preload_order.get(key)).min().copied().unwrap_or(usize::MAX));
-    }
-    for rule in rules {
-        for (key, src) in &rule.sources {
-            if decoded_resources >= 16 && !resources.contains_key(key) { continue; }
-            let data = resources.entry(key.clone()).or_insert_with(|| {
-                let data = decoded_web_font(key, src, base_url, cache);
-                decoded_resources += usize::from(data.is_some());
+        let rule = &rules[index];
+        for source in &rule.sources {
+            if loaded_count >= MAX_WEB_FONTS && !loaded.contains_key(source) {
+                continue;
+            }
+            let data = loaded.entry(source.clone()).or_insert_with(|| {
+                let data = match source {
+                    FontSource::Local(font) => Some(font.data()),
+                    FontSource::Url(url) => fetch_and_decode_font(url, base_url, cache),
+                };
+                loaded_count += usize::from(data.is_some());
                 data
             });
-            if let Some(decoded) = data {
-                fonts.push(crate::inline::WebFont {
-                    descriptors: rule.descriptors.clone(), data: Arc::clone(decoded), ranges: rule.ranges.clone(),
-                    family: rule.family.clone(), weight: rule.weight, italic: rule.italic,
-                });
-                break;
+            let Some(data) = data else { continue };
+            let font = crate::inline::WebFont {
+                descriptors: rule.descriptors.clone(), data: Arc::clone(data), ranges: rule.ranges.clone(),
+                family: rule.family.clone(), weight: rule.weight, italic: rule.italic,
+            };
+            if let Some(same) = fonts.iter().position(|(registered, _)| *registered == font) {
+                if fonts[same].1 > index {
+                    break;
+                }
+                fonts.remove(same);
             }
+            // The last matching rule of a family wins, so its rules stay in document order.
+            let at = fonts.iter().position(|(registered, prior)| {
+                *prior > index && registered.family.as_deref().zip(rule.family.as_deref())
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+            }).unwrap_or(fonts.len());
+            fonts.insert(at, (font, index));
+            break;
         }
     }
-    fonts
+    fonts.into_iter().map(|(font, _)| font).collect()
+}
+
+fn web_font_engine(
+    sources: &FontSources,
+    fonts: &mut Option<Vec<crate::inline::WebFont>>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    load_emoji: bool,
+    images: Option<&mut crate::dom::ShapeImages>,
+) -> crate::inline::TextEngine {
+    // On oversubscribed sheets the cascade decides which families get
+    // the limited slots. Container-query passes may change that demand.
+    if let Some(images) = images.filter(|_| fonts.is_none() || sources.over_font_limit()) {
+        *fonts = Some(load_font_sources(sources, images.base, images.cache, Some(styles)));
+    }
+    crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts.as_deref().unwrap_or(&[]), load_emoji)
+}
+
+#[cfg(test)]
+fn collect_web_fonts(
+    tree: &DomTree, viewport: (f32, f32), media: crate::CssMediaType, base: Option<&str>,
+    cache: &mut RenderResourceCache, dynamic: &[DynamicFontFace],
+) -> Vec<crate::inline::WebFont> {
+    let sources = collect_font_sources(tree, viewport, media, base, dynamic, &mut cache.web_fonts);
+    load_font_sources(&sources, base, cache, None)
 }
 
 /// Exclude source formats that fontdb cannot consume before issuing a request.
@@ -11118,16 +11310,37 @@ fn font_source_may_be_supported(src: &str) -> bool {
     !path.ends_with(".eot") && !path.ends_with(".svg")
 }
 
-fn font_resource_key(src: &str, base_url: Option<&str>) -> String {
-    url::Url::parse(src)
-        .ok()
-        .or_else(|| {
-            base_url
-                .and_then(|base| url::Url::parse(base).ok())
-                .and_then(|base| base.join(src).ok())
-        })
-        .map(|url| url.to_string())
-        .unwrap_or_else(|| src.to_string())
+fn fetch_and_decode_font(
+    src: &str,
+    base_url: Option<&str>,
+    cache: &mut RenderResourceCache,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    if src.starts_with("data:") {
+        if let Some(font) = cache.web_fonts.decoded(src) {
+            return Some(font);
+        }
+        let font = decode_font(&fetch_font_bytes(src, base_url, cache)?)?;
+        cache.web_fonts.decoded[0].insert(src.to_owned(), Arc::clone(&font));
+        return Some(font);
+    }
+    let compressed = fetch_font_bytes(src, base_url, cache)?;
+    let key = network_resource_url(&cache.resolved_url(src, base_url)?);
+    if let Some(CachedResource::Bytes { bytes, decoded_font: Some(font), .. }) = cache.entries.get(&key) {
+        if Arc::ptr_eq(bytes, &compressed) {
+            return Some(Arc::clone(font));
+        }
+    }
+    let font = decode_font(&compressed)?;
+    // An over-budget font can still render for this layout.
+    if font.len() <= cache.max_bytes.saturating_sub(cache.retained_bytes) {
+        if let Some(CachedResource::Bytes { bytes, decoded_font, .. }) = cache.entries.get_mut(&key) {
+            if Arc::ptr_eq(bytes, &compressed) {
+                cache.retained_bytes += font.len();
+                *decoded_font = Some(Arc::clone(&font));
+            }
+        }
+    }
+    Some(font)
 }
 
 fn decode_font(compressed: &[u8]) -> Option<std::sync::Arc<Vec<u8>>> {
@@ -11148,7 +11361,9 @@ fn decode_font(compressed: &[u8]) -> Option<std::sync::Arc<Vec<u8>>> {
         }
         _ => None,
     }?;
-    (decoded.len() <= 32 * 1024 * 1024).then_some(decoded)
+    if decoded.len() > 32 * 1024 * 1024 { return None; }
+    cosmic_text::ttf_parser::Face::parse(&decoded, 0).ok()?;
+    Some(decoded)
 }
 
 pub struct LinkedFontFaceRule<'a>(&'a str);
@@ -11166,19 +11381,53 @@ impl<'a> LinkedFontFaceRule<'a> {
 /// Linked sheets carry URLs rebased against each stylesheet response, including imports.
 pub fn visit_linked_font_faces(
     tree: &DomTree, owner: NodeId, viewport: (f32, f32), media: crate::CssMediaType,
+    visit: impl FnMut(LinkedFontFaceRule<'_>),
+) {
+    if tree.with_node(owner, |node| node.as_element().is_some_and(|el| el.local.as_ref() == "link")).unwrap_or(false) {
+        visit_sheet_font_faces(tree, owner, viewport, media, visit);
+    }
+}
+
+fn visit_sheet_font_faces(
+    tree: &DomTree, owner: NodeId, viewport: (f32, f32), media: crate::CssMediaType,
     mut visit: impl FnMut(LinkedFontFaceRule<'_>),
 ) {
-    let Some(sheet) = tree.external_stylesheet(owner) else { return };
+    use obscura_dom::tree::ExternalStylesheet;
+
     let Some(node) = tree.borrow_node(owner) else { return };
-    if node.get_attribute("disabled").is_some()
-        || !node.get_attribute("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("stylesheet")))
+    let linked = node.as_element().is_some_and(|element| element.local.as_ref() == "link");
+    if linked && (node.get_attribute("disabled").is_some()
+        || !node.get_attribute("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("stylesheet"))))
         || node.get_attribute("media").is_some_and(|query| !query.trim().is_empty() && !crate::css::media_query_applies_for_viewport_and_type(query, viewport, media)) {
         return;
     }
-    for css in sheet.cssom_rules.as_ref().unwrap_or(&sheet.sources) {
-        if !css.as_bytes().contains(&b'@') { continue; }
-        let mut input = cssparser::ParserInput::new(css);
-        visit_font_rules(&mut cssparser::Parser::new(&mut input), viewport, media, 0, &mut visit);
+    drop(node);
+    if let Some(sheet) = tree.external_font_stylesheet(owner) {
+        let edited = sheet.cssom_rules.as_deref();
+        let sources = if linked && edited.is_some() { &[][..] } else { sheet.sources.as_slice() };
+        for css in sources.iter().chain(edited.unwrap_or_default()) {
+            if !ExternalStylesheet::may_have_font_face(css) { continue; }
+            let mut input = cssparser::ParserInput::new(css);
+            visit_font_rules(&mut cssparser::Parser::new(&mut input), viewport, media, 0, &mut visit);
+        }
+        if edited.is_some() { return; }
+    }
+    if linked { return; }
+    let mut text_nodes = 0;
+    let has_font_face = tree.descendants(owner).into_iter().any(|child| {
+        tree.with_node(child, |node| match &node.data {
+            obscura_dom::tree::NodeData::Text { contents } => {
+                text_nodes += 1;
+                ExternalStylesheet::may_have_font_face(contents.as_ref())
+            }
+            _ => false,
+        }).unwrap_or(false)
+    });
+    // Adjacent text nodes may split the at-rule token.
+    if has_font_face || text_nodes > 1 {
+        for face in font_face_blocks(&tree.text_content(owner)) {
+            visit(LinkedFontFaceRule(face));
+        }
     }
 }
 
@@ -11342,6 +11591,102 @@ fn font_face_urls(face: &str) -> Vec<String> {
         return Vec::new();
     };
     crate::fonts::sources(src).into_iter().filter_map(|s| s.url).collect()
+}
+
+/// Return the exact document.fonts entries needed by laid-out text. This is
+/// queried only when a page observes FontFaceSet; ordinary rendering does not
+/// build an additional font-selection map.
+pub fn selected_font_face_groups(
+    tree: &DomTree,
+    prepared: &PreparedRender,
+    candidates: &[FontFaceCandidate],
+) -> Vec<Vec<usize>> {
+    struct Face {
+        family: String,
+        weight: Option<(u16, u16)>,
+        italic: Option<bool>,
+        full_range: bool,
+    }
+    let faces = candidates.iter().map(|face| Face {
+        family: face.family.trim().trim_matches(['\'', '"']).to_ascii_lowercase(),
+        weight: font_face_weight(&format!("font-weight:{}", face.weight)),
+        italic: font_face_italic(&format!("font-style:{}", face.style)),
+        full_range: face.unicode_range.eq_ignore_ascii_case("U+0-10FFFF"),
+    }).collect::<Vec<_>>();
+    let layout = prepared.layout();
+    let mut selected = HashSet::new();
+    let mut inspect = |owner: NodeId| {
+        let Some(style) = layout.styles.get(&owner) else { return };
+        let Some(stack) = style.font_family.as_deref() else { return };
+        let weight = crate::style::used_font_weight(style);
+        let italic = style.font_style_italic.unwrap_or(false);
+        for token in stack.split(',') {
+            let family = token.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+            let matching = faces.iter().enumerate().filter(|(_, face)| face.family == family)
+                .collect::<Vec<_>>();
+            if matching.is_empty() { continue; }
+            // shortcut: ambiguous unicode subsets and unsupported descriptors
+            // need per-glyph selection before they can be reported as selected.
+            if matching.iter().any(|(_, face)| !face.full_range || face.weight.is_none() || face.italic.is_none()) {
+                break;
+            }
+            let exact_style = matching.iter().any(|(_, face)| face.italic == Some(italic));
+            let styled = matching.into_iter().filter(|(_, face)| !exact_style || face.italic == Some(italic))
+                .collect::<Vec<_>>();
+            let covering = styled.iter().copied().filter(|(_, face)| {
+                let (min, max) = face.weight.unwrap();
+                (min..=max).contains(&weight)
+            }).collect::<Vec<_>>();
+            let chosen = if covering.is_empty() {
+                let available = styled.iter().map(|(_, face)| face.weight.unwrap().0).collect::<Vec<_>>();
+                let wanted = crate::inline::match_font_weight(weight, &available);
+                styled.into_iter().filter(|(_, face)| face.weight.unwrap().0 == wanted).collect::<Vec<_>>()
+            } else { covering };
+            if chosen.first().is_some_and(|(_, first)| chosen.iter().all(|(_, face)| {
+                face.weight == first.weight && face.italic == first.italic
+            })) {
+                selected.insert(chosen.into_iter().map(|(index, _)| index).collect::<Vec<_>>());
+            }
+            break;
+        }
+    };
+    for (text, runs) in &layout.text_runs {
+        if runs.iter().any(|(_, text)| !text.trim().is_empty()) {
+            if let Some(parent) = tree.with_node(*text, |node| node.parent).flatten() { inspect(parent); }
+        }
+    }
+    for text in layout.word_ifc_items.keys() {
+        if let Some(parent) = tree.with_node(*text, |node| node.parent).flatten() { inspect(parent); }
+    }
+    for container in layout.ifc_items.keys() {
+        // shortcut: mixed nested inline spans need their own attributed-run
+        // ownership before this path can safely select their separate faces.
+        let has_direct_text = tree.children(*container).into_iter().any(|child| {
+            tree.with_node(child, |node| matches!(&node.data,
+                obscura_dom::tree::NodeData::Text { contents } if !contents.trim().is_empty()))
+                .unwrap_or(false)
+        });
+        if has_direct_text { inspect(*container); }
+    }
+    let mut groups = selected.into_iter().collect::<Vec<_>>();
+    groups.sort_unstable();
+    groups
+}
+
+/// Ordered sources this engine can load. A matching bundled face ends the list because it always loads.
+fn resolved_font_sources(src: &str, base: Option<&str>) -> Vec<FontSource> {
+    let mut sources = Vec::new();
+    for source in crate::fonts::sources(src) {
+        if let Some(font) = source.local.as_deref().and_then(crate::inline::BundledFont::named) {
+            sources.push(FontSource::Local(font));
+            break;
+        }
+        let url = source.url.filter(|url| !url.is_empty() && font_source_may_be_supported(url));
+        if let Some(resolved) = url.and_then(|url| resolve_resource_url(&url, base)) {
+            sources.push(FontSource::Url(network_resource_url(&resolved).into()));
+        }
+    }
+    sources
 }
 
 fn split_css_top_level(value: &str, separator: char) -> Vec<&str> {
@@ -12569,6 +12914,24 @@ fn oriented_dimensions(bytes: &[u8], options: RasterOptions) -> Option<(u32, u32
     })
 }
 
+/// Decode bounded raster texture pixels without premultiplication or external resources.
+pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = image_dimensions(bytes)?;
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || len > max_bytes {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some((max_bytes as u64).saturating_mul(4));
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?.to_rgba8();
+    if decoded.dimensions() != (width, height) { return None; }
+    Some((width, height, decoded.into_raw()))
+}
+
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -13687,16 +14050,23 @@ fn paint_canvas_surface(
         return false;
     }
 
-    let converted;
-    let pixels = if surface.premultiplied { surface.rgba } else {
-        converted = surface.rgba.chunks_exact(4).flat_map(|p| {
-            let alpha = u32::from(p[3]);
-            let channel = |c: u8| ((u32::from(c) * alpha + 127) / 255) as u8;
-            [channel(p[0]), channel(p[1]), channel(p[2]), p[3]]
-        }).collect::<Vec<_>>();
-        &converted
+    // Straight-alpha ImageData needs conversion; native premultiplied canvases
+    // can be borrowed directly without losing channels greater than alpha.
+    let mut converted;
+    let pixels = if surface.premultiplied {
+        surface.rgba
+    } else {
+        converted = surface.rgba.to_vec();
+        for pixel in converted.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u32;
+            pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
+            pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
+            pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
+        }
+        converted.as_slice()
     };
-    let Some(content) = tiny_skia::PixmapRef::from_bytes(pixels, surface.width, surface.height)
+    let Some(content) =
+        tiny_skia::PixmapRef::from_bytes(pixels, surface.width, surface.height)
     else {
         return false;
     };
@@ -14550,6 +14920,7 @@ fn prepare_inline_svg(
     viewport: (f32, f32),
     svg_scale: f32,
     sprite_cache: &mut HashMap<String, Option<String>>,
+    local_symbols: &mut HashMap<String, Option<NodeId>>,
 ) -> PreparedInlineSvg {
     let mut effects = Vec::new();
     let embedded = foreign_object::rasterize(tree, nid, &mut laid.foreign_objects, base_url,
@@ -14578,6 +14949,7 @@ fn prepare_inline_svg(
         &mut markup,
         image_cache,
         sprite_cache,
+        local_symbols,
     );
     // resvg parses the serialized subtree as a standalone SVG
     // document, outside the page's author stylesheet. Preserve the
@@ -15589,6 +15961,7 @@ fn inject_external_sprites(
     markup: &mut String,
     cache: &mut RenderResourceCache,
     sprite_cache: &mut std::collections::HashMap<String, Option<String>>,
+    local_symbols: &mut std::collections::HashMap<String, Option<obscura_dom::tree::NodeId>>,
 ) {
     // Distinct external references (full href, url, fragment id), in first-seen
     // order. Dedupe so one symbol referenced by several `<use>` is fetched and
@@ -15596,8 +15969,8 @@ fn inject_external_sprites(
     let root_descendants = tree.descendants(root);
     let mut refs: Vec<(String, String, String)> = Vec::new();
     let mut local_fragments = Vec::new();
-    for nid in tree.descendants(root) {
-        let Some(node) = tree.get_node(nid) else {
+    for &nid in &root_descendants {
+        let Some(node) = tree.borrow_node(nid) else {
             continue;
         };
         let Some(el) = node.as_element() else {
@@ -15633,24 +16006,25 @@ fn inject_external_sprites(
     }
     let mut defs = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
-    let wanted_local: std::collections::HashSet<&str> =
-        local_fragments.iter().map(String::as_str).collect();
-    let mut local_nodes = std::collections::HashMap::new();
-    if !wanted_local.is_empty() {
+    // The light tree is fixed for this paint. Cache both hits and misses,
+    // preserving the first match in document order when IDs are duplicated.
+    let mut missing: std::collections::HashSet<&str> = local_fragments.iter()
+        .map(String::as_str).filter(|id| !local_symbols.contains_key(*id)).collect();
+    if !missing.is_empty() {
         for nid in tree.descendants(tree.document()) {
-            let Some(node) = tree.get_node(nid) else {
-                continue;
-            };
-            let Some(id) = node.get_attribute("id") else {
-                continue;
-            };
-            if wanted_local.contains(id) {
-                local_nodes.entry(id.to_string()).or_insert(nid);
+            let Some(node) = tree.borrow_node(nid) else { continue };
+            let Some(id) = node.get_attribute("id") else { continue };
+            if missing.remove(id) {
+                local_symbols.insert(id.to_owned(), Some(nid));
+                if missing.is_empty() {
+                    break;
+                }
             }
         }
+        local_symbols.extend(missing.drain().map(|id| (id.to_owned(), None)));
     }
     for frag in local_fragments {
-        let Some(&symbol_id) = local_nodes.get(&frag) else {
+        let Some(&Some(symbol_id)) = local_symbols.get(&frag) else {
             continue;
         };
         if symbol_id == root || root_descendants.contains(&symbol_id) {
@@ -16268,6 +16642,29 @@ mod tests {
                 assert_eq!(prepared.hit_test(&tree, &scroll, x, y), Some(expected),
                     "{placement}, point ({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn premultiplied_canvas_preserves_bright_translucent_channels() {
+        for (premultiplied, rgba, expected) in [
+            (true, [255, 0, 0, 128], [255, 0, 127, 255]),
+            (false, [255, 0, 0, 128], [128, 0, 127, 255]),
+            (true, [64, 0, 0, 128], [64, 0, 127, 255]),
+            (true, [255, 0, 0, 0], [255, 0, 255, 255]),
+        ] {
+            let surface = if premultiplied {
+                CanvasSurface::from_premultiplied_rgba8(1, 1, &rgba)
+            } else {
+                CanvasSurface::from_rgba8(1, 1, &rgba)
+            }.unwrap();
+            let mut output = Pixmap::new(1, 1).unwrap();
+            output.fill(Color::from_rgba8(0, 0, 255, 255));
+            let rect = crate::Rect { x: 0., y: 0., width: 1., height: 1. };
+            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+                crate::ObjectPosition::default(), &mut output,
+                crate::ResolvedBorderRadii::default(), None));
+            assert_eq!(output.data(), expected, "premultiplied={premultiplied}, rgba={rgba:?}");
         }
     }
 
@@ -19099,6 +19496,24 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn texture_image_decode_is_bounded_straight_rgba_and_cache_only() {
+        let bytes = raster_cache_fixture();
+        assert!(image_rgba8(&bytes, 23).is_none());
+        let (width, height, pixels) = image_rgba8(&bytes, 24).unwrap();
+        assert_eq!((width, height), (2, 3));
+        assert!(pixels.chunks_exact(4).all(|p| p == [20, 40, 60, 127]));
+        assert!(image_rgba8(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 1024).is_none());
+        let mut cache = RenderResourceCache::with_loader_and_limits(
+            |_url: &str| panic!("texture extraction must not fetch"), 4, 4096,
+        );
+        let url = "https://example.test/image.png";
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        cache.seed_image_shared(url.into(), ImageRequestProfile::CorsSameOrigin, bytes.clone());
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        assert!(Arc::ptr_eq(&bytes, &cache.cached_image_bytes(url, ImageRequestProfile::CorsSameOrigin).unwrap()));
+    }
+
     fn raster_cache_fixture() -> Arc<[u8]> {
         let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             2, 3, image::Rgba([20, 40, 60, 127]),
@@ -19184,7 +19599,7 @@ mod tests {
         cache.seed_shared(url.to_owned(), Arc::clone(&bytes));
         let eligibility = |cache: &RenderResourceCache| match cache.entries.get(url).unwrap() {
             CachedResource::Bytes { static_raster, .. } => static_raster.get().copied(),
-            CachedResource::Missing(_) => None,
+            CachedResource::Missing { .. } => None,
         };
         assert_eq!(eligibility(&cache), None);
         // Layout/metadata preparation must not initialize paint eligibility.
@@ -23753,6 +24168,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert_eq!(markup, before, "same-document use must be untouched");
     }
@@ -23780,6 +24196,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             markup.contains(r#"<defs><symbol id="arrow""#),
@@ -23817,6 +24234,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             !markup.contains("var("),
@@ -23860,6 +24278,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             markup.contains(r##"href="#badge""##),
@@ -23896,6 +24315,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         inject_svg_current_color(&mut markup, [220, 20, 60, 255]);
         let pixmap = render_svg(markup.as_bytes(), 20, 20).expect("injected svg renders");
@@ -23958,6 +24378,88 @@ mod tests {
 
 
     #[test]
+    fn decoded_font_shares_the_response_lifetime_and_byte_budget() {
+        let url = "https://example.test/font.ttf";
+        let size = SERIF_FONT_BYTES.len();
+        for budget in [size, 2 * size] {
+            let mut cache = RenderResourceCache::with_loader_and_limits(|_: &str| None, 4, budget);
+            cache.seed_shared(url.into(), Arc::from(SERIF_FONT_BYTES));
+            let first = fetch_and_decode_font(url, None, &mut cache).unwrap();
+            let again = fetch_and_decode_font(url, None, &mut cache).unwrap();
+            assert_eq!(Arc::ptr_eq(&first, &again), budget == 2 * size);
+            assert_eq!(cache.retained_byte_len(), budget);
+            cache.seed_shared(url.into(), Arc::from(&b"invalid"[..]));
+            assert!(fetch_and_decode_font(url, None, &mut cache).is_none());
+            assert_eq!(cache.retained_byte_len(), 7);
+        }
+    }
+
+    #[test]
+    fn failed_font_request_is_reused_only_by_font_waiters() {
+        let font_url = "https://example.test/missing.ttf";
+        let image_url = "https://example.test/missing.png";
+        let mut cache = RenderResourceCache::with_loader(|_: &str| None);
+        assert!(fetch_and_decode_font(font_url, None, &mut cache).is_none());
+        assert_eq!(cache.explicit_font_status(font_url), Some(false));
+        cache.seed_missing(image_url.into());
+        assert_eq!(cache.explicit_font_status(image_url), None);
+    }
+
+    #[test]
+    fn linked_font_faces_follow_stylesheet_order_and_media() {
+        let tree = parse_html(r#"<link id=screen rel=stylesheet href="screen.css" media=screen>
+            <style>@font-face{font-family:Inline;src:url(i.ttf)}</style>
+            <link id=print rel=stylesheet href="print.css" media=print>"#);
+        for (id, css) in [("screen", "@font-face{font-family:Screen;src:url(s.ttf)}"),
+                          ("print", "@font-face{font-family:Print;src:url(p.ttf)}")] {
+            tree.replace_external_stylesheet(tree.get_element_by_id(id).unwrap(), css.into(), false);
+        }
+        let mut resources = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        let mut families = |media| collect_web_fonts(&tree, (800.0, 600.0), media,
+            Some("https://example.test/"), &mut resources, &[])
+            .into_iter().map(|font| font.family.unwrap()).collect::<Vec<_>>();
+        assert_eq!(families(crate::CssMediaType::Screen), ["Screen", "Inline"]);
+        assert_eq!(families(crate::CssMediaType::Print), ["Inline", "Print"]);
+        tree.with_node_mut(tree.get_element_by_id("screen").unwrap(), |node| node.set_attribute("disabled", "".into()));
+        assert_eq!(families(crate::CssMediaType::Screen), ["Inline"]);
+        let print = tree.get_element_by_id("print").unwrap();
+        tree.replace_external_stylesheet(print, "p { color: black }".into(), true);
+        assert_eq!(families(crate::CssMediaType::Print), ["Inline"]);
+        tree.append_external_stylesheet(print, "@FONT-FACE{font-family:New;src:url(new.ttf)}".into(), true);
+        assert_eq!(families(crate::CssMediaType::Print), ["Inline", "New"]);
+    }
+
+    #[test]
+    fn used_font_survives_oversubscribed_linked_stylesheet() {
+        let tree = parse_html(r#"<link rel=stylesheet id=sheet href="fonts.css">
+            <style>@font-face{font-family:Used;src:url(used.ttf)} div{font-family:Used}</style>
+            <div>Hello</div>"#);
+        let css = (0..MAX_WEB_FONTS).map(|i| format!(
+            "@font-face{{font-family:Unused{i};src:url(unused{i}.ttf)}}"
+        )).collect::<String>();
+        tree.replace_external_stylesheet(tree.get_element_by_id("sheet").unwrap(), css, true);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
+        assert!(cache.entries.contains_key("https://example.test/used.ttf"));
+        assert_eq!(cache.entries.len(), MAX_WEB_FONTS);
+    }
+
+    #[test]
+    fn shared_font_descriptors_do_not_consume_distinct_font_budget() {
+        let css = (0..MAX_WEB_FONTS).map(|i| format!(
+            "@font-face{{font-family:Alias{i};src:url(shared.ttf)}}"
+        )).collect::<String>();
+        let tree = parse_html(&format!(
+            "<style>{css}@font-face{{font-family:Needed;src:url(needed.ttf)}}</style>"
+        ));
+        let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen,
+            Some("https://example.test/"), &mut cache, &[]);
+        assert!(fonts.iter().any(|font| font.family.as_deref() == Some("Needed")));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
     fn metadata_discovery_refreshes_preloads_shadow_fonts_and_svg_text() {
         let tree = parse_html(r#"<style id=faces>
             @font-face{font-family:First;src:url(first.ttf)}
@@ -23981,7 +24483,7 @@ mod tests {
             observed.lock().unwrap().push(url.to_owned());
             Some(SERIF_FONT_BYTES.to_vec())
         });
-        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen, Some("https://example.test/page"), &mut resources, &[]);
         assert_eq!(fonts.iter().map(|f| f.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec!["Second", "First", "Shadow"]);
         assert_eq!(fonts[0].weight, Some((700, 700)));
@@ -23995,7 +24497,7 @@ mod tests {
         });
         tree.with_node_mut(preload, |node| node.set_attribute("href", "first.ttf".into()));
         tree.remove(visible);
-        let fonts = collect_web_fonts(&tree, Some("https://example.test/page"), &mut resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen, Some("https://example.test/page"), &mut resources, &[]);
         assert_eq!(fonts.iter().map(|f| f.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec!["Changed", "Second", "Shadow"]);
         assert_eq!(fonts[0].weight, Some((600, 600)));
@@ -24014,8 +24516,8 @@ mod tests {
         let tree = parse_html(&format!("<style id=faces>{}{}</style><p id=text>Text</p>",
             face("Data", &serif, ""), face("Cyrillic", &sans, ";unicode-range:U+0400-04FF")));
         let mut resources = RenderResourceCache::with_loader(|_: &str| -> Option<Vec<u8>> { panic!("data sources are not fetched") });
-        let collect = |resources: &mut RenderResourceCache| collect_web_fonts(&tree, Some("https://example.test/page"),
-            resources, &[], (100.0, 100.0), crate::CssMediaType::Screen);
+        let collect = |resources: &mut RenderResourceCache| collect_web_fonts(&tree, (100.0, 100.0),
+            crate::CssMediaType::Screen, Some("https://example.test/page"), resources, &[]);
         let families = |fonts: &[crate::inline::WebFont]| fonts.iter().map(|f| f.family.clone().unwrap()).collect::<Vec<_>>();
         let first = collect(&mut resources);
         let second = collect(&mut resources);
@@ -24151,12 +24653,10 @@ mod tests {
         });
 
         let fonts = collect_web_fonts(
-            &tree,
+            &tree, (800.0, 600.0), crate::CssMediaType::Screen,
             Some("https://example.test/page.html"),
             &mut resources,
             &[],
-            (100.0, 100.0),
-            crate::CssMediaType::Screen,
         );
 
         assert_eq!(fonts.len(), 1);
@@ -24170,6 +24670,72 @@ mod tests {
             ],
             "unsupported EOT must be skipped without a request"
         );
+    }
+
+    #[test]
+    fn overlapping_font_rules_render_with_the_later_face() {
+        let tree = parse_html(r#"<style>
+            @font-face{font-family:Chosen;src:url(a.ttf)}
+            @font-face{font-family:Chosen;src:url(b.ttf)}
+        </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let later = include_bytes!("../assets/liberation-sans.ttf");
+        let mut resources = RenderResourceCache::with_loader(|url: &str| match url {
+            "https://example.test/a.ttf" => Some(SERIF_FONT_BYTES.to_vec()),
+            "https://example.test/b.ttf" => Some(later.to_vec()),
+            _ => None,
+        });
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen,
+            Some("https://example.test/page"), &mut resources, &[]);
+        assert_eq!(fonts.len(), 2);
+        assert!(fonts[1].data.as_slice() == later, "the last matching rule wins, so the later rule stays last");
+    }
+
+    #[test]
+    fn font_preload_does_not_override_later_matching_rule() {
+        let tree = parse_html(r#"<link rel=preload as=font href=a.ttf><style>
+            @font-face{font-family:Chosen;src:url(a.ttf)}
+            @font-face{font-family:Chosen;src:url(b.ttf)}
+        </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let later = include_bytes!("../assets/liberation-sans.ttf");
+        let mut resources = RenderResourceCache::with_loader(|url: &str| match url {
+            "https://example.test/a.ttf" => Some(SERIF_FONT_BYTES.to_vec()),
+            "https://example.test/b.ttf" => Some(later.to_vec()),
+            _ => None,
+        });
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen,
+            Some("https://example.test/page"), &mut resources, &[]);
+        assert_eq!(fonts.len(), 2);
+        assert!(fonts[1].data.as_slice() == later, "preload is a fetch hint, not rule priority");
+    }
+
+    #[test]
+    fn shared_font_source_keeps_both_css_weight_descriptors() {
+        let tree = parse_html(r#"<style>
+            @font-face{font-family:Chosen;src:url(shared.ttf);font-weight:400}
+            @font-face{font-family:Chosen;src:url(shared.ttf);font-weight:700}
+        </style><p style='font:700 20px Chosen'>Visible text</p>"#);
+        let mut resources = RenderResourceCache::with_loader(|url: &str| {
+            (url == "https://example.test/shared.ttf").then(|| SERIF_FONT_BYTES.to_vec())
+        });
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen,
+            Some("https://example.test/page"), &mut resources, &[]);
+        assert_eq!(fonts.len(), 2, "each CSS descriptor needs its own font registration");
+        let weights = fonts.iter().map(|font| font.weight).collect::<Vec<_>>();
+        assert!(weights.contains(&Some((400, 400))) && weights.contains(&Some((700, 700))));
+    }
+
+    #[test]
+    fn identical_font_rules_share_one_render_registration() {
+        let tree = parse_html(r#"<style>
+            @font-face{font-family:Chosen;src:url(shared.ttf)}
+            @font-face{font-family:Chosen;src:url(shared.ttf)}
+        </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let mut resources = RenderResourceCache::with_loader(|url: &str| {
+            (url == "https://example.test/shared.ttf").then(|| SERIF_FONT_BYTES.to_vec())
+        });
+        let fonts = collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen,
+            Some("https://example.test/page"), &mut resources, &[]);
+        assert_eq!(fonts.len(), 1);
     }
 
     #[test]
@@ -24192,6 +24758,49 @@ mod tests {
             ],
             "CSS keeps the final duplicate @font-face descriptor"
         );
+    }
+
+    #[test]
+    fn local_font_sources_preserve_css_order_and_shape_aliases() {
+        let base = Some("https://example.test/page");
+        let url = "https://example.test/fixture.ttf";
+        for (source, first, expect_request, expect_mono) in [
+            ("local('Liberation Mono'), url(fixture.ttf)", ExplicitFontSource::Local, false, true),
+            ("local(not-a-bundled-font), url(fixture.ttf), local(Liberation Mono)", ExplicitFontSource::Url(url.into()), true, false),
+            ("url(corrupt.ttf), local(LiberationMono), url(fixture.ttf)", ExplicitFontSource::Url("https://example.test/corrupt.ttf".into()), true, true),
+        ] {
+            let candidates = RenderResourceCache::explicit_font_sources(source, base);
+            assert_eq!(candidates.first(), Some(&first));
+            let tree = parse_html(&format!(r#"<style>
+                @font-face {{ font-family: Alias; src: {source} }}
+                span {{ display:inline-block; width:max-content; white-space:nowrap; font-size:40px }}
+                </style><span id=used style="font-family:Alias">WWWWiiii</span>
+                <span id=mono style="font-family:'Liberation Mono'">WWWWiiii</span>
+                <span id=serif style="font-family:'Liberation Serif'">WWWWiiii</span>"#));
+            let mut resources = RenderResourceCache::with_loader(move |request: &str| {
+                match request {
+                    "https://example.test/fixture.ttf" => Some(SERIF_FONT_BYTES.to_vec()),
+                    "https://example.test/corrupt.ttf" => Some(b"OTTOinvalid".to_vec()),
+                    _ => panic!("unexpected font request: {request}"),
+                }
+            });
+            let prepared = prepare_dom(&tree, (600.0, 120.0), base, &mut resources).unwrap();
+            let width = |id| prepared.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
+            assert!((width("mono") - width("serif")).abs() > 2.0);
+            assert!((width("used") - width(if expect_mono { "mono" } else { "serif" })).abs() < 1.0, "{source}");
+            assert_eq!(resources.retained_entry_count(), usize::from(expect_request), "{source}");
+        }
+    }
+
+    #[test]
+    fn local_font_lookup_requires_an_embedded_full_or_postscript_name() {
+        for name in ["Liberation Serif Bold", "liberationserif-bold"] {
+            let candidates = RenderResourceCache::explicit_font_sources(&format!("local('{name}')"), None);
+            assert_eq!(candidates, vec![ExplicitFontSource::Local]);
+        }
+        for name in ["Arial", "system-ui", "Unknown Liberation Serif Bold"] {
+            assert!(RenderResourceCache::explicit_font_sources(&format!("local('{name}')"), None).is_empty());
+        }
     }
 
     #[test]
@@ -24240,6 +24849,24 @@ mod tests {
             *loads.lock().expect("dynamic font loads"),
             vec!["https://example.test/fonts/fixture.ttf".to_string()]
         );
+    }
+
+    #[test]
+    fn selected_document_face_uses_the_rendered_weight_and_not_unused_siblings() {
+        let tree = parse_html(r#"<div style="font:400 20px ExampleFace">used</div>
+            <div style="display:none;font:700 20px ExampleFace">hidden</div>"#);
+        let mut resources = RenderResourceCache::with_loader(|_: &str| None);
+        let prepared = prepare_dom(&tree, (400.0, 100.0), None, &mut resources).unwrap();
+        let face = |weight: &str| FontFaceCandidate {
+            family: "ExampleFace".to_string(),
+            style: "normal".to_string(),
+            weight: weight.to_string(),
+            unicode_range: "U+0-10FFFF".to_string(),
+        };
+        assert_eq!(selected_font_face_groups(&tree, &prepared, &[face("400"), face("700")]), vec![vec![0]]);
+        assert_eq!(selected_font_face_groups(&tree, &prepared, &[face("400"), face("400")]), vec![vec![0, 1]]);
+        assert!(selected_font_face_groups(&tree, &prepared,
+            &[face("300 700"), face("400 900")]).is_empty());
     }
 
     #[test]

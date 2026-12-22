@@ -89,8 +89,8 @@ impl Hit {
         if let Some(&(z, index)) = other.contexts.get(common) {
             return relative(z, index, self.positioned).reverse();
         }
-        if !other.generated && tree.ancestors(self.node).contains(&other.node) { return Ordering::Greater; }
-        if !self.generated && tree.ancestors(other.node).contains(&self.node) { return Ordering::Less; }
+        if !other.generated && super::hit_ancestors(tree, self.node).contains(&other.node) { return Ordering::Greater; }
+        if !self.generated && super::hit_ancestors(tree, other.node).contains(&self.node) { return Ordering::Less; }
         (self.positioned, self.depth, self.order).cmp(&(other.positioned, other.depth, other.order))
     }
 }

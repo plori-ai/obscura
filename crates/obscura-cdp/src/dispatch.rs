@@ -72,6 +72,8 @@ pub struct CdpContext {
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
+    pub(crate) pressed_mouse_frames: HashMap<String, u32>,
+    pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -195,6 +197,8 @@ impl CdpContext {
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
             dom_documents: HashMap::new(),
+            pressed_mouse_frames: HashMap::new(),
+            hovered_mouse_frames: HashMap::new(),
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -382,6 +386,8 @@ impl CdpContext {
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
+        self.pressed_mouse_frames.remove(id);
+        self.hovered_mouse_frames.remove(id);
         self.pending_beforeunload_close.remove(id);
         let removed_sessions: Vec<String> = self
             .sessions
@@ -480,6 +486,8 @@ impl CdpContext {
         origin: &str,
     ) -> Vec<ExecutionContextRecord> {
         self.announced_frames.remove(page_id);
+        self.pressed_mouse_frames.remove(page_id);
+        self.hovered_mouse_frames.remove(page_id);
         self.dom_documents.retain(|session, document| {
             if document.page_id != page_id { return true; }
             self.pending_events.push(CdpEvent {
@@ -553,8 +561,12 @@ impl CdpContext {
 
     pub(crate) fn default_context_id(&self, page_id: &str) -> Option<i64> {
         let frame_id = &self.get_page(page_id)?.frame_id;
+        self.default_context_id_for_frame(page_id, frame_id)
+    }
+
+    pub(crate) fn default_context_id_for_frame(&self, page_id: &str, frame_id: &str) -> Option<i64> {
         self.contexts_for_page(page_id)
-            .find(|context| context.is_default && &context.frame_id == frame_id)
+            .find(|context| context.is_default && context.frame_id == frame_id)
             .map(|context| context.id)
     }
 
@@ -596,6 +608,21 @@ impl CdpContext {
     pub fn get_session_page(&self, session_id: &Option<String>) -> Option<&Page> {
         let page_id = session_id.as_ref().and_then(|sid| self.sessions.get(sid))?;
         self.get_page(page_id)
+    }
+
+    /// Mutable access for handlers that only record page state.
+    ///
+    /// Unlike [`Self::get_session_page_mut`] this does not bring the page's JS
+    /// isolate live. A setter that stores a value on the `Page` and forwards it
+    /// to the runtime only when one exists gains nothing from creating a
+    /// runtime first: `Page::init_js` applies the stored value to whichever
+    /// runtime the page builds next.
+    pub fn get_session_page_mut_without_js(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
+        let page_id = session_id
+            .as_ref()
+            .and_then(|sid| self.sessions.get(sid))
+            .cloned()?;
+        self.get_page_mut(&page_id)
     }
 
     pub fn get_session_page_mut(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
@@ -755,6 +782,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
             | "Page.removeScriptToEvaluateOnNewDocument"
@@ -895,7 +923,7 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
-        "Browser" => domains::browser::handle(method, &req.params).await,
+        "Browser" => domains::browser::handle(method, &req.params, &ctx.default_context.user_agent).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,
         "DOMSnapshot" => {

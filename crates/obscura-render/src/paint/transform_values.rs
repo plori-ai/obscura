@@ -9,6 +9,7 @@ impl PreparedRender {
         let html_name = |id| tree.with_node(id, |node| node.as_element().and_then(|name|
             (name.ns.as_ref() == "http://www.w3.org/1999/xhtml").then(|| name.local.clone()))).flatten();
         if html_name(element).is_some_and(|name| matches!(name.as_ref(), "html" | "body")) { return None; }
+        let mut fixed = style.position_fixed;
         let mut ancestor = crate::dom::rendered_parent(tree, element);
         while let Some(id) = ancestor {
             ancestor = crate::dom::rendered_parent(tree, id);
@@ -16,12 +17,13 @@ impl PreparedRender {
             if parent.display_contents { continue; }
             if filtered && tree.has_shadow_roots() && outside_ancestor_trees(tree, id, element) {
                 if parent.position_fixed && self.viewport_fixed.contains(&id) { return None; }
+                if fixed && parent.establishes_positioning_containing_block() { fixed = false; }
                 continue;
             }
             let foreign_object = tree.with_node(id, |node| node.as_element().is_some_and(|name|
                 name.ns.as_ref() == "http://www.w3.org/2000/svg" && name.local.as_ref() == "foreignObject")).unwrap_or(false);
             if foreign_object || parent.establishes_positioning_containing_block() { return Some(id); }
-            if !style.position_fixed {
+            if !fixed {
                 let name = html_name(id);
                 if parent.position.is_some() || name.as_ref().is_some_and(|n| n.as_ref() == "body")
                     || style.position.is_none() && name.is_some_and(|n| matches!(n.as_ref(), "td" | "th" | "table")) {

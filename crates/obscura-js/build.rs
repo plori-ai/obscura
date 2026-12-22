@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=js/shadow_events.js");
     println!("cargo:rerun-if-changed=js/adoption.js");
     println!("cargo:rerun-if-changed=js/webidl.js");
+    println!("cargo:rerun-if-changed=js/webgl.js");
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -51,8 +52,17 @@ fn main() {
         include_str!("js/webidl.js"),
         include_str!("js/input.js"),
     ];
+    let native_webgl = if std::env::var_os("CARGO_FEATURE_NATIVE_WEBGL").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        include_str!("js/webgl.js")
+    } else {
+        ""
+    };
     let mut bootstrap_source = include_str!("js/bootstrap.js")
-        .replace("/* EMBEDDED_MODULES */", &modules.join("\n"));
+        .replace("/* EMBEDDED_MODULES */", &modules.join("\n"))
+        .replace("/* NATIVE_WEBGL */", native_webgl)
+        .replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
     if cfg!(feature = "isolated") {
         let end = bootstrap_source.rfind("\n})();").expect("bootstrap closure");
         bootstrap_source.insert_str(end, include_str!("js/isolated.js"));

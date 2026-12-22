@@ -67,6 +67,8 @@ const _adoptionView = {
     if (!ids) throw new TypeError("Illegal invocation");
     return ids.map(_wrapEl);
   },
+  childIds(node) { return _childListIds(node); },
+  nodeFor(id) { return _wrap(id); },
   attributeNames(node) { return _domParse("attribute_names", node._nid) || []; },
   attributeInfo(node, name) { return _domParse("attribute_metadata", node._nid, name); },
   reference(node) {
@@ -86,7 +88,7 @@ const _adoptionView = {
     for (const [oldId, id] of pairs) {
       const retained = source.release(oldId);
       if (!retained) continue;
-      const {node, binding, listeners, points, style, observers} = retained;
+      const {node, binding, listeners, points, style, observers, childNodes} = retained;
       binding.id = id;
       binding.view = this;
       if (node.__customUpgraded) reactions.push(node);
@@ -111,6 +113,7 @@ const _adoptionView = {
         this.observe(observer);
       }
       if (style) _elementStyleSet(node, style);
+      if (childNodes) _childListSet(_proxyChildLists, node, childNodes);
       if (oldId !== rootId) {
         node._treeDetachedExact = false;
         node._treeParentEpoch = -1;
@@ -141,7 +144,8 @@ const _adoptionView = {
     delete _formChecked[id];
     delete _formIndeterminate[id];
     const observers = _host.__mutationObservers.filter(observer => observer._targets.some(entry => entry.target === node));
-    return {node, binding, listeners, points, style, observers};
+    const childNodes = _ownChildList(node) || _childListGet(_proxyChildLists, node);
+    return {node, binding, listeners, points, style, observers, childNodes};
   },
 };
 
