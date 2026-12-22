@@ -12819,7 +12819,7 @@ mod tests {
             serde_json::json!("interactive:false"));
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         assert!(page.has_pending_render_resources());
-        assert!(!page.finish_deferred_load_if_ready().await,
+        assert!(!page.finish_deferred_load_if_ready(),
             "a script deadline must not release the image load blocker");
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while page.lifecycle != super::LifecycleState::Loaded {

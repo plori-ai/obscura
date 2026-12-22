@@ -3645,7 +3645,7 @@ mod tests {
     #[test]
     fn deprecated_network_interception_is_not_silently_fast_pathed() {
         assert!(super::fast_path_response(&json!({"id": 1, "method": "Network.setRequestInterception",
-            "params": {"patterns": [{"urlPattern": "*"}]}}).to_string(), &Default::default(), std::thread::current().id()).is_none());
+            "params": {"patterns": [{"urlPattern": "*"}]}}).to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none());
     }
 
     fn native_head(host: &str) -> String {

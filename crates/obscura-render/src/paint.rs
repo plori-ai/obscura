@@ -16661,9 +16661,9 @@ mod tests {
             let mut output = Pixmap::new(1, 1).unwrap();
             output.fill(Color::from_rgba8(0, 0, 255, 255));
             let rect = crate::Rect { x: 0., y: 0., width: 1., height: 1. };
-            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+            assert!(paint_canvas_surface(surface, &rect, &rect, None, crate::ObjectFit::Fill,
                 crate::ObjectPosition::default(), &mut output,
-                crate::ResolvedBorderRadii::default(), None));
+                crate::ResolvedBorderRadii::default(), None, 1.));
             assert_eq!(output.data(), expected, "premultiplied={premultiplied}, rgba={rgba:?}");
         }
     }
