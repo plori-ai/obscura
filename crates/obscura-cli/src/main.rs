@@ -1,5 +1,7 @@
 mod batch;
 mod launcher;
+#[cfg(feature = "webdriver")]
+mod webdriver;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,7 +52,7 @@ struct Args {
     /// Enable stealth mode: tracker blocking, and with the `stealth` build
     /// feature a Chrome TLS and HTTP/2 transport. The reported browser
     /// identity is the same with and without it.
-    /// Global: applies to fetch, serve, scrape, and mcp.
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
 
@@ -62,7 +64,7 @@ struct Args {
     /// Override the User-Agent sent with every request and reported by
     /// navigator.userAgent and Browser.getVersion; the client hints keep
     /// describing the engine, as with Chrome's --user-agent switch.
-    /// Global: applies to fetch, serve, scrape, and mcp. A subcommand-level
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp. A subcommand-level
     /// --user-agent still wins where one exists.
     #[arg(long, global = true)]
     user_agent: Option<String>,
@@ -97,6 +99,12 @@ enum Command {
     Render {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<std::ffi::OsString>,
+    },
+    #[cfg(feature = "webdriver")]
+    /// Start a loopback W3C WebDriver Classic endpoint (one session).
+    Webdriver {
+        #[arg(short, long, default_value_t = 4444)]
+        port: u16,
     },
     Serve {
         #[arg(short, long, default_value_t = 9222)]
@@ -252,6 +260,10 @@ enum Command {
     },
 
     Mcp {
+        /// Advertise a compact set of MCP tools for basic agent tasks.
+        #[arg(long)]
+        slim: bool,
+
         /// Recursively load additional font files before the first render.
         #[arg(long = "font-dir", value_name = "DIR")]
         font_dirs: Vec<std::path::PathBuf>,
@@ -360,11 +372,45 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
     command_proxy.or(global_proxy)
 }
 
+// Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
+// an unencoded '@' or '/' in the password still cannot leak.
+fn redact_proxy_url(proxy: &str) -> String {
+    let (scheme, rest) = match proxy.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, proxy),
+    };
+    let tail = match rest.rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{tail}"),
+        None => tail.to_string(),
+    }
+}
+
+fn validate_optional_proxy(proxy: Option<&str>) -> anyhow::Result<()> {
+    if let Some(proxy) = proxy {
+        obscura_net::validate_proxy_url(proxy)?;
+    }
+    Ok(())
+}
+
 fn merge_user_agent(
     global_user_agent: Option<String>,
     command_user_agent: Option<String>,
 ) -> Option<String> {
     command_user_agent.or(global_user_agent)
+}
+
+/// Same precedence as `merge_user_agent`: a subcommand-level `--storage-dir`
+/// wins, otherwise the top-level one applies. `--help` documents the flag as
+/// global, but `fetch` and `serve` used to read only their own copy.
+fn merge_storage_dir(
+    global_storage_dir: Option<std::path::PathBuf>,
+    command_storage_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    command_storage_dir.or(global_storage_dir)
 }
 
 /// Normalize a raw `--v8-flags` value into the string we'll hand to V8.
@@ -406,12 +452,20 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
 /// `DEFAULT_V8_FLAGS`. The seek stage fell by 26% to 33% and mark-compact
 /// collections fell from 225-665 to 13-36 per film. The cost is 16 to 47 MB
 /// more peak RSS of the engine process (7% to 15%).
+///
+/// `--baseline-batch-compilation-threshold=131072` raises the amount of queued
+/// code that starts a background Sparkplug batch from 4 KB to 128 KB. Every
+/// navigation gets a fresh isolate, and the default threshold had each one
+/// baseline-compile a few dozen functions on a worker thread for a page that
+/// was gone before the code was used: about 13% of the browser's CPU on a
+/// crawl of small pages. A script-heavy page still passes the threshold and
+/// is compiled as before.
 #[cfg(target_pointer_width = "64")]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 #[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 
 /// Defaults for `render`; see the comment on `DEFAULT_V8_FLAGS`.
 #[cfg(all(feature = "render", target_pointer_width = "64"))]
@@ -544,6 +598,18 @@ async fn run_cli() -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"ok":false,"error":{"code":"engine_failed","message":"Video output requires a render-enabled build."}}));
             std::process::exit(1);
         }
+        #[cfg(feature = "webdriver")]
+        Some(Command::Webdriver { port }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
+            webdriver::run(
+                port,
+                global_proxy,
+                stealth,
+                global_user_agent,
+                global_storage_dir,
+                args.allow_private_network,
+            ).await?;
+        }
         Some(Command::Serve {
             port,
             host,
@@ -562,9 +628,7 @@ async fn run_cli() -> anyhow::Result<()> {
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
-            if let Some(user_agent) = &user_agent {
-                obscura_net::identity::set_browser_user_agent(user_agent);
-            }
+            let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -579,11 +643,17 @@ async fn run_cli() -> anyhow::Result<()> {
             // Fall back to OBSCURA_PROXY so a proxy can be supplied without
             // putting credentials on the command line. The multi-worker load
             // balancer passes the proxy to each worker this way (issue #366).
-            let proxy = merge_proxy(global_proxy.clone(), proxy).or_else(|| {
-                std::env::var("OBSCURA_PROXY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+            let proxy = match merge_proxy(global_proxy.clone(), proxy) {
+                Some(proxy) => Some(proxy),
+                None => match std::env::var("OBSCURA_PROXY") {
+                    Ok(proxy) => Some(proxy).filter(|s| !s.is_empty()),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        anyhow::bail!("Invalid OBSCURA_PROXY: expected UTF-8");
+                    }
+                },
+            };
+            validate_optional_proxy(proxy.as_deref())?;
             configure_font_directories(&font_dirs)?;
             if ready_file.is_some() && workers != 1 {
                 anyhow::bail!("--ready-file requires --workers 1");
@@ -595,7 +665,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 tracing::info!("Storage dir: {}", dir.display());
             }
             if let Some(ref proxy) = proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
             if let Some(ref ua) = user_agent {
                 tracing::info!("User-Agent: {}", ua);
@@ -660,6 +730,8 @@ async fn run_cli() -> anyhow::Result<()> {
             screenshot,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             if let Some(file) = file {
                 if url.is_some() {
                     anyhow::bail!("Pass URLs via a positional argument or --file, not both.");
@@ -684,7 +756,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     global_proxy,
                     output,
                     quiet,
-                    stealth
+                    stealth,
                 )
                 .await?;
             } else {
@@ -724,6 +796,7 @@ async fn run_cli() -> anyhow::Result<()> {
             timeout,
             quiet,
         }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             run_parallel_scrape(
                 urls,
                 eval,
@@ -739,6 +812,7 @@ async fn run_cli() -> anyhow::Result<()> {
             .await?;
         }
         Some(Command::Mcp {
+            slim,
             font_dirs,
             http,
             host,
@@ -749,6 +823,7 @@ async fn run_cli() -> anyhow::Result<()> {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             configure_font_directories(&font_dirs)?;
             let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+            validate_optional_proxy(mcp_proxy.as_deref())?;
             // `obscura mcp` builds its BrowserContext from the environment, so
             // the global profile flag has to be handed over explicitly.
             if let Some(ref dir) = global_storage_dir {
@@ -758,17 +833,30 @@ async fn run_cli() -> anyhow::Result<()> {
                 }
             }
             if http {
-                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::http::run_with_slim(host, port, mcp_proxy, user_agent, stealth, slim).await?;
             } else {
-                obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::run_with_slim(mcp_proxy, user_agent, stealth, slim).await?;
             }
         }
         None => {
+            validate_optional_proxy(args.proxy.as_deref())?;
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
-            obscura_cdp::start_with_options(args.port, args.proxy, stealth).await?;
+            obscura_cdp::start_with_serve_options_limit_and_ready_file(
+                args.port,
+                "127.0.0.1",
+                args.proxy,
+                stealth,
+                global_user_agent,
+                false,
+                global_storage_dir,
+                args.allow_private_network,
+                obscura_cdp::DEFAULT_MAX_CONNECTIONS,
+                None,
+            )
+            .await?;
         }
     }
 
@@ -1067,122 +1155,85 @@ async fn run_multi_worker_serve(
         tracing::info!("Worker recycling: {:?}, drain timeout {}s", policy, drain_timeout.as_secs());
     }
 
-    let mut next_worker = 0usize;
-
+    let routing = Arc::new((slots, std::sync::Mutex::new(0)));
+    // Keep silent clients out of worker load counts and bound the number of
+    // sockets waiting for a request line, as the worker does for request heads.
+    let pending = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
-        let (client_stream, peer_addr) = tokio::select! {
+        let permit = tokio::select! {
+            result = pending.clone().acquire_owned() => result.expect("pending semaphore stays open"),
+            _ = &mut shutdown => break,
+        };
+        let (client, peer_addr) = tokio::select! {
             accepted = listener.accept() => accepted?,
             _ = &mut shutdown => break,
         };
-        if let Err(error) = client_stream.set_nodelay(true) {
+        if let Err(error) = client.set_nodelay(true) {
             tracing::warn!("client {} TCP_NODELAY failed: {}", peer_addr, error);
         }
-        let Some(conn) = pool::pick(&slots, &mut next_worker) else {
-            tokio::spawn(async move {
-                let mut client = client_stream;
-                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n").await;
-                let _ = client.shutdown().await;
-            });
-            continue;
-        };
 
-        let worker_port = conn.port();
-        tracing::debug!("Routing {} to worker port {}", peer_addr, worker_port);
+        let routing = routing.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
 
-        let mut peek_buf = [0u8; 4];
-        match client_stream.peek(&mut peek_buf).await {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(error) => {
-                tracing::debug!("client {} closed before dispatch: {}", peer_addr, error);
-                continue;
-            }
-        }
-
-        if &peek_buf == b"GET " {
-            let mut full_peek = [0u8; 256];
-            let n = match client_stream.peek(&mut full_peek).await {
-                Ok(n) => n,
-                Err(error) => {
-                    tracing::debug!("client {} closed before dispatch: {}", peer_addr, error);
-                    continue;
+            let mut client = client;
+            let mut prefix = Box::new([0; 4096]);
+            let line = async {
+                let mut len = 0;
+                loop {
+                    let count = client.read(&mut prefix[len..]).await?;
+                    if count == 0 {
+                        return Ok::<_, std::io::Error>(0);
+                    }
+                    let end = len + count;
+                    if prefix[len..end].contains(&b'\n') || end == prefix.len()
+                        || (end >= 4 && !prefix.starts_with(b"GET "))
+                    {
+                        return Ok(end);
+                    }
+                    len = end;
                 }
             };
-            let request_line = String::from_utf8_lossy(&full_peek[..n]);
-
-            if request_line.contains("/json") {
-                let worker_addr = format!("127.0.0.1:{}", worker_port);
-                match tokio::net::TcpStream::connect(&worker_addr).await {
-                    Ok(mut worker_stream) => {
-                        if let Err(error) = worker_stream.set_nodelay(true) {
-                            tracing::warn!(
-                                "worker {} TCP_NODELAY failed: {}",
-                                worker_addr,
-                                error
-                            );
-                        }
-                        tokio::spawn(async move {
-                            // Held while proxying so a draining worker waits for it.
-                            let _conn = conn;
-                            let std_stream = match client_stream.into_std() {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    tracing::error!(
-                                        "/json: failed to convert client to std stream: {}",
-                                        e
-                                    );
-                                    return;
-                                }
-                            };
-                            let mut client = match tokio::net::TcpStream::from_std(std_stream) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    tracing::error!(
-                                        "/json: failed to recreate tokio TcpStream: {}",
-                                        e
-                                    );
-                                    return;
-                                }
-                            };
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut worker_stream)
-                                .await;
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("/json worker {} unreachable: {}", worker_addr, e);
-                        tokio::spawn(async move {
-                            let mut s = client_stream;
-                            let _ = s
-                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = s.shutdown().await;
-                        });
-                    }
-                }
-                continue;
+            let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(10), line).await else {
+                return;
+            };
+            if len == 0 {
+                return;
             }
-        }
 
-        let worker_addr = format!("127.0.0.1:{}", worker_port);
-        conn.count_session();
-        tokio::spawn(async move {
-            let _conn = conn;
-            match tokio::net::TcpStream::connect(&worker_addr).await {
+            let head = String::from_utf8_lossy(&prefix[..len]);
+            let session = obscura_cdp::server::discovery_endpoint(&head).is_none();
+            // Select and reserve together before any forwarding task connects.
+            let (slots, next) = &*routing;
+            let conn = pool::pick(slots, &mut next.lock().unwrap(), session);
+            drop(permit);
+            let Some(conn) = conn else {
+                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n").await;
+                let _ = client.shutdown().await;
+                return;
+            };
+
+            let worker_addr = ("127.0.0.1", conn.port());
+            tracing::debug!("Routing {} to worker port {}", peer_addr, conn.port());
+            conn.count_session();
+            match tokio::net::TcpStream::connect(worker_addr).await {
                 Ok(mut worker_stream) => {
                     if let Err(error) = worker_stream.set_nodelay(true) {
-                        tracing::warn!("worker {} TCP_NODELAY failed: {}", worker_addr, error);
-                        return;
+                        tracing::warn!("worker port {} TCP_NODELAY failed: {}", conn.port(), error);
+                        if session {
+                            return;
+                        }
                     }
-                    let mut client = client_stream;
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut worker_stream).await;
+                    let sent = worker_stream.write_all(&prefix[..len]).await;
+                    drop(prefix);
+                    if sent.is_ok() {
+                        let _ = relay_worker(&mut client, &mut worker_stream).await;
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("worker {} unreachable: {}", worker_addr, e);
-                    let mut s = client_stream;
-                    let _ = s
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                        .await;
-                    let _ = s.shutdown().await;
+                Err(error) => {
+                    tracing::warn!("worker port {} unreachable: {}", conn.port(), error);
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n").await;
+                    let _ = client.shutdown().await;
                 }
             }
         });
@@ -1196,6 +1247,30 @@ async fn run_multi_worker_serve(
         while supervisors.join_next().await.is_some() {}
     })
     .await;
+    Ok(())
+}
+
+/// A worker EOF ends the relay even if the client keeps its write half open.
+async fn relay_worker(
+    client: &mut tokio::net::TcpStream,
+    worker: &mut tokio::net::TcpStream,
+) -> std::io::Result<()> {
+    let (mut client_read, mut client_write) = client.split();
+    let (mut worker_read, mut worker_write) = worker.split();
+    let upload = async {
+        tokio::io::copy(&mut client_read, &mut worker_write).await?;
+        worker_write.shutdown().await
+    };
+    let download = tokio::io::copy(&mut worker_read, &mut client_write);
+    tokio::pin!(download);
+    tokio::select! {
+        result = &mut download => { result?; }
+        result = upload => {
+            result?;
+            // A client may finish sending its request before reading the reply.
+            download.await?;
+        }
+    }
     Ok(())
 }
 
@@ -2067,7 +2142,7 @@ fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeI
                 // instead of menus, footers, and cookie banners.
                 if matches!(
                     tag,
-                    "script" | "style" | "nav" | "header" | "footer" | "aside"
+                    "script" | "style" | "noscript" | "nav" | "header" | "footer" | "aside"
                 ) {
                     continue;
                 }
@@ -2535,9 +2610,9 @@ mod tests {
     use super::{
         configure_fetch_navigation_timeout, default_v8_flags, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
-        merge_proxy, merge_user_agent, normalize_v8_flags, read_urls_from_file, resolve_asset_url,
-        select_log_filter, write_or_print, write_or_print_bytes, Args, Command, DumpFormat,
-        DEFAULT_V8_FLAGS,
+        merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
+        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
+        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -2553,6 +2628,34 @@ mod tests {
             &serde_json::json!({"headers": {"x-fixture": "requested"}}), &mut ctx, &session).await.unwrap();
         let page = ctx.get_page(&page_id).unwrap();
         assert_eq!(page.stealth_client.as_ref().unwrap().extra_headers.read().await.get("x-fixture").unwrap(), "requested");
+    }
+
+    #[tokio::test]
+    async fn relay_worker_releases_on_worker_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut client, (mut client_proxy, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (mut worker, (mut worker_proxy, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let relay = tokio::spawn(async move {
+            super::relay_worker(&mut client_proxy, &mut worker_proxy).await.unwrap();
+        });
+
+        worker.write_all(b"reply").await.unwrap();
+        worker.shutdown().await.unwrap();
+
+        // Keep the client write half open while waiting for the proxy to finish.
+        tokio::time::timeout(super::Duration::from_secs(2), relay)
+            .await
+            .expect("worker EOF must release the proxy")
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"reply");
     }
 
     // Issue #117 — `--dump original` short-circuits the browser stack and
@@ -2667,6 +2770,71 @@ mod tests {
                 assert_eq!(
                     merge_user_agent(global, user_agent),
                     Some("Sub/2.0".to_string())
+                );
+            }
+            _ => panic!("expected Fetch command"),
+        }
+    }
+
+    // The top-level --storage-dir is documented as global; fetch and serve
+    // must honor it, with a subcommand-level value still winning.
+    #[test]
+    fn storage_dir_before_subcommand_reaches_fetch() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "--storage-dir",
+            "/tmp/global-profile",
+            "fetch",
+            "https://example.com",
+        ])
+        .expect("clap should accept a top-level --storage-dir before fetch");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Fetch { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/global-profile"))
+                );
+            }
+            _ => panic!("expected Fetch command"),
+        }
+    }
+
+    #[test]
+    fn storage_dir_before_subcommand_reaches_serve() {
+        let args =
+            Args::try_parse_from(["obscura", "--storage-dir", "/tmp/global-profile", "serve"])
+                .expect("clap should accept a top-level --storage-dir before serve");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Serve { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/global-profile"))
+                );
+            }
+            _ => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn subcommand_storage_dir_wins_over_global() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "--storage-dir",
+            "/tmp/global-profile",
+            "fetch",
+            "--storage-dir",
+            "/tmp/fetch-profile",
+            "https://example.com",
+        ])
+        .expect("clap should accept both a global and a subcommand --storage-dir");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Fetch { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/fetch-profile"))
                 );
             }
             _ => panic!("expected Fetch command"),
@@ -2908,6 +3076,12 @@ mod tests {
             ),
             _ => panic!("expected Mcp command"),
         }
+    }
+
+    #[test]
+    fn parsed_mcp_accepts_slim_tool_list() {
+        let args = Args::try_parse_from(["obscura", "mcp", "--slim"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Mcp { slim: true, .. })));
     }
 
     #[test]
@@ -3213,6 +3387,21 @@ mod tests {
     }
 
     #[test]
+    fn skips_noscript_fallback_content() {
+        let text = body_text(
+            r#"<html><body>
+                <p>Visible text.</p>
+                <noscript><p>Enable JavaScript.</p></noscript>
+            </body></html>"#,
+        );
+        assert!(text.contains("Visible text."), "main content kept: {text}");
+        assert!(
+            !text.contains("Enable JavaScript."),
+            "noscript fallback leaked through: {text}"
+        );
+    }
+
+    #[test]
     fn still_skips_script_and_style() {
         // Regression guard for the original skip list.
         let text = body_text(
@@ -3242,6 +3431,23 @@ mod tests {
         let proxy = merge_proxy(Some("http://global.example:8080".to_string()), None);
 
         assert_eq!(proxy.as_deref(), Some("http://global.example:8080"));
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_credentials() {
+        assert_eq!(
+            redact_proxy_url("http://user:secret@gate.example:8080"),
+            "http://gate.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://user:p@ss/w@gate.example:1080"),
+            "socks5://gate.example:1080"
+        );
+        assert_eq!(redact_proxy_url("user:secret@gate.example:8080"), "gate.example:8080");
+        assert_eq!(
+            redact_proxy_url("http://gate.example:8080"),
+            "http://gate.example:8080"
+        );
     }
 
     #[test]

@@ -47,16 +47,10 @@ cargo nextest run --release --features render --no-fail-fast
 single V8 isolate per process, so the runtime tests fail under it. `nextest`
 runs each test in its own process, which is the only supported way.
 
-The authoritative behavioral gate is the **obstacle course** in the companion
-repo `obscura-benchmark` (33 capability + speed stages, must stay 33/33):
-
-```bash
-OBSCURA_BIN=./target/release/obscura python3 obstacle-course/run.py --runs 1 --warmup 0
-```
-
-It serves local fixtures, so it is deterministic and offline. WPT conformance
-and the real-world render corpus also live in that repo; report WPT as subtest
-pass %, not whole-file pass.
+Run the [obstacle course](CONTRIBUTING.md#obstacle-course) against the render
+release. All 33 stages in the companion `obscura-benchmark` repo must pass.
+WPT conformance and the real-world render corpus also live in that repo.
+Report WPT as subtest pass %, not whole-file pass.
 
 ## Before you finish
 
@@ -88,6 +82,9 @@ edit instead.
 - **obscura-render** — selector cascade, computed style, retained layout,
   scrolling, text shaping, images/SVG/canvas, and CPU-backed paint. The
   `render` feature powers geometry, screenshots, CDP screencasting, and PDF.
+- **obscura-webgl** — opt-in Linux WebGL 1 helper. `native-webgl` compiles the
+  binding; context creation starts the sandboxed helper only when
+  `OBSCURA_WEBGL_ENABLE=1` and the helper and runtime paths are configured.
 - **obscura-mcp** — stateful MCP automation tools. Render builds expose
   `browser_screenshot` and `browser_pdf`; streaming screencasts remain CDP-only.
 - **obscura** — embeddable Rust library API (git dependency; builds V8 locally, not on crates.io). Public request-interception API on `Page`: `add_preload_script`, `enable_interception` (channel of `InterceptedRequest`, resolved with `InterceptResolution::{Continue, Fulfill, Fail}`), and passive `on_request` / `on_response`. `op_fetch_url` invokes these for JS `fetch()`/XHR, so when touching it keep a `Continue` URL rewrite behind `validate_fetch_url` (the SSRF gate, same as redirects).

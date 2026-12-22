@@ -721,13 +721,50 @@ pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
     parts
 }
 
+/// Declarations that cannot change CSSOM View box metrics. `transform` is
+/// here because it moves visual rectangles only; the rest are paint-only (or
+/// stacking/blending) properties that never resize or reposition a box.
+/// `filter` and `backdrop-filter` establish containing blocks for fixed
+/// descendants; `visibility: collapse` can change table and flex layout.
+fn is_paint_only_property(name: &str) -> bool {
+    [
+        "transform",
+        "-webkit-transform",
+        "opacity",
+        "color",
+        "background-color",
+        "background-image",
+        "background-position",
+        "background-repeat",
+        "background-size",
+        "background-attachment",
+        "background-blend-mode",
+        "box-shadow",
+        "text-shadow",
+        "mix-blend-mode",
+        "outline-color",
+        "outline-style",
+        "outline-offset",
+        "text-decoration-color",
+        "caret-color",
+        "accent-color",
+    ]
+    .iter()
+    .any(|paint_only| name.eq_ignore_ascii_case(paint_only))
+}
+
 /// Whether an inline-style edit can leave CSSOM View's untransformed box
 /// metrics intact. This is deliberately narrower than "paint only": callers
 /// use it only for `client*`/`offset*`, while transformed visual rectangles
 /// still force an exact render. Comparing every other declaration in source
 /// order keeps shorthands, custom properties, priorities, and duplicate
 /// declarations conservative without maintaining a second CSS cascade.
-pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<&str>) -> bool {
+/// `same_faces` compares two `font-family` values.
+pub(crate) fn inline_style_change_preserves_box_metrics(
+    old: Option<&str>,
+    new: Option<&str>,
+    same_faces: impl Fn(&str, &str) -> bool,
+) -> bool {
     fn next_layout_declaration<'a>(
         declarations: &mut impl Iterator<Item = &'a str>,
     ) -> Option<(&'a str, &'a str)> {
@@ -737,9 +774,7 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
                 continue;
             };
             let name = name.trim();
-            if name.eq_ignore_ascii_case("transform")
-                || name.eq_ignore_ascii_case("-webkit-transform")
-            {
+            if is_paint_only_property(name) {
                 continue;
             }
             return Some((name, value.trim()));
@@ -754,7 +789,9 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
             next_layout_declaration(&mut new),
         ) {
             (Some((old_name, old_value)), Some((new_name, new_value)))
-                if old_name.eq_ignore_ascii_case(new_name) && old_value == new_value => {}
+                if old_name.eq_ignore_ascii_case(new_name)
+                    && (old_value == new_value
+                        || old_name.eq_ignore_ascii_case("font-family") && same_faces(old_value, new_value)) => {}
             (None, None) => return true,
             _ => return false,
         }
@@ -9942,4 +9979,53 @@ mod tests {
         let s = compute_style("div", Some("box-shadow: none"));
         assert!(s.box_shadow.is_none());
     }
+
+    #[test]
+    fn paint_only_inline_style_changes_preserve_box_metrics() {
+        // None of these can change a box's used width or height, so a
+        // client*/offset* read after one must not force a relayout (#1530).
+        for (old, new) in [
+            ("opacity:0.5", "opacity:0.25"),
+            ("color:red", "color:blue"),
+            ("background-color:#fff", "background-color:#000"),
+            ("box-shadow:0 0 2px #000", "box-shadow:0 2px 8px #000"),
+            ("opacity:0.5;color:red", "opacity:0.9;color:blue"),
+        ] {
+            assert!(
+                inline_style_change_preserves_box_metrics(Some(old), Some(new), |_, _| false),
+                "{old} -> {new} changed only paint, but was treated as layout"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_affecting_inline_style_changes_do_not_preserve_box_metrics() {
+        for (old, new) in [
+            ("width:10px", "width:20px"),
+            ("color:red", "color:red;width:1px"),
+            ("opacity:0.5", "width:1px"),
+            ("padding:1px", "padding:2px"),
+            ("visibility:visible", "visibility:collapse"),
+        ] {
+            assert!(
+                !inline_style_change_preserves_box_metrics(Some(old), Some(new), |_, _| false),
+                "{old} -> {new} can change box metrics, but was treated as paint-only"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_changes_still_preserve_box_metrics() {
+        assert!(inline_style_change_preserves_box_metrics(
+            Some("transform:translateX(1px)"),
+            Some("transform:translateX(2px)"),
+            |_, _| false,
+        ));
+        assert!(inline_style_change_preserves_box_metrics(
+            Some("-webkit-transform:translateX(1px)"),
+            Some("-webkit-transform:translateX(2px)"),
+            |_, _| false,
+        ));
+    }
+
 }

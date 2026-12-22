@@ -20,19 +20,10 @@ Licensed under Apache-2.0, like upstream (see LICENSE).
 
 ---
 
-Obscura is a headless browser engine written in Rust, built for web scraping and AI agent automation. It runs real JavaScript via V8, supports the Chrome DevTools Protocol, and acts as a drop-in replacement for headless Chrome with Puppeteer and Playwright.
-
-### Why Obscura over headless Chrome?
-
-| Metric       | Obscura      | Headless Chrome |
-|--------------|--------------|------------------|
-| Memory       | **30 MB**    | 200+ MB          |
-| Binary size  | **~70 MiB**  | 300+ MB          |
-| Anti-detect  | **Built-in** | None          |
-| Page load    | **85 ms**    | ~500 ms          |
-| Startup      | **Instant**  | ~2s              |
-| Puppeteer    | **Yes**      | Yes              |
-| Playwright   | **Yes**      | Yes              |
+Obscura is a headless browser engine written in Rust for web scraping and AI
+agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
+Protocol endpoint for Puppeteer and Playwright. Browser feature support varies
+by build. The WebGL preview has the limits documented below.
 
 ## Install
 
@@ -74,11 +65,11 @@ both executables. No C++ build tools are required.
 Alternatively, with [Scoop](https://scoop.sh/) installed:
 
 ```powershell
-# Direct manifest install (available once this change merges to main):
+# Direct manifest install:
 scoop install https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json
 ```
 
-No Chrome, no Node.js, no dependencies. Release archives include both
+Standard archives require no Chrome installation or Node.js. They include both
 `obscura` and `obscura-worker`: manual zip installs should keep both in
 the same directory for the parallel `scrape` command; scoop handles
 placement automatically (both binaries land in the app dir with shims
@@ -92,6 +83,12 @@ compiled into the binaries.
 | `-stealth` | Yes | Yes |
 | `-no-render` | No | No |
 | `-no-render-stealth` | No | Yes |
+
+The separate Linux x86-64 WebGL 1 preview archive includes a sandboxed
+graphics helper and bundled software graphics libraries. It needs
+`bubblewrap` and unprivileged user namespaces; see the
+[WebGL preview guide](docs/WebGL-preview.md). Standard archives do not include
+WebGL.
 
 The scoop install pulls the default variant (rendering, no stealth). For
 stealth on Windows, download the `-stealth` archive manually.
@@ -128,6 +125,11 @@ cargo build --release -p obscura-cli --bins --no-default-features
 # No rendering, with stealth
 cargo build --release -p obscura-cli --bins --no-default-features --features stealth
 ```
+
+For the experimental Linux WebGL 1 source build, see
+[WebGL preview](docs/WebGL-preview.md). It also needs the helper executable and
+matching graphics runtime; `--features native-webgl` on the CLI alone is not
+enough.
 
 Requires current stable Rust ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
 The stealth build also compiles BoringSSL and generates bindings, so it needs
@@ -400,11 +402,13 @@ Start a CDP WebSocket server.
 | `--worker-max-age` | off | Recycle a worker after this many seconds |
 | `--worker-drain-timeout` | `120` | Seconds a replaced worker may finish its live connections before it is killed |
 | `--font-dir` | — | Recursively load fonts once per worker (repeatable; render build) |
-| `--obey-robots` | off | Respect robots.txt |
 
 With multiple workers, exited children are reaped and restarted. New connections
-use ready workers only; if none are ready, the balancer returns HTTP 503. A crash
-still closes that worker's existing sessions, which clients must reconnect.
+use ready workers only. CDP connections prefer the worker with the fewest
+active CDP connections, with round robin for ties. Discovery requests still
+use round robin and do not count toward CDP load. A worker returns HTTP 503
+at its CDP connection limit, and the balancer returns HTTP 503 if no worker
+is ready. Clients must reconnect after a worker crash.
 
 The `--worker-max-*` options recycle workers gracefully: a replacement starts
 first, new connections go only to it, and the old worker keeps serving the
@@ -429,6 +433,21 @@ Fetch and render a single page.
 | `--output` | — | Write dump or eval output to a file |
 | `--quiet` | off | Suppress banner |
 | `--proxy` | — | Inherited global HTTP/SOCKS5 proxy URL |
+
+### `obscura fetch --file <path>`
+
+Check a list of URLs with raw HTTP requests. Supply one URL per line, or use
+`--file -` to read from stdin. Blank lines and lines starting with `#` are
+skipped. Batch mode defaults to `--dump original` and accepts only that format.
+
+```bash
+obscura fetch --file urls.txt --concurrency 4 --output results.ndjson
+```
+
+A single URL with `--dump original` writes the response body. Batch mode writes
+one JSON status record per URL in input order, to stdout or the `--output` file.
+HTTP responses include the status code and body size in bytes. Request errors
+include an `error` message. Use `scrape` for rendered batch output.
 
 ### `obscura scrape <URL...>`
 

@@ -1,20 +1,20 @@
 use serde_json::{json, Value};
 
-/// The `Browser.getVersion` result: the engine identity and the browser-wide
-/// user agent.
-pub fn version() -> Value {
+/// The `Browser.getVersion` result: the engine identity and the user agent the
+/// browser was started with.
+pub(crate) fn version(user_agent: &str) -> Value {
     json!({
         "protocolVersion": "1.3",
         "product": obscura_net::identity::identity().product(),
         "revision": "@0000000000000000000000000000000000000000",
-        "userAgent": obscura_net::identity::browser_user_agent(),
+        "userAgent": user_agent,
         "jsVersion": obscura_js::v8_version(),
     })
 }
 
-pub async fn handle(method: &str, _params: &Value) -> Result<Value, String> {
+pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<Value, String> {
     match method {
-        "getVersion" => Ok(version()),
+        "getVersion" => Ok(version(user_agent)),
         "close" => {
             Ok(json!({}))
         }

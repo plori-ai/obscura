@@ -21,7 +21,7 @@ function _shadowEventParent(node, originalRoot, event) {
   if (node instanceof ShadowRoot) return event.composed || node !== originalRoot ? node.host : null;
   if (node.nodeType === 9) return event.type === "load" ? null : node.defaultView;
   if (node.nodeType !== 1 && node.nodeType !== 3) return node.parentNode;
-  const slot = +_dom("assigned_slot", node._nid);
+  const slot = +_dom("event_slot", node._nid);
   return slot >= 0 ? _wrap(slot) : node.parentNode;
 }
 
@@ -49,9 +49,8 @@ function _dispatchWithShadowPath(target, event) {
   function invoke(entry, capture) {
     event.target = entry.target;
     if (related !== undefined) event.relatedTarget = entry.related;
-    event._inShadowTree = entry.scopes.length !== 0;
     visiblePath.current = entry;
-    _domEventInvoke(entry.node, event, capture, entry.atTarget ? 2 : capture ? 1 : 3);
+    _domEventInvoke(entry.node, event, capture, entry.atTarget ? 2 : capture ? 1 : 3, entry.scopes.length !== 0);
   }
 
   event._dispatching = true;

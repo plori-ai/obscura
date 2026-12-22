@@ -29,6 +29,10 @@ mod webgl;
 #[cfg(test)]
 #[cfg(feature = "browser")]
 mod indexed_db_tests;
+#[cfg(all(test, feature = "render"))]
+mod namespaced_attribute_tests;
+#[cfg(all(test, feature = "render"))]
+mod inner_text_tests;
 #[cfg(test)]
 mod webcrypto_tests;
 
@@ -40,11 +44,14 @@ pub fn v8_version() -> &'static str {
     deno_core::v8::V8::get_version()
 }
 
-// Screenshot rasterization (PNG bytes) from the render layer. Available when the
-// render feature (which enables obscura-render/paint) is compiled in.
+// Screenshot rasterization (PNG bytes and straight RGBA buffers) from the
+// render layer. Available when the render feature (which enables
+// obscura-render/paint) is compiled in.
 #[cfg(feature = "render")]
 pub use obscura_render::{
-    damage, frame_stats, recording, Pixmap, VideoLayers, configure_font_directories, screenshot_png, screenshot_png_scrolled,
+    damage, frame_stats, recording, Pixmap, VideoLayers, configure_font_directories,
+    paint_dom_scrolled_at_animation_time_with_surface_color_and_resources, pixmap_into_rgba,
+    screenshot_png, screenshot_png_scrolled,
     screenshot_png_scrolled_at_animation_time,
     screenshot_png_scrolled_at_animation_time_with_surface_color,
     screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources,
@@ -52,3 +59,6 @@ pub use obscura_render::{
     CaptureError, CaptureRegion, Rect, CssMediaType, ImageRequestProfile, RenderResourceCache,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,
 };
+
+#[cfg(feature = "render")]
+pub use obscura_render::dom::document_may_use_font_families;

@@ -20,6 +20,8 @@ stealth = ["browser", "obscura-net/stealth"]
 # (getBoundingClientRect, elementFromPoint, offset*), and with paint enabled,
 # rasterizes screenshots. Off by default so the scraping build stays lean.
 render = ["dep:obscura-render", "obscura-render/paint"]
+# Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
+native-webgl = ["render", "dep:obscura-webgl"]
 
 [build-dependencies]
 deno_core = "0.412"
@@ -67,3 +69,6 @@ obscura-render = { workspace = true, default-features = false, optional = true }
 web-audio-api = { version = "=1.8.0", path = "../../vendor/web-audio-api", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }
 encoding_rs = { version = "0.8", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+obscura-webgl = { path = "../obscura-webgl", optional = true }

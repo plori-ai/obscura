@@ -188,7 +188,6 @@
     [HTMLBodyElement, {text: legacyString, link: legacyString, vLink: legacyString, aLink: legacyString,
       bgColor: legacyString, background: string}],
     [HTMLButtonElement, {...control, commandForElement: [reference, 'commandfor'], value: string, type: keywords('submit reset button', 'submit')}],
-    [HTMLCanvasElement, {width: integer({fallback: 300}), height: integer({fallback: 150})}],
     [HTMLDataElement, {value: string}],
     [HTMLDetailsElement, {name: string, open: boolean}],
     [HTMLDialogElement, {open: boolean, closedBy: keywords('any closerequest none')}],

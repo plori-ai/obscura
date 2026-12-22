@@ -49,7 +49,7 @@ pub(crate) fn forced_lines(tree: &DomTree, run: &[NodeId], styles: &HashMap<Node
         while !pieces.is_empty() {
             let index = if start { 0 } else { pieces.len() - 1 };
             match &mut pieces[index] {
-                Piece::Atom(id) if tree.with_node(*id, |n| matches!(&n.data, obscura_dom::tree::NodeData::Text { contents } if contents.trim().is_empty())).unwrap_or(false) => { pieces.remove(index); }
+                Piece::Atom(id) if tree.with_node(*id, |n| matches!(&n.data, obscura_dom::tree::NodeData::Text { contents } if crate::dom::is_css_blank(contents))).unwrap_or(false) => { pieces.remove(index); }
                 Piece::Inline { children, .. } => { trim(tree, children, start); return false; }
                 _ => return false,
             }

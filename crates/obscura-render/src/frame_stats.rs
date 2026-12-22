@@ -629,14 +629,19 @@ impl super::RenderResourceCache {
         for key in &self.order {
             if let Some(entry) = self.entries.get(key) {
                 let input = match entry {
-                    CachedResource::Bytes { bytes, decoded, version, .. } => CachedResource::Bytes {
+                    CachedResource::Bytes { bytes, decoded, version, font_response, decoded_font, .. } => CachedResource::Bytes {
                         version: *version,
                         bytes: bytes.clone(),
+                        font_response: *font_response,
+                        decoded_font: decoded_font.clone(),
                         intrinsic: Default::default(),
                         static_raster: Default::default(),
                         decoded: decoded.clone(),
                     },
-                    CachedResource::Missing(at) => CachedResource::Missing(*at),
+                    CachedResource::Missing { since, font_response } => CachedResource::Missing {
+                        since: *since,
+                        font_response: *font_response,
+                    },
                 };
                 fresh.entries.insert(key.clone(), input);
                 fresh.order.push_back(key.clone());

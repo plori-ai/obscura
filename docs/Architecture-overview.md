@@ -1,4 +1,4 @@
-Obscura is a workspace of ten crates.
+Obscura is a workspace of eleven crates.
 
 ```
 obscura-cli       CLI entry point. fetch, serve, scrape, mcp.
@@ -10,6 +10,7 @@ obscura-net       HTTP client, stealth client, cookie jar, robots cache, tracker
 obscura-ssrf      Shared URL and IP-address validation for request policies.
 obscura-mcp       Model Context Protocol server.
 obscura-render    CSS cascade, retained layout, text shaping, and CPU paint.
+obscura-webgl     Opt-in Linux WebGL 1 helper and bounded graphics protocol.
 obscura           Embeddable Rust library API (Browser, Page, Element, CookieStore).
 ```
 
@@ -64,6 +65,11 @@ retained glyph clusters for each selected text node. The first range read
 indexes its inline formatting context. Later reads use that index until layout
 or inline positioning changes. The range binding also includes selected
 element boxes and unions the viewport rectangles for `getBoundingClientRect()`.
+
+With the `native-webgl` feature and `OBSCURA_WEBGL_ENABLE=1`, a canvas can
+start a sandboxed `obscura-webgl-helper` on demand. The helper presents pixels
+back to the canvas backing surface; `obscura-render` paints those pixels with
+the rest of the page. Standard builds do not start or package this helper.
 
 Grid and table track sizing stops redistribution when floating-point rounding
 leaves both the track increases and remaining space unchanged. Reaching a
