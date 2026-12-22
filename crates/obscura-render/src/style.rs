@@ -759,7 +759,12 @@ fn is_paint_only_property(name: &str) -> bool {
 /// still force an exact render. Comparing every other declaration in source
 /// order keeps shorthands, custom properties, priorities, and duplicate
 /// declarations conservative without maintaining a second CSS cascade.
-pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<&str>) -> bool {
+/// `same_faces` compares two `font-family` values.
+pub(crate) fn inline_style_change_preserves_box_metrics(
+    old: Option<&str>,
+    new: Option<&str>,
+    same_faces: impl Fn(&str, &str) -> bool,
+) -> bool {
     fn next_layout_declaration<'a>(
         declarations: &mut impl Iterator<Item = &'a str>,
     ) -> Option<(&'a str, &'a str)> {
@@ -784,7 +789,9 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
             next_layout_declaration(&mut new),
         ) {
             (Some((old_name, old_value)), Some((new_name, new_value)))
-                if old_name.eq_ignore_ascii_case(new_name) && old_value == new_value => {}
+                if old_name.eq_ignore_ascii_case(new_name)
+                    && (old_value == new_value
+                        || old_name.eq_ignore_ascii_case("font-family") && same_faces(old_value, new_value)) => {}
             (None, None) => return true,
             _ => return false,
         }
@@ -9985,7 +9992,7 @@ mod tests {
             ("opacity:0.5;color:red", "opacity:0.9;color:blue"),
         ] {
             assert!(
-                inline_style_change_preserves_box_metrics(Some(old), Some(new)),
+                inline_style_change_preserves_box_metrics(Some(old), Some(new), |_, _| false),
                 "{old} -> {new} changed only paint, but was treated as layout"
             );
         }
@@ -10001,7 +10008,7 @@ mod tests {
             ("visibility:visible", "visibility:collapse"),
         ] {
             assert!(
-                !inline_style_change_preserves_box_metrics(Some(old), Some(new)),
+                !inline_style_change_preserves_box_metrics(Some(old), Some(new), |_, _| false),
                 "{old} -> {new} can change box metrics, but was treated as paint-only"
             );
         }
@@ -10011,11 +10018,13 @@ mod tests {
     fn transform_changes_still_preserve_box_metrics() {
         assert!(inline_style_change_preserves_box_metrics(
             Some("transform:translateX(1px)"),
-            Some("transform:translateX(2px)")
+            Some("transform:translateX(2px)"),
+            |_, _| false,
         ));
         assert!(inline_style_change_preserves_box_metrics(
             Some("-webkit-transform:translateX(1px)"),
-            Some("-webkit-transform:translateX(2px)")
+            Some("-webkit-transform:translateX(2px)"),
+            |_, _| false,
         ));
     }
 

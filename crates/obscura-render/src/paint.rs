@@ -1938,6 +1938,7 @@ pub struct PreparedRender {
     root_font_size: f32,
     base_url: Option<String>,
     has_dynamic_fonts: bool,
+    declared_font_families: HashSet<String>,
     content_size: (f32, f32),
     viewport_fixed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     sticky: crate::StickyLayout,
@@ -1964,6 +1965,16 @@ fn hit_ancestors(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 }
 
 impl PreparedRender {
+    /// Whether an inline style edit leaves box metrics intact. Pages detect installed
+    /// fonts by naming one family after another and reading the width each time, so a
+    /// `font-family` edit that selects the same faces must not lay the document out again.
+    pub fn inline_style_change_preserves_box_metrics(&self, old: Option<&str>, new: Option<&str>) -> bool {
+        crate::style::inline_style_change_preserves_box_metrics(old, new, |old, new| {
+            let usable = |stack| self.layout.text_engine.usable_families(stack, &self.declared_font_families);
+            usable(old).is_some_and(|old| usable(new) == Some(old))
+        })
+    }
+
     pub fn font_x_height(&self, id: obscura_dom::tree::NodeId) -> Option<f32> {
         self.layout.styles.get(&id).map(|style| self.layout.text_engine.x_height(style))
     }
@@ -4827,6 +4838,8 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         root_font_size,
         base_url: base_url.map(str::to_string),
         has_dynamic_fonts: !dynamic_fonts.is_empty(),
+        declared_font_families: sources.rules.iter().filter_map(|rule| rule.family.as_deref())
+            .map(|family| family.trim().trim_matches(['\'', '"']).to_lowercase()).collect(),
         content_size: derived.content_size,
         viewport_fixed: derived.viewport_fixed,
         sticky: derived.sticky,

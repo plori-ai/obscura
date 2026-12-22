@@ -2173,6 +2173,22 @@ fn face_glyph_rendering(
 }
 
 impl TextEngine {
+    /// The families of `stack` that text can use, in order. None when the value may
+    /// not be a plain family list, or names a family that the page declares itself.
+    pub(crate) fn usable_families(&self, stack: &str, declared: &HashSet<String>) -> Option<Vec<(String, bool)>> {
+        let mut families = font_family_list(stack);
+        if families.is_empty() || families.iter().any(|(name, quoted)| declared.contains(name)
+            || !quoted && matches!(name.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"))
+        {
+            return None;
+        }
+        families.retain(|(name, quoted)| platform_fonts::key(name, *quoted).is_some()
+            || self.loaded_families.contains_key(name)
+            || bundled_family(name, *quoted).is_some()
+            || !platform_fonts::named_faces(name).is_empty());
+        Some(families)
+    }
+
     pub(crate) fn ensure_named_families<'a>(&mut self, stacks: impl IntoIterator<Item = &'a str>) {
         let mut stacks = stacks.into_iter().peekable();
         if stacks.peek().is_none() { return; }

@@ -19593,6 +19593,42 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn naming_an_absent_font_keeps_box_metrics() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(
+            r#"<style>@font-face { font-family: Declared; src: url(https://example.test/a.woff2) }</style>
+            <div style="font-family:monospace"><span id="probe" style="font-size:72px;font-family:'Absent A'">mmmmlli</span></div>"#,
+        ));
+        rt.set_viewport(800.0, 600.0);
+        rt.run_page_init();
+        let mut measure = |family: &str| {
+            let width = rt.evaluate(&format!(
+                "(() => {{ const p = document.getElementById('probe'); p.style.fontFamily = {family:?}; return p.offsetWidth; }})()"
+            )).unwrap().as_f64().unwrap();
+            let reused = !rt.state.borrow().pending_style_mutations.is_empty();
+            (width, reused)
+        };
+        let (serif, _) = measure("'Absent A'");
+        assert_eq!(measure("'Absent B'"), (serif, true));
+        assert_eq!(measure("'Absent C', Absent D"), (serif, true));
+
+        let (mono, reused) = measure("'Absent B', monospace");
+        assert!(!reused && mono != serif);
+        assert_eq!(measure("'Absent C', monospace"), (mono, true));
+        // The generic keyword is not the family with that name.
+        assert!(!measure("'Absent C', 'monospace'").1);
+        // The page can still load this face.
+        assert!(!measure("Declared").1);
+        assert!(!measure("'Absent A'").1);
+        // These take the family of the parent.
+        for inherited in ["inherit", "unset"] {
+            assert_eq!(measure(inherited), (mono, false), "{inherited}");
+            assert_eq!(measure("'Absent A'"), (serif, false));
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn transform_only_writes_retain_untransformed_cssom_box_metrics() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html(

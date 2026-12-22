@@ -12532,18 +12532,18 @@ fn ensure_prepared_box_metrics(
         .map(|dom| dom.ancestors(target))
         .unwrap_or_default();
     let paint_only_inline_styles = !state.pending_style_mutations.is_empty()
-        && state.pending_style_mutations.iter().all(|mutation| {
+        && state.prepared_render.as_ref().is_some_and(|prepared| state.pending_style_mutations.iter().all(|mutation| {
             matches!(
                 mutation,
                 obscura_render::RetainedStyleMutation::Attribute(attribute)
                     if attribute.name.eq_ignore_ascii_case("style")
                         && !target_ancestors.contains(&attribute.node)
-                        && obscura_render::style::inline_style_change_preserves_box_metrics(
+                        && prepared.inline_style_change_preserves_box_metrics(
                             attribute.old_value.as_deref(),
                             attribute.new_value.as_deref(),
                         )
             )
-        });
+        }));
     let reusable = (!state.animation_timeline.has_pending_start_candidates()
         || paint_only_inline_styles)
         && state.prepared_render.as_ref().is_some_and(|prepared| {
