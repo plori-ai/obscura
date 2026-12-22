@@ -5687,19 +5687,12 @@ fn intercept_fulfill_result(
 }
 
 #[cfg(feature = "browser")]
+#[derive(Default)]
 struct RedirectHopOverrides {
     url: Option<String>,
     method: Option<String>,
     headers: Option<HashMap<String, String>>,
     body: Option<Vec<u8>>,
-    intercepted: bool,
-}
-
-#[cfg(feature = "browser")]
-impl RedirectHopOverrides {
-    fn none(intercepted: bool) -> Self {
-        Self { url: None, method: None, headers: None, body: None, intercepted }
-    }
 }
 
 #[cfg(feature = "browser")]
@@ -5743,13 +5736,13 @@ async fn intercept_redirect_hop(
     network_guard: &mut FetchNetworkGuard,
 ) -> RedirectHopOutcome {
     let Some(tx) = intercept_tx else {
-        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::default());
     };
     let cdp_type = if resource_type_name == "Fetch" { "XHR" } else { resource_type_name };
     if !should_intercept_url(intercept_enabled, intercept_patterns, next_url.as_str())
         || !matches_cdp_request_patterns(cdp_patterns, next_url.as_str(), cdp_type)
     {
-        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::default());
     }
     let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
     let intercepted = InterceptedRequest {
@@ -5765,7 +5758,7 @@ async fn intercept_redirect_hop(
         resolver: resolve_tx,
     };
     if tx.send(intercepted).is_err() {
-        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::default());
     }
     if let Some(event) = network_guard.event.as_mut() {
         event.intercepted = true;
@@ -5843,11 +5836,10 @@ async fn intercept_redirect_hop(
                 method,
                 headers,
                 body,
-                intercepted: true,
             })
         }
         Ok(InterceptResolution::ContinueResponse { .. } | InterceptResolution::FulfillResponse { .. }) | Err(_) =>
-            RedirectHopOutcome::Proceed(RedirectHopOverrides::none(true)),
+            RedirectHopOutcome::Proceed(RedirectHopOverrides::default()),
     }
 }
 
@@ -6775,9 +6767,6 @@ async fn fetch_url_inner(
             RedirectHopOutcome::Respond(body) => return Ok(body),
             RedirectHopOutcome::Proceed(overrides) => overrides,
         };
-        if overrides.intercepted {
-            if let Some(event) = &mut network_guard.event { event.intercepted = true; }
-        }
         sanitize_intercepted_redirect_headers(&base, &overrides, &mut current_headers);
         current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
         if let Some(method) = overrides.method {
