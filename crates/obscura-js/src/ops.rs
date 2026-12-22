@@ -6081,6 +6081,7 @@ async fn fetch_url_inner(
             raw_intercept_tx,
             intercept_enabled,
             intercept_url_patterns,
+            cdp_request_patterns,
             gs.intercept_page_id.clone(),
             request_id,
             proxy_url,
@@ -6775,7 +6776,7 @@ async fn fetch_url_inner(
             RedirectHopOutcome::Proceed(overrides) => overrides,
         };
         if overrides.intercepted {
-            was_intercepted = true;
+            if let Some(event) = &mut network_guard.event { event.intercepted = true; }
         }
         sanitize_intercepted_redirect_headers(&base, &overrides, &mut current_headers);
         current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
@@ -13213,6 +13214,11 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
         return String::new();
     }
     let mut gs = HiddenGeometry::for_node(&mut gs, nid);
+    let sticky = if gs.prepared_render.as_ref().is_some_and(|prepared| prepared.sticky_layout().affects(nid))
+        && ensure_resolved_scroll_for_geometry(&mut gs).is_some() {
+        gs.prepared_render.as_ref().zip(gs.resolved_scroll.as_ref())
+            .map(|(prepared, (_, scroll))| prepared.sticky_offset(nid, scroll)).unwrap_or_default()
+    } else { (0., 0.) };
     let prepared = gs.prepared_render.as_ref().unwrap();
     let Some((client_width, client_height)) = prepared.client_size(nid) else {
         return String::new();
@@ -13225,10 +13231,6 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
     let size = fragments.and_then(|f| bounds_of_fragments(f))
         .map(|bounds| (bounds.width, bounds.height)).or_else(|| prepared.border_size(nid));
     let Some((offset_width, offset_height)) = size else { return String::new(); };
-    let sticky = if prepared.sticky_layout().affects(nid) && ensure_resolved_scroll_for_geometry(&mut gs).is_some() {
-        gs.prepared_render.as_ref().zip(gs.resolved_scroll.as_ref())
-            .map(|(prepared, (_, scroll))| prepared.sticky_offset(nid, scroll)).unwrap_or_default()
-    } else { (0., 0.) };
     serde_json::json!({
         "layoutX": rect.x + sticky.0, "layoutY": rect.y + sticky.1,
         "clientWidth": client_width,
