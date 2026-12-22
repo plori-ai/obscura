@@ -374,8 +374,22 @@ static BASE_FONT_DATABASE: OnceLock<FontDatabase> = OnceLock::new();
 static EMOJI_FONT_DATABASE: OnceLock<FontDatabase> = OnceLock::new();
 static WEB_FONT_DATABASES: OnceLock<Mutex<VecDeque<Arc<CachedWebFontSet>>>> = OnceLock::new();
 static SYSTEM_FONT_DATABASE: OnceLock<cosmic_text::fontdb::Database> = OnceLock::new();
-static SYSTEM_OUTLINE_FONTS: OnceLock<Mutex<HashMap<cosmic_text::fontdb::ID, Arc<ab_glyph::FontVec>>>> = OnceLock::new();
-static SYSTEM_GLYPH_FONTS: OnceLock<Mutex<HashMap<char, Option<cosmic_text::fontdb::ID>>>> = OnceLock::new();
+static COMMON_FONT_DATABASE: OnceLock<cosmic_text::fontdb::Database> = OnceLock::new();
+static SYSTEM_OUTLINE_FONTS: OnceLock<Mutex<HashMap<SystemFace, Arc<ab_glyph::FontVec>>>> = OnceLock::new();
+static SYSTEM_GLYPH_FONTS: OnceLock<Mutex<HashMap<char, Option<SystemFace>>>> = OnceLock::new();
+
+/// A face ID is unique only within its own database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SystemFace {
+    common: bool,
+    id: cosmic_text::fontdb::ID,
+}
+
+impl SystemFace {
+    fn database(self) -> &'static cosmic_text::fontdb::Database {
+        if self.common { common_font_database() } else { system_font_database() }
+    }
+}
 
 // Private-use characters only have meaning in the author's chosen fonts.
 // Chromium does not ask system fallback to substitute an unrelated PUA glyph.
@@ -391,27 +405,44 @@ fn system_font_database() -> &'static cosmic_text::fontdb::Database {
     })
 }
 
+/// The platform's interface fonts. Reading every installed font takes seconds
+/// from a cold disk, and directory order can select a decorative face.
+fn common_font_database() -> &'static cosmic_text::fontdb::Database {
+    COMMON_FONT_DATABASE.get_or_init(|| {
+        let mut db = cosmic_text::fontdb::Database::new();
+        for file in platform_fonts::common_files() {
+            let _ = db.load_font_file(file);
+        }
+        db
+    })
+}
+
 fn face_covers(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID, ch: char) -> bool {
     db.with_face_data(id, |data, index| cosmic_text::ttf_parser::Face::parse(data, index).ok()
         .and_then(|font| font.glyph_index(ch)).is_some_and(|glyph| glyph.0 != 0)).unwrap_or(false)
 }
 
-fn system_font_id(ch: char) -> Option<cosmic_text::fontdb::ID> {
-    let db = system_font_database();
+fn system_font_face(ch: char) -> Option<SystemFace> {
     let matches = SYSTEM_GLYPH_FONTS.get_or_init(Default::default);
-    if let Some(id) = matches.lock().unwrap_or_else(|p| p.into_inner()).get(&ch).copied() { return id; }
-    let preferred = platform_fonts::glyph_file(ch).and_then(|(path, index)| db.faces().find_map(|face| {
-        let same_path = match &face.source {
-            cosmic_text::fontdb::Source::File(file) | cosmic_text::fontdb::Source::SharedFile(file, _) => file == &path,
-            _ => false,
-        };
-        (same_path && face.index == index && face_covers(db, face.id, ch)).then_some(face.id)
-    }));
-    let id = preferred.or_else(|| db.faces().find_map(|face| face_covers(db, face.id, ch).then_some(face.id)));
+    if let Some(face) = matches.lock().unwrap_or_else(|p| p.into_inner()).get(&ch).copied() { return face; }
+    let covering = |db: &cosmic_text::fontdb::Database|
+        db.faces().find_map(|face| face_covers(db, face.id, ch).then_some(face.id));
+    let face = covering(common_font_database()).map(|id| SystemFace { common: true, id }).or_else(|| {
+        let db = system_font_database();
+        if db.is_empty() { return None; }
+        let preferred = platform_fonts::glyph_file(ch).and_then(|(path, index)| db.faces().find_map(|face| {
+            let same_path = match &face.source {
+                cosmic_text::fontdb::Source::File(file) | cosmic_text::fontdb::Source::SharedFile(file, _) => file == &path,
+                _ => false,
+            };
+            (same_path && face.index == index && face_covers(db, face.id, ch)).then_some(face.id)
+        }));
+        preferred.or_else(|| covering(db)).map(|id| SystemFace { common: false, id })
+    });
     let mut matches = matches.lock().unwrap_or_else(|p| p.into_inner());
     if matches.len() >= 4096 { matches.clear(); }
-    matches.insert(ch, id);
-    id
+    matches.insert(ch, face);
+    face
 }
 
 /// The direct-text fallback is used by native controls and legacy word
@@ -420,15 +451,14 @@ pub(crate) fn system_outline_font(ch: char) -> Option<Arc<ab_glyph::FontVec>> {
     if ch.is_control() || ch.is_whitespace() || is_private_use(ch) || matches!(ch, '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}'
         | '\u{e0100}'..='\u{e01ef}') { return None; }
-    let id = system_font_id(ch)?;
-    let db = system_font_database();
+    let face = system_font_face(ch)?;
     let fonts = SYSTEM_OUTLINE_FONTS.get_or_init(Default::default);
     let mut fonts = fonts.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(font) = fonts.get(&id) { return Some(Arc::clone(font)); }
-    let font = db.with_face_data(id, |data, index| {
+    if let Some(font) = fonts.get(&face) { return Some(Arc::clone(font)); }
+    let font = face.database().with_face_data(face.id, |data, index| {
         ab_glyph::FontVec::try_from_vec_and_index(data.to_vec(), index).ok().map(Arc::new)
     }).flatten()?;
-    fonts.insert(id, Arc::clone(&font));
+    fonts.insert(face, Arc::clone(&font));
     Some(font)
 }
 
@@ -2207,22 +2237,21 @@ impl TextEngine {
         if candidates.is_empty() { return; }
         remove_supported_characters(self.font_system.db(), &mut candidates);
         if candidates.is_empty() { return; }
-        let system = system_font_database();
-        if system.faces().next().is_none() { return; }
         let mut db = self.font_system.db().clone();
         let mut known_ids: HashSet<_> = db.faces().map(|face| face.id).collect();
         // Add only faces needed by this page, in the host's preferred order.
         // Limit attempts for a page containing many unsupported code points.
         for _ in 0..128 {
             let Some(ch) = candidates.iter().min().copied() else { break };
-            let Some(id) = system_font_id(ch) else { candidates.remove(&ch); continue };
-            let Some(face) = system.face(id) else { candidates.remove(&ch); continue };
+            let Some(selected) = system_font_face(ch) else { candidates.remove(&ch); continue };
+            let system = selected.database();
+            let Some(face) = system.face(selected.id) else { candidates.remove(&ch); continue };
             db.push_face_info(face.clone());
             if let Some(new_id) = db.faces().map(|face| face.id).find(|id| !known_ids.contains(id)) {
                 known_ids.insert(new_id);
                 Arc::make_mut(&mut self.unnamed_face_ids).insert(new_id);
             }
-            system.with_face_data(id, |data, index| {
+            system.with_face_data(selected.id, |data, index| {
                 if let Ok(font) = cosmic_text::ttf_parser::Face::parse(data, index) {
                     candidates.retain(|candidate| font.glyph_index(*candidate).is_none_or(|glyph| glyph.0 == 0));
                 }
@@ -6314,12 +6343,12 @@ mod tests {
             db.load_font_data(SERIF_R.to_vec());
             db
         });
-        let preferred = system_font_id('Q').unwrap();
-        let other = db.faces().find(|face| face.id != preferred && face_covers(db, face.id, 'Q')).unwrap().id;
+        let preferred = system_font_face('Q').unwrap();
+        let other = db.faces().find(|face| (preferred.common || face.id != preferred.id) && face_covers(db, face.id, 'Q')).unwrap().id;
         let cached = db.with_face_data(other, |data, index|
             Arc::new(ab_glyph::FontVec::try_from_vec_and_index(data.to_vec(), index).unwrap())).unwrap();
         let cache = SYSTEM_OUTLINE_FONTS.get_or_init(Default::default);
-        cache.lock().unwrap().insert(other, cached.clone());
+        cache.lock().unwrap().insert(SystemFace { common: false, id: other }, cached.clone());
         let selected = system_outline_font('Q').unwrap();
         assert!(!Arc::ptr_eq(&selected, &cached));
         assert!(Arc::ptr_eq(&selected, &cache.lock().unwrap()[&preferred]));
@@ -8116,6 +8145,16 @@ gamma</div>"#,
         engine.finalize(item, (0.0, 0.0), 100.0, None);
         assert!(engine.items[item].buffer.layout_runs().flat_map(|run| run.glyphs.iter())
             .any(|glyph| glyph.glyph_id != 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn common_windows_faces_supply_east_asian_glyphs() {
+        for (ch, family) in [('雨', "Microsoft YaHei"), ('한', "Malgun Gothic")] {
+            let face = system_font_face(ch).unwrap();
+            assert!(face.common);
+            assert_eq!(face.database().face(face.id).unwrap().families[0].0, family);
+        }
     }
 
     #[test]

@@ -133,9 +133,21 @@ pub(super) fn glyph_file(ch: char) -> Option<(std::path::PathBuf, u32)> {
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 pub(super) fn glyph_file(_: char) -> Option<(std::path::PathBuf, u32)> { None }
 
+#[cfg(windows)]
+pub(super) fn common_files() -> Vec<std::path::PathBuf> {
+    let root = std::env::var_os("SYSTEMROOT").unwrap_or_else(|| r"C:\Windows".into());
+    let fonts = std::path::Path::new(&root).join("Fonts");
+    ["segoeui.ttf", "msyh.ttc", "msjh.ttc", "YuGothR.ttc", "malgun.ttf", "Nirmala.ttc", "Nirmala.ttf",
+        "LeelawUI.ttf", "ebrima.ttf", "gadugi.ttf", "seguisym.ttf"].map(|file| fonts.join(file)).into()
+}
+
+#[cfg(not(windows))]
+pub(super) fn common_files() -> Vec<std::path::PathBuf> { Vec::new() }
+
 pub(super) fn character_face(ch: char) -> Option<cosmic_text::fontdb::FaceInfo> {
     if !super::is_system_fallback_candidate(ch) { return None; }
-    super::system_font_database().face(super::system_font_id(ch)?).cloned()
+    let face = super::system_font_face(ch)?;
+    face.database().face(face.id).cloned()
 }
 
 pub(super) fn use_bundled_emoji() -> bool {
@@ -445,8 +457,9 @@ fn svg_system_face(
     type Sources = HashMap<PathBuf, Arc<Vec<u8>>>;
     static SOURCES: OnceLock<Mutex<Sources>> = OnceLock::new();
 
-    let db = super::system_font_database();
-    let (source, index) = db.face_source(super::system_font_id(ch)?)?;
+    let face = super::system_font_face(ch)?;
+    let db = face.database();
+    let (source, index) = db.face_source(face.id)?;
     let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = match source {
         Source::Binary(bytes) | Source::SharedFile(_, bytes) => bytes,
         Source::File(path) => {
