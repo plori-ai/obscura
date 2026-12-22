@@ -7515,7 +7515,9 @@ mod tests {
                     .query_selector_all(r#"link[rel~="stylesheet"]"#)
                     .expect("valid selector");
                 let lid = links[index];
-                let _ = dom.replace_external_stylesheet(lid, css.to_string(), origin_clean);
+                let css = url::Url::parse(response_url)
+                    .map_or_else(|_| css.to_string(), |base| rebase_css_urls(css, &base));
+                let _ = dom.replace_external_stylesheet(lid, css, origin_clean);
                 lid.index() as usize
             })
             .expect("live DOM");

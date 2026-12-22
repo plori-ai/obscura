@@ -962,6 +962,26 @@ async fn radio_release_selects_only_the_target_in_its_group() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn svg_marks_are_hit_on_a_page_with_a_frame() {
+    let (mut ctx, sid) = setup().await;
+    evaluate(&mut ctx, 2, r#"(() => {
+        document.body.innerHTML = '<svg style="vertical-align:top" width="200" height="100"><rect id="a" width="80" height="80"/><rect id="b" x="100" width="80" height="80"/></svg><iframe srcdoc="<p>side</p>"></iframe>';
+        globalThis.hit = '';
+        document.addEventListener('mousedown', e => { hit = e.target.id; });
+    })()"#, &sid).await;
+    let mut tree = Value::Null;
+    for _ in 0..30 {
+        ctx.get_session_page_mut(&Some(sid.clone())).unwrap().settle(100).await;
+        tree = cdp(&mut ctx, 3, "Page.getFrameTree", json!({}), &sid).await;
+        if tree["frameTree"]["childFrames"][0].is_object() { break; }
+    }
+    assert!(tree["frameTree"]["childFrames"][0].is_object());
+    cdp(&mut ctx, 4, "Input.dispatchMouseEvent",
+        json!({"type": "mousePressed", "x": 130, "y": 30, "button": "left"}), &sid).await;
+    assert_eq!(evaluate(&mut ctx, 5, "hit", &sid).await["result"]["value"], "b");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn moving_between_svg_marks_crosses_only_changed_boundaries() {
     let (mut ctx, sid) = setup().await;
     evaluate(&mut ctx, 2, r#"(() => {

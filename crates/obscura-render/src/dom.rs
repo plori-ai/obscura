@@ -5206,7 +5206,7 @@ pub fn computed_style_without_layout(
 }
 
 /// Only CSS white space collapses; `str::trim` also removes a no-break space.
-fn is_css_blank(text: &str) -> bool {
+pub(crate) fn is_css_blank(text: &str) -> bool {
     text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
 }
 
@@ -15989,7 +15989,7 @@ fn build_mixed_block(
                 let is_whitespace_text = |cid: NodeId| {
                     tree.borrow_node(cid).map_or(false, |node| {
                         matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
-                            && tree.text_content(cid).trim().is_empty()
+                            && is_css_blank(&tree.text_content(cid))
                     })
                 };
                 let start = run
@@ -17205,7 +17205,7 @@ fn build_children_with_float_zone(
                 continue;
             }
             let is_whitespace = tree.borrow_node(cid).map_or(false, |node| {
-                !node.is_element() && tree.text_content(cid).trim().is_empty()
+                !node.is_element() && is_css_blank(&tree.text_content(cid))
             });
             if is_whitespace {
                 if has_flow_content && pending_whitespace.is_none() {

@@ -25317,13 +25317,23 @@ function _retargetPointHit(hit, root) {
   return null;
 }
 
+// Layout reports an SVG document as one box; its shapes are hit by geometry.
+function _svgPointHit(hit, x, y) {
+  const root = hit instanceof SVGSVGElement ? hit : hit?.closest?.('foreignObject')?.ownerSVGElement;
+  return root ? _svgHits(root, x, y)[0] || root : hit;
+}
+Object.defineProperty(_host, '__obscura_nodeAtPoint', {
+  value(nid, x, y) { return _svgPointHit(_wrapEl(nid), x, y); },
+});
+
 Object.defineProperty(_host, '__obscura_deepElementFromPoint', {
   value(x, y) {
     if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y) ||
         x < 0 || y < 0 || x > innerWidth || y > innerHeight ||
         typeof __obscuraCore.ops.op_layout_hit_test !== 'function') return null;
+    if (__obscuraCore.ops.op_view_captured_elements(_realmFrameId)) return document.documentElement;
     const nid = __obscuraCore.ops.op_layout_hit_test(x, y, _realmFrameId);
-    return nid >= 0 ? _wrapEl(nid) : null;
+    return nid >= 0 ? _host.__obscura_nodeAtPoint(nid, x, y) : null;
   },
 });
 
@@ -25353,9 +25363,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
         var hit = _retargetPointHit(_wrapEl(hitNid), this);
         if (!hit) return null;
         if (hit === this.documentElement && this.compatMode === "BackCompat" && this.body) return this.body;
-        const root = hit instanceof SVGSVGElement ? hit : hit.closest?.('foreignObject')?.ownerSVGElement;
-        if (root) return _svgHits(root,x,y)[0] || root;
-        return hit;
+        return _svgPointHit(hit, x, y);
       }
       // The root canvas still belongs to the document when no descendant box
       // is hit. Preserve the long-standing in-viewport fallback used by pages
@@ -25470,7 +25478,7 @@ Object.defineProperty(_host, '__obscura_inputElementFromPoint', {
     }
     if (nativeId !== undefined) {
       if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
-      const hit = nativeId === null ? null : _wrapEl(nativeId);
+      const hit = nativeId === null ? null : _host.__obscura_nodeAtPoint(nativeId, x, y);
       return !hit || hit === document.documentElement ? document.body || document.documentElement : hit;
     }
     const hit = _host.__obscura_deepElementFromPoint(x, y);

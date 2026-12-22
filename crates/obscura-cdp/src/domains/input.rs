@@ -190,7 +190,7 @@ async fn handle_with_hit_source(
                     format!("_host.__obscura_inputElementFromPoint({x},{y},{id})")
                 }
                 (Some(_), _, _) => node.map_or_else(|| "null".into(), |id|
-                    format!("_host._wrap({})", id.raw())),
+                    format!("_host.__obscura_nodeAtPoint({},{x},{y})", id.raw())),
             };
             let js = page.js.as_mut().ok_or("No JS runtime")?;
             if let Some(previous) = previous_press.filter(|previous| *previous != frame) {
