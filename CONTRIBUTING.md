@@ -97,6 +97,11 @@ OBSCURA_BIN="$PWD/target/release/obscura" \
 
 The runner serves local fixtures. All 33 stages must pass.
 
+Upstream's fingerprint stage expects a Windows browser in Berlin. This fork
+reports the host it runs on, so apply `scripts/ci/obstacle-course.patch` to the
+`obscura-benchmark` checkout first. The patched stage checks that the platform,
+language and time zone agree with the user agent.
+
 ## Rendering changes
 
 The native renderer is shared by every capture surface:
