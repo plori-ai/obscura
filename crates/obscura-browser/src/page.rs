@@ -15109,6 +15109,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "render")]
     #[test]
     fn readable_linked_faces_follow_stylesheet_lifetime_in_document_fonts() {
         let mut rt = obscura_js::runtime::ObscuraJsRuntime::new();

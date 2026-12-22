@@ -22609,8 +22609,10 @@ mod tests {
             ctx.fill();
             return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
         })()"#).unwrap();
-        // The diagonal clip edge crosses pixel (1, 0) and covers 11/12 of it.
-        assert_eq!(result, serde_json::json!([[240, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
+        // The diagonal clip edge crosses pixel (1, 0) and covers 11/12 of it. Only the
+        // render build antialiases a clip.
+        let edge = if cfg!(feature = "render") { 240 } else { 255 };
+        assert_eq!(result, serde_json::json!([[edge, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
     }
 
     #[cfg(feature = "render")]
