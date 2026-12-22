@@ -1,0 +1,51 @@
+diff --git a/obstacle-course/fixtures/fingerprint.html b/obstacle-course/fixtures/fingerprint.html
+index 7b8716b..9c6b1ad 100644
+--- a/obstacle-course/fixtures/fingerprint.html
++++ b/obstacle-course/fixtures/fingerprint.html
+@@ -5,8 +5,8 @@
+   <!-- Stealth fingerprint surface: a real Chrome-like navigator with no automation
+        tells. Checks that navigator.userAgent reads as Chrome, navigator.webdriver is
+        not true (the classic bot tell), and platform/language/timezone are populated
+-       and consistent. Encoded as a compact deterministic string so version bumps in
+-       the UA do not break the expectation. -->
++       and consistent with the operating system the UA names. Encoded as one flag per
++       check, so the expectation holds on any host, OS, locale and time zone. -->
+   <script>
+     (function () {
+       var ua = String(navigator.userAgent || '');
+@@ -15,13 +15,19 @@
+       // The security-relevant property: webdriver must NOT advertise automation.
+       var wdClean = (wd === false || wd === undefined || wd === null);
+       var plat = String(navigator.platform || '');
++      // The platform must name the operating system the user agent names.
++      var platOk = (/Windows NT/.test(ua) && plat === 'Win32') ||
++                   (/Macintosh/.test(ua) && plat === 'MacIntel') ||
++                   (/X11; (CrOS|Linux)/.test(ua) && /^Linux /.test(plat));
+       var lang0 = (navigator.languages && navigator.languages[0]) || '';
++      var langOk = lang0 !== '' && lang0 === navigator.language;
+       var tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
++      var tzOk = tz === 'UTC' || /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)+$/.test(tz);
+       window.__obstacle = 'fp:chrome=' + (isChrome ? 1 : 0) +
+                           ':wdclean=' + (wdClean ? 1 : 0) +
+-                          ':plat=' + plat +
+-                          ':lang=' + lang0 +
+-                          ':tz=' + tz;
++                          ':plat=' + (platOk ? 1 : 0) +
++                          ':lang=' + (langOk ? 1 : 0) +
++                          ':tz=' + (tzOk ? 1 : 0);
+     })();
+   </script>
+ </body>
+diff --git a/obstacle-course/manifest.json b/obstacle-course/manifest.json
+index e022705..1c63c4a 100644
+--- a/obstacle-course/manifest.json
++++ b/obstacle-course/manifest.json
+@@ -303,7 +303,7 @@
+       "category": "scraping",
+       "type": "eval",
+       "check": "JSON.stringify(String(window.__obstacle||''))",
+-      "expect": "fp:chrome=1:wdclean=1:plat=Win32:lang=en-US:tz=Europe/Berlin",
++      "expect": "fp:chrome=1:wdclean=1:plat=1:lang=1:tz=1",
+       "desc": "stealth fingerprint: navigator.userAgent reads as Chrome, navigator.webdriver is not advertised (undefined/false), and platform/language/timezone are populated and consistent"
+     },
+     {

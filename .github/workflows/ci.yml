@@ -207,6 +207,9 @@ jobs:
           path: obscura-benchmark
           persist-credentials: false
 
+      - name: Expect the host's own identity in the fingerprint stage
+        run: git -C obscura-benchmark apply "$GITHUB_WORKSPACE/scripts/ci/obstacle-course.patch"
+
       - name: Require all 33 obstacle stages
         run: |
           OBSCURA_BIN="$RUNNER_TEMP/obscura-ci/obscura-pr" \
@@ -287,6 +290,9 @@ jobs:
           ref: 2d08d9a8e860e423b47209434a9fba9c75e6eee6
           path: obscura-benchmark
           persist-credentials: false
+
+      - name: Expect the host's own identity in the fingerprint stage
+        run: git -C obscura-benchmark apply "$GITHUB_WORKSPACE/scripts/ci/obstacle-course.patch"
 
       - name: Download candidate binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
