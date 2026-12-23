@@ -1145,20 +1145,51 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
         r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
-            el.click();
-            return "ok";
+            return ({CLICK_ELEMENT})(el);
         }})()"#,
         sel = serde_json::to_string(&selector).unwrap()
     );
 
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
-    if result.as_str() == Some("error:element not found") {
-        Err(format!("Element not found: {selector}"))
-    } else {
-        state.settle_synthetic_navigation().await?;
-        Ok(format!("Clicked '{selector}'"))
+    let result = evaluate_input_action(state.page_mut(), &js)?;
+    let result = result.as_str().unwrap_or_default();
+    if result == "error:element not found" {
+        return Err(format!("Element not found: {selector}"));
     }
+    state.settle_synthetic_navigation().await?;
+    Ok(match result.strip_prefix("covered:") {
+        Some(cover) => format!("Clicked '{selector}' from script: {cover} covers it on screen"),
+        None => format!("Clicked '{selector}'"),
+    })
 }
+
+/// Clicks an element the way a person does: scroll it into view, then move, press and
+/// release the mouse at its centre through the same input path as CDP. Pages that load on
+/// scroll or listen for pointer events see both. An element without a box, or under
+/// another element, gets a script click, because agents rely on clicking hidden inputs;
+/// the covering element is returned so the caller can close it.
+const CLICK_ELEMENT: &str = r##"function(el) {
+    el.scrollIntoViewIfNeeded();
+    var r = el.getBoundingClientRect();
+    var left = Math.max(0, r.left), right = Math.min(innerWidth, r.right);
+    var top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+    if (left >= right || top >= bottom) { el.click(); return "ok"; }
+    var x = (left + right) / 2, y = (top + bottom) / 2;
+    var hit = _host.__obscura_deepElementFromPoint(x, y);
+    var inside = false;
+    for (var n = hit; n && !inside; n = n.parentNode || n.host) inside = n === el;
+    if (!inside) {
+        el.click();
+        if (!hit) return "ok";
+        var name = hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "");
+        var text = (hit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
+        return "covered:" + name + (text ? " \"" + text + "\"" : "");
+    }
+    var at = {x: x, y: y, button: "left", clickCount: 1};
+    _host.input(Object.assign({type: "mouseMoved", buttons: 0}, at), hit);
+    _host.input(Object.assign({type: "mousePressed", buttons: 1}, at), hit);
+    _host.input(Object.assign({type: "mouseReleased", buttons: 0}, at), hit);
+    return "ok";
+}"##;
 
 async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
@@ -1914,11 +1945,10 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
         let js = format!(r#"(function(){{
             var el = document.querySelector({sel});
             if (!el) return "error:not found";
-            el.click();
-            return "ok";
+            return ({CLICK_ELEMENT})(el);
         }})()"#, sel = serde_json::to_string(&sel).unwrap());
-        let result = evaluate_tool_script(state.page_mut(), &js)?;
-        if result.as_str() != Some("ok") {
+        let result = evaluate_input_action(state.page_mut(), &js)?;
+        if result.as_str() == Some("error:not found") {
             return Err(format!("Submit target not found: {sel}"));
         }
     }
@@ -2762,7 +2792,7 @@ mod tests {
     async fn interaction_exceptions_are_mcp_tool_errors() {
         let mut results = Vec::new();
         for (tool, arguments, setup) in [
-            ("browser_click", json!({"selector":"#action"}), "document.getElementById('action').click = function(){throw new Error('action failed')};"),
+            ("browser_click", json!({"selector":"#action"}), "var e = document.getElementById('action'); e.style.display = 'none'; e.click = function(){throw new Error('action failed')};"),
             ("browser_fill", json!({"selector":"#action", "value":"value"}), "document.querySelector = function(){throw new Error('action failed')};"),
             ("browser_select_option", json!({"selector":"#action", "value":"a"}), "Object.defineProperty(document.getElementById('action'), 'options', {get:function(){throw new Error('action failed')}});"),
             ("browser_press_key", json!({"selector":"#action", "key":"Enter"}), "document.getElementById('action').focus = function(){throw new Error('action failed')};"),
@@ -3561,6 +3591,49 @@ mod tests {
             }
         });
         (base, rx)
+    }
+
+    // A list that loads when its button is on screen, a control that listens for pointer
+    // events, a covered button and a hidden input: what a person's click does on each.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_uses_real_mouse_input() {
+        let html = r##"<body style="margin:0"><script>
+            var log = [];
+            addEventListener('scroll', function() { log.push('scroll'); });
+            </script>
+            <div style="height:3000px"></div>
+            <button id="low" style="width:100px;height:30px">Low</button>
+            <div style="position:relative;width:100px;height:30px">
+              <button id="under" style="position:absolute;width:100px;height:30px">Under</button>
+              <div id="popup" style="position:absolute;width:100px;height:30px;background:red">Survey</div>
+            </div>
+            <input type="checkbox" id="hidden" style="display:none">
+            <script>
+            var low = document.getElementById('low');
+            ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(t) {
+                low.addEventListener(t, function(e) { log.push(t + ':' + e.isTrusted); });
+            });
+            document.getElementById('under').addEventListener('click', function() { log.push('under'); });
+            </script></body>"##;
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&format!("data:text/html,{}", html.replace('#', "%23").replace('\n', " ")))
+            .await.unwrap();
+        let read = |state: &mut BrowserState| state.page_mut()
+            .evaluate_script("log.join(' ') + '|' + (scrollY > 0) + '|' + document.getElementById('hidden').checked")
+            .unwrap().as_str().unwrap().to_string();
+
+        tool_click(&json!({"selector": "#low"}), &mut state).await.unwrap();
+        let after = read(&mut state);
+        assert!(after.contains("pointerdown:true mousedown:true pointerup:true mouseup:true click:true"), "{after}");
+        assert!(after.contains("|true|"), "{after}");
+
+        let reply = tool_click(&json!({"selector": "#under"}), &mut state).await.unwrap();
+        assert!(reply.contains("div#popup \"Survey\" covers it"), "{reply}");
+        assert!(read(&mut state).contains("under"));
+
+        tool_click(&json!({"selector": "#hidden"}), &mut state).await.unwrap();
+        assert!(read(&mut state).ends_with("|true"));
     }
 
     #[tokio::test(flavor = "current_thread")]
