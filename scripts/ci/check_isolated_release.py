@@ -11,7 +11,7 @@ import zipfile
 
 def deny_sockets():
     # Run in a fresh child before exec. libseccomp resolves syscall numbers
-    # for both Linux architectures in the release matrix.
+    # for the host architecture.
     import ctypes as c
     import errno
     import socket
@@ -75,7 +75,9 @@ def check(name):
     print(f"### {name}\n")
     print("| Variant | Main executable (bytes) | Archive (bytes) |")
     print("| --- | ---: | ---: |")
-    for variant in ("default", "no-render", "isolated"):
+    for variant in ("default", "stealth", "isolated"):
+        if not (Path("dist") / variant).is_dir():
+            continue
         suffix = "" if variant == "default" else "-" + variant
         binary = "obscura-isolated" if variant == "isolated" else "obscura"
         size = (Path("dist") / variant / (binary + exe)).stat().st_size
