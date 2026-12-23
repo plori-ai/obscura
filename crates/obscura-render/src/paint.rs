@@ -1762,6 +1762,7 @@ pub struct CaptureRegion {
     pub height: f32,
     pub scale: f32,
     output_size: Option<(u32, u32)>,
+    device_scale: bool,
 }
 
 impl CaptureRegion {
@@ -1773,7 +1774,13 @@ impl CaptureRegion {
             height,
             scale,
             output_size: None,
+            device_scale: false,
         }
+    }
+
+    pub fn with_device_scale(mut self) -> Self {
+        self.device_scale = true;
+        self
     }
 
     /// Construct a region whose transport protocol has already resolved the
@@ -1795,6 +1802,7 @@ impl CaptureRegion {
             height,
             scale,
             output_size: Some((output_width, output_height)),
+            device_scale: false,
         }
     }
 }
@@ -5549,7 +5557,9 @@ impl CaptureRaster {
         let scale_matches_output =
             (output_width as f64 - f64::from(region.width) * f64::from(region.scale)).abs() <= 1.0
                 && (output_height as f64 - f64::from(region.height) * f64::from(region.scale)).abs() <= 1.0;
-        if different_size && scale_matches_output && native_raster_scale_supported(tree, layout, region.scale < 1.0) {
+        if different_size && scale_matches_output
+            && (region.device_scale && region.scale > 1.0 || native_raster_scale_supported(tree, layout, region.scale < 1.0))
+        {
             return Ok(Self { width: output_width, height: output_height, scale: region.scale, resample_to: None });
         }
         checked_capture_dimensions(region, true)?;
@@ -8295,7 +8305,7 @@ fn paint_laid_dom_scrolled(
         // painted individually. Its viewport is the CSS content box.
         if content_tag == "svg" {
             let geometry = InlineSvgViewport::new(style, &layout_box, (ox, oy), (surface.width, surface.height));
-            let svg_scale = if RasterSourceClass::Svg.retained() { raster_scale.max(1.) } else { 1. };
+            let svg_scale = raster_scale.max(1.);
             let draw_scale = raster_scale / svg_scale;
             let (svg_x, svg_y) = (geometry.origin.0 * svg_scale, geometry.origin.1 * svg_scale);
             let overflow_on_surface = replay.is_some() && geometry.overflow.is_some()
