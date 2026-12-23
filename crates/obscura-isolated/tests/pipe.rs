@@ -232,6 +232,28 @@ fn labels(snapshot: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn device_scale_resolves_half_pixel_svg_details_without_reflow() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load(r#"<body style="margin:0;overflow:hidden">
+        <svg width="80" height="40" style="display:block">
+          <g transform="translate(4 0)">
+            <rect x="0.5" width="0.5" height="20"/>
+            <text x="4" y="32" font-size="11">Total</text>
+          </g>
+        </svg>"#));
+    let labels = pipe.inspect()["text"].clone();
+    let original = pipe.capture();
+    pipe.ok(json!({"op":"scale","scale":2}));
+    let image = pipe.capture();
+    assert_eq!((image.width(), image.height()), (160, 80));
+    assert_eq!(pipe.inspect()["text"], labels);
+    let red = |x| image.pixel(x, 10).unwrap().red();
+    assert_eq!([red(8), red(9), red(10)], [255, 0, 255]);
+    pipe.ok(json!({"op":"scale","scale":1}));
+    assert_eq!(pipe.capture().data(), original.data());
+}
+
+#[test]
 fn inspect_transformed_svg_and_html_at_device_scale() {
     let mut pipe = Pipe::new();
     pipe.ok(json!({"op":"load","width":300,"height":160,"scale":2,"html":r#"

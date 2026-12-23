@@ -194,7 +194,7 @@ fn apply(
             capture.x = x;
             capture.y = y;
             let png = js
-                .screenshot_prepared_region(capture)
+                .screenshot_prepared_region(capture.with_device_scale())
                 .map_err(|_| "capture failed")?;
             return Ok(json!({"ok":true,"png":STANDARD.encode(png)}));
         }
