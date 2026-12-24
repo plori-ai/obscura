@@ -188,7 +188,7 @@ class BrowserTest(CommandTestCase):
     def test_check_finds_size_network_and_seek_order(self):
         self.append('<style>html{overflow:hidden}</style><div style="position:absolute;top:90px">Clipped</div>')
         result = self.command("check", self.page, "--width", "96", "--height", "64")
-        self.assertEqual(result, dict(ok=True, duration_s=2, fps=24, frames=48, findings=[]))
+        self.assertEqual(result, dict(ok=True, duration_s=2, fps=24, frames=48, findings=[], warnings=[]))
         self.append('<style>body{height:32px}</style>')
         small = self.command("check", self.page, "--width", "96", "--height", "64", status=1)
         self.assertEqual([f["code"] for f in small["findings"]], ["size_mismatch"])
@@ -786,6 +786,71 @@ class CommandErrors(CommandTestCase):
         self.assertFalse(Path("/proc",pidfile.read_text().strip()).exists())
         self.assertFalse((self.work/"out.mp4").exists())
         self.assertFalse(list(self.work.glob(".obscura-video-*")))
+
+class TextLayoutCheck(CommandTestCase):
+    STYLE = """<!doctype html><meta charset=utf-8><style>html,body{margin:0;width:1280px;height:720px;overflow:hidden;background:#fff}
+        div,svg{position:absolute}div{font:30px/40px sans-serif;white-space:nowrap}</style>"""
+
+    def warnings(self, body, script):
+        self.page.write_text(f"{self.STYLE}{body}<script>window.FPS=10;window.READY=Promise.resolve();{script}</script>")
+        result = self.command("check", self.page, "--width", "1280", "--height", "720")
+        self.assertEqual({w["code"] for w in result["warnings"]} - {"text_layout"}, set())
+        return result["warnings"]
+
+    def test_problems_name_the_text_the_place_and_the_time(self):
+        found = self.warnings("""
+            <div id=title style="left:1200px;top:20px">Cut by the frame</div>
+            <div id=clip style="left:40px;top:80px;width:60px;height:40px;overflow:hidden">Cut by its box</div>
+            <div id=under style="left:40px;top:160px">Under the caption</div>
+            <div id=caption style="left:0;top:182px;width:600px;height:60px;background:#222"></div>
+            <div id=one style="left:40px;top:300px">First label</div><div id=two style="left:80px;top:310px">Second label</div>
+            <div id=card style="left:700px;top:80px;width:100px;height:60px;border:3px solid #333"><div id=wide style="left:10px;top:8px">Wider than its card</div></div>
+            <svg style="left:700px;top:300px" width=400 height=100><rect id=pill x=140 y=20 width=120 height=50 rx=25 fill=#dfd stroke=#080 />
+            <text id=svg x=200 y=55 text-anchor=middle font-size=30>Open source</text></svg>
+            <div id=late style="left:40px;top:400px;width:60px;border:3px solid #333">Shown in the last seconds</div>
+            <div id=note style="left:700px;top:600px;font-size:12px">Fine print</div>""",
+            "window.DUR=6;window.seek=t=>{late.style.visibility=t<3?'hidden':'visible'};")
+        messages = [w["message"] for w in found]
+        for expected in [
+            r'"Cut by the frame" \(div#title\) is cut by the right edge \(\d+ px\) of the frame\. Seen from 0\.0 s to 5\.9 s\.',
+            r'"Cut by its box" \(div#clip\) is cut by the right edge \(\d+ px\) of div#clip, which hides its overflow\.',
+            r'"Under the caption" \(div#under\) is partly hidden: div#caption is painted over \d+ by \d+ px of it\.',
+            r'"Second label" \(div#two\) overlaps "First label" by \d+ px\.',
+            r'"Wider than its card" \(div#wide\) goes past the right edge \(\d+ px\) of its box, div#card\.',
+            r'"Open source" \(text#svg\) goes past the left edge \(\d+ px\) and the right edge \(\d+ px\) of its box, rect#pill\.',
+            r'Text smaller than 19 px is hard to read in a video: "Fine print" \(div#note, 12 px\)\.',
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(len([m for m in messages if re.match(expected, m)]), 1, messages)
+        late = [w for w in found if "div#late" in w["message"]]
+        self.assertEqual(len(late), 1, messages)
+        self.assertAlmostEqual(late[0]["time"], 3.2, delta=.3)
+        self.assertEqual(len(found), 8, messages)
+        self.assertRegex(messages[0], "is cut by")
+        self.assertIn("hard to read", messages[-1])
+
+    def test_motion_copies_and_hidden_text_give_no_warning(self):
+        found = self.warnings("""
+            <div id=old style="left:40px;top:20px">Old heading of a scene</div><div id=new style="left:40px;top:20px">New title that replaces it</div>
+            <div id=enter style="top:80px">Slides in from the left edge</div>
+            <div style="left:40px;top:140px;filter:blur(6px)">Glow copy</div><div style="left:40px;top:140px">Glow copy</div>
+            <div id=words style="left:40px;top:200px"></div>
+            <div style="left:40px;top:260px;color:#aaa">Typed command</div><div id=typed style="left:40px;top:260px"></div>
+            <div id=ticker style="top:320px">A ticker that crosses the whole frame and leaves it on the left</div>
+            <div style="left:700px;top:280px;width:560px;height:90px;background:#fff;z-index:2"><div style="left:0;top:20px">Front card</div></div>
+            <div style="left:710px;top:290px">Behind the front card</div>
+            <div style="left:700px;top:40px;width:400px;height:90px;border:3px solid #333;background:#eef"><div style="left:20px;top:20px">In the card</div>
+            <div style="right:-20px;top:-24px;background:#c00;color:#fff;border-radius:20px;padding:0 14px">New</div></div>
+            <svg style="left:700px;top:420px" width=400 height=100><rect x=5 y=5 width=380 height=80 rx=10 fill=#dfd stroke=#080 stroke-width=3 />
+            <text x=195 y=55 text-anchor=middle font-size=30>SVG label</text></svg>
+            <div id=next style="left:0;top:0;width:1280px;height:720px;background:#fff;z-index:3"><div style="left:60px;top:30px">Next scene</div></div>""",
+            """window.DUR=6;const text='Each spoken word has a span'.split(' ');window.seek=t=>{
+            const p=Math.min(1,Math.max(0,(t-2.8)/.5));old.style.opacity=1-p;document.getElementById('new').style.opacity=p;
+            enter.style.left=Math.min(40,t*400-500)+'px';ticker.style.left=1200-t*350+'px';
+            words.innerHTML=text.map((w,i)=>`<span style="background:${i===Math.floor(t)?'#ff0':'none'}">${w}</span>`).join(' ');
+            typed.textContent='Typed command'.slice(0,Math.round(t*4));next.style.display=t<4.5?'none':'block'};""")
+        self.assertEqual(found, [])
+
 
 class NetworkCheck(CommandTestCase):
     def check(self, status):
