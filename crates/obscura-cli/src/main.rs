@@ -23,6 +23,8 @@ mod video_media;
 mod video_check;
 #[cfg(feature = "render")]
 mod video_stills;
+#[cfg(feature = "render")]
+mod video_text;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};

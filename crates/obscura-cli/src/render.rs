@@ -8,7 +8,7 @@ use obscura_browser::{BrowserContext, CaptureRegion, FrameChange, FrameStage, Fr
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::{render_guard, video_check, video_media, video_output, video_stills};
+use crate::{render_guard, video_check, video_media, video_output, video_stills, video_text};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 pub enum Quality {
@@ -337,6 +337,19 @@ async fn page_command(
                 format!("Page check found {} issue(s).", found.len()),
             ));
         }
+        // The text layout does not depend on the pictures of the clips.
+        capture.clips.clear();
+        let mut text = video_text::TextLayout::default();
+        let started = Instant::now();
+        for index in video_text::sample_frames(total, fps) {
+            if started.elapsed() > video_text::BUDGET {
+                text.stop(index as f64 / fps);
+                break;
+            }
+            capture.frame(index, true).await?;
+            text.observe(index as f64 / fps, capture.session.page_mut());
+        }
+        fields["warnings"] = text.warnings().into();
         fields["ok"] = true.into();
         return Ok(fields.clone());
     }
@@ -518,7 +531,7 @@ async fn execute(args: RenderArgs) -> Outcome {
         return video_stills::run(&args.input, &sheet, &args.at);
     }
     let mut fields = if args.check {
-        json!({"duration_s":null,"fps":null,"frames":null,"findings":[]})
+        json!({"duration_s":null,"fps":null,"frames":null,"findings":[],"warnings":[]})
     } else {
         json!({})
     };
