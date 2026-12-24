@@ -110,7 +110,7 @@ An inline SVG with a fixed viewport can also reuse independent isolated groups a
 
 ## Command results
 
-The last line on stdout is JSON. Render success gives `ok`, `frames`, `duration_s`, `width`, `height`, `wall_s`, `out`, `out_bytes`, and `audio`. Stills success gives `ok`, `out`, and `times`. Stills require `ffprobe` and accept an ordered comma-separated `--at` list. By default the sheet contains eight images sampled at eighths of the video duration.
+The last line on stdout is JSON. Render success gives `ok`, `frames`, `duration_s`, `width`, `height`, `wall_s`, `out`, `out_bytes`, and `audio`. Stills success gives `ok`, `out`, and `times`. Stills require `ffprobe` and accept an ordered comma-separated `--at` list. By default the sheet contains eight images sampled at eighths of the video duration. Cells keep the size of the video or shrink together until the sheet has about 1.15 megapixels, so fewer times give larger cells.
 
 Check success gives `ok`, `duration_s`, `fps`, `frames`, and `findings`. Each finding has `code`, `message`, and, when the source position is known, `line`. The check scans inline styles and scripts and adjacent CSS and JavaScript files for transitions, animations, timers, wall clocks and unseeded randomness. It checks document size and compares repeated captures at the first and third quarters of the timeline in two orders. Two captures of one time must be identical in every pixel. The comparison is exact because the engine's capture of a time does not depend on the order of earlier seeks. Findings identify CSS transitions or animations, timers, wall clocks, unseeded randomness, network URLs, video elements, size mismatches, and nondeterministic pictures.
 

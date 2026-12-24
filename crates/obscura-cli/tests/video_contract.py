@@ -172,7 +172,8 @@ class BrowserTest(CommandTestCase):
         self.assertTrue(all(b > 230 and r < 10 for r, _, b in pixels[24:]))
         result = self.command("stills", "out.mp4")
         self.assertEqual(result, dict(ok=True, out="sheet.jpg", times=[i/4 for i in range(8)]))
-        self.assertEqual(self.streams("sheet.jpg")[0]["width"], 1280)
+        sheet, = self.streams("sheet.jpg")
+        self.assertEqual((sheet["width"], sheet["height"]), (192, 256))
         self.command("stills", "out.mp4", "--at", "1.99,0", "--out", "last-first.jpg")
 
     def test_draft_interval_uses_page_coordinates_and_absolute_time(self):
