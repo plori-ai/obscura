@@ -7,6 +7,7 @@ use obscura_js::{runtime::ObscuraJsRuntime, validate_capture_region, CaptureRegi
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -14,6 +15,10 @@ const MAX_HTML: usize = 8 * 1024 * 1024;
 const MAX_LOAD_LINE: usize = 6 * MAX_HTML + 1024; // Includes JSON unicode escaping.
 const MAX_CONTROL_LINE: usize = 4096;
 const COMMAND_BUDGET: Duration = Duration::from_secs(4);
+const BEAT: Duration = Duration::from_secs(2);
+const HANG_CHECK: Duration = Duration::from_secs(10);
+
+static ALIVE: AtomicBool = AtomicBool::new(false);
 const JS_BUDGET: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -233,12 +238,28 @@ fn reply(value: Value) -> Result<()> {
         .map_err(|_| "pipe closed")
 }
 
+// Backstop for hangs outside V8, including a stalled pipe. Two checks in a row
+// must miss the session, so that waking from system sleep does not count as one.
+fn exit_on_hang() {
+    let mut missed = 0;
+    while missed < 2 {
+        std::thread::sleep(HANG_CHECK);
+        missed = if ALIVE.swap(false, Ordering::Relaxed) {
+            0
+        } else {
+            missed + 1
+        };
+    }
+    std::process::exit(124);
+}
+
 async fn session() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::spawn(move || read_commands(tx));
     let Some(first) = rx.recv().await else {
         return Ok(());
     };
+    std::thread::spawn(exit_on_hang);
     let Command::Load {
         html,
         width,
@@ -264,9 +285,12 @@ async fn session() -> Result<()> {
     drop(html);
     reply(json!({"ok":true}))?;
     let mut idle = false;
+    let mut beat = tokio::time::interval(BEAT);
     loop {
+        ALIVE.store(true, Ordering::Relaxed);
         let next = tokio::select! {
             command = rx.recv() => command,
+            _ = beat.tick() => continue,
             turn = js.run_autonomous_event_loop_turn(), if !idle => {
                 idle = turn.map_err(|_| "event loop failed")?;
                 continue;
@@ -288,11 +312,6 @@ async fn session() -> Result<()> {
 }
 
 fn main() {
-    // Backstop for hangs outside V8, including a stalled pipe.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(15 * 60));
-        std::process::exit(124);
-    });
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
