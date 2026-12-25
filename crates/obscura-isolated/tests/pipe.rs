@@ -139,6 +139,34 @@ fn rejects_invalid_size_unrecognized_fields_and_second_document() {
 }
 
 #[test]
+fn open_documents_outlive_the_hang_check() {
+    let mut busy = Pipe::new();
+    busy.ok(load("<script>setInterval(()=>{},0)</script>"));
+    let mut quiet = Pipe::new();
+    quiet.ok(load("<p>quiet"));
+    std::thread::sleep(Duration::from_secs(35));
+    busy.capture();
+    quiet.capture();
+}
+
+#[test]
+fn stalled_pipe_ends_the_process() {
+    let mut pipe = Pipe::new();
+    pipe.ok(load("<p>stalled"));
+    let mut input = pipe.child.stdin.take().unwrap();
+    std::thread::spawn(move || while writeln!(input, r#"{{"op":"capture"}}"#).is_ok() {});
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = pipe.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "the process still runs");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(status.code(), Some(124));
+}
+
+#[test]
 fn truncated_command_at_eof_is_a_protocol_error() {
     let mut pipe = Pipe::new();
     let mut input = pipe.child.stdin.take().unwrap();
