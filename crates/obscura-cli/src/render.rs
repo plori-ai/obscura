@@ -45,6 +45,8 @@ pub struct RenderArgs {
     stills: bool,
     #[arg(long, help = "Check the page contract and seek order")]
     check: bool,
+    #[arg(long, requires = "check", help = "Inspect text layout on every frame, including one-frame changes")]
+    all_frames: bool,
     #[arg(
         long,
         requires = "stills",
@@ -339,6 +341,17 @@ async fn page_command(
         }
         // The text layout does not depend on the pictures of the clips.
         capture.clips.clear();
+        if args.all_frames {
+            let mut check = video_text::FrameCheck::default();
+            for index in 0..total {
+                let page = capture.session.seek_for_layout(index).await
+                    .map_err(|e| Failure::new("seek_failed", format!("frame {index}: {e:#}")))?;
+                if !check.observe(index, page) { break; }
+            }
+            check.finish(fields, fps);
+            fields["ok"] = true.into();
+            return Ok(fields.clone());
+        }
         let mut text = video_text::TextLayout::default();
         let started = Instant::now();
         for index in video_text::sample_frames(total, fps) {

@@ -1,6 +1,6 @@
 // Finds text that is cut, covered, outside its box, on other text, or too small in
-// the current frame. Returns [{key, group, rank, px, at, text, message}].
-(() => {
+// the current frame. The full check also tracks the position of each line.
+(detailed => {
   const EVERYWHERE = [-1e9, -1e9, 1e9, 1e9], FRAME = [0, 0, innerWidth, innerHeight];
   const SIDES = ['left', 'top', 'right', 'bottom'], SHAPE = /^(rect|circle|ellipse)$/;
   const rectOf = r => [r.left, r.top, r.right, r.bottom];
@@ -93,7 +93,10 @@
 
   // Lines of text, with the rectangle that the ink of each word covers.
   const all = [], units = new Map(), sizes = new Map();
-  const range = document.createRange(), pen = document.createElement('canvas').getContext('2d');
+  // The page owns canvas backing storage for its lifetime. Share one measuring
+  // context across seeks without adding properties to the author's window.
+  const pen = _host.__obscura_video_text_pen ??= document.createElement('canvas').getContext('2d');
+  const range = document.createRange();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode, el = node.parentElement, me = info(el), css = me.css;
@@ -151,7 +154,7 @@
     rank += Math.min(1, px / line.px);
     if ((old && old.rank >= rank) || odd(line.unit) || (by && odd(by))) return;
     const group = [kind, label(line.unit), other, other[0] === '<' ? box : ''].join(' ');
-    problems.set(line, {key: kind + text + other, group, rank, px, at, text, message: `${text} (${label(line.unit)})${message}`});
+    problems.set(line, {key: kind + text + other, group, rank, px, at, text, rule: kind, element: label(line.unit), message: `${text} (${label(line.unit)})${message}`});
   };
   const inside = (a, b) => b.el.contains(a.el);
   const list = (over, least) => over.map((v, i) => v >= least ? `${SIDES[i]} edge (${Math.round(v)} px)` : '').filter(Boolean).join(' and the ');
@@ -163,7 +166,12 @@
     line.shown = cross(box, unit.clip);
     if (!meet(line.shown, FRAME)) return false;
     line.covers = covers.filter(b => meet(line.shown, b.box) && !inside(unit, b) && !inside(b, unit) && above(b, unit) && !odd(b));
-    return !line.covers.some(b => beyond(line.shown, b.box).every(v => v <= 1));
+    const cover = line.covers.find(b => beyond(line.shown, b.box).every(v => v <= 1));
+    // A card or a new scene can hide a complete layer of earlier labels.
+    if (detailed && cover && solid(cover) && beyond(FRAME, cover.box).some(v => v > 2)
+        && !all.some(front => inside(front.unit, cover)))
+      report(line, 'cover', 4, depth(line.shown), cover, cover.box, ` is hidden by ${place(cover)}.`);
+    return !cover;
   });
   for (const line of lines) {
     const {unit, box, px} = line, least = Math.max(1.5, .04 * px);
@@ -212,7 +220,19 @@
   const least = Math.round(.026 * Math.min(innerWidth, innerHeight));
   const small = lines.filter(l => l.small < least - 1).map(l => {
     const from = `${label(l.least)}, ${Math.round(l.small)} px`, text = `${quote(l)} (${from})`;
-    return {key: 'small' + from, group: 'small', rank: 1 - l.small / 1e3, px: l.small, at: [0, 0], text, message: `Text smaller than ${least} px is hard to read in a video: ${text}.`};
+    return {rule: 'small', element: label(l.least), key: 'small' + from, group: 'small', rank: 1 - l.small / 1e3, px: l.small, at: [0, 0], text, message: `Text smaller than ${least} px is hard to read in a video: ${text}.`};
   });
-  return [...problems.values(), ...small];
-})()
+  const issues = [...problems.values(), ...small];
+  if (!detailed) return issues;
+
+  // Follow the same text on the same element. Ignore ambiguous copies.
+  const positions = new Map();
+  for (const line of lines) {
+    if (problems.has(line) || line.opacity < .5 || odd(line.unit)) continue;
+    const element = label(line.unit), key = JSON.stringify([element, line.words.map(w => w.text)]);
+    positions.set(key, positions.has(key) ? null : {
+      element, text: quote(line), at: line.box.slice(0, 2), size: line.px
+    });
+  }
+  return {issues, positions: Object.fromEntries([...positions].filter(([, v]) => v))};
+})

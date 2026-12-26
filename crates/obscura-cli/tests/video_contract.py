@@ -589,7 +589,13 @@ class BrowserTest(CommandTestCase):
                 width, height = info["width"], info["height"]
                 sheet = subprocess.check_output(["ffmpeg", "-v", "error", "-i", self.work / "sheet.jpg",
                                                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-                centers = [(width * (2 * c + 1) // 8, height // 4) for c in range(4)] + [(width // 8, 3 * height // 4)]
+                # These small frames fit at source size. Read each cell in row order.
+                source, = self.streams()
+                w, h = source["width"], source["height"]
+                cols = width // w
+                self.assertGreater(cols, 0)
+                self.assertEqual((width, height), (cols * w, math.ceil(len(ticks) / cols) * h))
+                centers = [((i % cols) * w + w // 2, (i // cols) * h + h // 2) for i in range(len(ticks))]
                 tiles = [sheet[3 * (y * width + x):3 * (y * width + x) + 3] for x, y in centers]
                 for got, tick in zip(tiles, ticks):
                     want = bytes.fromhex(colors[pictures[tick]][1:])
@@ -849,6 +855,60 @@ class TextLayoutCheck(CommandTestCase):
             enter.style.left=Math.min(40,t*400-500)+'px';ticker.style.left=1200-t*350+'px';
             words.innerHTML=text.map((w,i)=>`<span style="background:${i===Math.floor(t)?'#ff0':'none'}">${w}</span>`).join(' ');
             typed.textContent='Typed command'.slice(0,Math.round(t*4));next.style.display=t<4.5?'none':'block'};""")
+        self.assertEqual(found, [])
+        detailed = self.command("check", self.page, "--all-frames", "--width", "1280", "--height", "720")
+        self.assertEqual(detailed["text_check"]["frames"], 60)
+        self.assertEqual(detailed["warnings"], [])
+
+    def frame_warnings(self, body, seek):
+        self.page.write_text(f"""{self.STYLE}{body}<script>
+            window.FPS=8;window.DUR=2;window.READY=Promise.resolve();
+            window.seek=t=>{{const frame=Math.round(t*window.FPS);{seek}}};
+            </script>""")
+        result = self.command("check", self.page, "--all-frames", "--width", "1280", "--height", "720")
+        self.assertEqual(result["text_check"]["frames"], 16, result)
+        return [warning for warning in result["warnings"] if warning["code"] == "text_layout"]
+
+    def test_all_frames_finds_short_problems_and_groups_consecutive_frames(self):
+        found = self.frame_warnings("""
+            <div id=caption style="left:40px;top:160px">Under the overlay</div>
+            <div id=overlay style="left:0;top:182px;width:600px;height:60px;background:#222"></div>
+            <div id=title style="top:20px">Cut by the frame</div>
+            <div id=label style="top:300px">Jumping label</div>""", """
+            overlay.style.display=frame===1?'block':'none';
+            title.style.left=(frame===4 || frame===5 || frame===9 ? 1200 : 40)+'px';
+            label.style.left=(frame===13 ? 520 : frame>=7 ? 220 : 40)+'px';
+            """)
+        for rule, element, spans in [
+            ("cover", "div#caption", [(1, 1)]),
+            ("frame", "div#title", [(4, 5), (9, 9)]),
+            ("jump", "div#label", [(7, 7), (13, 13)]),
+        ]:
+            with self.subTest(rule=rule, element=element):
+                self.assertCountEqual(
+                    [(w["frame"], w["last_frame"], w["time"])
+                     for w in found if w.get("rule") == rule and w.get("element") == element],
+                    [(first, last, first / 8) for first, last in spans],
+                    found,
+                )
+
+    def test_all_frames_measures_text_through_the_last_frame_of_a_minute(self):
+        self.page.write_text(self.STYLE + """<div id=caption>Last stop</div><script>
+            window.FPS=30;window.DUR=60;window.READY=document.fonts.ready;
+            window.seek=t=>caption.style.left=Math.round(t*30)===1799?'1250px':'40px';
+            </script>""")
+        result = self.command("check", self.page, "--all-frames", "--width", "1280", "--height", "720")
+        self.assertEqual(result["text_check"]["frames"], 1800, result)
+        self.assertEqual([(w["rule"], w["frame"]) for w in result["warnings"]], [("frame", 1799)])
+
+    def test_all_frames_accepts_movement_and_text_replacement(self):
+        found = self.frame_warnings("""
+            <div id=label style="top:20px">Moving label</div>
+            <div id=heading style="top:100px"></div>""", """
+            label.style.left=(40+frame*20)+'px';
+            heading.textContent=frame===5?'Another heading':frame<9?'First scene':'Second scene';
+            heading.style.left=(frame===5 || frame>=9 ? 600 : 40)+'px';
+            """)
         self.assertEqual(found, [])
 
 

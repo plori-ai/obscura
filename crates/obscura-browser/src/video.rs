@@ -236,10 +236,10 @@ impl RenderSession {
         })
     }
 
-    async fn capture(
+    async fn prepare(
         &mut self, index: u64, seconds: f64,
         update: impl AsyncFnOnce(&mut VideoResources<'_>, f64) -> Result<()>,
-    ) -> Result<VideoFrame> {
+    ) -> Result<Option<FrameStats>> {
         ensure!(!self.failed, "render session has already failed");
         self.failed = true;
         ensure!(index < self.frames, "frame is outside the page duration");
@@ -272,6 +272,22 @@ impl RenderSession {
             !self.page.has_pending_navigation(),
             "page requested navigation"
         );
+        Ok(stats)
+    }
+
+    /// Resolve the same seek and page resources as a frame, without rasterizing it.
+    /// This is for layout queries that do not use decoded clip pixels.
+    pub async fn seek_for_layout(&mut self, index: u64) -> Result<&mut Page> {
+        self.prepare(index, index as f64 / self.fps, async |_, _| Ok(())).await?;
+        self.failed = false;
+        Ok(self.page_mut())
+    }
+
+    async fn capture(
+        &mut self, index: u64, seconds: f64,
+        update: impl AsyncFnOnce(&mut VideoResources<'_>, f64) -> Result<()>,
+    ) -> Result<VideoFrame> {
+        let mut stats = self.prepare(index, seconds, update).await?;
         let sample_key = || -> Result<_> {
             let js = self.page.js.as_ref().context("page has no execution context")?;
             let (x, y) = self.page.screenshot_scroll_offset();
