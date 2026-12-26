@@ -5,7 +5,8 @@ use obscura_browser::Page;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const SCRIPT: &str = include_str!("video_text.js");
+const SCRIPT: &str = concat!(include_str!("video_text.js"), "(false)");
+const FRAME_SCRIPT: &str = concat!(include_str!("video_text.js"), "(true)");
 const STEP_S: f64 = 0.5;
 const MAX_SAMPLES: u64 = 40;
 const MAX_WARNINGS: usize = 12;
@@ -116,5 +117,124 @@ impl TextLayout {
         }
         warnings.truncate(MAX_WARNINGS);
         warnings
+    }
+}
+
+// The detailed check reports individual runs, including a single bad frame.
+// Only the two preceding positions and a bounded list of warnings survive a seek.
+#[derive(Deserialize)]
+struct Position {
+    element: String,
+    text: String,
+    at: [f64; 2],
+    size: f64,
+    #[serde(skip)]
+    held: bool,
+}
+
+impl Position {
+    fn distance(&self, other: &Self) -> f64 {
+        (self.at[0] - other.at[0]).hypot(self.at[1] - other.at[1])
+    }
+}
+
+#[derive(Deserialize)]
+struct Issue {
+    rule: String,
+    at: [f64; 2],
+    element: String,
+    text: String,
+    message: String,
+}
+
+struct Run {
+    first: u64,
+    last: u64,
+    issue: Issue,
+    held: bool,
+}
+
+impl Run {
+    // A line that keeps moving through an edge or behind a box is a transition.
+    // Preserve brief incidents and problems that come to rest.
+    fn moving(&self) -> bool {
+        self.last - self.first >= 2 && !self.held
+            && matches!(self.issue.rule.as_str(), "frame" | "cut" | "cover")
+    }
+}
+
+type Positions = std::collections::BTreeMap<String, Position>;
+
+#[derive(Deserialize)]
+struct Frame {
+    issues: Vec<Issue>,
+    positions: Positions,
+}
+
+#[derive(Default)]
+pub struct FrameCheck {
+    previous: Positions,
+    last: Positions,
+    runs: Vec<Run>,
+    checked: u64,
+    truncated: bool,
+}
+
+impl FrameCheck {
+    fn record(&mut self, index: u64, issue: Issue) {
+        if let Some(run) = self.runs.iter_mut().find(|r| {
+            r.last + 1 >= index && r.issue.rule == issue.rule
+                && r.issue.element == issue.element && r.issue.text == issue.text
+        }) {
+            run.held |= run.issue.at.iter().zip(issue.at).all(|(a, b)| (a - b).abs() <= 2.0);
+            run.issue.at = issue.at;
+            run.last = index;
+        } else if self.runs.len() < MAX_WARNINGS {
+            self.runs.push(Run { first: index, last: index, issue, held: false });
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    pub fn observe(&mut self, index: u64, page: &mut Page) -> bool {
+        let Ok(mut frame) = serde_json::from_value::<Frame>(page.evaluate(FRAME_SCRIPT)) else {
+            return false;
+        };
+        for (key, after) in &mut frame.positions {
+            let Some(mid) = self.last.get(key) else { continue };
+            after.held = mid.distance(after) <= 2.0;
+            let Some(before) = self.previous.get(key) else { continue };
+            // A one-frame excursion, or a step between two holds. A smooth
+            // move has neither. Missing or replaced captions break the track.
+            let travel = before.distance(mid);
+            let returned = before.distance(after) <= (mid.size * 0.2).max(2.0);
+            if travel >= mid.size.max(12.0) && (returned || (before.held && after.held)) {
+                self.record(index - 1, Issue {
+                    rule: "jump".into(), at: mid.at, element: mid.element.clone(), text: mid.text.clone(),
+                    message: format!("{} ({}) jumps {:.0} px between adjacent frames.", mid.text, mid.element, travel),
+                });
+            }
+        }
+        for issue in frame.issues { self.record(index, issue); }
+        self.previous = std::mem::replace(&mut self.last, frame.positions);
+        self.checked += 1;
+        true
+    }
+
+    pub fn finish(self, fields: &mut Value, fps: f64) {
+        fields["text_check"] = json!({
+            "frames": self.checked, "truncated": self.truncated,
+            "scope": "HTML and SVG text only. No text inside canvas, 3D scenes, images or video."
+        });
+        let mut warnings: Vec<_> = self.runs.into_iter().filter(|r| !r.moving()).map(|run| json!({
+            "code": "text_layout", "rule": run.issue.rule, "element": run.issue.element,
+            "frame": run.first, "last_frame": run.last, "time": run.first as f64 / fps,
+            "message": run.issue.message,
+        })).collect();
+        if fields["frames"].as_u64() != Some(self.checked) {
+            warnings.push(json!({"code": "text_layout", "time": self.checked as f64 / fps,
+                "message": "The text layout was not checked from this time on."}));
+        }
+        fields["warnings"] = warnings.into();
     }
 }
