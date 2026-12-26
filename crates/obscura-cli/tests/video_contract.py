@@ -589,7 +589,13 @@ class BrowserTest(CommandTestCase):
                 width, height = info["width"], info["height"]
                 sheet = subprocess.check_output(["ffmpeg", "-v", "error", "-i", self.work / "sheet.jpg",
                                                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-                centers = [(width * (2 * c + 1) // 8, height // 4) for c in range(4)] + [(width // 8, 3 * height // 4)]
+                # These small frames fit at source size. Read each cell in row order.
+                source, = self.streams()
+                w, h = source["width"], source["height"]
+                cols = width // w
+                self.assertGreater(cols, 0)
+                self.assertEqual((width, height), (cols * w, math.ceil(len(ticks) / cols) * h))
+                centers = [((i % cols) * w + w // 2, (i // cols) * h + h // 2) for i in range(len(ticks))]
                 tiles = [sheet[3 * (y * width + x):3 * (y * width + x) + 3] for x, y in centers]
                 for got, tick in zip(tiles, ticks):
                     want = bytes.fromhex(colors[pictures[tick]][1:])
