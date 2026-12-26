@@ -93,7 +93,10 @@
 
   // Lines of text, with the rectangle that the ink of each word covers.
   const all = [], units = new Map(), sizes = new Map();
-  const range = document.createRange(), pen = document.createElement('canvas').getContext('2d');
+  // The page owns canvas backing storage for its lifetime. Share one measuring
+  // context across seeks without adding properties to the author's window.
+  const pen = _host.__obscura_video_text_pen ??= document.createElement('canvas').getContext('2d');
+  const range = document.createRange();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode, el = node.parentElement, me = info(el), css = me.css;

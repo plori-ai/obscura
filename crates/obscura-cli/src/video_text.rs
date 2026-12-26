@@ -52,7 +52,7 @@ pub fn sample_frames(total: u64, fps: f64) -> impl Iterator<Item = u64> {
 
 impl TextLayout {
     pub fn observe(&mut self, seconds: f64, page: &mut Page) {
-        let problems = serde_json::from_value::<Vec<Problem>>(page.evaluate(SCRIPT)).unwrap_or_else(|_| {
+        let problems = serde_json::from_value::<Vec<Problem>>(page.evaluate_host(SCRIPT)).unwrap_or_else(|_| {
             self.stop(seconds);
             Vec::new()
         });
@@ -197,7 +197,7 @@ impl FrameCheck {
     }
 
     pub fn observe(&mut self, index: u64, page: &mut Page) -> bool {
-        let Ok(mut frame) = serde_json::from_value::<Frame>(page.evaluate(FRAME_SCRIPT)) else {
+        let Ok(mut frame) = serde_json::from_value::<Frame>(page.evaluate_host(FRAME_SCRIPT)) else {
             return false;
         };
         for (key, after) in &mut frame.positions {

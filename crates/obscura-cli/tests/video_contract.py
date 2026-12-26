@@ -892,6 +892,15 @@ class TextLayoutCheck(CommandTestCase):
                     found,
                 )
 
+    def test_all_frames_measures_text_through_the_last_frame_of_a_minute(self):
+        self.page.write_text(self.STYLE + """<div id=caption>Last stop</div><script>
+            window.FPS=30;window.DUR=60;window.READY=document.fonts.ready;
+            window.seek=t=>caption.style.left=Math.round(t*30)===1799?'1250px':'40px';
+            </script>""")
+        result = self.command("check", self.page, "--all-frames", "--width", "1280", "--height", "720")
+        self.assertEqual(result["text_check"]["frames"], 1800, result)
+        self.assertEqual([(w["rule"], w["frame"]) for w in result["warnings"]], [("frame", 1799)])
+
     def test_all_frames_accepts_movement_and_text_replacement(self):
         found = self.frame_warnings("""
             <div id=label style="top:20px">Moving label</div>
